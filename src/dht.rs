@@ -65,8 +65,19 @@ pub async fn start(
         .map(|value| value.parse::<Multiaddr>().context("invalid public advertised multiaddress"))
         .transpose()?;
 
-    let (tx, rx) = mpsc::channel(64);
-    matrix.subscribe_dht_announcements(tx.clone());
+    let (tx, rx) = mpsc::channel::<Command>(64);
+    let (announcement_tx, mut announcement_rx) = mpsc::channel::<String>(64);
+    matrix.subscribe_dht_announcements(announcement_tx);
+
+    let command_tx = tx.clone();
+    tokio::spawn(async move {
+        while let Some(address) = announcement_rx.recv().await {
+            if command_tx.send(Command::AddBootstrap(address)).await.is_err() {
+                break;
+            }
+        }
+    });
+
     tokio::spawn(async move {
         if let Err(error) = run_node(bootstraps, listen_port, advertised, matrix, rx).await {
             warn!(error = %error, "DHT worker stopped");
@@ -221,8 +232,11 @@ async fn run_node(
                         info!(%address, "DHT listener address is active");
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(kad::Event::OutboundQueryProgressed { result, .. }) => {
-                        if let kad::QueryResult::GetProviders(Ok(found)) = result {
-                            for provider in found.providers {
+                        if let kad::QueryResult::GetProviders(Ok(
+                            kad::GetProvidersOk::FoundProviders { providers, .. }
+                        )) = result
+                        {
+                            for provider in providers {
                                 info!(%provider, "Kademlia returned a file provider");
                             }
                         }
