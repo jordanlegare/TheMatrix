@@ -1,6 +1,6 @@
 use std::{path::Path, path::PathBuf};
 
-use iced::{Element, Length, Task, widget::{Column, button, column, container, opaque, row, scrollable, text, text_input}};
+use iced::{Element, Length, Task, widget::{Column, button, column, container, opaque, row, scrollable, stack, text, text_input}};
 
 use crate::{dht::DhtHandle, matrix::MatrixController};
 
