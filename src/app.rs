@@ -363,14 +363,18 @@ pub fn view(state: &App) -> Element<'_, Message> {
                 button("Cancel").on_press(Message::CloseModal),
             ].spacing(10),
         ].spacing(10).into()),
-        Modal::ConfirmShare => Some(column![
-            text("Confirm file transfer").size(21),
-            text(format!("Send {} to every joined member of the encrypted Matrix room?", state.file_path)),
-            text("The app checks the room allow-list before sending. Every eligible device in the encrypted room can receive the transfer key."),
-            row![
-                button("Encrypt and share").on_press(Message::ConfirmShare),
-                button("Cancel").on_press(Message::CloseModal),
-            ].spacing(10).into()),
+        Modal::ConfirmShare => {
+            let content = column![
+                text("Confirm file transfer").size(21),
+                text(format!("Send {} to every joined member of the encrypted Matrix room?", state.file_path)),
+                text("The app checks the room allow-list before sending. Every eligible device in the encrypted room can receive the transfer key."),
+                row![
+                    button("Encrypt and share").on_press(Message::ConfirmShare),
+                    button("Cancel").on_press(Message::CloseModal),
+                ].spacing(10),
+            ].spacing(10);
+            Some(content.into())
+        },
         Modal::None => None,
     };
 
