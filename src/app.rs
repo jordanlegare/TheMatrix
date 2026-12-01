@@ -107,6 +107,7 @@ pub struct App {
     alert_window: Option<window::Id>,
     alert_text: Option<String>,
     dht_starting: bool,
+    room_transition_pending: bool,
     shutting_down: bool,
 }
 
@@ -142,6 +143,7 @@ impl Default for App {
             alert_window: None,
             alert_text: None,
             dht_starting: false,
+            room_transition_pending: false,
             shutting_down: false,
         }
     }
@@ -282,6 +284,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             state.room_members.clear();
             state.room_timeline.clear();
             state.busy = true;
+            state.room_transition_pending = true;
             state._status = "Creating encrypted room…".to_owned();
             return Task::perform(
                 async move {
@@ -295,6 +298,10 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         }
         Message::RoomCreated(result) => {
             state.busy = false;
+            state.room_transition_pending = false;
+            if state.shutting_down {
+                return shutdown_task(state.matrix.clone(), state.dht.clone());
+            }
             match result {
                 Ok(room_id) => {
                     state.room_id = room_id;
@@ -313,6 +320,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             state.room_members.clear();
             state.room_timeline.clear();
             state.busy = true;
+            state.room_transition_pending = true;
             state._status = "Joining room and enabling end-to-end encryption…".to_owned();
             return Task::perform(
                 async move {
@@ -326,6 +334,10 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         }
         Message::RoomJoined(result) => {
             state.busy = false;
+            state.room_transition_pending = false;
+            if state.shutting_down {
+                return shutdown_task(state.matrix.clone(), state.dht.clone());
+            }
             match result {
                 Ok(()) => {
                     state._status = "Joined the selected room. Matrix E2EE is enabled.".to_owned();
@@ -336,6 +348,9 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         }
         Message::RoomSnapshotLoaded(result) => match result {
             Ok(snapshot) => {
+                if state.shutting_down {
+                    return Task::none();
+                }
                 state.room_id_copy_field = state.room_id.clone();
                 state.room_members = snapshot.members;
                 let pending_updates = std::mem::take(&mut state.room_timeline);
@@ -367,7 +382,13 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                     return Task::batch(tasks);
                 }
             }
-            Err(error) => return show_alert(state, "Could not load the room", &error),
+            Err(error) => {
+                if state.shutting_down {
+                    tracing::warn!(%error, "room snapshot failed while application was shutting down");
+                } else {
+                    return show_alert(state, "Could not load the room", &error);
+                }
+            }
         },
         Message::DhtStarted(result) => {
             state.dht_starting = false;
@@ -652,9 +673,8 @@ fn begin_shutdown(state: &mut App) -> Task<Message> {
     }
     state.shutting_down = true;
 
-    // Wait for the short-lived task that creates the DHT handle. Once that
-    // handle arrives, it can stop the worker before Matrix room departure.
-    if state.dht_starting {
+    // Wait for room selection and DHT startup tasks before leaving Matrix.
+    if state.dht_starting || state.room_transition_pending {
         return Task::none();
     }
 
