@@ -8,7 +8,7 @@ use libp2p::{
     multiaddr::Protocol,
     noise, tcp, yamux,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
 use crate::matrix::MatrixController;
@@ -19,6 +19,7 @@ const FALLBACK_PREFIX: &str = "THEMATRIX_DHT_BOOTSTRAP/1 ";
 #[derive(Clone)]
 pub struct DhtHandle {
     commands: mpsc::Sender<Command>,
+    errors: watch::Sender<Option<String>>,
 }
 
 impl fmt::Debug for DhtHandle {
@@ -35,6 +36,10 @@ enum Command {
 }
 
 impl DhtHandle {
+    pub fn subscribe_errors(&self) -> watch::Receiver<Option<String>> {
+        self.errors.subscribe()
+    }
+
     pub async fn advertise_file(&self, sha256: &str) -> Result<()> {
         self.commands
             .send(Command::Provide(sha256.to_owned()))
@@ -66,6 +71,7 @@ pub async fn start(
         .transpose()?;
 
     let (tx, rx) = mpsc::channel::<Command>(64);
+    let (errors, _) = watch::channel::<Option<String>>(None);
     let (announcement_tx, mut announcement_rx) = mpsc::channel::<String>(64);
     matrix.subscribe_dht_announcements(announcement_tx);
 
@@ -78,12 +84,15 @@ pub async fn start(
         }
     });
 
+    let worker_errors = errors.clone();
     tokio::spawn(async move {
         if let Err(error) = run_node(bootstraps, listen_port, advertised, matrix, rx).await {
-            warn!(error = %error, "DHT worker stopped");
+            let message = format!("{error:#}");
+            let _ = worker_errors.send(Some(message.clone()));
+            warn!(error = %message, "DHT worker stopped");
         }
     });
-    Ok(DhtHandle { commands: tx })
+    Ok(DhtHandle { commands: tx, errors })
 }
 
 fn parse_addresses(input: &str) -> Result<Vec<Multiaddr>> {
