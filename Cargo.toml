@@ -27,7 +27,10 @@ url = "2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
 
+# Keep release builds usable on ordinary desktop machines. Matrix SDK crypto is
+# a large crate; whole-program LTO and a single codegen unit can exhaust RAM.
 [profile.release]
-codegen-units = 1
-lto = "thin"
+opt-level = 1
+codegen-units = 16
+lto = false
 strip = true
