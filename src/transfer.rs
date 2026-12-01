@@ -105,6 +105,9 @@ impl PacketReceiver {
                 if selected_room.as_deref() != Some(room.room_id()) {
                     return;
                 }
+                if !receiver.auto_download.load(Ordering::Relaxed) {
+                    return;
+                }
                 if let SyncRoomMessageEvent::Original(original) = event {
                     let sender = original.sender.to_string();
                     if own_user.as_deref() == Some(sender.as_str()) {
