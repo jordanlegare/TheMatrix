@@ -42,7 +42,6 @@ pub enum Message {
     },
     WindowClosed(window::Id),
     CloseAlert,
-    ToggleDhtPanel,
     HomeserverChanged(String),
     UsernameChanged(String),
     PasswordChanged(String),
@@ -50,9 +49,6 @@ pub enum Message {
     RoomIdCopyFieldChanged(String),
     UserIdChanged(String),
     FilePathChanged(String),
-    BootstrapChanged(String),
-    ListenPortChanged(String),
-    AdvertisedAddressChanged(String),
     BootstrapAddressCopyFieldChanged(String),
     ChatDraftChanged(String),
     Connect,
@@ -76,10 +72,8 @@ pub enum Message {
     ShareClicked,
     ConfirmShare,
     ShareFinished(Result<String, String>),
-    StartDht,
     DhtStarted(Result<DhtHandle, String>),
-    FindProviders,
-    OperationFinished(Result<String, String>),
+    ShutdownFinished(Result<(), String>),
     CloseModal,
 }
 
@@ -91,9 +85,6 @@ pub struct App {
     room_id_copy_field: String,
     user_id: String,
     file_path: String,
-    bootstrap_addresses: String,
-    listen_port: String,
-    advertised_address: String,
     bootstrap_address_copy_field: String,
     chat_draft: String,
     room_members: Vec<RoomMemberInfo>,
@@ -115,7 +106,8 @@ pub struct App {
     chat_window: Option<window::Id>,
     alert_window: Option<window::Id>,
     alert_text: Option<String>,
-    dht_panel_expanded: bool,
+    dht_starting: bool,
+    shutting_down: bool,
 }
 
 impl Default for App {
@@ -128,9 +120,6 @@ impl Default for App {
             room_id_copy_field: String::new(),
             user_id: String::new(),
             file_path: String::new(),
-            bootstrap_addresses: String::new(),
-            listen_port: "4001".to_owned(),
-            advertised_address: String::new(),
             bootstrap_address_copy_field: String::new(),
             chat_draft: String::new(),
             room_members: Vec::new(),
@@ -152,7 +141,8 @@ impl Default for App {
             chat_window: None,
             alert_window: None,
             alert_text: None,
-            dht_panel_expanded: false,
+            dht_starting: false,
+            shutting_down: false,
         }
     }
 }
@@ -217,7 +207,17 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
                 state.alert_window = None;
                 state.alert_text = None;
             }
-            if state.windows.is_empty() { iced::exit() } else { Task::none() }
+            if state.windows.is_empty() {
+                begin_shutdown(state)
+            } else {
+                Task::none()
+            }
+        }
+        Message::ShutdownFinished(result) => {
+            if let Err(error) = result {
+                tracing::warn!(%error, "application shutdown completed with Matrix cleanup errors");
+            }
+            iced::exit()
         }
         Message::CloseAlert => {
             if let Some(alert_window) = state.alert_window {
@@ -239,9 +239,6 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         Message::RoomIdCopyFieldChanged(value) => state.room_id_copy_field = value,
         Message::UserIdChanged(value) => state.user_id = value,
         Message::FilePathChanged(value) => state.file_path = value,
-        Message::BootstrapChanged(value) => state.bootstrap_addresses = value,
-        Message::ListenPortChanged(value) => state.listen_port = value,
-        Message::AdvertisedAddressChanged(value) => state.advertised_address = value,
         Message::BootstrapAddressCopyFieldChanged(value) => state.bootstrap_address_copy_field = value,
         Message::ChatDraftChanged(value) => state.chat_draft = value,
         Message::Connect => {
@@ -346,11 +343,53 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 for entry in pending_updates {
                     append_timeline_entry(&mut state.room_timeline, entry);
                 }
+
+                let mut tasks = Vec::new();
                 if state.chat_window.is_none() {
-                    return open_window(WindowKind::Chat, state.room_picker_window);
+                    tasks.push(open_window(WindowKind::Chat, state.room_picker_window));
+                }
+                if state.dht.is_none() && !state.dht_starting {
+                    if let Some(controller) = state.matrix.clone() {
+                        state.dht_starting = true;
+                        state._status = "Starting automatic Kademlia discovery; encrypted Matrix file transfer remains available.".to_owned();
+                        tasks.push(Task::perform(
+                            async move {
+                                controller
+                                    .start_dht(crate::dht::DEFAULT_LISTEN_PORT)
+                                    .await
+                                    .map_err(|error| format!("{error:#}"))
+                            },
+                            Message::DhtStarted,
+                        ));
+                    }
+                }
+                if !tasks.is_empty() {
+                    return Task::batch(tasks);
                 }
             }
             Err(error) => return show_alert(state, "Could not load the room", &error),
+        },
+        Message::DhtStarted(result) => match result {
+            Ok(handle) => {
+                state.dht_starting = false;
+                state.dht_errors = Some(handle.subscribe_errors());
+                state.bootstrap_address_updates = Some(handle.subscribe_bootstrap_address());
+                state.dht_download_updates = Some(handle.subscribe_download_updates());
+                if let Some(address) = state.bootstrap_address_updates.as_ref()
+                    .and_then(|receiver| receiver.borrow().clone())
+                {
+                    state.bootstrap_address_copy_field = address;
+                }
+                state.dht_error_reported = false;
+                state.dht = Some(handle);
+                state._status = "Kademlia discovery is running. Direct P2P is used when a peer is reachable; encrypted Matrix remains the fallback.".to_owned();
+            }
+            Err(error) => {
+                state.dht_starting = false;
+                state._status = format!(
+                    "Kademlia is unavailable; encrypted Matrix file transfer remains active. {error}"
+                );
+            }
         },
         Message::PollRoomUpdates => {
             let mut updates = Vec::new();
@@ -545,8 +584,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                         .share_file(Path::new(&file_path), dht.as_ref())
                         .await
                         .map_err(|e| format!("{e:#}"))?;
-                    let transfer_mode = if dht.is_some() { "direct libp2p transfer" } else { "encrypted Matrix transfer" };
-                    Ok::<String, String>(format!("File offered using {transfer_mode}. SHA-256: {digest}"))
+                    Ok::<String, String>(format!("File offered using automatic P2P/Matrix routing. SHA-256: {digest}"))
                 },
                 Message::ShareFinished,
             );
@@ -558,97 +596,50 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 Err(error) => return show_alert(state, "File transfer failed", &error),
             }
         }
-        Message::StartDht => {
-            let Some(controller) = state.matrix.clone() else {
-                state._status = "Connect to Matrix and select an encrypted room first.".to_owned();
-                return Task::none();
-            };
-            let port = match state.listen_port.parse::<u16>() {
-                Ok(port) if port > 0 => port,
-                _ => {
-                    return show_alert(
-                        state,
-                        "Invalid Kademlia listen port",
-                        "Enter a TCP port from 1 to 65535.",
-                    );
-                }
-            };
-            let bootstraps = state.bootstrap_addresses.clone();
-            let advertised = state.advertised_address.clone();
-            state.busy = true;
-            state._status = "Starting libp2p Kademlia discovery; fallback timer is five minutes…".to_owned();
-            return Task::perform(
-                async move {
-                    controller
-                        .start_dht(&bootstraps, port, Some(&advertised))
-                        .await
-                        .map_err(|e| format!("{e:#}"))
-                },
-                Message::DhtStarted,
-            );
-        }
-        Message::DhtStarted(result) => {
-            state.busy = false;
-            match result {
-                Ok(handle) => {
-                    state.dht_errors = Some(handle.subscribe_errors());
-                    state.bootstrap_address_updates = Some(handle.subscribe_bootstrap_address());
-                    state.dht_download_updates = Some(handle.subscribe_download_updates());
-                    if let Some(address) = state.bootstrap_address_updates.as_ref()
-                        .and_then(|receiver| receiver.borrow().clone())
-                    {
-                        state.bootstrap_address_copy_field = address;
-                    }
-                    state.dht_error_reported = false;
-                    state.dht = Some(handle);
-                    state._status = "Kademlia node started. Provider announcements will use file SHA-256 keys.".to_owned();
-                }
-                Err(error) => return show_alert(state, "Kademlia could not start", &error),
-            }
-        }
-        Message::FindProviders => {
-            let Some(dht) = state.dht.clone() else {
-                state._status = "Start DHT discovery first.".to_owned();
-                return Task::none();
-            };
-            let file_path = state.file_path.clone();
-            let controller = state.matrix.clone();
-            state.busy = true;
-            return Task::perform(
-                async move {
-                    let _controller = controller
-                        .ok_or_else(|| "Connect to Matrix first".to_owned())?;
-                    let bytes = tokio::fs::read(&file_path)
-                        .await
-                        .map_err(|e| format!("Could not read file for SHA-256: {e}"))?;
-                    use sha2::{Digest, Sha256};
-                    let hash = hex::encode(Sha256::digest(bytes));
-                    dht.find_file_providers(&hash)
-                        .await
-                        .map_err(|e| format!("{e:#}"))?;
-                    Ok::<String, String>(format!(
-                        "Started Kademlia provider lookup for {hash}. P2P offers received in the encrypted room trigger direct downloads automatically."
-                    ))
-                },
-                Message::OperationFinished,
-            );
-        }
-        Message::OperationFinished(result) => {
-            state.busy = false;
-            match result {
-                Ok(message) => state._status = message,
-                Err(error) => return show_alert(state, "Kademlia lookup failed", &error),
-            }
-        }
         Message::CloseModal => state.modal = Modal::None,
-        Message::ToggleDhtPanel => state.dht_panel_expanded = !state.dht_panel_expanded,
         // Window-management messages are consumed by the outer update function.
         Message::Ui(_, _)
         | Message::WindowOpened { .. }
         | Message::WindowClosed(_)
-        | Message::CloseAlert => {}
+        | Message::ShutdownFinished(_) => {}
+        Message::CloseAlert => {
+            if let Some(alert_window) = state.alert_window {
+                return window::close(alert_window);
+            }
+        }
     }
     Task::none()
+}
+
+fn begin_shutdown(state: &mut App) -> Task<Message> {
+    if state.shutting_down {
+        return Task::none();
+    }
+    state.shutting_down = true;
+    let matrix = state.matrix.clone();
+    let dht = state.dht.clone();
+
+    Task::perform(
+        async move {
+            let mut failures = Vec::new();
+            if let Some(dht) = dht
+                && let Err(error) = dht.shutdown().await
+            {
+                failures.push(format!("Kademlia shutdown: {error:#}"));
+            }
+            if let Some(matrix) = matrix
+                && let Err(error) = matrix.leave_room_with_notice().await
+            {
+                failures.push(format!("Matrix room cleanup: {error:#}"));
+            }
+            if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(failures.join("\n"))
+            }
+        },
+        Message::ShutdownFinished,
+    )
 }
 
 fn load_room_snapshot(state: &App) -> Task<Message> {
@@ -814,43 +805,30 @@ fn chat_view(state: &App) -> Element<'_, Message> {
         },
     );
 
-    let dht_controls: Element<'_, Message> = if state.dht_panel_expanded {
-        column![
-            text("Kademlia configuration").size(16),
-            text_input(
-                "Bootstrap multiaddresses (one per line; /p2p/<peer-id> required)",
-                &state.bootstrap_addresses,
-            )
-            .on_input(Message::BootstrapChanged),
-            row![
-                text_input("TCP listen port", &state.listen_port)
-                    .on_input(Message::ListenPortChanged),
-                text_input(
-                    "Public address / DNS (e.g. /ip4/203.0.113.8/tcp/4001)",
-                    &state.advertised_address,
-                )
-                .on_input(Message::AdvertisedAddressChanged),
-            ]
-            .spacing(8),
-            text("Published bootstrap address · select and copy"),
-            text_input("Published /p2p/<peer-id> address", &state.bootstrap_address_copy_field)
-                .on_input(Message::BootstrapAddressCopyFieldChanged),
-            row![
-                button(if state.dht.is_some() { "Kademlia running" } else { "Start Kademlia" })
-                    .on_press_maybe((!state.busy && state.matrix.is_some() && state.dht.is_none()).then_some(Message::StartDht)),
-                button("Find providers for selected file")
-                    .on_press_maybe((!state.busy && state.dht.is_some() && !state.file_path.is_empty()).then_some(Message::FindProviders)),
-            ]
-            .spacing(8),
-            text("Kademlia finds providers by SHA-256. With Kademlia running, file chunks transfer directly over encrypted libp2p connections; Matrix carries the encrypted manifest and transfer capability.")
-                .size(12),
-            text(&state._status).size(12),
+    let dht_controls: Element<'_, Message> = column![
+        row![
+            text("Kademlia discovery · automatic").size(16),
+            text(if state.dht.is_some() {
+                "Running"
+            } else if state.dht_starting {
+                "Starting…"
+            } else {
+                "Matrix fallback active"
+            })
+            .size(12),
         ]
-        .spacing(10)
-        .into()
-    } else {
-        column![].into()
-    };
+        .spacing(10),
+        text_input(
+            "Published bootstrap address · select and copy",
+            &state.bootstrap_address_copy_field,
+        )
+        .on_input(Message::BootstrapAddressCopyFieldChanged),
+        text("New clients discover active bootstrap announcements from this encrypted room's history. File sharing uses direct P2P when a peer is reachable and encrypted Matrix otherwise.")
+            .size(12),
+        text(&state._status).size(12),
+    ]
+    .spacing(10)
+    .into();
 
     let file_controls = column![
         text("Share a file").size(17),
@@ -934,22 +912,10 @@ fn chat_view(state: &App) -> Element<'_, Message> {
         ]
         .spacing(14)
         .height(Length::Fill),
-        container(
-            column![
-                row![
-                    text("Kademlia discovery").size(16),
-                    button(if state.dht_panel_expanded { "Hide settings" } else { "Configure / run" })
-                        .on_press(Message::ToggleDhtPanel),
-                    text(if state.dht.is_some() { "Node active" } else { "Optional" }).size(12),
-                ]
-                .spacing(10),
-                dht_controls,
-            ]
-            .spacing(10)
-        )
-        .padding(12)
-        .width(Length::Fill)
-        .style(container::rounded_box),
+        container(dht_controls)
+            .padding(12)
+            .width(Length::Fill)
+            .style(container::rounded_box),
     ]
     .spacing(14)
     .padding(18)

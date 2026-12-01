@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     fmt,
+    net::Ipv4Addr,
     path::PathBuf,
     time::Duration,
 };
@@ -17,7 +18,7 @@ use libp2p::{
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncReadExt, AsyncSeekExt},
-    sync::{broadcast, mpsc, watch},
+    sync::{broadcast, mpsc, oneshot, watch},
 };
 use tracing::{info, warn};
 
@@ -26,7 +27,9 @@ use crate::{
     transfer::{self, EncryptedChunk, FileOffer},
 };
 
+pub const DEFAULT_LISTEN_PORT: u16 = 4001;
 const FALLBACK_AFTER: Duration = Duration::from_secs(5 * 60);
+const EXTERNAL_IP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(8);
 const LOOKUP_RETRY_DELAY: Duration = Duration::from_secs(15);
 const MAX_LOOKUP_RETRIES: u8 = 20;
 const MAX_BATCH_CHUNKS: u32 = 4;
@@ -81,6 +84,7 @@ pub struct DhtHandle {
     commands: mpsc::Sender<Command>,
     errors: watch::Receiver<Option<String>>,
     bootstrap_address: watch::Receiver<Option<String>>,
+    network_available: watch::Receiver<bool>,
     download_updates: broadcast::Sender<String>,
 }
 
@@ -93,9 +97,9 @@ impl fmt::Debug for DhtHandle {
 #[derive(Debug)]
 enum Command {
     ProvideFile { offer: FileOffer, path: PathBuf },
-    FindProviders(String),
     DownloadOffer { offer: FileOffer, attempt: u8 },
     AddBootstrap(String),
+    Shutdown { completed: oneshot::Sender<()> },
 }
 
 impl DhtHandle {
@@ -111,6 +115,22 @@ impl DhtHandle {
         self.download_updates.subscribe()
     }
 
+    pub fn is_connected_to_network(&self) -> bool {
+        *self.network_available.borrow()
+    }
+
+    pub async fn shutdown(&self) -> Result<()> {
+        let (completed_tx, completed_rx) = oneshot::channel();
+        self.commands
+            .send(Command::Shutdown { completed: completed_tx })
+            .await
+            .context("DHT worker is not running during shutdown")?;
+        completed_rx
+            .await
+            .context("DHT worker stopped before confirming shutdown")?;
+        Ok(())
+    }
+
     pub async fn advertise_file(&self, offer: FileOffer, path: PathBuf) -> Result<()> {
         self.commands
             .send(Command::ProvideFile { offer, path })
@@ -118,32 +138,30 @@ impl DhtHandle {
             .context("DHT worker is not running")
     }
 
-    pub async fn find_file_providers(&self, sha256: &str) -> Result<()> {
-        self.commands
-            .send(Command::FindProviders(sha256.to_owned()))
-            .await
-            .context("DHT worker is not running")
-    }
 }
 
-pub async fn start(
-    bootstrap_addresses: &str,
-    listen_port: u16,
-    advertised_address: Option<&str>,
-    matrix: MatrixController,
-) -> Result<DhtHandle> {
+pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHandle> {
     if listen_port == 0 {
         bail!("DHT listen port must be between 1 and 65535");
     }
-    let bootstraps = parse_addresses(bootstrap_addresses)?;
-    let advertised = advertised_address
-        .filter(|value| !value.trim().is_empty())
-        .map(|value| value.parse::<Multiaddr>().context("invalid public advertised multiaddress"))
-        .transpose()?;
+
+    // Discover the externally visible IPv4 address automatically. If discovery
+    // fails, the DHT still starts and Matrix remains available as a fallback.
+    let advertised = match discover_external_address(listen_port).await {
+        Ok(address) => {
+            info!(%address, "discovered external IPv4 address for Kademlia");
+            Some(address)
+        }
+        Err(error) => {
+            warn!(error = %error, "could not discover external IPv4 address; Matrix fallback remains available");
+            None
+        }
+    };
 
     let (tx, rx) = mpsc::channel::<Command>(64);
     let (errors_tx, errors_rx) = watch::channel::<Option<String>>(None);
     let (bootstrap_tx, bootstrap_rx) = watch::channel::<Option<String>>(None);
+    let (network_tx, network_rx) = watch::channel(false);
     let (download_updates, _) = broadcast::channel::<String>(128);
     let (announcement_tx, mut announcement_rx) = mpsc::channel::<String>(64);
     let (offer_tx, mut offer_rx) = mpsc::channel::<FileOffer>(64);
@@ -176,7 +194,6 @@ pub async fn start(
     let worker_command_sender = tx.clone();
     tokio::spawn(async move {
         if let Err(error) = run_node(
-            bootstraps,
             listen_port,
             advertised,
             matrix,
@@ -184,6 +201,7 @@ pub async fn start(
             WorkerChannels {
                 command_sender: worker_command_sender,
                 bootstrap_address_tx: bootstrap_tx,
+                network_available_tx: network_tx,
                 download_updates: worker_updates.clone(),
             },
         )
@@ -200,17 +218,34 @@ pub async fn start(
         commands: tx,
         errors: errors_rx,
         bootstrap_address: bootstrap_rx,
+        network_available: network_rx,
         download_updates,
     })
 }
 
-fn parse_addresses(input: &str) -> Result<Vec<Multiaddr>> {
-    input
-        .split(['\n', ';', ','])
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(|value| value.parse::<Multiaddr>().with_context(|| format!("invalid bootstrap multiaddress: {value}")))
-        .collect()
+async fn discover_external_address(listen_port: u16) -> Result<Multiaddr> {
+    let client = reqwest::Client::builder()
+        .timeout(EXTERNAL_IP_DISCOVERY_TIMEOUT)
+        .build()
+        .context("could not create external-IP discovery client")?;
+    let response = client
+        .get("https://api4.ipify.org")
+        .send()
+        .await
+        .context("external-IP discovery request failed")?
+        .error_for_status()
+        .context("external-IP discovery service returned an error")?;
+    let address: Ipv4Addr = response
+        .text()
+        .await
+        .context("could not read external-IP discovery response")?
+        .trim()
+        .parse()
+        .context("external-IP discovery service returned an invalid IPv4 address")?;
+
+    format!("/ip4/{address}/tcp/{listen_port}")
+        .parse()
+        .context("could not construct the public Kademlia multiaddress")
 }
 
 fn split_peer_address(address: &str) -> Result<(Multiaddr, libp2p::PeerId)> {
@@ -246,11 +281,11 @@ struct PendingFileRequest {
 struct WorkerChannels {
     command_sender: mpsc::Sender<Command>,
     bootstrap_address_tx: watch::Sender<Option<String>>,
+    network_available_tx: watch::Sender<bool>,
     download_updates: broadcast::Sender<String>,
 }
 
 async fn run_node(
-    bootstraps: Vec<Multiaddr>,
     listen_port: u16,
     advertised_address: Option<Multiaddr>,
     matrix: MatrixController,
@@ -260,6 +295,7 @@ async fn run_node(
     let WorkerChannels {
         command_sender,
         bootstrap_address_tx,
+        network_available_tx,
         download_updates,
     } = channels;
     let mut swarm = SwarmBuilder::with_new_identity()
@@ -291,18 +327,6 @@ async fn run_node(
     swarm.listen_on(listen_address).context("could not bind the DHT TCP listener")?;
 
     let mut bootstrap_ids = Vec::new();
-    for address in bootstraps {
-        let mut address_without_peer = address.clone();
-        let peer_id = match address_without_peer.pop() {
-            Some(Protocol::P2p(peer_id)) => peer_id,
-            _ => bail!("bootstrap multiaddress must end in /p2p/<peer-id>: {address}"),
-        };
-        swarm.behaviour_mut().kademlia.add_address(&peer_id, address_without_peer);
-        swarm.dial(address).context("could not dial a configured DHT bootstrap peer")?;
-        if !bootstrap_ids.contains(&peer_id) {
-            bootstrap_ids.push(peer_id);
-        }
-    }
 
     info!(peer_id = %swarm.local_peer_id(), port = listen_port, "DHT listener started");
     let mut connected_to_bootstrap = false;
@@ -316,6 +340,7 @@ async fn run_node(
     let downloads_dir = matrix.downloads_dir();
     let fallback_timer = tokio::time::sleep(FALLBACK_AFTER);
     tokio::pin!(fallback_timer);
+    let mut fallback_attempted = false;
 
     // An installation with a configured public address and no upstream peer is
     // the seed node. Start serving immediately rather than waiting five minutes.
@@ -332,7 +357,7 @@ async fn run_node(
 
     loop {
         tokio::select! {
-            _ = &mut fallback_timer, if !connected_to_bootstrap && !server_mode => {
+            _ = &mut fallback_timer, if !connected_to_bootstrap && !fallback_attempted && !server_mode => {
                 promote_to_server(
                     &mut swarm,
                     &matrix,
@@ -340,6 +365,7 @@ async fn run_node(
                     &bootstrap_address_tx,
                 )
                 .await?;
+                fallback_attempted = true;
                 server_mode = true;
                 for digest in pending_providers.drain(..) {
                     match swarm.behaviour_mut().kademlia.start_providing(provider_key(&digest)) {
@@ -364,10 +390,6 @@ async fn run_node(
                             info!(%digest, "queued file provider until this node becomes a Kademlia server");
                         }
                     }
-                    Command::FindProviders(digest) => {
-                        let query = swarm.behaviour_mut().kademlia.get_providers(provider_key(&digest));
-                        info!(?query, %digest, "started Kademlia provider lookup");
-                    }
                     Command::DownloadOffer { offer, attempt } => {
                         if !server_mode && bootstrap_ids.is_empty() && attempt == 0 {
                             // A client may still search for providers. Its lookup below
@@ -388,7 +410,7 @@ async fn run_node(
                                     match swarm.dial(address.parse::<Multiaddr>().context("invalid announced bootstrap multiaddress")?) {
                                         Ok(_connection_id) => {
                                             bootstrap_ids.push(peer_id);
-                                            info!(%peer_id, "dialing DHT bootstrap peer announced in encrypted Matrix room");
+                                            info!(%peer_id, "dialing DHT bootstrap peer discovered in encrypted Matrix room");
                                         }
                                         Err(error) => warn!(%error, %peer_id, "could not dial announced bootstrap peer"),
                                     }
@@ -397,20 +419,38 @@ async fn run_node(
                             Err(error) => warn!(%error, "ignored invalid DHT bootstrap announcement"),
                         }
                     }
+                    Command::Shutdown { completed } => {
+                        if advertised_address.is_some() {
+                            let announcement = format!(
+                                "{FALLBACK_PREFIX}OFFLINE {}\nThis Kademlia node is shutting down.",
+                                swarm.local_peer_id()
+                            );
+                            if let Err(error) = matrix.send_dht_announcement(&announcement).await {
+                                warn!(%error, "could not publish Kademlia shutdown announcement");
+                            }
+                        }
+                        let _ = network_available_tx.send(false);
+                        let _ = bootstrap_address_tx.send(None);
+                        let _ = completed.send(());
+                        break;
+                    }
                 }
             }
             event = swarm.select_next_some() => {
                 match event {
                     libp2p::swarm::SwarmEvent::ConnectionEstablished { peer_id, .. } => {
-                        if bootstrap_ids.contains(&peer_id) && !server_mode {
+                        let _ = network_available_tx.send(true);
+                        if bootstrap_ids.contains(&peer_id) {
                             connected_to_bootstrap = true;
-                            promote_to_server(
-                                &mut swarm,
-                                &matrix,
-                                advertised_address.as_ref(),
-                                &bootstrap_address_tx,
-                            ).await?;
-                            server_mode = true;
+                            if !server_mode {
+                                promote_to_server(
+                                    &mut swarm,
+                                    &matrix,
+                                    advertised_address.as_ref(),
+                                    &bootstrap_address_tx,
+                                ).await?;
+                                server_mode = true;
+                            }
                             let _ = swarm.behaviour_mut().kademlia.bootstrap();
                             for digest in pending_providers.drain(..) {
                                 match swarm.behaviour_mut().kademlia.start_providing(provider_key(&digest)) {
@@ -419,6 +459,9 @@ async fn run_node(
                                 }
                             }
                         }
+                    }
+                    libp2p::swarm::SwarmEvent::ConnectionClosed { .. } => {
+                        let _ = network_available_tx.send(swarm.connected_peers().next().is_some());
                     }
                     libp2p::swarm::SwarmEvent::NewListenAddr { address, .. } => {
                         info!(%address, "DHT transport is listening");
