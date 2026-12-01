@@ -170,14 +170,17 @@ impl MatrixController {
                         return;
                     }
 
-                    if let SyncRoomMessageEvent::Original(original) = event {
-                        if let Some(entry) = timeline_entry(
-                            original.event_id.to_string(),
-                            original.sender.to_string(),
-                            original.content.body(),
-                        ) {
-                            let _ = updates.send(RoomUpdate::Timeline(entry));
+                    match event {
+                        SyncRoomMessageEvent::Original(original) => {
+                            if let Some(entry) = timeline_entry(
+                                original.event_id.to_string(),
+                                original.sender.to_string(),
+                                original.content.body(),
+                            ) {
+                                let _ = updates.send(RoomUpdate::Timeline(entry));
+                            }
                         }
+                        _ => {}
                     }
                 }
             },
@@ -520,7 +523,8 @@ async fn collect_room_members(
         let serialized = if changed {
             let mut ids: Vec<String> = users
                 .iter()
-                .filter_map(|(id, approved)| (*approved).then(|| id.clone()))
+                .filter(|(_, approved)| **approved)
+                .map(|(id, _)| id.clone())
                 .collect();
             ids.sort();
             Some(serde_json::to_vec_pretty(&ids)?)
