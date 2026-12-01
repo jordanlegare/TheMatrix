@@ -17,10 +17,11 @@ TheMatrix is an experimental Rust desktop application for distributing files thr
 - Opt-in automatic downloads controlled by an **Auto-download files shared in this room** checkbox (off by default).
 - Receiver-side chunk authentication, sequence/nonce validation, final SHA-256 verification, and safe basename-only output naming.
 - Asynchronous file operations, Matrix sync, and DHT worker using Tokio tasks.
-- Optional libp2p Kademlia provider announcements keyed by the file SHA-256 digest.
-- Direct file delivery over libp2p request-response streams when Kademlia is running; Matrix carries the encrypted manifest and per-transfer capability.
-- Automatic publication of the node's full bootstrap multiaddress into the encrypted Matrix room when it becomes a Kademlia server.
-- A selectable bootstrap-address field in the chat window for copying the node's published `/p2p/<peer-id>` address.
+- Automatic libp2p Kademlia startup after joining an encrypted Matrix room.
+- Automatic public IPv4 discovery and publication of the node's full bootstrap multiaddress into the encrypted room.
+- New clients replay room history to discover current bootstrap nodes and dial them without manual configuration.
+- Direct file delivery over libp2p request-response streams when a DHT peer is reachable; encrypted Matrix file transfer remains the fallback.
+- A selectable bootstrap-address field in the chat window for diagnostics and manual copying.
 
 ## Architecture
 
@@ -111,7 +112,7 @@ Setting `RUST_LOG` opts out of the quiet defaults and enables the requested trac
 3. Select **Sign in to Matrix**. After a successful login, the sign-in window closes and the room-selection window opens.
 4. In the room-selection window, create a new encrypted room or enter an existing room ID or alias and select **Join room and enable E2EE**.
 5. After the room is joined and its initial timeline loads, the room-selection window closes and a dedicated chat window opens.
-6. Use the chat window for room conversation, member review and invitations, file sharing, automatic downloads, and Kademlia discovery. The automatic-download checkbox is in the chat window and is off by default.
+6. Use the chat window for room conversation, member review and invitations, file sharing, and automatic downloads. Kademlia starts in the background after the room loads. The automatic-download checkbox is in the chat window and is off by default.
 7. Routine operation messages are kept out of the interface. If an operation fails, TheMatrix opens an alert window with the error details.
 
 The Matrix password field is cleared after a successful login. The SDK session is saved locally and restored at the next launch. When restoring an existing session, the application still requires you to select the room by creating or joining it in the current session.
@@ -143,58 +144,40 @@ If a file with the same output name already exists, the receiver appends a diges
 
 ## DHT discovery
 
-The DHT is optional. Start it after connecting to Matrix and selecting an encrypted room.
+Kademlia starts automatically after a client joins or creates an encrypted Matrix room. There are no bootstrap-address or public-address configuration fields in the UI.
 
-- **Bootstrap multiaddresses** accepts one address per line (semicolons and commas also work). Each address must identify a peer and end with a `/p2p/<peer-id>` component.
-- **TCP listen port** defaults to 4001.
-- **Public address / DNS** is optional, but required if other clients must reach this node over the public internet. Enter the public transport address without its peer-ID suffix. The application registers it as an external libp2p address and appends its current peer ID when publishing.
-- **Published bootstrap address** displays the full address once the node enters Kademlia server mode. It is selectable; copy it and paste it into another client's **Bootstrap multiaddresses** field.
+At startup, TheMatrix asks `https://api4.ipify.org` for the externally visible IPv4 address and listens on TCP port **4001**. It combines that address and port with its current libp2p peer ID, registers the resulting multiaddress with libp2p, and publishes it in the encrypted Matrix room using the versioned `THEMATRIX_DHT_BOOTSTRAP/1` message prefix.
 
-Example bootstrap address (documentation placeholder, not a live peer):
+Other clients discover bootstrap nodes in two ways:
+
+1. The live Matrix sync handler processes new announcements from approved room members.
+2. When Kademlia starts, the client paginates backwards through existing Matrix room history. The newest announcement or `OFFLINE` marker for each peer ID wins, so clients joining later find nodes that announced before they arrived without dialing nodes that have already withdrawn.
+
+A bootstrap multiaddress has this form:
 
 ~~~text
-/ip4/198.51.100.20/tcp/4001/p2p/12D3KooWExamplePeerId
+/ip4/<external-ip>/tcp/4001/p2p/<libp2p-peer-id>
 ~~~
 
-The Kademlia provider key is:
+The address is displayed in the chat window as a selectable value for diagnostics. New clients do not need to copy or paste it.
+
+**Network reachability still matters.** Public-IP discovery identifies the address seen by the internet; it does not configure a router, create a firewall rule, or guarantee inbound TCP port 4001 is reachable. A host behind NAT may need a TCP port-forward to the machine running TheMatrix. If external-IP discovery fails, the DHT worker still starts but does not publish an unverified address.
+
+### Matrix fallback
+
+Matrix remains the control plane and the reliable file-transfer fallback. The client uses direct libp2p file transfer when it has a live DHT peer connection. Until a peer is reachable, file sharing continues through the existing encrypted Matrix manifest-and-chunk transport. If Kademlia is unavailable or no bootstrap node can be reached, users can still share files through the Matrix room.
+
+When a client exits, it first publishes a Kademlia `OFFLINE` marker (when it previously advertised an external address), sends a human-readable shutdown notice to the room, and asks the Matrix homeserver to remove its membership. This prevents future clients from treating an old bootstrap announcement as current.
+
+The Kademlia provider key remains:
 
 ~~~text
 thematrix:file:<lowercase SHA-256 hex digest>
 ~~~
 
-When a file is shared while the DHT worker is active, the sender advertises the digest and publishes a manifest through Matrix. The receiver looks up the digest and uses the provider's advertised multiaddress to open a libp2p request-response stream. Requests are limited to four 24 KiB chunks at a time. Each request includes the per-transfer capability from the encrypted manifest; the provider rejects requests with a missing or incorrect capability. Chunk responses are AES-256-GCM encrypted and the completed file is checked against the manifest's total size and SHA-256 digest before saving.
+Provider lookup is automatic: incoming P2P manifests trigger discovery. If a sender has no live DHT peer connection, it uses Matrix file transfer instead.
 
-The **Find providers for selected file** button remains a diagnostic lookup for a local file. Automatic P2P downloads are initiated from authorized P2P manifests received in the selected encrypted room.
-
-### Five-minute server fallback
-
-The DHT worker initially uses Kademlia client mode and attempts to connect to configured bootstrap peers. When a configured peer connects, TheMatrix promotes this node to server mode, registers its configured public address with libp2p, publishes its full `/p2p/<peer-id>` address into the encrypted Matrix room, and starts DHT bootstrapping.
-
-If no bootstrap addresses are configured but a public address is supplied, the node starts in server mode immediately and publishes its address. This supports a first seed node without requiring an already-running bootstrap peer.
-
-If configured bootstrap peers do not connect after **300 seconds**, the worker:
-
-1. changes its Kademlia behaviour to server mode;
-2. attempts to publish queued provider records; and
-3. if a public address was configured, registers it as an external libp2p address and publishes it with the node's peer ID to the selected encrypted Matrix room using the versioned announcement prefix `THEMATRIX_DHT_BOOTSTRAP/1`.
-
-Other online TheMatrix clients in that room accept bootstrap announcements only when the announcing Matrix user is in their local allow-list. They then attempt to dial that peer address. A client must have already started its DHT worker to process these announcements.
-
-For example, the public transport address can be entered as:
-
-~~~text
-/ip4/203.0.113.10/tcp/4001
-~~~
-
-Replace documentation-only IP addresses with the actual public address. Forward the configured TCP port to the host running TheMatrix and allow inbound connections through the host firewall. A DNS address can also be used, for example:
-
-~~~text
-/dns4/dht.example.org/tcp/4001
-~~~
-
-**A DHT cannot bootstrap from literally zero known peers.** Switching to Kademlia server mode only makes this process willing to serve Kademlia requests; it does not automatically connect it to a global peer network. The initial address must be delivered out-of-band. This implementation uses the already-established encrypted Matrix room as that announcement channel. A new client needs either a configured bootstrap address or access to the room containing an approved peer's announcement. Without a public address or reachable port, the fallback node may be listening only on a private/local interface and cannot function as an internet-reachable bootstrap point.
-
-The libp2p identity is currently generated when the DHT worker starts. Restarting the worker creates a new peer ID; the advertised multiaddress must be announced again. Persistent DHT identity is a future improvement.
+If the external-IP service is unavailable or the advertised port cannot be reached, Kademlia bootstrap may fail, but Matrix room messaging and encrypted Matrix file transfer remain available.
 
 ## Cryptographic packet format
 

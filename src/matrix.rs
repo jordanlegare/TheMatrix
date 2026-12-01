@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
@@ -32,6 +32,8 @@ use crate::{
 };
 
 const DHT_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_BOOTSTRAP/1 ";
+const MAX_BOOTSTRAP_HISTORY_PAGES: usize = 25;
+const BOOTSTRAP_HISTORY_PAGE_SIZE: u32 = 100;
 
 #[derive(Debug, Clone)]
 pub enum RoomTimelineContent {
@@ -362,7 +364,7 @@ impl MatrixController {
     pub async fn share_file(&self, file_path: &Path, dht: Option<&DhtHandle>) -> Result<String> {
         let room_id = self.current_room_id()?;
         self.ensure_all_members_authorized(&room_id).await?;
-        if let Some(dht) = dht {
+        if let Some(dht) = dht.filter(|handle| handle.is_connected_to_network()) {
             transfer::send_file_p2p(&self.client, &room_id, file_path, &self.data_dir, dht).await
         } else {
             transfer::send_file(&self.client, &room_id, file_path).await
@@ -373,21 +375,10 @@ impl MatrixController {
         self.downloads_dir.clone()
     }
 
-    pub async fn start_dht(
-        &self,
-        bootstrap_addresses: &str,
-        listen_port: u16,
-        advertised_address: Option<&str>,
-    ) -> Result<DhtHandle> {
+    pub async fn start_dht(&self, listen_port: u16) -> Result<DhtHandle> {
         let room_id = self.current_room_id()?;
         self.ensure_all_members_authorized(&room_id).await?;
-        dht::start(
-            bootstrap_addresses,
-            listen_port,
-            advertised_address,
-            self.clone(),
-        )
-        .await
+        dht::start(listen_port, self.clone()).await
     }
 
     pub async fn send_dht_announcement(&self, message: &str) -> Result<()> {
@@ -401,6 +392,52 @@ impl MatrixController {
         Ok(())
     }
 
+    pub async fn leave_room_with_notice(&self) -> Result<()> {
+        let room_id = self.room_id
+            .read()
+            .map_err(|_| anyhow::anyhow!("room state lock poisoned"))?
+            .clone();
+        let Some(room_id) = room_id else {
+            return Ok(());
+        };
+        let room = self.client.get_room(&room_id)
+            .context("selected Matrix room is not available during shutdown")?;
+        let notice = format!(
+            "{} is shutting down and leaving this Matrix room.",
+            self.user_id()
+        );
+
+        // Always attempt membership leave even if sending the courtesy notice fails.
+        let send_error = async {
+            room.enable_encryption()
+                .await
+                .context("could not enable room encryption for the shutdown notice")?;
+            room.send(RoomMessageEventContent::text_plain(notice))
+                .await
+                .context("could not send the Matrix room shutdown notice")?;
+            Ok::<(), anyhow::Error>(())
+        }
+        .await
+        .err();
+
+        let leave_error = room.leave().await
+            .context("could not leave the selected Matrix room")
+            .err();
+
+        if let Ok(mut active_room) = self.room_id.write() {
+            *active_room = None;
+        }
+
+        match (send_error, leave_error) {
+            (None, None) => Ok(()),
+            (Some(send), None) => Err(send.context("left the Matrix room, but the shutdown notice failed")),
+            (None, Some(leave)) => Err(leave),
+            (Some(send), Some(leave)) => Err(anyhow::anyhow!(
+                "shutdown notice failed: {send:#}; room leave also failed: {leave:#}"
+            )),
+        }
+    }
+
     pub fn subscribe_dht_announcements(
         &self,
         sender: mpsc::Sender<String>,
@@ -408,14 +445,13 @@ impl MatrixController {
     ) {
         let allowed_users = self.authorized_users.clone();
         let active_room = self.room_id.clone();
-        let own_user = self.client.user_id().map(ToString::to_string);
+        let history_sender = sender.clone();
         let packet_receiver = self.packet_receiver.clone();
         self.client.add_event_handler(move |event: SyncRoomMessageEvent, room: matrix_sdk::room::Room| {
             let sender = sender.clone();
             let offers = offers.clone();
             let allowed_users = allowed_users.clone();
             let active_room = active_room.clone();
-            let own_user = own_user.clone();
             let packet_receiver = packet_receiver.clone();
             async move {
                 let selected_room = active_room.read().ok().and_then(|id| id.clone());
@@ -424,9 +460,6 @@ impl MatrixController {
                 }
                 if let SyncRoomMessageEvent::Original(original) = event {
                     let user_id = original.sender.to_string();
-                    if own_user.as_deref() == Some(user_id.as_str()) {
-                        return;
-                    }
                     let approved = allowed_users
                         .read()
                         .map(|users| users.get(&user_id).copied().unwrap_or(false))
@@ -435,11 +468,8 @@ impl MatrixController {
                         return;
                     }
                     let body = original.content.body();
-                    if let Some(address) = body.strip_prefix(DHT_ANNOUNCEMENT_PREFIX) {
-                        let address = address.lines().next().unwrap_or_default().trim().to_owned();
-                        if !address.is_empty() {
-                            let _ = sender.send(address).await;
-                        }
+                    if let Some((_, Some(address))) = parse_dht_room_event(body) {
+                        let _ = sender.send(address).await;
                     } else if packet_receiver.auto_download_enabled()
                         && let Some(offer) = transfer::parse_p2p_offer(body)
                     {
@@ -448,6 +478,81 @@ impl MatrixController {
                 }
             }
         });
+
+        // Live sync only observes events received after registration. Replay
+        // the room history so clients joining later can find existing bootstraps.
+        let replay_room = self.room_id
+            .read()
+            .ok()
+            .and_then(|id| id.clone())
+            .and_then(|room_id| self.client.get_room(&room_id));
+        if let Some(room) = replay_room {
+            let replay_sender = history_sender;
+            let replay_users = self.authorized_users.clone();
+            tokio::spawn(async move {
+                let mut cursor: Option<String> = None;
+                let mut seen_peers = HashSet::new();
+                let mut addresses = Vec::new();
+
+                for _ in 0..MAX_BOOTSTRAP_HISTORY_PAGES {
+                    let mut options = MessagesOptions::backward();
+                    options.limit = BOOTSTRAP_HISTORY_PAGE_SIZE.into();
+                    options.from = cursor.clone();
+                    let page = match room.messages(options).await {
+                        Ok(page) => page,
+                        Err(error) => {
+                            warn!(%error, "could not replay Matrix history for Kademlia bootstrap nodes");
+                            break;
+                        }
+                    };
+                    if page.chunk.is_empty() {
+                        break;
+                    }
+
+                    // Events are newest-first. The first message for each peer
+                    // (announcement or OFFLINE marker) is that peer's current state.
+                    for event in page.chunk {
+                        let Ok(SyncRoomMessageEvent::Original(original)) =
+                            event.raw().deserialize_as_unchecked::<SyncRoomMessageEvent>()
+                        else {
+                            continue;
+                        };
+                        let user_id = original.sender.to_string();
+                        let approved = replay_users
+                            .read()
+                            .map(|users| users.get(&user_id).copied().unwrap_or(false))
+                            .unwrap_or(false);
+                        if !approved {
+                            continue;
+                        }
+                        let Some((peer_id, address)) =
+                            parse_dht_room_event(original.content.body())
+                        else {
+                            continue;
+                        };
+                        if seen_peers.insert(peer_id)
+                            && let Some(address) = address
+                        {
+                            addresses.push(address);
+                        }
+                    }
+
+                    let Some(next_cursor) = page.end else {
+                        break;
+                    };
+                    if cursor.as_ref() == Some(&next_cursor) {
+                        break;
+                    }
+                    cursor = Some(next_cursor);
+                }
+
+                for address in addresses {
+                    if replay_sender.send(address).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
     }
 
     async fn refresh_room_members(
@@ -484,6 +589,22 @@ impl MatrixController {
             .clone()
             .context("create or join an encrypted Matrix room first")
     }
+}
+
+fn parse_dht_room_event(body: &str) -> Option<(String, Option<String>)> {
+    let payload = body.strip_prefix(DHT_ANNOUNCEMENT_PREFIX)?;
+    let line = payload.lines().next()?.trim();
+
+    if let Some(peer_id) = line.strip_prefix("OFFLINE ") {
+        let peer_id = peer_id.trim();
+        return (!peer_id.is_empty()).then(|| (peer_id.to_owned(), None));
+    }
+
+    let (_, peer_id) = line.rsplit_once("/p2p/")?;
+    if peer_id.is_empty() {
+        return None;
+    }
+    Some((peer_id.to_owned(), Some(line.to_owned())))
 }
 
 fn timeline_entry(event_id: String, sender: String, body: &str) -> Option<RoomTimelineEntry> {
@@ -583,4 +704,38 @@ fn set_private_file_permissions(path: &Path) -> Result<()> {
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::parse_dht_room_event;
+
+    #[test]
+    fn parses_bootstrap_announcement() {
+        let address = "/ip4/203.0.113.10/tcp/4001/p2p/12D3KooWExamplePeerId";
+        let body = format!("THEMATRIX_DHT_BOOTSTRAP/1 {address}\nbootstrap node");
+        assert_eq!(
+            parse_dht_room_event(&body),
+            Some(("12D3KooWExamplePeerId".to_owned(), Some(address.to_owned())))
+        );
+    }
+
+    #[test]
+    fn parses_bootstrap_withdrawal() {
+        let body = "THEMATRIX_DHT_BOOTSTRAP/1 OFFLINE 12D3KooWExamplePeerId\nnode stopped";
+        assert_eq!(
+            parse_dht_room_event(body),
+            Some(("12D3KooWExamplePeerId".to_owned(), None))
+        );
+    }
+
+    #[test]
+    fn ignores_invalid_bootstrap_messages() {
+        assert_eq!(parse_dht_room_event("ordinary room message"), None);
+        assert_eq!(
+            parse_dht_room_event("THEMATRIX_DHT_BOOTSTRAP/1 not-a-multiaddress"),
+            None
+        );
+    }
 }
