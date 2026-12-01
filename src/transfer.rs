@@ -3,6 +3,7 @@ use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
     sync::Arc,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use anyhow::{Context, Result, bail};
@@ -60,13 +61,28 @@ struct IncomingTransfer {
 pub struct PacketReceiver {
     downloads_dir: PathBuf,
     transfers: Arc<Mutex<HashMap<String, IncomingTransfer>>>,
+    auto_download: Arc<AtomicBool>,
 }
 
 impl PacketReceiver {
-    pub fn new(downloads_dir: PathBuf) -> Self {
+    pub fn new(downloads_dir: PathBuf, auto_download: bool) -> Self {
         Self {
             downloads_dir,
             transfers: Arc::new(Mutex::new(HashMap::new())),
+            auto_download: Arc::new(AtomicBool::new(auto_download)),
+        }
+    }
+
+    pub fn auto_download_enabled(&self) -> bool {
+        self.auto_download.load(Ordering::Relaxed)
+    }
+
+    pub async fn set_auto_download(&self, enabled: bool) {
+        self.auto_download.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            // Discard partial manifests/chunks so re-enabling never resumes a
+            // transfer that started while automatic downloads were disabled.
+            self.transfers.lock().await.clear();
         }
     }
 
@@ -87,6 +103,9 @@ impl PacketReceiver {
             async move {
                 let selected_room = active_room.read().ok().and_then(|id| id.clone());
                 if selected_room.as_deref() != Some(room.room_id()) {
+                    return;
+                }
+                if !receiver.auto_download.load(Ordering::Relaxed) {
                     return;
                 }
                 if let SyncRoomMessageEvent::Original(original) = event {

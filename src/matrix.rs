@@ -7,26 +7,72 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use matrix_sdk::{
-    Client,
+    Client, RoomMemberships,
     authentication::matrix::MatrixSession,
     config::SyncSettings,
+    room::MessagesOptions,
     ruma::{
         OwnedRoomId, RoomId, UserId,
         api::client::room::create_room::v3::Request as CreateRoomRequest,
-        events::room::message::RoomMessageEventContent,
+        events::{
+            room::{
+                member::{MembershipState, SyncRoomMemberEvent},
+                message::{RoomMessageEventContent, SyncRoomMessageEvent},
+            },
+        },
     },
     store::RoomLoadSettings,
 };
-use tracing::{error, info};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
+use tracing::{error, info, warn};
 
-use crate::{dht::{self, DhtHandle}, transfer::{self, PacketReceiver}};
+use crate::{
+    dht::{self, DhtHandle},
+    transfer::{self, PacketReceiver, WirePacket},
+};
+
+const DHT_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_BOOTSTRAP/1 ";
+
+#[derive(Debug, Clone)]
+pub enum RoomTimelineContent {
+    Chat { body: String },
+    FileShared { filename: String, total_bytes: u64 },
+}
+
+#[derive(Debug, Clone)]
+pub struct RoomTimelineEntry {
+    pub event_id: String,
+    pub sender: String,
+    pub content: RoomTimelineContent,
+}
+
+#[derive(Debug, Clone)]
+pub struct RoomMemberInfo {
+    pub user_id: String,
+    pub display_name: String,
+    pub membership: String,
+    pub trusted: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RoomSnapshot {
+    pub members: Vec<RoomMemberInfo>,
+    pub timeline: Vec<RoomTimelineEntry>,
+}
+
+#[derive(Debug, Clone)]
+pub enum RoomUpdate {
+    Timeline(RoomTimelineEntry),
+    Members(Vec<RoomMemberInfo>),
+}
 
 #[derive(Clone)]
 pub struct MatrixController {
     client: Client,
     room_id: Arc<RwLock<Option<OwnedRoomId>>>,
     authorized_users: Arc<RwLock<HashMap<String, bool>>>,
+    room_updates: broadcast::Sender<RoomUpdate>,
+    packet_receiver: PacketReceiver,
     data_dir: PathBuf,
 }
 
@@ -93,13 +139,76 @@ impl MatrixController {
         };
         let authorized_users = Arc::new(RwLock::new(authorized));
         let room_id = Arc::new(RwLock::new(None));
+        let (room_updates, _) = broadcast::channel(256);
+
         let downloads_dir = dirs::download_dir()
             .unwrap_or_else(|| data_dir.join("Downloads").to_path_buf())
             .join("TheMatrix");
-        PacketReceiver::new(downloads_dir).register(
+        let auto_download_path = data_dir.join("auto-download.json");
+        let auto_download_enabled = tokio::fs::read_to_string(&auto_download_path)
+            .await
+            .map(|value| value.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let packet_receiver = PacketReceiver::new(downloads_dir, auto_download_enabled);
+        packet_receiver.register(
             &client,
             authorized_users.clone(),
             room_id.clone(),
+        );
+
+        // The message handler drives both the room conversation and the file-share feed.
+        // Chunk packets are deliberately hidden; only a manifest creates a file entry.
+        let timeline_room = room_id.clone();
+        let timeline_updates = room_updates.clone();
+        client.add_event_handler(
+            move |event: SyncRoomMessageEvent, room: matrix_sdk::room::Room| {
+                let active_room = timeline_room.clone();
+                let updates = timeline_updates.clone();
+                async move {
+                    let selected_room = active_room.read().ok().and_then(|id| id.clone());
+                    if selected_room.as_deref() != Some(room.room_id()) {
+                        return;
+                    }
+
+                    if let SyncRoomMessageEvent::Original(original) = event
+                        && let Some(entry) = timeline_entry(
+                            original.event_id.to_string(),
+                            original.sender.to_string(),
+                            original.content.body(),
+                        )
+                    {
+                        let _ = updates.send(RoomUpdate::Timeline(entry));
+                    }
+                }
+            },
+        );
+
+        // Membership events arrive through the normal Matrix sync loop. Joined members
+        // are automatically placed on this installation's sender allow-list; invites
+        // are displayed but are not trusted until the user actually joins.
+        let membership_room = room_id.clone();
+        let membership_updates = room_updates.clone();
+        let membership_authorized = authorized_users.clone();
+        let membership_data_dir = data_dir.clone();
+        client.add_event_handler(
+            move |_event: SyncRoomMemberEvent, room: matrix_sdk::room::Room| {
+                let active_room = membership_room.clone();
+                let updates = membership_updates.clone();
+                let allowed = membership_authorized.clone();
+                let directory = membership_data_dir.clone();
+                async move {
+                    let selected_room = active_room.read().ok().and_then(|id| id.clone());
+                    if selected_room.as_deref() != Some(room.room_id()) {
+                        return;
+                    }
+                    match collect_room_members(&room, &allowed, &directory).await {
+                        Ok(members) => {
+                            let _ = updates.send(RoomUpdate::Members(members));
+                        }
+                        Err(error) => warn!(%error, "could not refresh Matrix room members"),
+                    }
+                }
+            },
         );
 
         let sync_client = client.clone();
@@ -114,6 +223,8 @@ impl MatrixController {
             client,
             room_id,
             authorized_users,
+            room_updates,
+            packet_receiver,
             data_dir,
         })
     }
@@ -123,6 +234,22 @@ impl MatrixController {
             .user_id()
             .map(ToString::to_string)
             .unwrap_or_else(|| "unknown Matrix user".to_owned())
+    }
+
+    pub fn subscribe_room_updates(&self) -> broadcast::Receiver<RoomUpdate> {
+        self.room_updates.subscribe()
+    }
+
+    pub fn auto_download_enabled(&self) -> bool {
+        self.packet_receiver.auto_download_enabled()
+    }
+
+    pub async fn set_auto_download(&self, enabled: bool) -> Result<()> {
+        let path = self.data_dir.join("auto-download.json");
+        tokio::fs::write(&path, if enabled { "true" } else { "false" }).await?;
+        set_private_file_permissions(&path)?;
+        self.packet_receiver.set_auto_download(enabled).await;
+        Ok(())
     }
 
     pub async fn create_encrypted_room(&self) -> Result<String> {
@@ -152,6 +279,55 @@ impl MatrixController {
             .context("could not enable end-to-end encryption for this room")?;
         *self.room_id.write().map_err(|_| anyhow::anyhow!("room state lock poisoned"))? =
             Some(parsed);
+        Ok(())
+    }
+
+    pub async fn room_snapshot(&self) -> Result<RoomSnapshot> {
+        let room_id = self.current_room_id()?;
+        let room = self.client.get_room(&room_id).context("selected room is not available")?;
+        let members = self.refresh_room_members(&room).await?;
+
+        // Matrix returns a backwards-paginated chunk newest-first. Reverse it for
+        // normal top-to-bottom conversation order in the desktop window.
+        let mut options = MessagesOptions::backward();
+        options.limit = 50u32.into();
+        let mut messages = room
+            .messages(options)
+            .await
+            .context("could not load recent Matrix room history")?;
+        messages.chunk.reverse();
+
+        let mut timeline = Vec::new();
+        for event in messages.chunk {
+            let Ok(SyncRoomMessageEvent::Original(original)) =
+                event.raw().deserialize_as_unchecked::<SyncRoomMessageEvent>()
+            else {
+                continue;
+            };
+            if let Some(entry) = timeline_entry(
+                original.event_id.to_string(),
+                original.sender.to_string(),
+                original.content.body(),
+            ) {
+                timeline.push(entry);
+            }
+        }
+
+        Ok(RoomSnapshot { members, timeline })
+    }
+
+    pub async fn send_chat_message(&self, body: &str) -> Result<()> {
+        let body = body.trim();
+        if body.is_empty() {
+            bail!("message cannot be empty");
+        }
+        let room_id = self.current_room_id()?;
+        self.ensure_all_members_authorized(&room_id).await?;
+        let room = self.client.get_room(&room_id).context("selected room is not available")?;
+        room.enable_encryption().await.context("could not enable room encryption")?;
+        room.send(RoomMessageEventContent::text_plain(body.to_owned()))
+            .await
+            .context("could not send Matrix room message")?;
         Ok(())
     }
 
@@ -219,7 +395,7 @@ impl MatrixController {
         let allowed_users = self.authorized_users.clone();
         let active_room = self.room_id.clone();
         let own_user = self.client.user_id().map(ToString::to_string);
-        self.client.add_event_handler(move |event: matrix_sdk::ruma::events::room::message::SyncRoomMessageEvent, room: matrix_sdk::room::Room| {
+        self.client.add_event_handler(move |event: SyncRoomMessageEvent, room: matrix_sdk::room::Room| {
             let sender = sender.clone();
             let allowed_users = allowed_users.clone();
             let active_room = active_room.clone();
@@ -229,7 +405,7 @@ impl MatrixController {
                 if selected_room.as_deref() != Some(room.room_id()) {
                     return;
                 }
-                if let matrix_sdk::ruma::events::room::message::SyncRoomMessageEvent::Original(original) = event {
+                if let SyncRoomMessageEvent::Original(original) = event {
                     let user_id = original.sender.to_string();
                     if own_user.as_deref() == Some(user_id.as_str()) {
                         return;
@@ -241,8 +417,7 @@ impl MatrixController {
                     if !approved {
                         return;
                     }
-                    const PREFIX: &str = "THEMATRIX_DHT_BOOTSTRAP/1 ";
-                    if let Some(address) = original.content.body().strip_prefix(PREFIX) {
+                    if let Some(address) = original.content.body().strip_prefix(DHT_ANNOUNCEMENT_PREFIX) {
                         let address = address.lines().next().unwrap_or_default().trim().to_owned();
                         if !address.is_empty() {
                             let _ = sender.send(address).await;
@@ -253,16 +428,28 @@ impl MatrixController {
         });
     }
 
+    async fn refresh_room_members(
+        &self,
+        room: &matrix_sdk::room::Room,
+    ) -> Result<Vec<RoomMemberInfo>> {
+        let members = collect_room_members(room, &self.authorized_users, &self.data_dir).await?;
+        let _ = self.room_updates.send(RoomUpdate::Members(members.clone()));
+        Ok(members)
+    }
+
     async fn ensure_all_members_authorized(&self, room_id: &RoomId) -> Result<()> {
         let room = self.client.get_room(room_id).context("selected room is not available")?;
-        let joined = room.joined_user_ids().await.context("could not list Matrix room members")?;
-        let own_user = self.client.user_id().map(|user| user.as_str());
-        let allowed = self.authorized_users.read()
-            .map_err(|_| anyhow::anyhow!("authorized-user lock poisoned"))?;
-        for member in joined {
-            let id = member.as_str();
-            if Some(id) != own_user && !allowed.get(id).copied().unwrap_or(false) {
-                bail!("room contains unapproved member {id}; authorize every member in TheMatrix before sharing");
+        let members = self.refresh_room_members(&room).await?;
+        let own_user = self.client.user_id().map(ToString::to_string);
+        for member in members {
+            if member.membership == "joined"
+                && own_user.as_deref() != Some(member.user_id.as_str())
+                && !member.trusted
+            {
+                bail!(
+                    "room contains unapproved member {}; the local allow-list could not authorize this joined user",
+                    member.user_id
+                );
             }
         }
         Ok(())
@@ -275,6 +462,94 @@ impl MatrixController {
             .clone()
             .context("create or join an encrypted Matrix room first")
     }
+}
+
+fn timeline_entry(event_id: String, sender: String, body: &str) -> Option<RoomTimelineEntry> {
+    if let Some(json) = body.strip_prefix(transfer::PACKET_PREFIX) {
+        if let Ok(WirePacket::Manifest { filename, total_bytes, .. }) =
+            serde_json::from_str::<WirePacket>(json)
+        {
+            return Some(RoomTimelineEntry {
+                event_id,
+                sender,
+                content: RoomTimelineContent::FileShared { filename, total_bytes },
+            });
+        }
+        // Chunks are implementation traffic, not human-readable chat entries.
+        return None;
+    }
+
+    if body.starts_with(DHT_ANNOUNCEMENT_PREFIX) || body.trim().is_empty() {
+        return None;
+    }
+
+    Some(RoomTimelineEntry {
+        event_id,
+        sender,
+        content: RoomTimelineContent::Chat { body: body.to_owned() },
+    })
+}
+
+async fn collect_room_members(
+    room: &matrix_sdk::room::Room,
+    authorized_users: &Arc<RwLock<HashMap<String, bool>>>,
+    data_dir: &Path,
+) -> Result<Vec<RoomMemberInfo>> {
+    let room_members = room
+        .members(RoomMemberships::ACTIVE)
+        .await
+        .context("could not fetch active Matrix room members")?;
+
+    // A successful join is the recipient's explicit act of accepting room access.
+    // Invitees remain untrusted until they join.
+    let (authorized, serialized) = {
+        let mut users = authorized_users
+            .write()
+            .map_err(|_| anyhow::anyhow!("authorized-user lock poisoned"))?;
+        let mut changed = false;
+        for member in &room_members {
+            if member.membership() == &MembershipState::Join {
+                let id = member.user_id().to_string();
+                if users.get(&id).copied() != Some(true) {
+                    users.insert(id, true);
+                    changed = true;
+                }
+            }
+        }
+
+        let serialized = if changed {
+            let mut ids: Vec<String> = users
+                .iter()
+                .filter(|(_, approved)| **approved)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.sort();
+            Some(serde_json::to_vec_pretty(&ids)?)
+        } else {
+            None
+        };
+        (users.clone(), serialized)
+    };
+
+    if let Some(serialized) = serialized {
+        let path = data_dir.join("authorized-users.json");
+        tokio::fs::write(&path, serialized).await?;
+        set_private_file_permissions(&path)?;
+    }
+
+    Ok(room_members
+        .into_iter()
+        .map(|member| {
+            let user_id = member.user_id().to_string();
+            let joined = member.membership() == &MembershipState::Join;
+            RoomMemberInfo {
+                display_name: member.name().to_owned(),
+                trusted: authorized.get(&user_id).copied().unwrap_or(false),
+                user_id,
+                membership: if joined { "joined" } else { "invited" }.to_owned(),
+            }
+        })
+        .collect())
 }
 
 fn set_private_file_permissions(path: &Path) -> Result<()> {

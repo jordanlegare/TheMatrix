@@ -8,9 +8,12 @@ TheMatrix is an experimental Rust desktop application for distributing files thr
 
 - Matrix username/password login with local Matrix SDK session and SQLite crypto-store persistence.
 - Create an encrypted Matrix room or join an existing room and enable end-to-end encryption.
-- Local Matrix-user allow-list, explicit trust action, and confirmation before inviting another user.
+- Live room window with joined/invited member list, recent room history, and Matrix-synced chat.
+- Newly joined room members are added automatically to the local sender allow-list; pending invitees are not trusted until they join.
+- Explicit invitation confirmation for users who are not yet in the room.
 - Confirmation modal before a file is sent.
 - Files split into 24 KiB chunks and encrypted individually using AES-256-GCM.
+- Opt-in automatic downloads controlled by an **Auto-download files shared in this room** checkbox (off by default).
 - Receiver-side chunk authentication, sequence/nonce validation, final SHA-256 verification, and safe basename-only output naming.
 - Asynchronous file operations, Matrix sync, and DHT worker using Tokio tasks.
 - Optional libp2p Kademlia provider announcements keyed by the file SHA-256 digest.
@@ -87,23 +90,24 @@ The repository includes a GitHub Actions workflow that runs formatting, compilat
 2. Enter the homeserver URL, Matrix username or user ID, and password. The default homeserver URL is https://matrix.org.
 3. Select **Connect to Matrix**.
 4. Create a new encrypted room, or enter an existing room ID and select **Join / enable E2EE**.
-5. Add the full Matrix IDs of the intended participants to the local allow-list using **Trust user on this device**.
-6. To invite someone, enter their Matrix user ID and select **Authorize + invite**. Confirm the invitation in the modal.
+5. Use the live room window to see members, read recent conversation history, and send room messages.
+6. To invite someone who has not joined yet, enter their Matrix user ID and select **Authorize + invite**. Confirm the invitation in the modal. When a person joins, TheMatrix refreshes the member list and adds that Matrix user to this installation's sender allow-list automatically.
+7. Enable **Auto-download files shared in this room** to receive verified file broadcasts automatically. The setting is saved locally and is off by default.
 
 The Matrix password field is cleared after a successful login. The SDK session is saved locally and restored at the next launch. When restoring an existing session, the application still requires you to select the room by creating or joining it in the current session.
 
 ### Authorization model
 
-The local allow-list is stored in the application's data directory. It is a per-installation policy and is not synchronized with other clients.
+The local allow-list is stored in the application's data directory and is not synchronized between clients. Newly joined users are automatically added to it by each connected TheMatrix client; invitees remain untrusted until their membership changes to joined. This makes room membership the effective application-level approval step.
 
-Before a send or DHT bootstrap announcement, the sender checks the joined members of the selected room and refuses to proceed if any other joined Matrix user is not approved in the local allow-list. A receiver processes file-packet events only when the sending Matrix user is allow-listed on that receiver.
+Before a send or DHT bootstrap announcement, the sender checks that every joined member is in the local allow-list. A receiver processes file-packet events only when automatic downloads are enabled and the sending Matrix user is allow-listed on that receiver.
 
-This is an additional application-level safeguard, not an absolute Matrix access-control boundary. Room administrators can change membership, and all devices belonging to an allowed Matrix user may receive and decrypt room events. Only invite people you intend to trust with the file contents and manifest key.
+This is not a strong per-user security boundary. Every joined room member is automatically trusted as a file sender, and every joined user's eligible devices may receive encrypted room events. Keep room membership restricted to people you intend to trust with file contents and manifest keys. The download checkbox controls local file processing; it does not prevent Matrix from syncing encrypted room events to joined devices.
 
 ## Sending and receiving files
 
 1. Ensure all intended participants have joined the same encrypted Matrix room.
-2. On every receiving installation, add the sender's full Matrix user ID to its allow-list.
+2. On each receiving installation, enable **Auto-download files shared in this room** if automatic saving is desired. Only joined room members are accepted as senders.
 3. Choose **Browse…** or enter a local file path.
 4. Select **Share file (confirm)** and review the confirmation modal.
 5. Select **Encrypt and share** to start the transfer.
@@ -190,6 +194,7 @@ Files include:
 - **matrix-store/** — Matrix SDK SQLite store, including cryptographic state.
 - **matrix-session.json** — serialized Matrix login/session credentials.
 - **authorized-users.json** — Matrix user IDs trusted by this installation.
+- **auto-download.json** — whether automatic file downloads are enabled.
 
 On Unix, the app attempts to set matrix-session.json and authorized-users.json to mode 0600. This does not replace full-disk encryption, OS account protection, or secure backups. The SQLite store also contains sensitive state; protect the entire application data directory. Never commit or share session files, database files, access tokens, or private logs.
 
@@ -198,13 +203,14 @@ To log in with a different Matrix account, close the app and remove matrix-sessi
 ## Security notes and limitations
 
 - Matrix E2EE protects room events from the homeserver, but not from room members or their eligible devices.
+- Joined users are automatically added to the local sender allow-list. This is convenient, but it means membership is the trust decision; newcomers are not prompted for per-user approval.
 - The local allow-list checks Matrix user IDs; there is no in-app device cross-signing or SAS verification ceremony yet.
 - An authorized Matrix user may have multiple devices that can read the room and its transfer key.
 - DHT provider metadata is not proof that a peer is online, trustworthy, or still has the file.
 - The DHT connection currently discovers provider identities; file bytes are not downloaded over libp2p.
 - No NAT traversal or relay service is configured.
 - No streaming-to-disk transfer pipeline, resumable transfer state, concurrency limits, transfer progress, or cancellation has been implemented.
-- A receiver automatically writes a successfully verified file; no per-transfer receive approval dialog exists yet.
+- When auto-download is enabled, a receiver automatically writes a successfully verified file; there is no per-transfer receive approval dialog. Disable the checkbox to ignore incoming TheMatrix file packets.
 - The protocol and application have not been independently security-audited.
 
 Do not expose a public DHT listener unless you understand the network and firewall implications.
