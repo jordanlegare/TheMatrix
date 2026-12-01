@@ -226,7 +226,7 @@ impl MatrixController {
             let own_user = own_user.clone();
             async move {
                 let selected_room = active_room.read().ok().and_then(|id| id.clone());
-                if selected_room.as_deref() != Some(room.room_id().as_str()) {
+                if selected_room.as_deref() != Some(room.room_id()) {
                     return;
                 }
                 if let matrix_sdk::ruma::events::room::message::SyncRoomMessageEvent::Original(original) = event {
