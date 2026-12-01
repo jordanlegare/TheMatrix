@@ -290,7 +290,7 @@ impl MatrixController {
         // Matrix returns a backwards-paginated chunk newest-first. Reverse it for
         // normal top-to-bottom conversation order in the desktop window.
         let mut options = MessagesOptions::backward();
-        options.limit = 50.into();
+        options.limit = 50u32.into();
         let mut messages = room
             .messages(options)
             .await
