@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use libp2p::{
     Multiaddr, StreamProtocol, SwarmBuilder,
-    kad::{self, store::MemoryStore},
+    kad::{self, store::{MemoryStore, RecordStore}},
     multiaddr::Protocol,
     noise, request_response, tcp, yamux,
     swarm::NetworkBehaviour,
@@ -227,6 +227,7 @@ struct SharedFile {
 struct DownloadState {
     offer: FileOffer,
     providers: Vec<libp2p::PeerId>,
+    provider_addresses: HashMap<libp2p::PeerId, Vec<Multiaddr>>,
     provider_index: usize,
     next_chunk: u32,
     chunks: Vec<Option<Vec<u8>>>,
@@ -416,9 +417,15 @@ async fn run_node(
                         ..
                     })) => {
                         if let Some((offer, attempt)) = pending_offer_queries.get_mut(&id) {
+                            let records = swarm.behaviour_mut().kademlia.store_mut().providers(&provider_key(&offer.sha256));
+                            let address_map: HashMap<libp2p::PeerId, Vec<Multiaddr>> = records
+                                .into_iter()
+                                .map(|record| (record.provider, record.addresses))
+                                .collect();
                             let entry = downloads.entry(offer.transfer_id.clone()).or_insert_with(|| DownloadState {
                                 offer: offer.clone(),
                                 providers: Vec::new(),
+                                provider_addresses: HashMap::new(),
                                 provider_index: 0,
                                 next_chunk: 0,
                                 chunks: vec![None; offer.total_chunks as usize],
@@ -426,6 +433,9 @@ async fn run_node(
                             for provider in providers {
                                 if provider != *swarm.local_peer_id() && !entry.providers.contains(&provider) {
                                     entry.providers.push(provider);
+                                }
+                                if let Some(addresses) = address_map.get(&provider) {
+                                    entry.provider_addresses.insert(provider, addresses.clone());
                                 }
                             }
                             if entry.next_chunk == 0 && !entry.providers.is_empty() && pending_requests.values().all(|request| request.transfer_id != offer.transfer_id) {
@@ -453,7 +463,7 @@ async fn run_node(
                             }
                         }
                     }
-                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::FileTransfer(request_response::Event::Message { peer, message })) => {
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::FileTransfer(request_response::Event::Message { peer, message, .. })) => {
                         match message {
                             request_response::Message::Request { request, channel, .. } => {
                                 let response = serve_file_request(&provided_files, peer, request).await;
@@ -571,6 +581,9 @@ async fn promote_to_server(
         warn!("Kademlia server mode enabled, but no public advertised address was configured");
         return Ok(());
     };
+    // Register the configured public transport address with libp2p so Kademlia
+    // includes it in the provider records it publishes to the DHT.
+    swarm.add_external_address(external.clone());
     external.push(Protocol::P2p(*swarm.local_peer_id()));
     let address = external.to_string();
     let announcement = format!(
@@ -600,7 +613,8 @@ fn start_next_batch(
         chunk_count,
     };
     let provider = state.providers[state.provider_index];
-    let request_id = swarm.behaviour_mut().file_transfer.send_request(&provider, request);
+    let addresses = state.provider_addresses.get(&provider).cloned().unwrap_or_default();
+    let request_id = swarm.behaviour_mut().file_transfer.send_request_with_addresses(&provider, request, addresses);
     pending.insert(request_id, PendingFileRequest {
         transfer_id: state.offer.transfer_id.clone(),
         provider,
