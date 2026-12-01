@@ -538,7 +538,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             let file_path = state.file_path.clone();
             let dht = state.dht.clone();
             state.busy = true;
-            state._status = "Encrypting file chunks and sending them to the Matrix room…".to_owned();
+            state._status = "Preparing the encrypted file share…".to_owned();
             return Task::perform(
                 async move {
                     let digest = controller
@@ -627,7 +627,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                         .await
                         .map_err(|e| format!("{e:#}"))?;
                     Ok::<String, String>(format!(
-                        "Started Kademlia provider lookup for {hash}. The current transfer data path remains Matrix."
+                        "Started Kademlia provider lookup for {hash}. P2P offers received in the encrypted room trigger direct downloads automatically."
                     ))
                 },
                 Message::OperationFinished,
@@ -803,7 +803,7 @@ fn chat_view(state: &App) -> Element<'_, Message> {
                     column![
                         text(format!("{} shared a file", entry.sender)).size(12),
                         text(format!("📎 {filename}")).size(14),
-                        text(format!("{total_bytes} bytes · encrypted room transfer")).size(11),
+                        text(format!("{total_bytes} bytes · encrypted file share")).size(11),
                     ]
                     .spacing(4),
                 )
