@@ -18,7 +18,9 @@ TheMatrix is an experimental Rust desktop application for distributing files thr
 - Receiver-side chunk authentication, sequence/nonce validation, final SHA-256 verification, and safe basename-only output naming.
 - Asynchronous file operations, Matrix sync, and DHT worker using Tokio tasks.
 - Optional libp2p Kademlia provider announcements keyed by the file SHA-256 digest.
-- Five-minute fallback: if no configured bootstrap peer connects, the node changes to Kademlia server mode and can publish a configured public multiaddress into the selected encrypted Matrix room.
+- Direct file delivery over libp2p request-response streams when Kademlia is running; Matrix carries the encrypted manifest and per-transfer capability.
+- Automatic publication of the node's full bootstrap multiaddress into the encrypted Matrix room when it becomes a Kademlia server.
+- A selectable bootstrap-address field in the chat window for copying the node's published `/p2p/<peer-id>` address.
 
 ## Architecture
 
@@ -44,7 +46,7 @@ TheMatrix is an experimental Rust desktop application for distributing files thr
 
 **AES-256-GCM is the file-packet encryption layer.** Each file chunk is encrypted separately with an authenticated 256-bit key. The key and nonce prefix are included in the manifest, which is sent inside the encrypted Matrix room. Therefore, eligible members and devices in that room can decrypt the file; the AES layer is not intended to hide a file from its intended Matrix-room recipients.
 
-**Kademlia is a discovery overlay, not the file data plane.** It maps a SHA-256 identifier to provider peer IDs. In this version, the file bytes still travel as Matrix room messages. Provider lookup results are written to the application log; the application does not yet open libp2p streams to download from those providers.
+**Kademlia is the provider-discovery overlay.** It maps a SHA-256 identifier to provider peer IDs and provider multiaddresses. When Kademlia is running, TheMatrix opens authenticated libp2p request-response streams to those providers and downloads encrypted chunks directly. Matrix remains the encrypted control plane: it distributes the manifest, AES key, nonce prefix, and a random per-transfer capability. If Kademlia is not running, sharing uses the existing Matrix chunk-message transport.
 
 ## Requirements
 
@@ -125,12 +127,13 @@ This is not a strong per-user security boundary. Every joined room member is aut
 ## Sending and receiving files
 
 1. Ensure all intended participants have joined the same encrypted Matrix room.
-2. On each receiving installation, enable **Auto-download files shared in this room** if automatic saving is desired. Only joined room members are accepted as senders.
-3. Choose **Browse…** or enter a local file path.
-4. Select **Share file (confirm)** and review the confirmation modal.
-5. Select **Encrypt and share** to start the transfer.
-6. A receiving TheMatrix instance that is online, joined to the selected room, and configured to trust the sender processes the manifest and chunks.
-7. After every chunk authenticates and the final SHA-256 matches, the receiver saves the file beneath **Downloads/TheMatrix**. If the OS does not provide a Downloads directory, the application uses a Downloads folder beneath its app data directory.
+2. Start Kademlia on the sender and receiving clients. On receiving installations, enable **Automatically download verified files**.
+3. Choose **Browse…** or enter a local file path, select **Share file…**, and confirm.
+4. With Kademlia running, the sender caches an immutable copy under its application data directory, advertises the SHA-256 digest, and posts the encrypted manifest and transfer capability to Matrix.
+5. Receiving clients that are online, joined to the room, allow the sender, and have automatic downloads enabled query Kademlia for providers. They request chunks directly from a provider over the encrypted libp2p Noise transport.
+6. Each response contains AES-256-GCM-encrypted chunks. The receiver authenticates every chunk, reassembles the file, checks its byte count and SHA-256 digest, then saves it beneath **Downloads/TheMatrix**.
+
+When Kademlia is not running on the sender, the existing Matrix chunk-message transfer remains available. P2P recipients must have Kademlia running when the offer arrives; this prototype does not yet persist and retry offers across application restarts.
 
 The current maximum file size is **512 MiB**. The sender reads the complete source file into memory. The receiver also retains the chunks in memory until the file is complete. Transfers are sequential and cannot currently resume after an interruption.
 
@@ -142,9 +145,10 @@ If a file with the same output name already exists, the receiver appends a diges
 
 The DHT is optional. Start it after connecting to Matrix and selecting an encrypted room.
 
-- **Bootstrap multiaddresses** accepts one address per line (semicolons and commas also work). Each address must identify a peer and end with a /p2p/<peer-id> component.
+- **Bootstrap multiaddresses** accepts one address per line (semicolons and commas also work). Each address must identify a peer and end with a `/p2p/<peer-id>` component.
 - **TCP listen port** defaults to 4001.
-- **Public address / DNS** is optional. Enter the public transport address without its peer-ID suffix. The application appends its current peer ID when publishing an announcement.
+- **Public address / DNS** is optional, but required if other clients must reach this node over the public internet. Enter the public transport address without its peer-ID suffix. The application registers it as an external libp2p address and appends its current peer ID when publishing.
+- **Published bootstrap address** displays the full address once the node enters Kademlia server mode. It is selectable; copy it and paste it into another client's **Bootstrap multiaddresses** field.
 
 Example bootstrap address (documentation placeholder, not a live peer):
 
@@ -158,15 +162,21 @@ The Kademlia provider key is:
 thematrix:file:<lowercase SHA-256 hex digest>
 ~~~
 
-When a file is shared while the DHT worker is active, the application asks Kademlia to advertise the digest as a provider. Select the same file on another client and choose **Find providers for selected file** to start a provider query. Provider peer IDs are currently shown in the application log.
+When a file is shared while the DHT worker is active, the sender advertises the digest and publishes a manifest through Matrix. The receiver looks up the digest and uses the provider's advertised multiaddress to open a libp2p request-response stream. Requests are limited to four 24 KiB chunks at a time. Each request includes the per-transfer capability from the encrypted manifest; the provider rejects requests with a missing or incorrect capability. Chunk responses are AES-256-GCM encrypted and the completed file is checked against the manifest's total size and SHA-256 digest before saving.
+
+The **Find providers for selected file** button remains a diagnostic lookup for a local file. Automatic P2P downloads are initiated from authorized P2P manifests received in the selected encrypted room.
 
 ### Five-minute server fallback
 
-The DHT worker initially uses Kademlia client mode and attempts to connect to configured bootstrap peers. If no configured bootstrap peer has connected after **300 seconds**, the worker:
+The DHT worker initially uses Kademlia client mode and attempts to connect to configured bootstrap peers. When a configured peer connects, TheMatrix promotes this node to server mode, registers its configured public address with libp2p, publishes its full `/p2p/<peer-id>` address into the encrypted Matrix room, and starts DHT bootstrapping.
+
+If no bootstrap addresses are configured but a public address is supplied, the node starts in server mode immediately and publishes its address. This supports a first seed node without requiring an already-running bootstrap peer.
+
+If configured bootstrap peers do not connect after **300 seconds**, the worker:
 
 1. changes its Kademlia behaviour to server mode;
 2. attempts to publish queued provider records; and
-3. if a public address was configured, publishes that address and its current peer ID to the selected encrypted Matrix room using the versioned announcement prefix THEMATRIX_DHT_BOOTSTRAP/1.
+3. if a public address was configured, registers it as an external libp2p address and publishes it with the node's peer ID to the selected encrypted Matrix room using the versioned announcement prefix `THEMATRIX_DHT_BOOTSTRAP/1`.
 
 Other online TheMatrix clients in that room accept bootstrap announcements only when the announcing Matrix user is in their local allow-list. They then attempt to dial that peer address. A client must have already started its DHT worker to process these announcements.
 
@@ -225,8 +235,8 @@ To log in with a different Matrix account, close the app and remove matrix-sessi
 - The local allow-list checks Matrix user IDs; there is no in-app device cross-signing or SAS verification ceremony yet.
 - An authorized Matrix user may have multiple devices that can read the room and its transfer key.
 - DHT provider metadata is not proof that a peer is online, trustworthy, or still has the file.
-- The DHT connection currently discovers provider identities; file bytes are not downloaded over libp2p.
-- No NAT traversal or relay service is configured.
+- The DHT provider store is in-memory, and the libp2p identity is generated at each worker start. Cached shared-file snapshots remain on disk, but a restart changes the peer ID and requires a new bootstrap announcement and provider publication.
+- No NAT traversal or relay service is configured. Public inbound TCP reachability, firewall rules, and port forwarding are still required for direct downloads.
 - No streaming-to-disk transfer pipeline, resumable transfer state, concurrency limits, transfer progress, or cancellation has been implemented.
 - When auto-download is enabled, a receiver automatically writes a successfully verified file; there is no per-transfer receive approval dialog. Disable the checkbox to ignore incoming TheMatrix file packets.
 - The protocol and application have not been independently security-audited.
@@ -242,8 +252,9 @@ Useful next steps include:
 - Persisted libp2p identity and stable peer IDs.
 - Disk-streamed chunk processing, bounded concurrent transfers, retries, cancellation, and safe resume.
 - Receive-side approval, transfer history, and progress reporting.
-- A UI panel for provider results and a libp2p data plane for direct peer-to-peer file retrieval.
+- Persistent libp2p identities and durable provider metadata.
 - NAT traversal, relay support, and a managed/bootstrap node deployment guide.
+- Resumable P2P transfers, parallel provider selection, and transfer cancellation/progress controls.
 - Hardening around Matrix membership changes, event-size limits, malformed input, rate limits, and local secret storage.
 
 ## License
