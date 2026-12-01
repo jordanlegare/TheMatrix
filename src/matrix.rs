@@ -74,6 +74,7 @@ pub struct MatrixController {
     room_updates: broadcast::Sender<RoomUpdate>,
     packet_receiver: PacketReceiver,
     data_dir: PathBuf,
+    downloads_dir: PathBuf,
 }
 
 impl fmt::Debug for MatrixController {
@@ -149,7 +150,7 @@ impl MatrixController {
             .await
             .map(|value| value.trim().eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        let packet_receiver = PacketReceiver::new(downloads_dir, auto_download_enabled);
+        let packet_receiver = PacketReceiver::new(downloads_dir.clone(), auto_download_enabled);
         packet_receiver.register(
             &client,
             authorized_users.clone(),
@@ -226,6 +227,7 @@ impl MatrixController {
             room_updates,
             packet_receiver,
             data_dir,
+            downloads_dir,
         })
     }
 
@@ -357,10 +359,18 @@ impl MatrixController {
         Ok(())
     }
 
-    pub async fn share_file(&self, file_path: &Path) -> Result<String> {
+    pub async fn share_file(&self, file_path: &Path, dht: Option<&DhtHandle>) -> Result<String> {
         let room_id = self.current_room_id()?;
         self.ensure_all_members_authorized(&room_id).await?;
-        transfer::send_file(&self.client, &room_id, file_path).await
+        if let Some(dht) = dht {
+            transfer::send_file_p2p(&self.client, &room_id, file_path, &self.data_dir, dht).await
+        } else {
+            transfer::send_file(&self.client, &room_id, file_path).await
+        }
+    }
+
+    pub(crate) fn downloads_dir(&self) -> PathBuf {
+        self.downloads_dir.clone()
     }
 
     pub async fn start_dht(
@@ -391,15 +401,22 @@ impl MatrixController {
         Ok(())
     }
 
-    pub fn subscribe_dht_announcements(&self, sender: mpsc::Sender<String>) {
+    pub fn subscribe_dht_announcements(
+        &self,
+        sender: mpsc::Sender<String>,
+        offers: mpsc::Sender<transfer::FileOffer>,
+    ) {
         let allowed_users = self.authorized_users.clone();
         let active_room = self.room_id.clone();
         let own_user = self.client.user_id().map(ToString::to_string);
+        let packet_receiver = self.packet_receiver.clone();
         self.client.add_event_handler(move |event: SyncRoomMessageEvent, room: matrix_sdk::room::Room| {
             let sender = sender.clone();
+            let offers = offers.clone();
             let allowed_users = allowed_users.clone();
             let active_room = active_room.clone();
             let own_user = own_user.clone();
+            let packet_receiver = packet_receiver.clone();
             async move {
                 let selected_room = active_room.read().ok().and_then(|id| id.clone());
                 if selected_room.as_deref() != Some(room.room_id()) {
@@ -417,11 +434,16 @@ impl MatrixController {
                     if !approved {
                         return;
                     }
-                    if let Some(address) = original.content.body().strip_prefix(DHT_ANNOUNCEMENT_PREFIX) {
+                    let body = original.content.body();
+                    if let Some(address) = body.strip_prefix(DHT_ANNOUNCEMENT_PREFIX) {
                         let address = address.lines().next().unwrap_or_default().trim().to_owned();
                         if !address.is_empty() {
                             let _ = sender.send(address).await;
                         }
+                    } else if packet_receiver.auto_download_enabled()
+                        && let Some(offer) = transfer::parse_p2p_offer(body)
+                    {
+                        let _ = offers.send(offer).await;
                     }
                 }
             }

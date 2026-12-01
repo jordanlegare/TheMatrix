@@ -53,6 +53,7 @@ pub enum Message {
     BootstrapChanged(String),
     ListenPortChanged(String),
     AdvertisedAddressChanged(String),
+    BootstrapAddressCopyFieldChanged(String),
     ChatDraftChanged(String),
     Connect,
     Connected(Result<MatrixController, String>),
@@ -93,6 +94,7 @@ pub struct App {
     bootstrap_addresses: String,
     listen_port: String,
     advertised_address: String,
+    bootstrap_address_copy_field: String,
     chat_draft: String,
     room_members: Vec<RoomMemberInfo>,
     room_timeline: Vec<RoomTimelineEntry>,
@@ -100,6 +102,8 @@ pub struct App {
     matrix: Option<MatrixController>,
     dht: Option<DhtHandle>,
     dht_errors: Option<watch::Receiver<Option<String>>>,
+    bootstrap_address_updates: Option<watch::Receiver<Option<String>>>,
+    dht_download_updates: Option<broadcast::Receiver<String>>,
     dht_error_reported: bool,
     auto_download: bool,
     modal: Modal,
@@ -127,6 +131,7 @@ impl Default for App {
             bootstrap_addresses: String::new(),
             listen_port: "4001".to_owned(),
             advertised_address: String::new(),
+            bootstrap_address_copy_field: String::new(),
             chat_draft: String::new(),
             room_members: Vec::new(),
             room_timeline: Vec::new(),
@@ -134,6 +139,8 @@ impl Default for App {
             matrix: None,
             dht: None,
             dht_errors: None,
+            bootstrap_address_updates: None,
+            dht_download_updates: None,
             dht_error_reported: false,
             auto_download: false,
             modal: Modal::None,
@@ -235,6 +242,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         Message::BootstrapChanged(value) => state.bootstrap_addresses = value,
         Message::ListenPortChanged(value) => state.listen_port = value,
         Message::AdvertisedAddressChanged(value) => state.advertised_address = value,
+        Message::BootstrapAddressCopyFieldChanged(value) => state.bootstrap_address_copy_field = value,
         Message::ChatDraftChanged(value) => state.chat_draft = value,
         Message::Connect => {
             state.busy = true;
@@ -364,6 +372,26 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                     }
                     RoomUpdate::Members(members) => state.room_members = members,
                 }
+            }
+
+            if let Some(receiver) = state.bootstrap_address_updates.as_ref()
+                && let Some(address) = receiver.borrow().clone()
+            {
+                state.bootstrap_address_copy_field = address;
+            }
+            let mut download_updates = Vec::new();
+            if let Some(receiver) = state.dht_download_updates.as_mut() {
+                loop {
+                    match receiver.try_recv() {
+                        Ok(update) => download_updates.push(update),
+                        Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::TryRecvError::Empty)
+                        | Err(broadcast::error::TryRecvError::Closed) => break,
+                    }
+                }
+            }
+            if let Some(update) = download_updates.pop() {
+                state._status = update;
             }
 
             let dht_error = state
@@ -510,19 +538,15 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             let file_path = state.file_path.clone();
             let dht = state.dht.clone();
             state.busy = true;
-            state._status = "Encrypting file chunks and sending them to the Matrix room…".to_owned();
+            state._status = "Preparing the encrypted file share…".to_owned();
             return Task::perform(
                 async move {
                     let digest = controller
-                        .share_file(Path::new(&file_path))
+                        .share_file(Path::new(&file_path), dht.as_ref())
                         .await
                         .map_err(|e| format!("{e:#}"))?;
-                    if let Some(dht) = dht {
-                        dht.advertise_file(&digest)
-                            .await
-                            .map_err(|e| format!("DHT announcement failed: {e:#}"))?;
-                    }
-                    Ok::<String, String>(format!("File sent. SHA-256: {digest}"))
+                    let transfer_mode = if dht.is_some() { "direct libp2p transfer" } else { "encrypted Matrix transfer" };
+                    Ok::<String, String>(format!("File offered using {transfer_mode}. SHA-256: {digest}"))
                 },
                 Message::ShareFinished,
             );
@@ -568,6 +592,13 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             match result {
                 Ok(handle) => {
                     state.dht_errors = Some(handle.subscribe_errors());
+                    state.bootstrap_address_updates = Some(handle.subscribe_bootstrap_address());
+                    state.dht_download_updates = Some(handle.subscribe_download_updates());
+                    if let Some(address) = state.bootstrap_address_updates.as_ref()
+                        .and_then(|receiver| receiver.borrow().clone())
+                    {
+                        state.bootstrap_address_copy_field = address;
+                    }
                     state.dht_error_reported = false;
                     state.dht = Some(handle);
                     state._status = "Kademlia node started. Provider announcements will use file SHA-256 keys.".to_owned();
@@ -596,7 +627,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                         .await
                         .map_err(|e| format!("{e:#}"))?;
                     Ok::<String, String>(format!(
-                        "Started Kademlia provider lookup for {hash}. The current transfer data path remains Matrix."
+                        "Started Kademlia provider lookup for {hash}. P2P offers received in the encrypted room trigger direct downloads automatically."
                     ))
                 },
                 Message::OperationFinished,
@@ -772,7 +803,7 @@ fn chat_view(state: &App) -> Element<'_, Message> {
                     column![
                         text(format!("{} shared a file", entry.sender)).size(12),
                         text(format!("📎 {filename}")).size(14),
-                        text(format!("{total_bytes} bytes · encrypted room transfer")).size(11),
+                        text(format!("{total_bytes} bytes · encrypted file share")).size(11),
                     ]
                     .spacing(4),
                 )
@@ -801,6 +832,9 @@ fn chat_view(state: &App) -> Element<'_, Message> {
                 .on_input(Message::AdvertisedAddressChanged),
             ]
             .spacing(8),
+            text("Published bootstrap address · select and copy"),
+            text_input("Published /p2p/<peer-id> address", &state.bootstrap_address_copy_field)
+                .on_input(Message::BootstrapAddressCopyFieldChanged),
             row![
                 button(if state.dht.is_some() { "Kademlia running" } else { "Start Kademlia" })
                     .on_press_maybe((!state.busy && state.matrix.is_some() && state.dht.is_none()).then_some(Message::StartDht)),
@@ -808,8 +842,9 @@ fn chat_view(state: &App) -> Element<'_, Message> {
                     .on_press_maybe((!state.busy && state.dht.is_some() && !state.file_path.is_empty()).then_some(Message::FindProviders)),
             ]
             .spacing(8),
-            text("Kademlia discovers peers by file digest. File contents continue to travel through the encrypted Matrix room in this version.")
+            text("Kademlia finds providers by SHA-256. With Kademlia running, file chunks transfer directly over encrypted libp2p connections; Matrix carries the encrypted manifest and transfer capability.")
                 .size(12),
+            text(&state._status).size(12),
         ]
         .spacing(10)
         .into()
