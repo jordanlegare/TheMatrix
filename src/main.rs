@@ -13,7 +13,8 @@ fn main() -> iced::Result {
         .with_env_filter(EnvFilter::from_default_env())
         .try_init();
 
-    iced::application("TheMatrix — encrypted file distribution", app::update, app::view)
+    iced::application(app::App::default, app::update, app::view)
+        .title("TheMatrix — encrypted file distribution")
         .theme(|_| iced::Theme::Dark)
         .window_size(iced::Size::new(1060.0, 820.0))
         .run()
