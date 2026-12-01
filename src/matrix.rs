@@ -72,6 +72,7 @@ pub struct MatrixController {
     room_id: Arc<RwLock<Option<OwnedRoomId>>>,
     authorized_users: Arc<RwLock<HashMap<String, bool>>>,
     room_updates: broadcast::Sender<RoomUpdate>,
+    packet_receiver: PacketReceiver,
     data_dir: PathBuf,
 }
 
@@ -143,7 +144,13 @@ impl MatrixController {
         let downloads_dir = dirs::download_dir()
             .unwrap_or_else(|| data_dir.join("Downloads").to_path_buf())
             .join("TheMatrix");
-        PacketReceiver::new(downloads_dir).register(
+        let auto_download_path = data_dir.join("auto-download.json");
+        let auto_download_enabled = tokio::fs::read_to_string(&auto_download_path)
+            .await
+            .map(|value| value.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let packet_receiver = PacketReceiver::new(downloads_dir, auto_download_enabled);
+        packet_receiver.register(
             &client,
             authorized_users.clone(),
             room_id.clone(),
@@ -217,6 +224,7 @@ impl MatrixController {
             room_id,
             authorized_users,
             room_updates,
+            packet_receiver,
             data_dir,
         })
     }
@@ -230,6 +238,18 @@ impl MatrixController {
 
     pub fn subscribe_room_updates(&self) -> broadcast::Receiver<RoomUpdate> {
         self.room_updates.subscribe()
+    }
+
+    pub fn auto_download_enabled(&self) -> bool {
+        self.packet_receiver.auto_download_enabled()
+    }
+
+    pub async fn set_auto_download(&self, enabled: bool) -> Result<()> {
+        let path = self.data_dir.join("auto-download.json");
+        tokio::fs::write(&path, if enabled { "true" } else { "false" }).await?;
+        set_private_file_permissions(&path)?;
+        self.packet_receiver.set_auto_download(enabled).await;
+        Ok(())
     }
 
     pub async fn create_encrypted_room(&self) -> Result<String> {
@@ -278,7 +298,7 @@ impl MatrixController {
         let mut timeline = Vec::new();
         for event in messages.chunk {
             let Ok(SyncRoomMessageEvent::Original(original)) =
-                event.kind.raw().deserialize_as::<SyncRoomMessageEvent>()
+                event.raw().deserialize_as::<SyncRoomMessageEvent>()
             else {
                 continue;
             };
