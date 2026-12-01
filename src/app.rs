@@ -365,11 +365,11 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 .dht_errors
                 .as_ref()
                 .and_then(|receiver| receiver.borrow().clone());
-            if let Some(error) = dht_error {
-                if !state.dht_error_reported {
-                    state.dht_error_reported = true;
-                    return show_alert(state, "Kademlia worker stopped", &error);
-                }
+            if let Some(error) = dht_error
+                && !state.dht_error_reported
+            {
+                state.dht_error_reported = true;
+                return show_alert(state, "Kademlia worker stopped", &error);
             }
         }
         Message::SendChat => {
