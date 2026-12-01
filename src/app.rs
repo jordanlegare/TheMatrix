@@ -98,6 +98,7 @@ pub struct App {
     matrix: Option<MatrixController>,
     dht: Option<DhtHandle>,
     dht_errors: Option<watch::Receiver<Option<String>>>,
+    dht_error_reported: bool,
     auto_download: bool,
     modal: Modal,
     _status: String,
@@ -130,6 +131,7 @@ impl Default for App {
             matrix: None,
             dht: None,
             dht_errors: None,
+            dht_error_reported: false,
             auto_download: false,
             modal: Modal::None,
             _status: "Not connected. Sign in to a Matrix account to begin.".to_owned(),
@@ -359,14 +361,15 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 }
             }
 
-            let mut dht_error = None;
-            if let Some(receiver) = state.dht_errors.as_mut() {
-                if receiver.has_changed().unwrap_or(false) {
-                    dht_error = receiver.borrow_and_update().clone();
-                }
-            }
+            let dht_error = state
+                .dht_errors
+                .as_ref()
+                .and_then(|receiver| receiver.borrow().clone());
             if let Some(error) = dht_error {
-                return show_alert(state, "Kademlia worker stopped", &error);
+                if !state.dht_error_reported {
+                    state.dht_error_reported = true;
+                    return show_alert(state, "Kademlia worker stopped", &error);
+                }
             }
         }
         Message::SendChat => {
@@ -560,6 +563,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             match result {
                 Ok(handle) => {
                     state.dht_errors = Some(handle.subscribe_errors());
+                    state.dht_error_reported = false;
                     state.dht = Some(handle);
                     state._status = "Kademlia node started. Provider announcements will use file SHA-256 keys.".to_owned();
                 }
