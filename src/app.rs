@@ -172,6 +172,8 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
                 state.status = "Connect to Matrix first.".to_owned();
                 return Task::none();
             };
+            state.room_members.clear();
+            state.room_timeline.clear();
             state.busy = true;
             state.status = "Creating encrypted room…".to_owned();
             return Task::perform(
@@ -201,6 +203,8 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
                 return Task::none();
             };
             let room_id = state.room_id.clone();
+            state.room_members.clear();
+            state.room_timeline.clear();
             state.busy = true;
             state.status = "Joining room and enabling end-to-end encryption…".to_owned();
             return Task::perform(
@@ -226,7 +230,11 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
         Message::RoomSnapshotLoaded(result) => match result {
             Ok(snapshot) => {
                 state.room_members = snapshot.members;
+                let pending_updates = std::mem::take(&mut state.room_timeline);
                 state.room_timeline = snapshot.timeline;
+                for entry in pending_updates {
+                    append_timeline_entry(&mut state.room_timeline, entry);
+                }
             }
             Err(error) => state.status = format!("Could not load room window: {error}"),
         },
@@ -557,7 +565,9 @@ pub fn view(state: &App) -> Element<'_, Message> {
         .spacing(12),
         checkbox(state.auto_download)
             .label("Auto-download files shared in this room")
-            .on_toggle(Message::AutoDownloadChanged),
+            .on_toggle_maybe(
+                state.matrix.is_some().then_some(Message::AutoDownloadChanged as fn(bool) -> Message),
+            ),
         text("Only senders who are members of this room and approved by this client are processed. Newly joined members are added to the local sender allow-list automatically; invitees are not trusted until they join.").size(12),
     ]
     .spacing(10)
