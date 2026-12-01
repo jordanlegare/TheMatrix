@@ -946,7 +946,7 @@ fn alert_view(state: &App) -> Element<'_, Message> {
             text("Something went wrong").size(23),
             text(state.alert_text.as_deref().unwrap_or("The operation could not be completed.")),
             row![
-                iced::widget::Space::new().width(Length::Fill),
+                space().width(Length::Fill),
                 button("Close").on_press(Message::CloseAlert),
             ],
         ]
