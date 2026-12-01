@@ -51,6 +51,24 @@ TheMatrix is an experimental Rust desktop application for distributing files thr
 
 ## Build and run
 
+The release profile is intentionally configured for moderate memory use. Matrix SDK cryptography is a large dependency; enabling thin LTO with a single code-generation unit can make `matrix-sdk-crypto` compilation exceed the RAM available on desktop systems. The project therefore uses optimization level 1, 16 code-generation units, and disables LTO.
+
+For a first build, prefer the development profile:
+
+~~~bash
+cargo check
+cargo run
+~~~
+
+To build the release binary with reduced parallel build pressure:
+
+~~~bash
+CARGO_BUILD_JOBS=1 cargo build --release
+~~~
+
+If a release build is still killed by the operating system, use `cargo build` / `cargo run` without `--release`, close other memory-intensive applications, or add swap before retrying. A `SIGKILL` while rustc is compiling a dependency usually indicates a system resource limit; it is not by itself evidence of a Rust source error.
+
+
 ~~~bash
 git clone https://github.com/jordanlegare/TheMatrix.git
 cd TheMatrix
