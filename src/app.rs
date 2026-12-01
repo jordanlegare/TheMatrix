@@ -99,7 +99,7 @@ pub struct App {
     dht: Option<DhtHandle>,
     auto_download: bool,
     modal: Modal,
-    status: String,
+    _status: String,
     busy: bool,
     windows: BTreeMap<window::Id, WindowKind>,
     login_window: Option<window::Id>,
@@ -130,7 +130,7 @@ impl Default for App {
             dht: None,
             auto_download: false,
             modal: Modal::None,
-            status: "Not connected. Sign in to a Matrix account to begin.".to_owned(),
+            _status: "Not connected. Sign in to a Matrix account to begin.".to_owned(),
             busy: false,
             windows: BTreeMap::new(),
             login_window: None,
@@ -220,7 +220,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         Message::ChatDraftChanged(value) => state.chat_draft = value,
         Message::Connect => {
             state.busy = true;
-            state.status = "Connecting to Matrix…".to_owned();
+            state._status = "Connecting to Matrix…".to_owned();
             let homeserver = state.homeserver.clone();
             let username = state.username.clone();
             let password = state.password.clone();
@@ -239,7 +239,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             state.password.clear();
             match result {
                 Ok(controller) => {
-                    state.status = format!(
+                    state._status = format!(
                         "Connected as {}. Create or join an encrypted room.",
                         controller.user_id()
                     );
@@ -253,13 +253,13 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         }
         Message::CreateRoom => {
             let Some(controller) = state.matrix.clone() else {
-                state.status = "Connect to Matrix first.".to_owned();
+                state._status = "Connect to Matrix first.".to_owned();
                 return Task::none();
             };
             state.room_members.clear();
             state.room_timeline.clear();
             state.busy = true;
-            state.status = "Creating encrypted room…".to_owned();
+            state._status = "Creating encrypted room…".to_owned();
             return Task::perform(
                 async move {
                     controller
@@ -275,7 +275,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             match result {
                 Ok(room_id) => {
                     state.room_id = room_id;
-                    state.status = "Private encrypted Matrix room created and selected.".to_owned();
+                    state._status = "Private encrypted Matrix room created and selected.".to_owned();
                     return load_room_snapshot(state);
                 }
                 Err(error) => return show_alert(state, "Room creation failed", &error),
@@ -283,14 +283,14 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         }
         Message::JoinRoom => {
             let Some(controller) = state.matrix.clone() else {
-                state.status = "Connect to Matrix first.".to_owned();
+                state._status = "Connect to Matrix first.".to_owned();
                 return Task::none();
             };
             let room_id = state.room_id.clone();
             state.room_members.clear();
             state.room_timeline.clear();
             state.busy = true;
-            state.status = "Joining room and enabling end-to-end encryption…".to_owned();
+            state._status = "Joining room and enabling end-to-end encryption…".to_owned();
             return Task::perform(
                 async move {
                     controller
@@ -305,7 +305,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             state.busy = false;
             match result {
                 Ok(()) => {
-                    state.status = "Joined the selected room. Matrix E2EE is enabled.".to_owned();
+                    state._status = "Joined the selected room. Matrix E2EE is enabled.".to_owned();
                     return load_room_snapshot(state);
                 }
                 Err(error) => return show_alert(state, "Could not join the room", &error),
@@ -353,11 +353,11 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 return Task::none();
             }
             let Some(controller) = state.matrix.clone() else {
-                state.status = "Connect to Matrix and join a room before chatting.".to_owned();
+                state._status = "Connect to Matrix and join a room before chatting.".to_owned();
                 return Task::none();
             };
             state.chat_draft.clear();
-            state.status = "Sending encrypted Matrix room message…".to_owned();
+            state._status = "Sending encrypted Matrix room message…".to_owned();
             return Task::perform(
                 async move {
                     controller
@@ -375,11 +375,11 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         }
         Message::AutoDownloadChanged(enabled) => {
             let Some(controller) = state.matrix.clone() else {
-                state.status = "Connect to Matrix before changing download preferences.".to_owned();
+                state._status = "Connect to Matrix before changing download preferences.".to_owned();
                 return Task::none();
             };
             state.auto_download = enabled;
-            state.status = if enabled {
+            state._status = if enabled {
                 "Automatic downloads enabled for approved room members.".to_owned()
             } else {
                 "Automatic downloads disabled. Incoming file packets will be ignored.".to_owned()
@@ -408,7 +408,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         },
         Message::AuthorizeOnly => {
             let Some(controller) = state.matrix.clone() else {
-                state.status = "Connect to Matrix first.".to_owned();
+                state._status = "Connect to Matrix first.".to_owned();
                 return Task::none();
             };
             let user_id = state.user_id.clone();
@@ -427,7 +427,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         Message::Authorized(result) => {
             state.busy = false;
             match result {
-                Ok(message) => state.status = message,
+                Ok(message) => state._status = message,
                 Err(error) => return show_alert(state, "User authorization failed", &error),
             }
             return load_room_snapshot(state);
@@ -436,12 +436,12 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         Message::ConfirmInvite => {
             state.modal = Modal::None;
             let Some(controller) = state.matrix.clone() else {
-                state.status = "Connect to Matrix first.".to_owned();
+                state._status = "Connect to Matrix first.".to_owned();
                 return Task::none();
             };
             let user_id = state.user_id.clone();
             state.busy = true;
-            state.status = format!("Inviting {user_id}…");
+            state._status = format!("Inviting {user_id}…");
             return Task::perform(
                 async move {
                     controller
@@ -460,7 +460,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         Message::InviteFinished(result) => {
             state.busy = false;
             match result {
-                Ok(message) => state.status = message,
+                Ok(message) => state._status = message,
                 Err(error) => return show_alert(state, "Invitation failed", &error),
             }
             return load_room_snapshot(state);
@@ -474,13 +474,13 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         Message::ConfirmShare => {
             state.modal = Modal::None;
             let Some(controller) = state.matrix.clone() else {
-                state.status = "Connect to Matrix first.".to_owned();
+                state._status = "Connect to Matrix first.".to_owned();
                 return Task::none();
             };
             let file_path = state.file_path.clone();
             let dht = state.dht.clone();
             state.busy = true;
-            state.status = "Encrypting file chunks and sending them to the Matrix room…".to_owned();
+            state._status = "Encrypting file chunks and sending them to the Matrix room…".to_owned();
             return Task::perform(
                 async move {
                     let digest = controller
@@ -500,13 +500,13 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         Message::ShareFinished(result) => {
             state.busy = false;
             match result {
-                Ok(message) => state.status = message,
+                Ok(message) => state._status = message,
                 Err(error) => return show_alert(state, "File transfer failed", &error),
             }
         }
         Message::StartDht => {
             let Some(controller) = state.matrix.clone() else {
-                state.status = "Connect to Matrix and select an encrypted room first.".to_owned();
+                state._status = "Connect to Matrix and select an encrypted room first.".to_owned();
                 return Task::none();
             };
             let port = match state.listen_port.parse::<u16>() {
@@ -522,7 +522,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             let bootstraps = state.bootstrap_addresses.clone();
             let advertised = state.advertised_address.clone();
             state.busy = true;
-            state.status = "Starting libp2p Kademlia discovery; fallback timer is five minutes…".to_owned();
+            state._status = "Starting libp2p Kademlia discovery; fallback timer is five minutes…".to_owned();
             return Task::perform(
                 async move {
                     controller
@@ -538,14 +538,14 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             match result {
                 Ok(handle) => {
                     state.dht = Some(handle);
-                    state.status = "Kademlia node started. Provider announcements will use file SHA-256 keys.".to_owned();
+                    state._status = "Kademlia node started. Provider announcements will use file SHA-256 keys.".to_owned();
                 }
                 Err(error) => return show_alert(state, "Kademlia could not start", &error),
             }
         }
         Message::FindProviders => {
             let Some(dht) = state.dht.clone() else {
-                state.status = "Start DHT discovery first.".to_owned();
+                state._status = "Start DHT discovery first.".to_owned();
                 return Task::none();
             };
             let file_path = state.file_path.clone();
@@ -573,7 +573,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         Message::OperationFinished(result) => {
             state.busy = false;
             match result {
-                Ok(message) => state.status = message,
+                Ok(message) => state._status = message,
                 Err(error) => return show_alert(state, "Kademlia lookup failed", &error),
             }
         }
