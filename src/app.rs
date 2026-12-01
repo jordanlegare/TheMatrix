@@ -12,8 +12,8 @@ use tokio::sync::{broadcast, watch};
 use crate::{
     dht::DhtHandle,
     matrix::{
-        MatrixController, RoomMemberInfo, RoomSnapshot, RoomTimelineContent, RoomTimelineEntry,
-        RoomUpdate,
+        InviteStatus, MatrixController, RoomMemberInfo, RoomSnapshot, RoomTimelineContent,
+        RoomTimelineEntry, RoomUpdate,
     },
 };
 
@@ -576,10 +576,16 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                     controller
                         .authorize_and_invite(&user_id)
                         .await
-                        .map(|_| {
-                            format!(
-                                "Authorized and invited {user_id}. They must accept the Matrix invitation to join."
-                            )
+                        .map(|status| match status {
+                            InviteStatus::Invited => format!(
+                                "Invited {user_id}. They can receive new encrypted room messages; pre-invitation history is not shared automatically."
+                            ),
+                            InviteStatus::AlreadyInvited => format!(
+                                "{user_id} already has a pending invitation. Local sender authorization is enabled."
+                            ),
+                            InviteStatus::AlreadyJoined => format!(
+                                "{user_id} is already a joined room member. Local sender authorization is enabled."
+                            ),
                         })
                         .map_err(|e| format!("{e:#}"))
                 },
@@ -966,7 +972,7 @@ fn chat_view(state: &App) -> Element<'_, Message> {
             column![
                 text("Confirm Matrix invitation").size(21),
                 text(format!(
-                    "Authorize {} on this device and invite that account to the selected room?",
+                    "Authorize {} on this device and invite that account to the selected room? Pre-invitation encrypted history will not be shared automatically; future room messages remain encrypted.",
                     state.user_id
                 )),
                 row![
