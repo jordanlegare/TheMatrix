@@ -11,7 +11,8 @@ TheMatrix is an experimental Rust desktop application for distributing files thr
 - Live room window with joined/invited member list, recent room history, and Matrix-synced chat.
 - Separate sign-in, room selection, and dedicated chat windows; operation failures appear in an alert window instead of a routine status log.
 - Newly joined room members are added automatically to the local sender allow-list; pending invitees are not trusted until they join.
-- Explicit invitation confirmation for users who are not yet in the room.
+- Explicit invitation confirmation for users who are not yet in the room; already-invited and already-joined users are detected without sending duplicate invitations.
+- Invitations do not automatically share pre-invitation encrypted history, so sending an invite does not depend on this device being verified; future room messages remain end-to-end encrypted.
 - Confirmation modal before a file is sent.
 - Files split into 24 KiB chunks and encrypted individually using AES-256-GCM.
 - Opt-in automatic downloads controlled by an **Auto-download files shared in this room** checkbox (off by default).
