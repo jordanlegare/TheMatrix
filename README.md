@@ -9,6 +9,7 @@ TheMatrix is an experimental Rust desktop application for distributing files thr
 - Matrix username/password login with local Matrix SDK session and SQLite crypto-store persistence.
 - Create an encrypted Matrix room or join an existing room and enable end-to-end encryption.
 - Live room window with joined/invited member list, recent room history, and Matrix-synced chat.
+- Separate sign-in, room selection, and dedicated chat windows; operation failures appear in an alert window instead of a routine status log.
 - Newly joined room members are added automatically to the local sender allow-list; pending invitees are not trusted until they join.
 - Explicit invitation confirmation for users who are not yet in the room.
 - Confirmation modal before a file is sent.
@@ -86,13 +87,13 @@ The repository includes a GitHub Actions workflow that runs formatting, compilat
 
 ## First-time Matrix setup
 
-1. Launch TheMatrix.
+1. Launch TheMatrix. The sign-in window opens first.
 2. Enter the homeserver URL, Matrix username or user ID, and password. The default homeserver URL is https://matrix.org.
-3. Select **Connect to Matrix**.
-4. Create a new encrypted room, or enter an existing room ID and select **Join / enable E2EE**.
-5. Use the live room window to see members, read recent conversation history, and send room messages.
-6. To invite someone who has not joined yet, enter their Matrix user ID and select **Authorize + invite**. Confirm the invitation in the modal. When a person joins, TheMatrix refreshes the member list and adds that Matrix user to this installation's sender allow-list automatically.
-7. Enable **Auto-download files shared in this room** to receive verified file broadcasts automatically. The setting is saved locally and is off by default.
+3. Select **Sign in to Matrix**. After a successful login, the sign-in window closes and the room-selection window opens.
+4. In the room-selection window, create a new encrypted room or enter an existing room ID or alias and select **Join room and enable E2EE**.
+5. After the room is joined and its initial timeline loads, the room-selection window closes and a dedicated chat window opens.
+6. Use the chat window for room conversation, member review and invitations, file sharing, automatic downloads, and Kademlia discovery. The automatic-download checkbox is in the chat window and is off by default.
+7. Routine operation messages are kept out of the interface. If an operation fails, TheMatrix opens an alert window with the error details.
 
 The Matrix password field is cleared after a successful login. The SDK session is saved locally and restored at the next launch. When restoring an existing session, the application still requires you to select the room by creating or joining it in the current session.
 
