@@ -844,6 +844,7 @@ fn chat_view(state: &App) -> Element<'_, Message> {
             .spacing(8),
             text("Kademlia finds providers by SHA-256. With Kademlia running, file chunks transfer directly over encrypted libp2p connections; Matrix carries the encrypted manifest and transfer capability.")
                 .size(12),
+            text(&state._status).size(12),
         ]
         .spacing(10)
         .into()
