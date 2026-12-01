@@ -250,5 +250,6 @@ async fn run_node(
 }
 
 fn provider_key(digest: &str) -> kad::RecordKey {
-    kad::RecordKey::new(format!("thematrix:file:{digest}").as_bytes())
+    let key = format!("thematrix:file:{digest}");
+    kad::RecordKey::new(&key)
 }
