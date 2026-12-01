@@ -47,6 +47,7 @@ pub enum Message {
     UsernameChanged(String),
     PasswordChanged(String),
     RoomIdChanged(String),
+    RoomIdCopyFieldChanged(String),
     UserIdChanged(String),
     FilePathChanged(String),
     BootstrapChanged(String),
@@ -86,6 +87,7 @@ pub struct App {
     username: String,
     password: String,
     room_id: String,
+    room_id_copy_field: String,
     user_id: String,
     file_path: String,
     bootstrap_addresses: String,
@@ -119,6 +121,7 @@ impl Default for App {
             username: String::new(),
             password: String::new(),
             room_id: String::new(),
+            room_id_copy_field: String::new(),
             user_id: String::new(),
             file_path: String::new(),
             bootstrap_addresses: String::new(),
@@ -226,6 +229,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         Message::UsernameChanged(value) => state.username = value,
         Message::PasswordChanged(value) => state.password = value,
         Message::RoomIdChanged(value) => state.room_id = value,
+        Message::RoomIdCopyFieldChanged(value) => state.room_id_copy_field = value,
         Message::UserIdChanged(value) => state.user_id = value,
         Message::FilePathChanged(value) => state.file_path = value,
         Message::BootstrapChanged(value) => state.bootstrap_addresses = value,
@@ -327,6 +331,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         }
         Message::RoomSnapshotLoaded(result) => match result {
             Ok(snapshot) => {
+                state.room_id_copy_field = state.room_id.clone();
                 state.room_members = snapshot.members;
                 let pending_updates = std::mem::take(&mut state.room_timeline);
                 state.room_timeline = snapshot.timeline;
@@ -867,7 +872,11 @@ fn chat_view(state: &App) -> Element<'_, Message> {
         row![
             column![
                 text("TheMatrix").size(28),
-                text(&state.room_id).size(13),
+                text("Room ID · select, copy or paste").size(11),
+                text_input("Matrix room ID", &state.room_id_copy_field)
+                    .on_input(Message::RoomIdCopyFieldChanged),
+                text("Editing this field does not change the active room.")
+                    .size(10),
             ]
             .spacing(3),
             space().width(Length::Fill),
