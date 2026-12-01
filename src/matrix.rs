@@ -170,17 +170,14 @@ impl MatrixController {
                         return;
                     }
 
-                    match event {
-                        SyncRoomMessageEvent::Original(original) => {
-                            if let Some(entry) = timeline_entry(
-                                original.event_id.to_string(),
-                                original.sender.to_string(),
-                                original.content.body(),
-                            ) {
-                                let _ = updates.send(RoomUpdate::Timeline(entry));
-                            }
-                        }
-                        _ => {}
+                    if let SyncRoomMessageEvent::Original(original) = event
+                        && let Some(entry) = timeline_entry(
+                            original.event_id.to_string(),
+                            original.sender.to_string(),
+                            original.content.body(),
+                        )
+                    {
+                        let _ = updates.send(RoomUpdate::Timeline(entry));
                     }
                 }
             },
