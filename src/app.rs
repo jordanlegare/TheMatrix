@@ -25,7 +25,7 @@ enum Modal {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WindowKind {
+pub enum WindowKind {
     Login,
     RoomPicker,
     Chat,
@@ -512,8 +512,11 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             let port = match state.listen_port.parse::<u16>() {
                 Ok(port) if port > 0 => port,
                 _ => {
-                    state.status = "DHT listen port must be a number from 1 to 65535.".to_owned();
-                    return Task::none();
+                    return show_alert(
+                        state,
+                        "Invalid Kademlia listen port",
+                        "Enter a TCP port from 1 to 65535.",
+                    );
                 }
             };
             let bootstraps = state.bootstrap_addresses.clone();
@@ -576,6 +579,11 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         }
         Message::CloseModal => state.modal = Modal::None,
         Message::ToggleDhtPanel => state.dht_panel_expanded = !state.dht_panel_expanded,
+        // Window-management messages are consumed by the outer update function.
+        Message::Ui(_, _)
+        | Message::WindowOpened { .. }
+        | Message::WindowClosed(_)
+        | Message::CloseAlert => {}
     }
     Task::none()
 }
