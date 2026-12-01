@@ -46,7 +46,7 @@ TheMatrix is an experimental Rust desktop application for distributing files thr
 
 **AES-256-GCM is the file-packet encryption layer.** Each file chunk is encrypted separately with an authenticated 256-bit key. The key and nonce prefix are included in the manifest, which is sent inside the encrypted Matrix room. Therefore, eligible members and devices in that room can decrypt the file; the AES layer is not intended to hide a file from its intended Matrix-room recipients.
 
-**Kademlia is the provider-discovery overlay.** It maps a SHA-256 identifier to provider peer IDs and provider multiaddresses. When Kademlia is running, TheMatrix opens authenticated libp2p request-response streams to those providers and downloads encrypted chunks directly. Matrix remains the encrypted control plane: it distributes the manifest, AES key, nonce prefix, and a random per-transfer capability. If Kademlia is not running, sharing uses the existing Matrix chunk-message transport.
+**Kademlia is the provider-discovery overlay.** It maps a SHA-256 identifier to provider peer IDs and provider multiaddresses. When Kademlia is running, TheMatrix opens capability-checked libp2p request-response streams to those providers and downloads encrypted chunks directly. Matrix remains the encrypted control plane: it distributes the manifest, AES key, nonce prefix, and a random per-transfer capability. If Kademlia is not running, sharing uses the existing Matrix chunk-message transport.
 
 ## Requirements
 
