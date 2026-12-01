@@ -181,9 +181,11 @@ pub async fn start(
             advertised,
             matrix,
             rx,
-            worker_command_sender,
-            bootstrap_tx,
-            worker_updates.clone(),
+            WorkerChannels {
+                command_sender: worker_command_sender,
+                bootstrap_address_tx: bootstrap_tx,
+                download_updates: worker_updates.clone(),
+            },
         )
         .await
         {
@@ -241,16 +243,25 @@ struct PendingFileRequest {
     chunk_count: u32,
 }
 
+struct WorkerChannels {
+    command_sender: mpsc::Sender<Command>,
+    bootstrap_address_tx: watch::Sender<Option<String>>,
+    download_updates: broadcast::Sender<String>,
+}
+
 async fn run_node(
     bootstraps: Vec<Multiaddr>,
     listen_port: u16,
     advertised_address: Option<Multiaddr>,
     matrix: MatrixController,
     mut commands: mpsc::Receiver<Command>,
-    command_sender: mpsc::Sender<Command>,
-    bootstrap_address_tx: watch::Sender<Option<String>>,
-    download_updates: broadcast::Sender<String>,
+    channels: WorkerChannels,
 ) -> Result<()> {
+    let WorkerChannels {
+        command_sender,
+        bootstrap_address_tx,
+        download_updates,
+    } = channels;
     let mut swarm = SwarmBuilder::with_new_identity()
         .with_tokio()
         .with_tcp(
@@ -634,9 +645,7 @@ fn retry_provider(
     if let Some(state) = downloads.get_mut(transfer_id) {
         state.provider_index += 1;
         state.next_chunk = 0;
-        for chunk in &mut state.chunks {
-            *chunk = None;
-        }
+        state.chunks.fill(None);
         pending.retain(|_, request| request.transfer_id != transfer_id);
         if state.provider_index < state.providers.len() {
             let _ = updates.send(format!("Retrying {} from another provider…", state.offer.filename));
