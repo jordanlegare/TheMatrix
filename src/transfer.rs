@@ -86,7 +86,7 @@ impl PacketReceiver {
             let own_user = own_user.clone();
             async move {
                 let selected_room = active_room.read().ok().and_then(|id| id.clone());
-                if selected_room.as_deref() != Some(room.room_id().as_str()) {
+                if selected_room.as_deref() != Some(room.room_id()) {
                     return;
                 }
                 if let SyncRoomMessageEvent::Original(original) = event {
