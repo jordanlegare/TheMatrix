@@ -1,7 +1,7 @@
-use std::{path::Path, path::PathBuf};
+use std::{collections::BTreeMap, path::Path, path::PathBuf};
 
 use iced::{
-    Element, Length, Subscription, Task,
+    Element, Length, Subscription, Task, window,
     widget::{
         Column, button, checkbox, column, container, opaque, row, scrollable, stack, text,
         text_input,
@@ -24,8 +24,25 @@ enum Modal {
     ConfirmShare,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowKind {
+    Login,
+    RoomPicker,
+    Chat,
+    Alert,
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
+    Ui(window::Id, Box<Message>),
+    WindowOpened {
+        id: window::Id,
+        kind: WindowKind,
+        close_after: Option<window::Id>,
+    },
+    WindowClosed(window::Id),
+    CloseAlert,
+    ToggleDhtPanel,
     HomeserverChanged(String),
     UsernameChanged(String),
     PasswordChanged(String),
@@ -84,6 +101,13 @@ pub struct App {
     modal: Modal,
     status: String,
     busy: bool,
+    windows: BTreeMap<window::Id, WindowKind>,
+    login_window: Option<window::Id>,
+    room_picker_window: Option<window::Id>,
+    chat_window: Option<window::Id>,
+    alert_window: Option<window::Id>,
+    alert_text: Option<String>,
+    dht_panel_expanded: bool,
 }
 
 impl Default for App {
@@ -108,22 +132,81 @@ impl Default for App {
             modal: Modal::None,
             status: "Not connected. Sign in to a Matrix account to begin.".to_owned(),
             busy: false,
+            windows: BTreeMap::new(),
+            login_window: None,
+            room_picker_window: None,
+            chat_window: None,
+            alert_window: None,
+            alert_text: None,
+            dht_panel_expanded: false,
         }
     }
 }
 
 pub fn subscription(state: &App) -> Subscription<Message> {
+    let mut subscriptions = vec![window::close_events().map(Message::WindowClosed)];
     if state.matrix.is_some() {
-        // The server connection itself is Matrix sync; this small UI timer only
-        // drains the local event channel so Iced can repaint on received updates.
-        iced::time::every(std::time::Duration::from_millis(200))
-            .map(|_| Message::PollRoomUpdates)
-    } else {
-        Subscription::none()
+        // Drain the Matrix update channel so the active chat window repaints.
+        subscriptions.push(
+            iced::time::every(std::time::Duration::from_millis(200))
+                .map(|_| Message::PollRoomUpdates),
+        );
+    }
+    Subscription::batch(subscriptions)
+}
+
+impl App {
+    pub fn new() -> (Self, Task<Message>) {
+        let state = Self::default();
+        let task = open_window(WindowKind::Login, None);
+        (state, task)
     }
 }
 
+pub fn title(state: &App, id: window::Id) -> String {
+    match state.windows.get(&id) {
+        Some(WindowKind::Login) => "TheMatrix — Sign in".to_owned(),
+        Some(WindowKind::RoomPicker) => "TheMatrix — Create or join a room".to_owned(),
+        Some(WindowKind::Chat) => "TheMatrix — Encrypted room".to_owned(),
+        Some(WindowKind::Alert) => "TheMatrix — Alert".to_owned(),
+        None => "TheMatrix".to_owned(),
+    }
+}
+
+pub fn theme(_state: &App, _id: window::Id) -> iced::Theme {
+    iced::Theme::Dark
+}
+
 pub fn update(state: &mut App, message: Message) -> Task<Message> {
+    match message {
+        Message::Ui(_window, message) => update_action(state, *message),
+        Message::WindowOpened { id, kind, close_after } => {
+            state.windows.insert(id, kind);
+            match kind {
+                WindowKind::Login => state.login_window = Some(id),
+                WindowKind::RoomPicker => state.room_picker_window = Some(id),
+                WindowKind::Chat => state.chat_window = Some(id),
+                WindowKind::Alert => state.alert_window = Some(id),
+            }
+            close_after.map(window::close).unwrap_or_else(Task::none)
+        }
+        Message::WindowClosed(id) => {
+            state.windows.remove(&id);
+            if state.login_window == Some(id) { state.login_window = None; }
+            if state.room_picker_window == Some(id) { state.room_picker_window = None; }
+            if state.chat_window == Some(id) { state.chat_window = None; }
+            if state.alert_window == Some(id) {
+                state.alert_window = None;
+                state.alert_text = None;
+            }
+            if state.windows.is_empty() { iced::exit() } else { Task::none() }
+        }
+        Message::CloseAlert => state.alert_window.map(window::close).unwrap_or_else(Task::none),
+        other => update_action(state, other),
+    }
+}
+
+fn update_action(state: &mut App, message: Message) -> Task<Message> {
     match message {
         Message::HomeserverChanged(value) => state.homeserver = value,
         Message::UsernameChanged(value) => state.username = value,
@@ -163,8 +246,9 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
                     state.auto_download = controller.auto_download_enabled();
                     state.room_events = Some(controller.subscribe_room_updates());
                     state.matrix = Some(controller);
+                    return open_window(WindowKind::RoomPicker, state.login_window);
                 }
-                Err(error) => state.status = format!("Matrix connection failed: {error}"),
+                Err(error) => return show_alert(state, "Matrix login failed", &error),
             }
         }
         Message::CreateRoom => {
@@ -194,7 +278,7 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
                     state.status = "Private encrypted Matrix room created and selected.".to_owned();
                     return load_room_snapshot(state);
                 }
-                Err(error) => state.status = format!("Room creation failed: {error}"),
+                Err(error) => return show_alert(state, "Room creation failed", &error),
             }
         }
         Message::JoinRoom => {
@@ -224,7 +308,7 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
                     state.status = "Joined the selected room. Matrix E2EE is enabled.".to_owned();
                     return load_room_snapshot(state);
                 }
-                Err(error) => state.status = format!("Could not join encrypted room: {error}"),
+                Err(error) => return show_alert(state, "Could not join the room", &error),
             }
         }
         Message::RoomSnapshotLoaded(result) => match result {
@@ -235,8 +319,11 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
                 for entry in pending_updates {
                     append_timeline_entry(&mut state.room_timeline, entry);
                 }
+                if state.chat_window.is_none() {
+                    return open_window(WindowKind::Chat, state.room_picker_window);
+                }
             }
-            Err(error) => state.status = format!("Could not load room window: {error}"),
+            Err(error) => return show_alert(state, "Could not load the room", &error),
         },
         Message::PollRoomUpdates => {
             let mut updates = Vec::new();
@@ -282,9 +369,9 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
             );
         }
         Message::ChatSent(result) => {
-            state.status = result
-                .map(|_| "Message sent to the encrypted Matrix room.".to_owned())
-                .unwrap_or_else(|error| format!("Message could not be sent: {error}"));
+            if let Err(error) = result {
+                return show_alert(state, "Message could not be sent", &error);
+            }
         }
         Message::AutoDownloadChanged(enabled) => {
             let Some(controller) = state.matrix.clone() else {
@@ -316,7 +403,7 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
                 if let Some(controller) = &state.matrix {
                     state.auto_download = controller.auto_download_enabled();
                 }
-                state.status = format!("Could not save automatic-download preference: {error}");
+                return show_alert(state, "Could not save automatic-download preference", &error);
             }
         },
         Message::AuthorizeOnly => {
@@ -339,11 +426,11 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
         }
         Message::Authorized(result) => {
             state.busy = false;
-            let succeeded = result.is_ok();
-            state.status = result.unwrap_or_else(|error| format!("Authorization failed: {error}"));
-            if succeeded {
-                return load_room_snapshot(state);
+            match result {
+                Ok(message) => state.status = message,
+                Err(error) => return show_alert(state, "User authorization failed", &error),
             }
+            return load_room_snapshot(state);
         }
         Message::InviteClicked => state.modal = Modal::ConfirmInvite,
         Message::ConfirmInvite => {
@@ -372,11 +459,11 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
         }
         Message::InviteFinished(result) => {
             state.busy = false;
-            let succeeded = result.is_ok();
-            state.status = result.unwrap_or_else(|error| format!("Invite failed: {error}"));
-            if succeeded {
-                return load_room_snapshot(state);
+            match result {
+                Ok(message) => state.status = message,
+                Err(error) => return show_alert(state, "Invitation failed", &error),
             }
+            return load_room_snapshot(state);
         }
         Message::PickFile => {
             if let Some(file) = rfd::FileDialog::new().pick_file() {
@@ -412,7 +499,10 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
         }
         Message::ShareFinished(result) => {
             state.busy = false;
-            state.status = result.unwrap_or_else(|error| format!("File transfer failed: {error}"));
+            match result {
+                Ok(message) => state.status = message,
+                Err(error) => return show_alert(state, "File transfer failed", &error),
+            }
         }
         Message::StartDht => {
             let Some(controller) = state.matrix.clone() else {
@@ -447,7 +537,7 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
                     state.dht = Some(handle);
                     state.status = "Kademlia node started. Provider announcements will use file SHA-256 keys.".to_owned();
                 }
-                Err(error) => state.status = format!("DHT startup failed: {error}"),
+                Err(error) => return show_alert(state, "Kademlia could not start", &error),
             }
         }
         Message::FindProviders => {
@@ -471,7 +561,7 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
                         .await
                         .map_err(|e| format!("{e:#}"))?;
                     Ok::<String, String>(format!(
-                        "Started DHT provider lookup for {hash}. Results are written to the application log; the DHT locates providers but the file payload still travels through Matrix."
+                        "Started Kademlia provider lookup for {hash}. The current transfer data path remains Matrix."
                     ))
                 },
                 Message::OperationFinished,
@@ -479,9 +569,13 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
         }
         Message::OperationFinished(result) => {
             state.busy = false;
-            state.status = result.unwrap_or_else(|error| format!("Operation failed: {error}"));
+            match result {
+                Ok(message) => state.status = message,
+                Err(error) => return show_alert(state, "Kademlia lookup failed", &error),
+            }
         }
         Message::CloseModal => state.modal = Modal::None,
+        Message::ToggleDhtPanel => state.dht_panel_expanded = !state.dht_panel_expanded,
     }
     Task::none()
 }
@@ -513,156 +607,310 @@ fn append_timeline_entry(timeline: &mut Vec<RoomTimelineEntry>, entry: RoomTimel
     }
 }
 
-pub fn view(state: &App) -> Element<'_, Message> {
-    let members: Column<'_, Message> = state
-        .room_members
-        .iter()
-        .fold(column![text(format!("People · {}", state.room_members.len())).size(16)], |list, member| {
+pub fn view(state: &App, window_id: window::Id) -> Element<'_, Message> {
+    let content = match state.windows.get(&window_id) {
+        Some(WindowKind::Login) => login_view(state),
+        Some(WindowKind::RoomPicker) => room_picker_view(state),
+        Some(WindowKind::Chat) => chat_view(state),
+        Some(WindowKind::Alert) => alert_view(state),
+        None => column![].into(),
+    };
+    content.map(move |message| Message::Ui(window_id, Box::new(message)))
+}
+
+fn login_view(state: &App) -> Element<'_, Message> {
+    container(
+        column![
+            text("TheMatrix").size(36),
+            text("Secure, encrypted file sharing over Matrix").size(16),
+            text("1 · Sign in").size(24),
+            text_input("Homeserver URL", &state.homeserver)
+                .on_input(Message::HomeserverChanged),
+            text_input("Matrix username or user ID", &state.username)
+                .on_input(Message::UsernameChanged),
+            text_input("Matrix password", &state.password)
+                .on_input(Message::PasswordChanged)
+                .secure(true),
+            button(if state.busy { "Connecting…" } else { "Sign in to Matrix" })
+                .on_press_maybe((!state.busy).then_some(Message::Connect)),
+            text("Your Matrix session is saved locally after a successful login.")
+                .size(13),
+        ]
+        .spacing(16)
+        .padding(28)
+        .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .center_x(Length::Fill)
+    .center_y(Length::Fill)
+    .into()
+}
+
+fn room_picker_view(state: &App) -> Element<'_, Message> {
+    container(
+        column![
+            text("TheMatrix").size(32),
+            text("2 · Create or join an encrypted room").size(23),
+            text(format!("Signed in as {}", state.matrix.as_ref().map(MatrixController::user_id).unwrap_or("unknown"))).size(14),
+            container(
+                column![
+                    text("Create a new room").size(18),
+                    text("Create a private Matrix room with end-to-end encryption enabled."),
+                    button(if state.busy { "Working…" } else { "Create encrypted room" })
+                        .on_press_maybe((!state.busy).then_some(Message::CreateRoom)),
+                ]
+                .spacing(12)
+                .padding(18)
+            )
+            .width(Length::Fill)
+            .style(container::rounded_box),
+            container(
+                column![
+                    text("Join an existing room").size(18),
+                    text_input("Room ID or alias (!…:server / #…:server)", &state.room_id)
+                        .on_input(Message::RoomIdChanged),
+                    button(if state.busy { "Working…" } else { "Join room and enable E2EE" })
+                        .on_press_maybe((!state.busy && !state.room_id.trim().is_empty()).then_some(Message::JoinRoom)),
+                ]
+                .spacing(12)
+                .padding(18)
+            )
+            .width(Length::Fill)
+            .style(container::rounded_box),
+            text("After joining, the room opens in its own chat window.").size(13),
+        ]
+        .spacing(18)
+        .padding(28)
+        .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .center_x(Length::Fill)
+    .center_y(Length::Fill)
+    .into()
+}
+
+fn chat_view(state: &App) -> Element<'_, Message> {
+    let members = state.room_members.iter().fold(
+        column![text(format!("Members · {}", state.room_members.len())).size(17)],
+        |list, member| {
             let trust = if member.trusted { "trusted" } else { "not trusted" };
-            list.push(text(format!(
-                "{}\n{}\n{} · {}",
-                member.display_name, member.user_id, member.membership, trust
-            )).size(12))
-        });
+            list.push(
+                container(
+                    column![
+                        text(&member.display_name).size(14),
+                        text(&member.user_id).size(11),
+                        text(format!("{} · {}", member.membership, trust)).size(11),
+                    ]
+                    .spacing(3),
+                )
+                .padding(8)
+                .width(Length::Fill)
+                .style(container::rounded_box),
+            )
+        },
+    );
 
-    let timeline: Column<'_, Message> = state
-        .room_timeline
-        .iter()
-        .fold(column![text("Conversation and shared files").size(16)], |list, entry| {
-            match &entry.content {
-                RoomTimelineContent::Chat { body } => list.push(
-                    text(format!("{}\n{}", entry.sender, body)).size(14),
-                ),
-                RoomTimelineContent::FileShared { filename, total_bytes } => list.push(
-                    text(format!(
-                        "📎 {} shared {}\n{} bytes · encrypted Matrix room file",
-                        entry.sender, filename, total_bytes
-                    )).size(14),
-                ),
-            }
-        });
-
-    let room_window: Element<'_, Message> = column![
-        row![
-            container(scrollable(members).height(Length::Fixed(260.0)))
-                .width(Length::FillPortion(1))
-                .padding(10),
-            container(column![
-                scrollable(timeline).height(Length::Fixed(260.0)),
-                row![
-                    text_input("Write a message to this room…", &state.chat_draft)
-                        .on_input(Message::ChatDraftChanged)
-                        .on_submit(Message::SendChat),
-                    button("Send").on_press_maybe(
-                        (!state.chat_draft.trim().is_empty())
-                            .then_some(Message::SendChat)
-                    ),
-                ].spacing(8),
-            ])
-                .width(Length::FillPortion(3))
-                .padding(10),
-        ]
-        .spacing(12),
-        checkbox(state.auto_download)
-            .label("Auto-download files shared in this room")
-            .on_toggle_maybe(
-                state.matrix.is_some().then_some(Message::AutoDownloadChanged as fn(bool) -> Message),
+    let timeline = state.room_timeline.iter().fold(
+        column![text("Conversation").size(18)],
+        |list, entry| match &entry.content {
+            RoomTimelineContent::Chat { body } => list.push(
+                container(
+                    column![
+                        text(&entry.sender).size(12),
+                        text(body).size(14),
+                    ]
+                    .spacing(4),
+                )
+                .padding(10)
+                .width(Length::Fill)
+                .style(container::rounded_box),
             ),
-        text("Only senders who are members of this room and approved by this client are processed. Newly joined members are added to the local sender allow-list automatically; invitees are not trusted until they join.").size(12),
-    ]
-    .spacing(10)
-    .padding(12)
-    .into();
+            RoomTimelineContent::FileShared { filename, total_bytes } => list.push(
+                container(
+                    column![
+                        text(format!("{} shared a file", entry.sender)).size(12),
+                        text(format!("📎 {filename}")).size(14),
+                        text(format!("{total_bytes} bytes · encrypted room transfer")).size(11),
+                    ]
+                    .spacing(4),
+                )
+                .padding(10)
+                .width(Length::Fill)
+                .style(container::rounded_box),
+            ),
+        },
+    );
 
-    let content: Column<'_, Message> = column![
-        text("TheMatrix").size(34),
-        text("Encrypted file distribution over Matrix + libp2p Kademlia").size(15),
-        text("1 · Matrix account").size(22),
-        text_input("Homeserver URL", &state.homeserver).on_input(Message::HomeserverChanged),
-        text_input("Matrix username or user ID", &state.username).on_input(Message::UsernameChanged),
-        text_input("Matrix password (only used for first login)", &state.password)
-            .on_input(Message::PasswordChanged)
-            .secure(true),
-        button(if state.busy { "Working…" } else { "Connect to Matrix" })
-            .on_press_maybe((!state.busy).then_some(Message::Connect)),
-        text("2 · Encrypted room and membership").size(22),
-        row![
-            button("Create encrypted room").on_press_maybe((!state.busy).then_some(Message::CreateRoom)),
-            text_input("Existing room ID (!…:server)", &state.room_id).on_input(Message::RoomIdChanged),
-            button("Join / enable E2EE").on_press_maybe((!state.busy).then_some(Message::JoinRoom)),
+    let dht_controls: Element<'_, Message> = if state.dht_panel_expanded {
+        column![
+            text("Kademlia configuration").size(16),
+            text_input(
+                "Bootstrap multiaddresses (one per line; /p2p/<peer-id> required)",
+                &state.bootstrap_addresses,
+            )
+            .on_input(Message::BootstrapChanged),
+            row![
+                text_input("TCP listen port", &state.listen_port)
+                    .on_input(Message::ListenPortChanged),
+                text_input(
+                    "Public address / DNS (e.g. /ip4/203.0.113.8/tcp/4001)",
+                    &state.advertised_address,
+                )
+                .on_input(Message::AdvertisedAddressChanged),
+            ]
+            .spacing(8),
+            row![
+                button(if state.dht.is_some() { "Kademlia running" } else { "Start Kademlia" })
+                    .on_press_maybe((!state.busy && state.matrix.is_some() && state.dht.is_none()).then_some(Message::StartDht)),
+                button("Find providers for selected file")
+                    .on_press_maybe((!state.busy && state.dht.is_some() && !state.file_path.is_empty()).then_some(Message::FindProviders)),
+            ]
+            .spacing(8),
+            text("Kademlia discovers peers by file digest. File contents continue to travel through the encrypted Matrix room in this version.")
+                .size(12),
         ]
-        .spacing(8),
-        text_input("Matrix user ID to invite", &state.user_id).on_input(Message::UserIdChanged),
+        .spacing(10)
+        .into()
+    } else {
+        column![].into()
+    };
+
+    let file_controls = column![
+        text("Share a file").size(17),
         row![
-            button("Trust user on this device").on_press_maybe((!state.busy).then_some(Message::AuthorizeOnly)),
-            button("Authorize + invite").on_press_maybe((!state.busy).then_some(Message::InviteClicked)),
-        ]
-        .spacing(8),
-        text("3 · Live Matrix room").size(22),
-        room_window,
-        text("4 · Share files").size(22),
-        row![
-            text_input("File path", &state.file_path).on_input(Message::FilePathChanged),
+            text_input("File path", &state.file_path)
+                .on_input(Message::FilePathChanged),
             button("Browse…").on_press(Message::PickFile),
         ]
         .spacing(8),
-        button("Share file (confirm)")
-            .on_press_maybe((!state.busy && !state.file_path.is_empty()).then_some(Message::ShareClicked)),
-        text("5 · DHT discovery and fallback").size(22),
-        text_input("Bootstrap multiaddresses (one per line; /p2p/<peer-id> required)", &state.bootstrap_addresses)
-            .on_input(Message::BootstrapChanged),
+        button("Share file…")
+            .on_press_maybe((!state.busy && !state.file_path.trim().is_empty()).then_some(Message::ShareClicked)),
+    ]
+    .spacing(9);
+
+    let invite_controls = column![
+        text("Room access").size(17),
+        text_input("Matrix user ID to invite", &state.user_id)
+            .on_input(Message::UserIdChanged),
         row![
-            text_input("TCP listen port", &state.listen_port).on_input(Message::ListenPortChanged),
-            text_input("Public address / DNS (e.g. /ip4/203.0.113.8/tcp/4001)", &state.advertised_address)
-                .on_input(Message::AdvertisedAddressChanged),
+            button("Trust on this device")
+                .on_press_maybe((!state.busy && !state.user_id.trim().is_empty()).then_some(Message::AuthorizeOnly)),
+            button("Authorize + invite")
+                .on_press_maybe((!state.busy && !state.user_id.trim().is_empty()).then_some(Message::InviteClicked)),
         ]
         .spacing(8),
-        row![
-            button("Start Kademlia node").on_press_maybe((!state.busy && state.matrix.is_some()).then_some(Message::StartDht)),
-            button("Find providers for selected file").on_press_maybe((!state.busy && state.dht.is_some() && !state.file_path.is_empty()).then_some(Message::FindProviders)),
-        ]
-        .spacing(8),
-        text("Fallback after 5 minutes: switch to Kademlia server mode and publish the configured public multiaddress into the encrypted Matrix room. A port-forward and reachable bootstrap address are required for other peers to dial it.").size(13),
-        text("Status").size(18),
-        text(&state.status).size(14),
+    ]
+    .spacing(9);
+
+    let sidebar = column![
+        container(scrollable(members).height(Length::Fill))
+            .height(Length::FillPortion(3)),
+        container(column![file_controls, invite_controls].spacing(18))
+            .padding(12)
+            .style(container::rounded_box),
     ]
     .spacing(12)
-    .padding(24)
-    .width(Length::Fill);
+    .height(Length::Fill);
 
-    let base: Element<'_, Message> = scrollable(content).into();
-    let dialog: Option<Element<'_, Message>> = match state.modal {
-        Modal::ConfirmInvite => Some(column![
-            text("Confirm Matrix invitation").size(21),
-            text(format!(
-                "Authorize {} on this device and invite that account to the selected room?",
-                state.user_id
-            )),
-            row![
-                button("Confirm invite").on_press(Message::ConfirmInvite),
-                button("Cancel").on_press(Message::CloseModal),
-            ]
-            .spacing(10),
+    let conversation = column![
+        scrollable(timeline).height(Length::Fill),
+        row![
+            text_input("Write a message to this room…", &state.chat_draft)
+                .on_input(Message::ChatDraftChanged)
+                .on_submit(Message::SendChat),
+            button("Send")
+                .on_press_maybe((!state.busy && !state.chat_draft.trim().is_empty()).then_some(Message::SendChat)),
         ]
-        .spacing(10)
-        .into()),
-        Modal::ConfirmShare => {
-            let dialog = column![
+        .spacing(8),
+    ]
+    .spacing(10)
+    .height(Length::Fill);
+
+    let content = column![
+        row![
+            column![
+                text("TheMatrix").size(28),
+                text(&state.room_id).size(13),
+            ]
+            .spacing(3),
+            iced::widget::Space::new().width(Length::Fill),
+            checkbox(state.auto_download)
+                .label("Automatically download verified files")
+                .on_toggle_maybe(
+                    state.matrix.is_some().then_some(Message::AutoDownloadChanged as fn(bool) -> Message),
+                ),
+        ]
+        .spacing(12),
+        row![
+            container(sidebar)
+                .width(Length::FillPortion(1))
+                .height(Length::Fill),
+            container(conversation)
+                .padding(12)
+                .width(Length::FillPortion(3))
+                .height(Length::Fill)
+                .style(container::rounded_box),
+        ]
+        .spacing(14)
+        .height(Length::Fill),
+        container(
+            column![
+                row![
+                    text("Kademlia discovery").size(16),
+                    button(if state.dht_panel_expanded { "Hide settings" } else { "Configure / run" })
+                        .on_press(Message::ToggleDhtPanel),
+                    text(if state.dht.is_some() { "Node active" } else { "Optional" }).size(12),
+                ]
+                .spacing(10),
+                dht_controls,
+            ]
+            .spacing(10)
+        )
+        .padding(12)
+        .width(Length::Fill)
+        .style(container::rounded_box),
+    ]
+    .spacing(14)
+    .padding(18)
+    .height(Length::Fill);
+
+    let base: Element<'_, Message> = content.into();
+    let dialog: Option<Element<'_, Message>> = match state.modal {
+        Modal::ConfirmInvite => Some(
+            column![
+                text("Confirm Matrix invitation").size(21),
+                text(format!(
+                    "Authorize {} on this device and invite that account to the selected room?",
+                    state.user_id
+                )),
+                row![
+                    button("Confirm invite").on_press(Message::ConfirmInvite),
+                    button("Cancel").on_press(Message::CloseModal),
+                ]
+                .spacing(10),
+            ]
+            .spacing(10)
+            .into(),
+        ),
+        Modal::ConfirmShare => Some(
+            column![
                 text("Confirm file transfer").size(21),
                 text(format!(
                     "Send {} to every joined member of the encrypted Matrix room?",
                     state.file_path
                 )),
-                text("The app checks the room allow-list before sending. Every eligible device in the encrypted room can receive the transfer key."),
+                text("Every eligible device in this encrypted room can receive the transfer key."),
                 row![
                     button("Encrypt and share").on_press(Message::ConfirmShare),
                     button("Cancel").on_press(Message::CloseModal),
                 ]
                 .spacing(10),
             ]
-            .spacing(10);
-            Some(dialog.into())
-        }
+            .spacing(10)
+            .into(),
+        ),
         Modal::None => None,
     };
 
@@ -682,6 +930,54 @@ pub fn view(state: &App) -> Element<'_, Message> {
     } else {
         base
     }
+}
+
+fn alert_view(state: &App) -> Element<'_, Message> {
+    container(
+        column![
+            text("Something went wrong").size(23),
+            text(state.alert_text.as_deref().unwrap_or("The operation could not be completed.")),
+            row![
+                iced::widget::Space::new().width(Length::Fill),
+                button("Close").on_press(Message::CloseAlert),
+            ],
+        ]
+        .spacing(16)
+        .padding(24)
+        .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .center_x(Length::Fill)
+    .center_y(Length::Fill)
+    .into()
+}
+
+fn show_alert(state: &mut App, title: &str, error: &str) -> Task<Message> {
+    state.alert_text = Some(format!("{title}\n\n{error}"));
+    if state.alert_window.is_some() {
+        Task::none()
+    } else {
+        open_window(WindowKind::Alert, None)
+    }
+}
+
+fn open_window(kind: WindowKind, close_after: Option<window::Id>) -> Task<Message> {
+    let size = match kind {
+        WindowKind::Login => iced::Size::new(560.0, 520.0),
+        WindowKind::RoomPicker => iced::Size::new(700.0, 540.0),
+        WindowKind::Chat => iced::Size::new(1280.0, 900.0),
+        WindowKind::Alert => iced::Size::new(540.0, 300.0),
+    };
+    let (id, open) = window::open(window::Settings {
+        size,
+        ..window::Settings::default()
+    });
+    open.map(move |_| Message::WindowOpened {
+        id,
+        kind,
+        close_after,
+    })
 }
 
 fn app_data_dir() -> PathBuf {
