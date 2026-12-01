@@ -85,6 +85,23 @@ cargo run --release
 
 The repository includes a GitHub Actions workflow that runs formatting, compilation, tests, and Clippy on pushes to main and pull requests.
 
+## Matrix SDK diagnostics
+
+The default console filter omits two noisy low-level Matrix SDK targets:
+
+- `matrix_sdk::http_client` logs HTTP failures before higher-level SDK methods can classify recoverable responses. For example, the SDK's account-data fetch helper treats a 404 for an absent account-data event as `None` ([SDK implementation](https://github.com/matrix-org/matrix-rust-sdk/blob/matrix-sdk-0.20.0/crates/matrix-sdk/src/account.rs)).
+- `matrix_sdk::latest_events::room_latest_events` can report a room as unknown when its weak room reference is no longer available; that update is abandoned by the SDK ([SDK implementation](https://github.com/matrix-org/matrix-rust-sdk/blob/matrix-sdk-0.20.0/crates/matrix-sdk/src/latest_events/room_latest_events.rs)).
+
+This filter does not disable Matrix synchronization or suppress TheMatrix's own operation failures. Failed user actions continue to produce alert windows, and a stopped Matrix sync loop is still reported by TheMatrix.
+
+To inspect the SDK's low-level diagnostics while troubleshooting, explicitly set `RUST_LOG`, for example:
+
+~~~bash
+RUST_LOG=debug cargo run
+~~~
+
+Setting `RUST_LOG` opts out of the quiet defaults and enables the requested tracing directives.
+
 ## First-time Matrix setup
 
 1. Launch TheMatrix. The sign-in window opens first.
