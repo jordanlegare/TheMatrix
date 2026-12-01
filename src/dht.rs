@@ -173,6 +173,7 @@ pub async fn start(
 
     let worker_errors = errors_tx.clone();
     let worker_updates = download_updates.clone();
+    let worker_command_sender = tx.clone();
     tokio::spawn(async move {
         if let Err(error) = run_node(
             bootstraps,
@@ -180,7 +181,7 @@ pub async fn start(
             advertised,
             matrix,
             rx,
-            tx,
+            worker_command_sender,
             bootstrap_tx,
             worker_updates.clone(),
         )
