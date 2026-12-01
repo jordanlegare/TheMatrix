@@ -7,7 +7,7 @@ use iced::{
         text_input,
     },
 };
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use crate::{
     dht::DhtHandle,
@@ -97,6 +97,7 @@ pub struct App {
     room_events: Option<broadcast::Receiver<RoomUpdate>>,
     matrix: Option<MatrixController>,
     dht: Option<DhtHandle>,
+    dht_errors: Option<watch::Receiver<Option<String>>>,
     auto_download: bool,
     modal: Modal,
     _status: String,
@@ -128,6 +129,7 @@ impl Default for App {
             room_events: None,
             matrix: None,
             dht: None,
+            dht_errors: None,
             auto_download: false,
             modal: Modal::None,
             _status: "Not connected. Sign in to a Matrix account to begin.".to_owned(),
@@ -356,6 +358,16 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                     RoomUpdate::Members(members) => state.room_members = members,
                 }
             }
+
+            let mut dht_error = None;
+            if let Some(receiver) = state.dht_errors.as_mut() {
+                if receiver.has_changed().unwrap_or(false) {
+                    dht_error = receiver.borrow_and_update().clone();
+                }
+            }
+            if let Some(error) = dht_error {
+                return show_alert(state, "Kademlia worker stopped", &error);
+            }
         }
         Message::SendChat => {
             let body = state.chat_draft.trim().to_owned();
@@ -547,6 +559,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             state.busy = false;
             match result {
                 Ok(handle) => {
+                    state.dht_errors = Some(handle.subscribe_errors());
                     state.dht = Some(handle);
                     state._status = "Kademlia node started. Provider announcements will use file SHA-256 keys.".to_owned();
                 }
