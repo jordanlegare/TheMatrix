@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, path::Path, path::PathBuf};
 use iced::{
     Element, Length, Subscription, Task, window,
     widget::{
-        Column, button, checkbox, column, container, opaque, row, scrollable, stack, text,
+        button, checkbox, column, container, opaque, row, scrollable, space, stack, text,
         text_input,
     },
 };
@@ -25,7 +25,7 @@ enum Modal {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WindowKind {
+pub pub enum WindowKind {
     Login,
     RoomPicker,
     Chat,
@@ -621,7 +621,7 @@ pub fn view(state: &App, window_id: window::Id) -> Element<'_, Message> {
         Some(WindowKind::RoomPicker) => room_picker_view(state),
         Some(WindowKind::Chat) => chat_view(state),
         Some(WindowKind::Alert) => alert_view(state),
-        None => column![].into(),
+        None => column![text("Window unavailable")].into()
     };
     content.map(move |message| Message::Ui(window_id, Box::new(message)))
 }
@@ -660,7 +660,7 @@ fn room_picker_view(state: &App) -> Element<'_, Message> {
         column![
             text("TheMatrix").size(32),
             text("2 · Create or join an encrypted room").size(23),
-            text(format!("Signed in as {}", state.matrix.as_ref().map(MatrixController::user_id).unwrap_or("unknown"))).size(14),
+            text(format!("Signed in as {}", state.matrix.as_ref().map(MatrixController::user_id).unwrap_or_else(|| "unknown".to_owned()))).size(14),
             container(
                 column![
                     text("Create a new room").size(18),
@@ -843,7 +843,7 @@ fn chat_view(state: &App) -> Element<'_, Message> {
                 text(&state.room_id).size(13),
             ]
             .spacing(3),
-            iced::widget::Space::new().width(Length::Fill),
+            space().width(Length::Fill),
             checkbox(state.auto_download)
                 .label("Automatically download verified files")
                 .on_toggle_maybe(
