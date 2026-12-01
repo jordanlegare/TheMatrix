@@ -163,7 +163,7 @@ async fn run_node(
                 }
                 warn!("no DHT bootstrap peer connected within five minutes; promoted this node to Kademlia server mode");
                 if let Some(mut external) = advertised_address.clone() {
-                    external.push(Protocol::P2p(swarm.local_peer_id().clone()));
+                    external.push(Protocol::P2p(*swarm.local_peer_id()));
                     let announcement = format!(
                         "{FALLBACK_PREFIX}{external}\nThis peer is now running a TheMatrix Kademlia bootstrap-capable node. Other authorized TheMatrix clients in this Matrix room will add it automatically."
                     );
@@ -231,14 +231,14 @@ async fn run_node(
                     libp2p::swarm::SwarmEvent::NewListenAddr { address, .. } => {
                         info!(%address, "DHT listener address is active");
                     }
-                    libp2p::swarm::SwarmEvent::Behaviour(kad::Event::OutboundQueryProgressed { result, .. }) => {
-                        if let kad::QueryResult::GetProviders(Ok(
+                    libp2p::swarm::SwarmEvent::Behaviour(kad::Event::OutboundQueryProgressed {
+                        result: kad::QueryResult::GetProviders(Ok(
                             kad::GetProvidersOk::FoundProviders { providers, .. }
-                        )) = result
-                        {
-                            for provider in providers {
-                                info!(%provider, "Kademlia returned a file provider");
-                            }
+                        )),
+                        ..
+                    }) => {
+                        for provider in providers {
+                            info!(%provider, "Kademlia returned a file provider");
                         }
                     }
                     _ => {}
