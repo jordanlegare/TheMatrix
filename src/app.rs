@@ -25,7 +25,7 @@ enum Modal {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub pub enum WindowKind {
+pub enum WindowKind {
     Login,
     RoomPicker,
     Chat,
