@@ -188,7 +188,11 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
                 WindowKind::Chat => state.chat_window = Some(id),
                 WindowKind::Alert => state.alert_window = Some(id),
             }
-            close_after.map(window::close).unwrap_or_else(Task::none)
+            if let Some(previous_window) = close_after {
+                window::close(previous_window)
+            } else {
+                Task::none()
+            }
         }
         Message::WindowClosed(id) => {
             state.windows.remove(&id);
@@ -201,7 +205,13 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
             }
             if state.windows.is_empty() { iced::exit() } else { Task::none() }
         }
-        Message::CloseAlert => state.alert_window.map(window::close).unwrap_or_else(Task::none),
+        Message::CloseAlert => {
+            if let Some(alert_window) = state.alert_window {
+                window::close(alert_window)
+            } else {
+                Task::none()
+            }
+        }
         other => update_action(state, other),
     }
 }
