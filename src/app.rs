@@ -348,20 +348,20 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 if state.chat_window.is_none() {
                     tasks.push(open_window(WindowKind::Chat, state.room_picker_window));
                 }
-                if state.dht.is_none() && !state.dht_starting {
-                    if let Some(controller) = state.matrix.clone() {
-                        state.dht_starting = true;
-                        state._status = "Starting automatic Kademlia discovery; encrypted Matrix file transfer remains available.".to_owned();
-                        tasks.push(Task::perform(
-                            async move {
-                                controller
-                                    .start_dht(crate::dht::DEFAULT_LISTEN_PORT)
-                                    .await
-                                    .map_err(|error| format!("{error:#}"))
-                            },
-                            Message::DhtStarted,
-                        ));
-                    }
+                if state.dht.is_none() && !state.dht_starting
+                    && let Some(controller) = state.matrix.clone()
+                {
+                    state.dht_starting = true;
+                    state._status = "Starting automatic Kademlia discovery; encrypted Matrix file transfer remains available.".to_owned();
+                    tasks.push(Task::perform(
+                        async move {
+                            controller
+                                .start_dht(crate::dht::DEFAULT_LISTEN_PORT)
+                                .await
+                                .map_err(|error| format!("{error:#}"))
+                        },
+                        Message::DhtStarted,
+                    ));
                 }
                 if !tasks.is_empty() {
                     return Task::batch(tasks);
