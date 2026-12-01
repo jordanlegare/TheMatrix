@@ -300,7 +300,7 @@ impl MatrixController {
         let mut timeline = Vec::new();
         for event in messages.chunk {
             let Ok(SyncRoomMessageEvent::Original(original)) =
-                event.raw().deserialize_as::<SyncRoomMessageEvent>()
+                event.raw().deserialize_as_unchecked::<SyncRoomMessageEvent>()
             else {
                 continue;
             };
