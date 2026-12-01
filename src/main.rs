@@ -15,7 +15,7 @@ fn main() -> iced::Result {
 
     iced::application(app::App::default, app::update, app::view)
         .title("TheMatrix — encrypted file distribution")
-        .theme(|_| iced::Theme::Dark)
+        .theme(|_: &app::App| iced::Theme::Dark)
         .window_size(iced::Size::new(1060.0, 820.0))
         .run()
 }
