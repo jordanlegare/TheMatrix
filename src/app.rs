@@ -369,26 +369,37 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             }
             Err(error) => return show_alert(state, "Could not load the room", &error),
         },
-        Message::DhtStarted(result) => match result {
-            Ok(handle) => {
-                state.dht_starting = false;
-                state.dht_errors = Some(handle.subscribe_errors());
-                state.bootstrap_address_updates = Some(handle.subscribe_bootstrap_address());
-                state.dht_download_updates = Some(handle.subscribe_download_updates());
-                if let Some(address) = state.bootstrap_address_updates.as_ref()
-                    .and_then(|receiver| receiver.borrow().clone())
-                {
-                    state.bootstrap_address_copy_field = address;
-                }
-                state.dht_error_reported = false;
-                state.dht = Some(handle);
-                state._status = "Kademlia discovery is running. Direct P2P is used when a peer is reachable; encrypted Matrix remains the fallback.".to_owned();
+        Message::DhtStarted(result) => {
+            state.dht_starting = false;
+            if state.shutting_down {
+                let dht = match result {
+                    Ok(handle) => Some(handle),
+                    Err(error) => {
+                        tracing::warn!(%error, "automatic Kademlia startup failed while application was shutting down");
+                        None
+                    }
+                };
+                return shutdown_task(state.matrix.clone(), dht);
             }
-            Err(error) => {
-                state.dht_starting = false;
-                state._status = format!(
-                    "Kademlia is unavailable; encrypted Matrix file transfer remains active. {error}"
-                );
+            match result {
+                Ok(handle) => {
+                    state.dht_errors = Some(handle.subscribe_errors());
+                    state.bootstrap_address_updates = Some(handle.subscribe_bootstrap_address());
+                    state.dht_download_updates = Some(handle.subscribe_download_updates());
+                    if let Some(address) = state.bootstrap_address_updates.as_ref()
+                        .and_then(|receiver| receiver.borrow().clone())
+                    {
+                        state.bootstrap_address_copy_field = address;
+                    }
+                    state.dht_error_reported = false;
+                    state.dht = Some(handle);
+                    state._status = "Kademlia discovery is running. Direct P2P is used when a peer is reachable; encrypted Matrix remains the fallback.".to_owned();
+                }
+                Err(error) => {
+                    state._status = format!(
+                        "Kademlia is unavailable; encrypted Matrix file transfer remains active. {error}"
+                    );
+                }
             }
         },
         Message::PollRoomUpdates => {
@@ -611,14 +622,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
     Task::none()
 }
 
-fn begin_shutdown(state: &mut App) -> Task<Message> {
-    if state.shutting_down {
-        return Task::none();
-    }
-    state.shutting_down = true;
-    let matrix = state.matrix.clone();
-    let dht = state.dht.clone();
-
+fn shutdown_task(matrix: Option<MatrixController>, dht: Option<DhtHandle>) -> Task<Message> {
     Task::perform(
         async move {
             let mut failures = Vec::new();
@@ -640,6 +644,21 @@ fn begin_shutdown(state: &mut App) -> Task<Message> {
         },
         Message::ShutdownFinished,
     )
+}
+
+fn begin_shutdown(state: &mut App) -> Task<Message> {
+    if state.shutting_down {
+        return Task::none();
+    }
+    state.shutting_down = true;
+
+    // Wait for the short-lived task that creates the DHT handle. Once that
+    // handle arrives, it can stop the worker before Matrix room departure.
+    if state.dht_starting {
+        return Task::none();
+    }
+
+    shutdown_task(state.matrix.clone(), state.dht.clone())
 }
 
 fn load_room_snapshot(state: &App) -> Task<Message> {

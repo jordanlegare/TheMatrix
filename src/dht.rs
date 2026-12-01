@@ -145,19 +145,6 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
         bail!("DHT listen port must be between 1 and 65535");
     }
 
-    // Discover the externally visible IPv4 address automatically. If discovery
-    // fails, the DHT still starts and Matrix remains available as a fallback.
-    let advertised = match discover_external_address(listen_port).await {
-        Ok(address) => {
-            info!(%address, "discovered external IPv4 address for Kademlia");
-            Some(address)
-        }
-        Err(error) => {
-            warn!(error = %error, "could not discover external IPv4 address; Matrix fallback remains available");
-            None
-        }
-    };
-
     let (tx, rx) = mpsc::channel::<Command>(64);
     let (errors_tx, errors_rx) = watch::channel::<Option<String>>(None);
     let (bootstrap_tx, bootstrap_rx) = watch::channel::<Option<String>>(None);
@@ -195,7 +182,6 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
     tokio::spawn(async move {
         if let Err(error) = run_node(
             listen_port,
-            advertised,
             matrix,
             rx,
             WorkerChannels {
@@ -287,7 +273,6 @@ struct WorkerChannels {
 
 async fn run_node(
     listen_port: u16,
-    advertised_address: Option<Multiaddr>,
     matrix: MatrixController,
     mut commands: mpsc::Receiver<Command>,
     channels: WorkerChannels,
@@ -298,6 +283,20 @@ async fn run_node(
         network_available_tx,
         download_updates,
     } = channels;
+
+    // The handle is returned before this lookup runs, so app shutdown can
+    // always enqueue a stop command even while external-IP discovery is pending.
+    let advertised_address = match discover_external_address(listen_port).await {
+        Ok(address) => {
+            info!(%address, "discovered external IPv4 address for Kademlia");
+            Some(address)
+        }
+        Err(error) => {
+            warn!(error = %error, "could not discover external IPv4 address; Matrix fallback remains available");
+            None
+        }
+    };
+
     let mut swarm = SwarmBuilder::with_new_identity()
         .with_tokio()
         .with_tcp(
@@ -342,7 +341,7 @@ async fn run_node(
     tokio::pin!(fallback_timer);
     let mut fallback_attempted = false;
 
-    // An installation with a configured public address and no upstream peer is
+    // A node with a discovered public address and no upstream peer is
     // the seed node. Start serving immediately rather than waiting five minutes.
     if bootstrap_ids.is_empty() && advertised_address.is_some() {
         promote_to_server(
@@ -633,10 +632,10 @@ async fn promote_to_server(
     swarm.behaviour_mut().kademlia.set_mode(Some(kad::Mode::Server));
     let Some(mut external) = advertised_address.cloned() else {
         let _ = bootstrap_address_tx.send(None);
-        warn!("Kademlia server mode enabled, but no public advertised address was configured");
+        warn!("Kademlia server mode enabled, but no public IPv4 address was discovered");
         return Ok(());
     };
-    // Register the configured public transport address with libp2p so Kademlia
+    // Register the discovered public transport address with libp2p so Kademlia
     // includes it in the provider records it publishes to the DHT.
     swarm.add_external_address(external.clone());
     external.push(Protocol::P2p(*swarm.local_peer_id()));
