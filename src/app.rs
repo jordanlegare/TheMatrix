@@ -1,6 +1,6 @@
 use std::{path::Path, path::PathBuf};
 
-use iced::{Element, Length, Task, widget::{Column, button, column, container, opaque, row, scrollable, stack, text, text_input}};
+use iced::{Element, Length, Task, widget::{Column, Opaque, button, column, container, row, scrollable, stack, text, text_input}};
 
 use crate::{dht::DhtHandle, matrix::MatrixController};
 
@@ -390,7 +390,7 @@ pub fn view(state: &App) -> Element<'_, Message> {
         .center_x(Length::Fill)
         .center_y(Length::Fill)
         .style(container::dark);
-        stack![base, opaque(overlay).capture_scroll()].into()
+        stack![base, Opaque::new(overlay).capture_scroll(true)].into()
     } else {
         base
     }
