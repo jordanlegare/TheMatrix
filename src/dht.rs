@@ -542,6 +542,7 @@ fn local_ipv4_for_gateway(gateway_ip: IpAddr) -> Result<Ipv4Addr> {
 async fn discover_upnp_port_mappings(
     listen_port: u16,
     updates: &broadcast::Sender<String>,
+    report_unavailable: bool,
 ) -> Option<UpnpPortMappings> {
     use igd_next::{PortMappingProtocol, SearchOptions, aio::tokio::search_gateway};
 
@@ -557,13 +558,21 @@ async fn discover_upnp_port_mappings(
     {
         Ok(Ok(gateway)) => gateway,
         Ok(Err(error)) => {
-            info!(%error, "no UPnP IGD gateway found; manual forwarding or relay connectivity remains available");
-            let _ = updates.send(format!("UPnP unavailable: {error}. Manual port forwarding or relay connectivity remains available."));
+            if report_unavailable {
+                info!(%error, "no UPnP IGD gateway found; manual forwarding or relay connectivity remains available");
+                let _ = updates.send(format!("UPnP unavailable: {error}. Manual port forwarding or relay connectivity remains available."));
+            } else {
+                tracing::debug!(%error, "UPnP gateway is still unavailable");
+            }
             return None;
         }
         Err(_) => {
-            info!("UPnP gateway discovery timed out; manual forwarding or relay connectivity remains available");
-            let _ = updates.send("UPnP gateway discovery timed out. Manual port forwarding or relay connectivity remains available.".to_owned());
+            if report_unavailable {
+                info!("UPnP gateway discovery timed out; manual forwarding or relay connectivity remains available");
+                let _ = updates.send("UPnP gateway discovery timed out. Manual port forwarding or relay connectivity remains available.".to_owned());
+            } else {
+                tracing::debug!("UPnP gateway discovery is still timing out");
+            }
             return None;
         }
     };
@@ -750,7 +759,7 @@ async fn run_node(
         }
     }
 
-    let mut upnp_mappings = discover_upnp_port_mappings(listen_port, &download_updates).await;
+    let mut upnp_mappings = discover_upnp_port_mappings(listen_port, &download_updates, false).await;
     let mut upnp_timer = tokio::time::interval(UPNP_RETRY_INTERVAL);
     upnp_timer.tick().await;
     let mut last_upnp_renewal = tokio::time::Instant::now();
