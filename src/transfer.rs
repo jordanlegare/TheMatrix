@@ -122,7 +122,10 @@ struct IncomingTransfer {
     expected_sha256: String,
     key: TransferKey,
     cipher: IncomingCipher,
-    chunks: Vec<Option<Vec<u8>>>,
+    buffer_len: usize,
+    buffer: Option<Vec<u8>>,
+    received_chunks: Vec<bool>,
+    received_count: usize,
 }
 
 #[derive(Clone)]
@@ -227,6 +230,8 @@ impl PacketReceiver {
                     let nonce: [u8; 12] = nonce_bytes
                         .try_into()
                         .map_err(|_| anyhow::anyhow!("file nonce must be exactly 12 bytes"))?;
+                    let buffer_len = usize::try_from(encrypted_bytes)
+                        .context("encrypted file size does not fit this platform")?;
                     let incoming = IncomingTransfer {
                         transfer_id: transfer_id.clone(),
                         filename,
@@ -236,7 +241,10 @@ impl PacketReceiver {
                         expected_sha256: sha256,
                         key: decode_key(&key_b64)?,
                         cipher: IncomingCipher::WholeFile { nonce },
-                        chunks: vec![None; total_chunks as usize],
+                        buffer_len,
+                        buffer: None,
+                        received_chunks: vec![false; total_chunks as usize],
+                        received_count: 0,
                     };
                     self.transfers.lock().await.insert(transfer_id, incoming);
                 }
@@ -259,13 +267,8 @@ impl PacketReceiver {
                             bail!("protocol-v2 chunk cannot be applied to a legacy transfer");
                         }
                         let expected_len = expected_chunk_len(state.encrypted_bytes, index)?;
-                        if chunk.len() != expected_len {
-                            bail!("ciphertext chunk has an unexpected length");
-                        }
-                        if state.chunks[index].is_none() {
-                            state.chunks[index] = Some(chunk);
-                        }
-                        if state.chunks.iter().all(Option::is_some) {
+                        let complete = store_transport_chunk(state, index, chunk, expected_len)?;
+                        if complete {
                             transfers.remove(&transfer_id)
                         } else {
                             None
@@ -313,6 +316,8 @@ impl PacketReceiver {
                     let nonce_prefix: [u8; 4] = prefix_bytes
                         .try_into()
                         .map_err(|_| anyhow::anyhow!("legacy nonce prefix must be exactly 4 bytes"))?;
+                    let buffer_len = usize::try_from(total_bytes)
+                        .context("legacy file size does not fit this platform")?;
                     let incoming = IncomingTransfer {
                         transfer_id: transfer_id.clone(),
                         filename,
@@ -322,7 +327,10 @@ impl PacketReceiver {
                         expected_sha256: sha256,
                         key: decode_key(&key_b64)?,
                         cipher: IncomingCipher::LegacyChunked { nonce_prefix },
-                        chunks: vec![None; total_chunks],
+                        buffer_len,
+                        buffer: None,
+                        received_chunks: vec![false; total_chunks],
+                        received_count: 0,
                     };
                     self.transfers.lock().await.insert(transfer_id, incoming);
                 }
@@ -355,9 +363,19 @@ impl PacketReceiver {
                             let ciphertext = STANDARD.decode(ciphertext_b64)?;
                             let aad = aad_for(&transfer_id, index as u64, state.total_chunks as u32);
                             let plaintext = decrypt_chunk(&state.key, &nonce, &aad, &ciphertext)?;
-                            state.chunks[index_usize] = Some(plaintext);
-                        }
-                        if state.chunks.iter().all(Option::is_some) {
+                            let expected_len = expected_chunk_len(state.total_bytes, index_usize)?;
+                            let complete = store_transport_chunk(
+                                state,
+                                index_usize,
+                                plaintext,
+                                expected_len,
+                            )?;
+                            if complete {
+                                transfers.remove(&transfer_id)
+                            } else {
+                                None
+                            }
+                        } else if state.received_count == state.total_chunks {
                             transfers.remove(&transfer_id)
                         } else {
                             None
@@ -374,15 +392,14 @@ impl PacketReceiver {
         Ok(())
     }
 
-    async fn finish_transfer(&self, state: IncomingTransfer) -> Result<()> {
+    async fn finish_transfer(&self, mut state: IncomingTransfer) -> Result<()> {
+        if state.received_count != state.total_chunks {
+            bail!("transfer was marked complete before all chunks arrived");
+        }
         let mut bytes = state
-            .chunks
-            .into_iter()
-            .map(|chunk| chunk.context("missing chunk in completed transfer"))
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>();
+            .buffer
+            .take()
+            .context("completed transfer has no ciphertext buffer")?;
 
         match state.cipher {
             IncomingCipher::WholeFile { nonce } => {
@@ -467,7 +484,50 @@ pub fn file_manifest(body: &str) -> Option<(String, u64)> {
     None
 }
 
-pub fn validate_v2_manifest(total_bytes: u64, encrypted_bytes: u64, total_chunks: u32) -> Result<()> {
+pub 
+fn store_transport_chunk(
+    state: &mut IncomingTransfer,
+    index: usize,
+    chunk: Vec<u8>,
+    expected_len: usize,
+) -> Result<bool> {
+    if index >= state.total_chunks {
+        bail!("chunk index is outside the transfer manifest");
+    }
+    if chunk.len() != expected_len {
+        bail!("transport chunk length does not match the manifest");
+    }
+    if state.received_chunks[index] {
+        return Ok(state.received_count == state.total_chunks);
+    }
+
+    if state.buffer.is_none() {
+        // Allocate the ciphertext exactly once, lazily on the first valid
+        // chunk. Later chunks copy into their final offsets rather than being
+        // retained as separate Vecs and flattened into another 512 MiB buffer.
+        state.buffer = Some(vec![0_u8; state.buffer_len]);
+    }
+    let offset = index
+        .checked_mul(CHUNK_SIZE)
+        .context("transport chunk offset overflow")?;
+    let end = offset
+        .checked_add(chunk.len())
+        .context("transport chunk end offset overflow")?;
+    let buffer = state
+        .buffer
+        .as_mut()
+        .context("ciphertext receive buffer was not allocated")?;
+    let destination = buffer
+        .get_mut(offset..end)
+        .context("transport chunk exceeds the manifest ciphertext length")?;
+    destination.copy_from_slice(&chunk);
+
+    state.received_chunks[index] = true;
+    state.received_count += 1;
+    Ok(state.received_count == state.total_chunks)
+}
+
+fn validate_v2_manifest(total_bytes: u64, encrypted_bytes: u64, total_chunks: u32) -> Result<()> {
     if total_bytes > MAX_FILE_SIZE as u64 {
         bail!("incoming transfer exceeds the local size limit");
     }
@@ -642,15 +702,9 @@ pub async fn send_file_p2p(
 pub async fn save_verified_offer(
     downloads_dir: &Path,
     offer: &FileOffer,
-    chunks: Vec<Vec<u8>>,
+    mut encrypted: Vec<u8>,
 ) -> Result<PathBuf> {
     validate_file_offer(offer)?;
-    let mut encrypted = Vec::with_capacity(
-        usize::try_from(offer.encrypted_bytes).context("encrypted size does not fit this platform")?,
-    );
-    for chunk in chunks {
-        encrypted.extend_from_slice(&chunk);
-    }
     if encrypted.len() as u64 != offer.encrypted_bytes {
         bail!("reassembled P2P ciphertext length does not match the manifest");
     }
@@ -850,10 +904,13 @@ mod tests {
         encrypt_file_in_place(&key, &nonce, &aad, &mut ciphertext)
             .expect("encrypt complete file");
 
-        let chunks = ciphertext
-            .chunks(CHUNK_SIZE)
-            .map(|chunk| chunk.to_vec())
-            .collect::<Vec<_>>();
+        // Simulate out-of-order 24 KiB transport slices copied into one
+        // contiguous ciphertext receive buffer.
+        let mut reassembled = vec![0_u8; ciphertext.len()];
+        for (index, chunk) in ciphertext.chunks(CHUNK_SIZE).enumerate().rev() {
+            let offset = index * CHUNK_SIZE;
+            reassembled[offset..offset + chunk.len()].copy_from_slice(chunk);
+        }
         let offer = FileOffer {
             transfer_id,
             filename: "round-trip.bin".to_owned(),
@@ -866,7 +923,7 @@ mod tests {
             capability_b64: STANDARD.encode([7_u8; 32]),
         };
 
-        let saved = save_verified_offer(&directory, &offer, chunks)
+        let saved = save_verified_offer(&directory, &offer, reassembled)
             .await
             .expect("reassemble, authenticate, and save");
         let received = tokio::fs::read(&saved).await.expect("read saved file");
