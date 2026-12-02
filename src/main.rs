@@ -5,6 +5,7 @@ mod crypto;
 mod dht;
 mod discovery;
 mod matrix;
+pub mod peer_manager;
 mod transfer;
 
 use tracing_subscriber::EnvFilter;

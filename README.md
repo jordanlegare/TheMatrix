@@ -190,11 +190,13 @@ The directory can contain:
 - **matrix-session.json** — saved Matrix session credentials.
 - **authorized-users.json** — this installation's local sender allow-list.
 - **auto-download.json** — persisted automatic-download preference.
+- **libp2p-identity.key** — persistent libp2p node identity; back this file up securely if you need to retain the same Peer ID after reinstalling.
+- **peer-directory.json** — cached peer addresses, connection health, retry state, and local trust/block decisions.
 - **shared-files/** — immutable, encrypted P2P provider snapshots created when files are shared through libp2p.
 
 Verified downloads are saved to the operating-system Downloads directory under **TheMatrix**. If the platform does not provide a Downloads directory, the application uses a Downloads directory under its application-data directory.
 
-On Unix, the application attempts to set mode 0600 on session, allow-list, automatic-download, and cached P2P file data. This does not replace OS account protection, full-disk encryption, or secure backups. Protect the entire application-data directory; it contains sensitive Matrix session and cryptographic state.
+On Unix, the application attempts to set mode 0600 on session, allow-list, automatic-download, libp2p identity, peer directory, and cached P2P file data. This does not replace OS account protection, full-disk encryption, or secure backups. Protect the entire application-data directory; it contains sensitive Matrix session and cryptographic state.
 
 ## Security model and current limitations
 
@@ -204,7 +206,9 @@ On Unix, the application attempts to set mode 0600 on session, allow-list, autom
 - The allow-list and automatic-download preference are local to each installation and are not shared between clients.
 - Automatic downloads have no per-transfer receive confirmation. The checkbox controls local processing, not whether encrypted room events synchronize to the device.
 - The public-IP candidate lookup contacts api4.ipify.org. The returned address is also announced to the encrypted room as an unverified candidate.
-- The libp2p identity is generated when the DHT worker starts and is not persisted. A worker restart therefore changes the peer ID.
+- The libp2p Ed25519 identity is persisted in **libp2p-identity.key**. Deleting or losing this file creates a new Peer ID; back it up securely if identity continuity matters.
+- The local **peer-directory.json** cache stores previously announced peer addresses and retry health so an already-running DHT worker can redial known peers after transient disconnects. Signed Matrix announcements refresh the cache and signed withdrawals remove unblocked peers. Expired peer records are pruned; explicit blocks persist until manually unblocked.
+- The Network window shows room-announced Peer IDs, their authenticated advertised capabilities, current connection status, local bootstrap address, and peer block controls. The selected Peer ID and multiaddress fields are selectable for copy/paste. The Activity log can export a diagnostics report; it includes peer and Matrix identifiers and should be reviewed before sharing.
 - Kademlia provider records are held in an in-memory store and are not durable across worker restarts.
 - P2P offers are replayed from the most recent 2,500 Matrix room-history events, and successfully completed transfer IDs are recorded locally to prevent repeat downloads. A transfer interrupted before successful verification is retried from the beginning when its offer is replayed; chunk-level resume is not implemented. An offer older than the replay window cannot be rediscovered. A P2P offer that cannot be completed does not automatically switch to Matrix chunk delivery.
 - There is no streaming-to-disk transfer pipeline. The sender reads the complete source file into memory and encrypts it in place. The receiver uses one contiguous full-file ciphertext buffer, decrypts it in place after whole-file authentication, then verifies SHA-256 before saving; it does not also retain a separate collection of chunk buffers. P2P offers survive offline periods through Matrix history replay, but an interrupted transfer restarts from the beginning rather than resuming individual chunks. The in-app transfer queue reports byte progress for Matrix chunk sends and receives and incoming P2P downloads; outgoing P2P entries only report successful offer publication, not the remote recipient's download progress. Transfer cancellation and chunk-level resume are not implemented.

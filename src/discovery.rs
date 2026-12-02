@@ -133,6 +133,25 @@ pub fn verify_announcement(body: &str, matrix_sender: &str) -> Option<(String, O
     Some((peer_id.to_string(), Some(address)))
 }
 
+
+/// Capabilities this client understands for protocol v1.
+pub const SUPPORTED_CAPABILITIES: &[&str] = &["kad", "file-transfer", "relay", "quic"];
+
+/// Return the authenticated intersection between the remote announcement and
+/// this implementation's feature set. Unknown optional capabilities are
+/// ignored; Kademlia remains mandatory for discovery announcements.
+pub fn negotiated_capabilities(body: &str, matrix_sender: &str) -> Option<Vec<String>> {
+    verify_announcement(body, matrix_sender)?;
+    let envelope: SignedAnnouncement =
+        serde_json::from_str(body.strip_prefix(ANNOUNCEMENT_PREFIX)?).ok()?;
+    let mut negotiated = envelope.payload.capabilities.into_iter()
+        .filter(|capability| SUPPORTED_CAPABILITIES.contains(&capability.as_str()))
+        .collect::<Vec<_>>();
+    negotiated.sort();
+    negotiated.dedup();
+    Some(negotiated)
+}
+
 fn unix_time() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -142,8 +161,37 @@ fn unix_time() -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{create_announcement, verify_announcement};
+    use super::{create_announcement, negotiated_capabilities, verify_announcement, SignedAnnouncement, ANNOUNCEMENT_PREFIX, STANDARD};
+    use base64::Engine as _;
     use libp2p::identity::Keypair;
+
+
+    #[test]
+    fn capability_negotiation_intersects_supported_features_and_ignores_unknowns() {
+        let identity = Keypair::generate_ed25519();
+        let peer_id = identity.public().to_peer_id();
+        let address = format!("/ip4/203.0.113.10/tcp/4001/p2p/{peer_id}");
+        let message = create_announcement(
+            &identity, "@alice:example.org", "announce", vec![address],
+        ).expect("create announcement");
+        let mut envelope: SignedAnnouncement = serde_json::from_str(
+            message.strip_prefix(ANNOUNCEMENT_PREFIX).expect("prefix"),
+        ).expect("decode envelope");
+        envelope.payload.capabilities.push("future-feature".to_owned());
+        let bytes = serde_json::to_vec(&envelope.payload).expect("serialize payload");
+        envelope.signature = STANDARD.encode(identity.sign(&bytes).expect("sign payload"));
+        let updated = format!("{ANNOUNCEMENT_PREFIX}{}", serde_json::to_string(&envelope).expect("encode envelope"));
+        assert_eq!(
+            negotiated_capabilities(&updated, "@alice:example.org"),
+            Some(vec![
+                "file-transfer".to_owned(),
+                "kad".to_owned(),
+                "quic".to_owned(),
+                "relay".to_owned(),
+            ]),
+        );
+        assert_eq!(negotiated_capabilities(&updated, "@mallory:example.org"), None);
+    }
 
     #[test]
     fn signed_announcement_is_bound_to_matrix_sender_and_peer_identity() {

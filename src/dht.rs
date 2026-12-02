@@ -27,6 +27,7 @@ use tracing::{info, warn};
 
 use crate::{
     discovery,
+    peer_manager::{PeerDirectory, unix_time},
     matrix::MatrixController,
     transfer::{self, EncryptedChunk, FileOffer},
 };
@@ -136,6 +137,8 @@ pub struct DhtHandle {
     bootstrap_address: watch::Receiver<Option<String>>,
     network_available: watch::Receiver<bool>,
     connected_peer_ids: watch::Receiver<HashSet<String>>,
+    blocked_peer_ids: watch::Receiver<HashSet<String>>,
+    peer_connection_details: watch::Receiver<HashMap<String, (bool, u64)>>,
     download_updates: broadcast::Sender<String>,
     transfer_updates: broadcast::Sender<transfer::TransferProgress>,
 }
@@ -152,6 +155,7 @@ enum Command {
     DownloadOffer { offer: FileOffer, attempt: u8 },
     AddBootstrap(String),
     RemoveBootstrap(String),
+    SetPeerBlocked { peer_id: String, blocked: bool, completed: oneshot::Sender<Result<()>> },
     Shutdown { completed: oneshot::Sender<()> },
 }
 
@@ -162,6 +166,11 @@ impl DhtHandle {
 
     pub fn subscribe_bootstrap_address(&self) -> watch::Receiver<Option<String>> {
         self.bootstrap_address.clone()
+    }
+
+    pub fn blocked_peer_ids(&self) -> HashSet<String> { self.blocked_peer_ids.borrow().clone() }
+    pub fn peer_connection_details(&self) -> HashMap<String, (bool, u64)> {
+        self.peer_connection_details.borrow().clone()
     }
 
     pub fn subscribe_download_updates(&self) -> broadcast::Receiver<String> {
@@ -181,6 +190,19 @@ impl DhtHandle {
     /// Peer IDs with an active libp2p connection, independent of Matrix presence.
     pub fn connected_peer_ids(&self) -> HashSet<String> {
         self.connected_peer_ids.borrow().clone()
+    }
+
+    pub async fn add_bootstrap_address(&self, address: String) -> Result<()> {
+        split_peer_address(&address).context("bootstrap address must be a valid multiaddress ending in /p2p/<peer-id>")?;
+        self.commands.send(Command::AddBootstrap(address)).await
+            .context("DHT worker is not running while adding a bootstrap peer")
+    }
+
+    pub async fn set_peer_blocked(&self, peer_id: String, blocked: bool) -> Result<()> {
+        let (completed, result) = oneshot::channel();
+        self.commands.send(Command::SetPeerBlocked { peer_id, blocked, completed }).await
+            .context("DHT worker is not running while changing peer trust")?;
+        result.await.context("DHT worker stopped before applying peer trust")?
     }
 
     pub async fn shutdown(&self) -> Result<()> {
@@ -214,6 +236,8 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
     let (bootstrap_tx, bootstrap_rx) = watch::channel::<Option<String>>(None);
     let (network_tx, network_rx) = watch::channel(false);
     let (peer_ids_tx, peer_ids_rx) = watch::channel(HashSet::<String>::new());
+    let (blocked_peer_ids_tx, blocked_peer_ids_rx) = watch::channel(HashSet::<String>::new());
+    let (peer_connection_details_tx, peer_connection_details_rx) = watch::channel(HashMap::<String, (bool, u64)>::new());
     let (download_updates, _) = broadcast::channel::<String>(128);
     let (transfer_updates, _) = broadcast::channel::<transfer::TransferProgress>(128);
     let (announcement_tx, mut announcement_rx) = mpsc::channel::<String>(64);
@@ -260,6 +284,8 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
                 bootstrap_address_tx: bootstrap_tx,
                 network_available_tx: network_tx,
                 connected_peer_ids_tx: peer_ids_tx,
+                blocked_peer_ids_tx,
+                peer_connection_details_tx,
                 download_updates: worker_updates.clone(),
                 transfer_updates: worker_transfer_updates.clone(),
             },
@@ -279,6 +305,8 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
         bootstrap_address: bootstrap_rx,
         network_available: network_rx,
         connected_peer_ids: peer_ids_rx,
+        blocked_peer_ids: blocked_peer_ids_rx,
+        peer_connection_details: peer_connection_details_rx,
         download_updates,
         transfer_updates,
     })
@@ -624,6 +652,8 @@ struct WorkerChannels {
     bootstrap_address_tx: watch::Sender<Option<String>>,
     network_available_tx: watch::Sender<bool>,
     connected_peer_ids_tx: watch::Sender<HashSet<String>>,
+    blocked_peer_ids_tx: watch::Sender<HashSet<String>>,
+    peer_connection_details_tx: watch::Sender<HashMap<String, (bool, u64)>>,
     download_updates: broadcast::Sender<String>,
     transfer_updates: broadcast::Sender<transfer::TransferProgress>,
 }
@@ -639,6 +669,8 @@ async fn run_node(
         bootstrap_address_tx,
         network_available_tx,
         connected_peer_ids_tx,
+        blocked_peer_ids_tx,
+        peer_connection_details_tx,
         download_updates,
         transfer_updates,
     } = channels;
@@ -646,6 +678,21 @@ async fn run_node(
     // Reuse a stable libp2p identity so Matrix announcements remain bound to
     // the same peer across application restarts.
     let identity = load_or_create_identity(&matrix.data_dir()).await?;
+    let mut peer_directory = PeerDirectory::load(&matrix.data_dir()).await
+        .context("could not load peer discovery cache")?;
+    let _ = blocked_peer_ids_tx.send(peer_directory.blocked_peer_ids());
+    let cached_addresses: Vec<String> = peer_directory.records()
+        .flat_map(|record| record.addresses.iter().cloned()).collect();
+    // Queue cached peers asynchronously: filling the command channel before
+    // the swarm enters its select loop would otherwise deadlock startup.
+    let cached_command_sender = command_sender.clone();
+    tokio::spawn(async move {
+        for address in cached_addresses {
+            if cached_command_sender.send(Command::AddBootstrap(address)).await.is_err() {
+                break;
+            }
+        }
+    });
 
     // A discovered public address is only a candidate until AutoNAT verifies it.
     let candidate_address = match discover_external_address(listen_port).await {
@@ -777,10 +824,36 @@ async fn run_node(
     let mut last_upnp_renewal = tokio::time::Instant::now();
 
     let mut connected_peer_ids = HashSet::<String>::new();
+    let mut peer_connection_details = HashMap::<String, (bool, u64)>::new();
+    let mut peer_cache_timer = tokio::time::interval(Duration::from_secs(60));
+    peer_cache_timer.tick().await;
+    let mut reconnect_timer = tokio::time::interval(Duration::from_secs(20));
+    reconnect_timer.tick().await;
 
     let mut shutdown_ack = None;
     loop {
         tokio::select! {
+            _ = peer_cache_timer.tick() => {
+                if peer_directory.expire(unix_time()) > 0
+                    && let Err(error) = peer_directory.save().await
+                {
+                    warn!(%error, "could not save expired peer cache");
+                }
+            }
+            _ = reconnect_timer.tick() => {
+                for address in peer_directory.retry_candidates(unix_time()) {
+                    let Ok((_, peer_id)) = split_peer_address(&address) else { continue; };
+                    if peer_id == *swarm.local_peer_id() || swarm.is_connected(&peer_id) || bootstrap_ids.contains(&peer_id) { continue; }
+                    match address.parse::<Multiaddr>().map_err(anyhow::Error::from).and_then(|addr| swarm.dial(addr).map_err(anyhow::Error::from)) {
+                        Ok(_) => {
+                            if !bootstrap_ids.contains(&peer_id) { bootstrap_ids.push(peer_id); }
+                            peer_directory.mark_dialing(&peer_id.to_string(), unix_time());
+                        }
+                        Err(error) => { peer_directory.mark_failed(&peer_id.to_string()); tracing::debug!(%error, "cached peer retry failed"); }
+                    }
+                }
+                if let Err(error) = peer_directory.save().await { warn!(%error, "could not save peer retry state"); }
+            }
             _ = announcement_timer.tick(), if !current_announcement_addresses.is_empty() => {
                 match publish_peer_announcement(
                     &matrix, &identity, "announce", current_announcement_addresses.clone(),
@@ -858,10 +931,17 @@ async fn run_node(
                     Command::AddBootstrap(address) => {
                         match split_peer_address(&address) {
                             Ok((transport_address, peer_id)) => {
-                                if &peer_id == swarm.local_peer_id() {
+                                if &peer_id == swarm.local_peer_id()
+                                    || peer_directory.is_blocked(&peer_id.to_string())
+                                {
                                     continue;
                                 }
 
+                                if peer_directory.remember(&address, discovery::ANNOUNCEMENT_TTL_SECS)
+                                    && let Err(error) = peer_directory.save().await
+                                {
+                                    warn!(%error, "could not persist discovered peer");
+                                }
                                 let is_relayed = transport_address
                                     .iter()
                                     .any(|protocol| protocol == Protocol::P2pCircuit);
@@ -912,27 +992,74 @@ async fn run_node(
                                 // Re-announcements can carry a changed NAT or relay
                                 // address. Refresh the routing table and retry a peer
                                 // whenever it is currently disconnected.
-                                if !swarm.is_connected(&peer_id) {
+                                if !swarm.is_connected(&peer_id) && !bootstrap_ids.contains(&peer_id) {
                                     match swarm.dial(
                                         address.parse::<Multiaddr>()
                                             .context("invalid announced bootstrap multiaddress")?,
                                     ) {
                                         Ok(_connection_id) => {
+                                            peer_directory.mark_dialing(&peer_id.to_string(), unix_time());
                                             if !bootstrap_ids.contains(&peer_id) {
                                                 bootstrap_ids.push(peer_id);
                                             }
                                             info!(%peer_id, relayed = is_relayed, "dialing peer discovered in encrypted Matrix room");
                                         }
-                                        Err(error) => warn!(%error, %peer_id, "could not dial announced bootstrap peer"),
+                                        Err(error) => {
+                                            peer_directory.mark_failed(&peer_id.to_string());
+                                            warn!(%error, %peer_id, "could not dial announced bootstrap peer");
+                                        },
                                     }
                                 }
                             }
                             Err(error) => warn!(%error, "ignored invalid DHT bootstrap announcement"),
                         }
                     }
+                    Command::SetPeerBlocked { peer_id, blocked, completed } => {
+                        let result: Result<()> = async {
+                            let peer_id = peer_id.parse::<libp2p::PeerId>()
+                                .context("invalid Peer ID in local trust command")?;
+                            if peer_id == *swarm.local_peer_id() {
+                                anyhow::bail!("refusing to block the local Peer ID");
+                            }
+                            if blocked {
+                                if !peer_directory.remember_block(&peer_id.to_string()) {
+                                    anyhow::bail!("peer trust directory is full; remove old blocks before adding another");
+                                }
+                                bootstrap_ids.retain(|known| *known != peer_id);
+                                if let Some(addresses) = bootstrap_addresses.remove(&peer_id) {
+                                    for address in addresses {
+                                        swarm.behaviour_mut().kademlia.remove_address(&peer_id, &address);
+                                    }
+                                }
+                                relay_addresses.remove(&peer_id);
+                                relay_reservations.remove(&peer_id);
+                                peer_connection_details.remove(&peer_id.to_string());
+                                let _ = peer_connection_details_tx.send(peer_connection_details.clone());
+                                let _ = swarm.disconnect_peer_id(peer_id);
+                            } else if !peer_directory.set_trust(
+                                &peer_id.to_string(),
+                                crate::peer_manager::TrustLevel::Trusted,
+                            ) {
+                                anyhow::bail!("peer trust record was not found");
+                            }
+                            let blocked_snapshot = peer_directory.blocked_peer_ids();
+                            let save_result = peer_directory.save().await
+                                .context("could not persist peer trust decision");
+                            let _ = blocked_peer_ids_tx.send(blocked_snapshot);
+                            save_result?;
+                            info!(%peer_id, blocked, "updated local peer trust");
+                            Ok(())
+                        }.await;
+                        if let Err(error) = &result {
+                            warn!(%error, "could not apply local peer trust decision");
+                        }
+                        let _ = completed.send(result);
+                    }
                     Command::RemoveBootstrap(peer_id) => {
                         match peer_id.parse::<libp2p::PeerId>() {
                             Ok(peer_id) => {
+                                peer_directory.withdraw(&peer_id.to_string());
+                                if let Err(error) = peer_directory.save().await { warn!(%error, "could not persist peer withdrawal"); }
                                 bootstrap_ids.retain(|known| *known != peer_id);
                                 relay_addresses.remove(&peer_id);
                                 relay_reservations.remove(&peer_id);
@@ -967,9 +1094,17 @@ async fn run_node(
             }
             event = swarm.select_next_some() => {
                 match event {
-                    libp2p::swarm::SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
+                    libp2p::swarm::SwarmEvent::ConnectionEstablished { peer_id, endpoint, established_in, .. } => {
+                        if peer_directory.is_blocked(&peer_id.to_string()) {
+                            let _ = swarm.disconnect_peer_id(peer_id);
+                            continue;
+                        }
                         let _ = network_available_tx.send(true);
                         connected_peer_ids.insert(peer_id.to_string());
+                        peer_connection_details.insert(peer_id.to_string(), (endpoint.is_relayed(), established_in.as_millis() as u64));
+                        let _ = peer_connection_details_tx.send(peer_connection_details.clone());
+                        peer_directory.mark_connected(&peer_id.to_string(), Some(established_in.as_millis() as u64));
+                        if let Err(error) = peer_directory.save().await { warn!(%error, "could not persist peer health"); }
                         let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
                         if bootstrap_ids.contains(&peer_id) {
                             connected_to_bootstrap = true;
@@ -981,11 +1116,26 @@ async fn run_node(
                             info!(%peer_id, relayed = endpoint.is_relayed(), "connected to a Matrix-discovered bootstrap peer");
                         }
                     }
+                    libp2p::swarm::SwarmEvent::OutgoingConnectionError { peer_id: Some(peer_id), error, .. } => {
+                        bootstrap_ids.retain(|known| *known != peer_id);
+                        peer_directory.mark_failed(&peer_id.to_string());
+                        if let Err(save_error) = peer_directory.save().await { warn!(%save_error, "could not persist outgoing connection failure"); }
+                        tracing::debug!(%peer_id, %error, "outgoing peer connection failed");
+                    }
                     libp2p::swarm::SwarmEvent::ConnectionClosed { peer_id, .. } => {
                         let still_connected = swarm.is_connected(&peer_id);
                         if !still_connected {
+                            bootstrap_ids.retain(|known| *known != peer_id);
                             connected_peer_ids.remove(&peer_id.to_string());
+                            peer_connection_details.remove(&peer_id.to_string());
+                            let _ = peer_connection_details_tx.send(peer_connection_details.clone());
+                            peer_directory.mark_failed(&peer_id.to_string());
+                            if let Err(error) = peer_directory.save().await { warn!(%error, "could not persist peer failure"); }
                             let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
+                            connected_to_bootstrap = bootstrap_ids.iter().any(|known| swarm.is_connected(known));
+                            if connected_to_bootstrap {
+                                let _ = swarm.behaviour_mut().kademlia.bootstrap();
+                            }
                         }
                         let _ = network_available_tx.send(swarm.connected_peers().next().is_some());
                     }

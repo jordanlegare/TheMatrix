@@ -99,7 +99,7 @@ pub enum RoomUpdate {
     Timeline(RoomTimelineEntry),
     Members(Vec<RoomMemberInfo>),
     MemberPresence { user_id: String, presence: MemberPresence },
-    PeerAnnouncement { user_id: String, peer_id: String, online: bool },
+    PeerAnnouncement { user_id: String, peer_id: String, online: bool, capabilities: Vec<String> },
     InvitationJoined { room_id: String, selected: bool },
     InvitationJoinFailed { room_id: String, error: String },
 }
@@ -687,10 +687,12 @@ impl MatrixController {
                     }
                     let body = original.content.body();
                     if let Some((peer_id, address)) = parse_dht_room_event(body, &user_id) {
+                        let capabilities = discovery::negotiated_capabilities(body, &user_id).unwrap_or_default();
                         let _ = room_updates.send(RoomUpdate::PeerAnnouncement {
                             user_id: user_id.clone(),
                             peer_id: peer_id.clone(),
                             online: address.is_some(),
+                            capabilities,
                         });
                         if let Some(address) = address {
                             let _ = sender.send(address).await;
@@ -759,11 +761,13 @@ impl MatrixController {
                         let body = original.content.body();
                         if let Some((peer_id, address)) = parse_dht_room_event(body, &user_id) {
                             if seen_peers.insert(peer_id.clone()) {
+                                let capabilities = discovery::negotiated_capabilities(body, &user_id).unwrap_or_default();
                                 let online = address.is_some();
                                 let _ = replay_updates.send(RoomUpdate::PeerAnnouncement {
                                     user_id,
                                     peer_id,
                                     online,
+                                    capabilities,
                                 });
                                 if let Some(address) = address {
                                     addresses.push(address);
