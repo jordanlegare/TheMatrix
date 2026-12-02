@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt,
+    net::Ipv4Addr,
     path::PathBuf,
     time::Duration,
 };
@@ -30,7 +31,9 @@ use crate::{
 pub const DEFAULT_LISTEN_PORT: u16 = 4001;
 const FALLBACK_AFTER: Duration = Duration::from_secs(5 * 60);
 const LOOKUP_RETRY_DELAY: Duration = Duration::from_secs(15);
+const EXTERNAL_IP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(8);
 const IDENTIFY_PROTOCOL: &str = "/thematrix/1.0.0";
+const CANDIDATE_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_CANDIDATE/1 ";
 const RELAY_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_RELAY/1 ";
 const MAX_LOOKUP_RETRIES: u8 = 20;
 const MAX_BATCH_CHUNKS: u32 = 4;
@@ -250,6 +253,31 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
     })
 }
 
+async fn discover_external_address(listen_port: u16) -> Result<Multiaddr> {
+    let client = reqwest::Client::builder()
+        .timeout(EXTERNAL_IP_DISCOVERY_TIMEOUT)
+        .build()
+        .context("could not create external-IP discovery client")?;
+    let response = client
+        .get("https://api4.ipify.org")
+        .send()
+        .await
+        .context("external-IP discovery request failed")?
+        .error_for_status()
+        .context("external-IP discovery service returned an error")?;
+    let address: Ipv4Addr = response
+        .text()
+        .await
+        .context("could not read external-IP discovery response")?
+        .trim()
+        .parse()
+        .context("external-IP discovery service returned an invalid IPv4 address")?;
+
+    format!("/ip4/{address}/tcp/{listen_port}")
+        .parse()
+        .context("could not construct a candidate libp2p multiaddress")
+}
+
 fn split_peer_address(address: &str) -> Result<(Multiaddr, libp2p::PeerId)> {
     let mut multiaddr = address.parse::<Multiaddr>().context("invalid DHT bootstrap multiaddress")?;
     let peer_id = match multiaddr.pop() {
@@ -299,6 +327,17 @@ async fn run_node(
         network_available_tx,
         download_updates,
     } = channels;
+
+    // This is only a dial candidate for a brand-new room. AutoNAT must
+    // independently verify inbound reachability before a confirmed address
+    // is advertised using the bootstrap prefix.
+    let candidate_address = match discover_external_address(listen_port).await {
+        Ok(address) => Some(address),
+        Err(error) => {
+            warn!(%error, "could not discover a public dial candidate; relay and Matrix fallback remain available");
+            None
+        }
+    };
 
     // Keep TCP for compatibility and add QUIC so DCUtR can try either
     // transport when peers are behind NAT or restrictive firewalls.
@@ -382,13 +421,29 @@ async fn run_node(
     tokio::pin!(fallback_timer);
     let mut fallback_attempted = false;
 
+    if let Some(candidate) = candidate_address {
+        // A candidate is deliberately not added as a confirmed external address.
+        // Peers may try it to bootstrap; AutoNAT later decides whether it is public.
+        let mut advertised = candidate;
+        advertised.push(Protocol::P2p(*swarm.local_peer_id()));
+        let announcement = format!(
+            "{CANDIDATE_ANNOUNCEMENT_PREFIX}{advertised}\nUnverified dial candidate; AutoNAT will determine reachability."
+        );
+        if let Err(error) = matrix.send_dht_announcement(&announcement).await {
+            warn!(%error, "could not publish the candidate bootstrap address");
+        } else {
+            announced_any_address = true;
+            let _ = bootstrap_address_tx.send(Some(advertised.to_string()));
+            info!(%advertised, "published an unverified bootstrap candidate");
+        }
+    }
+
     loop {
         tokio::select! {
             _ = &mut fallback_timer, if !connected_to_bootstrap && !fallback_attempted && !server_mode => {
                 promote_to_server(&mut swarm);
                 fallback_attempted = true;
                 server_mode = true;
-                publish_pending_providers(&mut swarm, &mut pending_providers);
             }
             command = commands.recv() => {
                 let Some(command) = command else { break; };
@@ -396,7 +451,7 @@ async fn run_node(
                     Command::ProvideFile { offer, path } => {
                         let digest = offer.sha256.clone();
                         provided_files.insert(offer.transfer_id.clone(), SharedFile { offer, path });
-                        if server_mode {
+                        if server_mode && (nat_is_public || active_relay_address.is_some()) {
                             match swarm.behaviour_mut().kademlia.start_providing(provider_key(&digest)) {
                                 Ok(query) => info!(?query, %digest, "announced P2P file provider in Kademlia"),
                                 Err(error) => warn!(%error, %digest, "could not announce P2P file provider"),
@@ -500,7 +555,6 @@ async fn run_node(
                                 server_mode = true;
                             }
                             let _ = swarm.behaviour_mut().kademlia.bootstrap();
-                            publish_pending_providers(&mut swarm, &mut pending_providers);
                             info!(%peer_id, relayed = endpoint.is_relayed(), "connected to a Matrix-discovered bootstrap peer");
                         }
                     }
@@ -537,7 +591,7 @@ async fn run_node(
                                     advertised.push(Protocol::P2p(*swarm.local_peer_id()));
                                 }
                                 let announcement = format!(
-                                    "{FALLBACK_PREFIX}{advertised}\\nThis peer passed AutoNAT reachability checks and advertises a direct TCP/QUIC address."
+                                    "{FALLBACK_PREFIX}{advertised}\nThis peer passed AutoNAT reachability checks and advertises a direct TCP/QUIC address."
                                 );
                                 match matrix.send_dht_announcement(&announcement).await {
                                     Ok(()) => {
@@ -554,7 +608,7 @@ async fn run_node(
                                 nat_is_public = false;
                                 if public_address_announced {
                                     let offline = format!(
-                                        "{FALLBACK_PREFIX}OFFLINE {}\\nDirect reachability was lost.",
+                                        "{FALLBACK_PREFIX}OFFLINE {}\nDirect reachability was lost.",
                                         swarm.local_peer_id()
                                     );
                                     if let Err(error) = matrix.send_dht_announcement(&offline).await {
@@ -564,7 +618,7 @@ async fn run_node(
 
                                     if let Some(relayed) = active_relay_address.as_ref() {
                                         let announcement = format!(
-                                            "{RELAY_ANNOUNCEMENT_PREFIX}{relayed}\\nReachable through a Circuit Relay v2 reservation."
+                                            "{RELAY_ANNOUNCEMENT_PREFIX}{relayed}\nReachable through a Circuit Relay v2 reservation."
                                         );
                                         if let Err(error) = matrix.send_dht_announcement(&announcement).await {
                                             warn!(%error, "could not publish the relay fallback address");
@@ -591,7 +645,7 @@ async fn run_node(
 
                             if !nat_is_public {
                                 let announcement = format!(
-                                    "{RELAY_ANNOUNCEMENT_PREFIX}{relayed}\\nReachable through a Circuit Relay v2 reservation."
+                                    "{RELAY_ANNOUNCEMENT_PREFIX}{relayed}\nReachable through a Circuit Relay v2 reservation."
                                 );
                                 match matrix.send_dht_announcement(&announcement).await {
                                     Ok(()) => {
@@ -627,7 +681,7 @@ async fn run_node(
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Autonat(event)) => {
                         tracing::debug!(?event, "AutoNAT event");
                     }
-                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Kademlia(kad::Event::OutboundQueryProgressed(
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Kademlia(kad::Event::OutboundQueryProgressed {
                         id,
                         result: kad::QueryResult::GetProviders(Ok(kad::GetProvidersOk::FoundProviders { providers, .. })),
                         ..

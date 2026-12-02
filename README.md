@@ -156,7 +156,7 @@ The NAT strategy combines three libp2p mechanisms:
 2. **Circuit Relay v2** provides a fallback path. A publicly reachable TheMatrix peer runs a bounded relay service. Clients discover those peers through the encrypted Matrix room and request relay reservations. Accepted reservations create relayed multiaddresses that are announced to other room members.
 3. **DCUtR** attempts a coordinated hole punch after peers establish a relayed connection. When NAT mappings and firewalls permit it, libp2p upgrades the connection to a direct path. If hole punching fails, the relayed path remains usable.
 
-**Identify** exchanges observed addresses and protocol support. Those observations become AutoNAT candidates rather than unverified addresses to publish.
+**Identify** exchanges observed addresses and protocol support. Those observations become AutoNAT candidates rather than unverified addresses to publish. A public-IP lookup is also posted as a versioned *candidate* announcement so a first peer can be dialed; this hint is not proof of reachability. AutoNAT-verified direct announcements supersede the candidate.
 
 A direct bootstrap address has the form:
 
@@ -200,7 +200,9 @@ Provider lookup is automatic: incoming P2P manifests trigger discovery. If NAT t
 Room message bodies use a versioned prefix followed by JSON:
 
 - THEMATRIX/1 — a transfer manifest or encrypted file chunk.
-- THEMATRIX_DHT_BOOTSTRAP/1 — a DHT bootstrap multiaddress announcement.
+- THEMATRIX_DHT_CANDIDATE/1 — an unverified dial candidate used to bootstrap a room with no known peers.
+- THEMATRIX_DHT_BOOTSTRAP/1 — an AutoNAT-verified direct address or peer withdrawal marker.
+- THEMATRIX_DHT_RELAY/1 — a Circuit Relay v2 multiaddress announcement or peer withdrawal marker.
 
 A manifest includes a transfer ID, filename, byte count, chunk count, SHA-256 digest, a randomly generated 32-byte AES key, and a 4-byte nonce prefix. Each chunk carries its transfer ID, sequence index, nonce, and base64-encoded AES-GCM ciphertext and authentication tag.
 
