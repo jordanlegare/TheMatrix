@@ -404,6 +404,7 @@ async fn run_node(
     let mut relay_reservations = HashSet::new();
     let mut active_relay_address: Option<Multiaddr> = None;
     let mut public_address_announced = false;
+    let mut candidate_address_announced = false;
     let mut announced_any_address = false;
     let mut nat_is_public = false;
 
@@ -433,6 +434,7 @@ async fn run_node(
             warn!(%error, "could not publish the candidate bootstrap address");
         } else {
             announced_any_address = true;
+            candidate_address_announced = true;
             let _ = bootstrap_address_tx.send(Some(advertised.to_string()));
             info!(%advertised, "published an unverified bootstrap candidate");
         }
@@ -596,6 +598,7 @@ async fn run_node(
                                 match matrix.send_dht_announcement(&announcement).await {
                                     Ok(()) => {
                                         public_address_announced = true;
+                                        candidate_address_announced = false;
                                         announced_any_address = true;
                                         let _ = bootstrap_address_tx.send(Some(advertised.to_string()));
                                         info!(%advertised, "published AutoNAT-verified direct address");
@@ -604,9 +607,9 @@ async fn run_node(
                                 }
                                 publish_pending_providers(&mut swarm, &mut pending_providers);
                             }
-                            autonat::NatStatus::Private | autonat::NatStatus::Unknown => {
+                            autonat::NatStatus::Private => {
                                 nat_is_public = false;
-                                if public_address_announced {
+                                if public_address_announced || candidate_address_announced {
                                     let offline = format!(
                                         "{FALLBACK_PREFIX}OFFLINE {}\nDirect reachability was lost.",
                                         swarm.local_peer_id()
@@ -615,6 +618,7 @@ async fn run_node(
                                         warn!(%error, "could not withdraw a stale direct address");
                                     }
                                     public_address_announced = false;
+                                    candidate_address_announced = false;
 
                                     if let Some(relayed) = active_relay_address.as_ref() {
                                         let announcement = format!(
@@ -631,6 +635,7 @@ async fn run_node(
                                     }
                                 }
                             }
+                            autonat::NatStatus::Unknown => {}
                         }
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::RelayClient(
