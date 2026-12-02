@@ -634,6 +634,8 @@ impl MatrixController {
     ) {
         let allowed_users = self.authorized_users.clone();
         let active_room = self.room_id.clone();
+        let self_user_id = self.client.user_id().map(ToString::to_string);
+        let replay_self_user_id = self_user_id.clone();
         let history_sender = sender.clone();
         let replay_offers = offers.clone();
         let replay_packet_receiver = self.packet_receiver.clone();
@@ -646,6 +648,7 @@ impl MatrixController {
             let active_room = active_room.clone();
             let packet_receiver = packet_receiver.clone();
             let room_updates = room_updates.clone();
+            let self_user_id = self_user_id.clone();
             async move {
                 let selected_room = active_room.read().ok().and_then(|id| id.clone());
                 if selected_room.as_deref() != Some(room.room_id()) {
@@ -670,7 +673,8 @@ impl MatrixController {
                         if let Some(address) = address {
                             let _ = sender.send(address).await;
                         }
-                    } else if packet_receiver.auto_download_enabled()
+                    } else if self_user_id.as_deref() != Some(user_id.as_str())
+                        && packet_receiver.auto_download_enabled()
                         && let Some(offer) = transfer::parse_p2p_offer(body)
                     {
                         let _ = offers.send(offer).await;
@@ -692,6 +696,7 @@ impl MatrixController {
             let replay_updates = self.room_updates.clone();
             let replay_offer_sender = replay_offers;
             let replay_packet_receiver = replay_packet_receiver;
+            let replay_self_user_id = replay_self_user_id;
             tokio::spawn(async move {
                 let mut cursor: Option<String> = None;
                 let mut seen_peers = HashSet::new();
@@ -742,7 +747,8 @@ impl MatrixController {
                                     addresses.push(address);
                                 }
                             }
-                        } else if replay_packet_receiver.auto_download_enabled()
+                        } else if replay_self_user_id.as_deref() != Some(user_id.as_str())
+                            && replay_packet_receiver.auto_download_enabled()
                             && let Some(offer) = transfer::parse_p2p_offer(body)
                             && seen_transfers.insert(offer.transfer_id.clone())
                         {
