@@ -677,8 +677,7 @@ fn expected_chunk_len(encrypted_bytes: u64, index: usize) -> Result<usize> {
     Ok(remaining.min(CHUNK_SIZE as u64) as usize)
 }
 
-fn validate_p2p_size(size: usize) -> Result<()> {
-    let size = u64::try_from(size).context("P2P file size does not fit the wire format")?;
+fn validate_p2p_size(size: u64) -> Result<()> {
     if size > MAX_P2P_FILE_SIZE {
         bail!("P2P transfer exceeds the maximum size supported by one AES-256-GCM invocation");
     }
@@ -747,10 +746,19 @@ pub async fn send_file_p2p(
     dht: &DhtHandle,
     updates: &broadcast::Sender<TransferProgress>,
 ) -> Result<String> {
+    // Reject unsupported sizes before reading the file into memory. Check again
+    // after reading in case the source changes between metadata and read.
+    let source_size = tokio::fs::metadata(file_path)
+        .await
+        .with_context(|| format!("could not inspect {}", file_path.display()))?
+        .len();
+    validate_p2p_size(source_size)?;
+    let _ = usize::try_from(source_size)
+        .context("P2P file size does not fit this platform")?;
     let mut bytes = tokio::fs::read(file_path)
         .await
         .with_context(|| format!("could not read {}", file_path.display()))?;
-    validate_p2p_size(bytes.len())?;
+    validate_p2p_size(bytes.len() as u64)?;
     let room = client
         .get_room(room_id)
         .context("selected Matrix room is not available")?;
