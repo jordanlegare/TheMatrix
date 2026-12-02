@@ -15,6 +15,7 @@ use matrix_sdk::{
         OwnedRoomId, RoomId, UserId,
         api::client::room::create_room::v3::Request as CreateRoomRequest,
         events::{
+            presence::PresenceEvent,
             room::{
                 member::{MembershipState, StrippedRoomMemberEvent, SyncRoomMemberEvent},
                 message::{RoomMessageEventContent, SyncRoomMessageEvent},
@@ -28,7 +29,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     dht::{self, DhtHandle},
-    transfer::{self, PacketReceiver, WirePacket},
+    transfer::{self, PacketReceiver},
 };
 
 const DHT_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_BOOTSTRAP/1 ";
@@ -57,12 +58,33 @@ pub enum InviteStatus {
     AlreadyJoined,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MemberPresence {
+    Online,
+    Unavailable,
+    Offline,
+    #[default]
+    Unknown,
+}
+
+impl MemberPresence {
+    pub fn from_matrix_state(state: &str) -> Self {
+        match state {
+            "online" | "active" => Self::Online,
+            "unavailable" | "idle" | "busy" => Self::Unavailable,
+            "offline" => Self::Offline,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RoomMemberInfo {
     pub user_id: String,
     pub display_name: String,
     pub membership: String,
     pub trusted: bool,
+    pub presence: MemberPresence,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -75,6 +97,8 @@ pub struct RoomSnapshot {
 pub enum RoomUpdate {
     Timeline(RoomTimelineEntry),
     Members(Vec<RoomMemberInfo>),
+    MemberPresence { user_id: String, presence: MemberPresence },
+    PeerAnnouncement { user_id: String, peer_id: String, online: bool },
     InvitationJoined { room_id: String, selected: bool },
     InvitationJoinFailed { room_id: String, error: String },
 }
@@ -84,6 +108,7 @@ pub struct MatrixController {
     client: Client,
     room_id: Arc<RwLock<Option<OwnedRoomId>>>,
     authorized_users: Arc<RwLock<HashMap<String, bool>>>,
+    member_presence: Arc<RwLock<HashMap<String, MemberPresence>>>,
     room_updates: broadcast::Sender<RoomUpdate>,
     packet_receiver: PacketReceiver,
     data_dir: PathBuf,
@@ -155,6 +180,7 @@ impl MatrixController {
             Err(_) => HashMap::new(),
         };
         let authorized_users = Arc::new(RwLock::new(authorized));
+        let member_presence = Arc::new(RwLock::new(HashMap::<String, MemberPresence>::new()));
         let room_id = Arc::new(RwLock::new(None));
         let (room_updates, _) = broadcast::channel(256);
 
@@ -227,6 +253,23 @@ impl MatrixController {
                 }
             },
         );
+
+        // Presence is global rather than a membership state. Keep it separate from
+        // room membership, and label unavailable data as unknown rather than offline.
+        let presence_updates = room_updates.clone();
+        let presence_cache = member_presence.clone();
+        client.add_event_handler(move |event: PresenceEvent| {
+            let updates = presence_updates.clone();
+            let cache = presence_cache.clone();
+            async move {
+                let user_id = event.sender.to_string();
+                let presence = MemberPresence::from_matrix_state(event.content.presence.as_str());
+                if let Ok(mut stored) = cache.write() {
+                    stored.insert(user_id.clone(), presence);
+                }
+                let _ = updates.send(RoomUpdate::MemberPresence { user_id, presence });
+            }
+        });
 
         // Invited rooms deliver stripped membership events, not SyncRoomMemberEvent.
         // Register this before starting sync so pending invitations are handled on the
@@ -326,6 +369,7 @@ impl MatrixController {
             client,
             room_id,
             authorized_users,
+            member_presence,
             room_updates,
             packet_receiver,
             data_dir,
@@ -585,6 +629,7 @@ impl MatrixController {
         let allowed_users = self.authorized_users.clone();
         let active_room = self.room_id.clone();
         let history_sender = sender.clone();
+        let room_updates = self.room_updates.clone();
         let packet_receiver = self.packet_receiver.clone();
         self.client.add_event_handler(move |event: SyncRoomMessageEvent, room: matrix_sdk::room::Room| {
             let sender = sender.clone();
@@ -592,6 +637,7 @@ impl MatrixController {
             let allowed_users = allowed_users.clone();
             let active_room = active_room.clone();
             let packet_receiver = packet_receiver.clone();
+            let room_updates = room_updates.clone();
             async move {
                 let selected_room = active_room.read().ok().and_then(|id| id.clone());
                 if selected_room.as_deref() != Some(room.room_id()) {
@@ -607,8 +653,15 @@ impl MatrixController {
                         return;
                     }
                     let body = original.content.body();
-                    if let Some((_, Some(address))) = parse_dht_room_event(body) {
-                        let _ = sender.send(address).await;
+                    if let Some((peer_id, address)) = parse_dht_room_event(body) {
+                        let _ = room_updates.send(RoomUpdate::PeerAnnouncement {
+                            user_id: user_id.clone(),
+                            peer_id,
+                            online: address.is_some(),
+                        });
+                        if let Some(address) = address {
+                            let _ = sender.send(address).await;
+                        }
                     } else if packet_receiver.auto_download_enabled()
                         && let Some(offer) = transfer::parse_p2p_offer(body)
                     {
@@ -628,6 +681,7 @@ impl MatrixController {
         if let Some(room) = replay_room {
             let replay_sender = history_sender;
             let replay_users = self.authorized_users.clone();
+            let replay_updates = self.room_updates.clone();
             tokio::spawn(async move {
                 let mut cursor: Option<String> = None;
                 let mut seen_peers = HashSet::new();
@@ -669,10 +723,16 @@ impl MatrixController {
                         else {
                             continue;
                         };
-                        if seen_peers.insert(peer_id)
-                            && let Some(address) = address
-                        {
-                            addresses.push(address);
+                        if seen_peers.insert(peer_id.clone()) {
+                            let online = address.is_some();
+                            let _ = replay_updates.send(RoomUpdate::PeerAnnouncement {
+                                user_id,
+                                peer_id,
+                                online,
+                            });
+                            if let Some(address) = address {
+                                addresses.push(address);
+                            }
                         }
                     }
 
@@ -698,7 +758,12 @@ impl MatrixController {
         &self,
         room: &matrix_sdk::room::Room,
     ) -> Result<Vec<RoomMemberInfo>> {
-        let members = collect_room_members(room, &self.authorized_users, &self.data_dir).await?;
+        let members = collect_room_members(
+            room,
+            &self.authorized_users,
+            &self.member_presence,
+            &self.data_dir,
+        ).await?;
         let _ = self.room_updates.send(RoomUpdate::Members(members.clone()));
         Ok(members)
     }
@@ -750,16 +815,16 @@ fn parse_dht_room_event(body: &str) -> Option<(String, Option<String>)> {
 }
 
 fn timeline_entry(event_id: String, sender: String, body: &str) -> Option<RoomTimelineEntry> {
-    if let Some(json) = body.strip_prefix(transfer::PACKET_PREFIX) {
-        if let Ok(WirePacket::Manifest { filename, total_bytes, .. }) =
-            serde_json::from_str::<WirePacket>(json)
-        {
-            return Some(RoomTimelineEntry {
-                event_id,
-                sender,
-                content: RoomTimelineContent::FileShared { filename, total_bytes },
-            });
-        }
+    if let Some((filename, total_bytes)) = transfer::file_manifest(body) {
+        return Some(RoomTimelineEntry {
+            event_id,
+            sender,
+            content: RoomTimelineContent::FileShared { filename, total_bytes },
+        });
+    }
+    if body.starts_with(transfer::PACKET_PREFIX)
+        || body.starts_with(transfer::LEGACY_PACKET_PREFIX)
+    {
         // Chunks are implementation traffic, not human-readable chat entries.
         return None;
     }
@@ -782,6 +847,7 @@ fn timeline_entry(event_id: String, sender: String, body: &str) -> Option<RoomTi
 async fn collect_room_members(
     room: &matrix_sdk::room::Room,
     authorized_users: &Arc<RwLock<HashMap<String, bool>>>,
+    member_presence: &Arc<RwLock<HashMap<String, MemberPresence>>>,
     data_dir: &Path,
 ) -> Result<Vec<RoomMemberInfo>> {
     let room_members = room
@@ -831,11 +897,17 @@ async fn collect_room_members(
         .map(|member| {
             let user_id = member.user_id().to_string();
             let joined = member.membership() == &MembershipState::Join;
+            let presence = member_presence
+                .read()
+                .ok()
+                .and_then(|presences| presences.get(&user_id).copied())
+                .unwrap_or(MemberPresence::Unknown);
             RoomMemberInfo {
                 display_name: member.name().to_owned(),
                 trusted: authorized.get(&user_id).copied().unwrap_or(false),
                 user_id,
                 membership: if joined { "joined" } else { "invited" }.to_owned(),
+                presence,
             }
         })
         .collect())
