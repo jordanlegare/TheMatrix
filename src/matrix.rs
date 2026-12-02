@@ -35,8 +35,8 @@ use crate::{
 const DHT_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_BOOTSTRAP/1 ";
 const DHT_RELAY_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_RELAY/1 ";
 const DHT_CANDIDATE_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_CANDIDATE/1 ";
-const MAX_BOOTSTRAP_HISTORY_PAGES: usize = 25;
-const BOOTSTRAP_HISTORY_PAGE_SIZE: u32 = 100;
+const MAX_ROOM_HISTORY_REPLAY_PAGES: usize = 25;
+const ROOM_HISTORY_REPLAY_PAGE_SIZE: u32 = 100;
 
 #[derive(Debug, Clone)]
 pub enum RoomTimelineContent {
@@ -710,7 +710,7 @@ impl MatrixController {
                     let page = match room.messages(options).await {
                         Ok(page) => page,
                         Err(error) => {
-                            warn!(%error, "could not replay Matrix history for Kademlia bootstrap nodes");
+                            warn!(%error, "could not replay Matrix room history for peer announcements and P2P offers");
                             break;
                         }
                     };
