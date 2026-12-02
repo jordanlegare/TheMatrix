@@ -307,7 +307,7 @@ struct DownloadState {
     provider_addresses: HashMap<libp2p::PeerId, Vec<Multiaddr>>,
     provider_index: usize,
     next_chunk: u32,
-    chunks: Vec<Option<Vec<u8>>>,
+    ciphertext: Option<Vec<u8>>,
 }
 
 struct PendingFileRequest {
@@ -726,7 +726,7 @@ async fn run_node(
                                 provider_addresses: HashMap::new(),
                                 provider_index: 0,
                                 next_chunk: 0,
-                                chunks: vec![None; offer.total_chunks as usize],
+                                ciphertext: None,
                             });
                             for provider in providers {
                                 if provider != *swarm.local_peer_id() && !entry.providers.contains(&provider) {
@@ -784,7 +784,27 @@ async fn run_node(
                                                 }
                                                 match transfer::validate_offer_chunk(&state.offer, chunk) {
                                                     Ok(ciphertext) => {
-                                                        state.chunks[chunk.index as usize] = Some(ciphertext);
+                                                        if state.ciphertext.is_none() {
+                                                            let capacity = match usize::try_from(state.offer.encrypted_bytes) {
+                                                                Ok(capacity) => capacity,
+                                                                Err(_) => {
+                                                                    batch_ok = false;
+                                                                    break;
+                                                                }
+                                                            };
+                                                            state.ciphertext = Some(vec![0_u8; capacity]);
+                                                        }
+                                                        let offset = chunk.index as usize * transfer::CHUNK_SIZE;
+                                                        let end = offset + ciphertext.len();
+                                                        let Some(destination) = state
+                                                            .ciphertext
+                                                            .as_mut()
+                                                            .and_then(|buffer| buffer.get_mut(offset..end))
+                                                        else {
+                                                            batch_ok = false;
+                                                            break;
+                                                        };
+                                                        destination.copy_from_slice(&ciphertext);
                                                     }
                                                     Err(error) => {
                                                         warn!(%error, "provider returned an invalid encrypted chunk");
@@ -797,16 +817,13 @@ async fn run_node(
                                                 state.next_chunk = pending.first_chunk + pending.chunk_count;
                                                 if state.next_chunk < state.offer.total_chunks {
                                                     start_next_batch(&mut swarm, state, &mut pending_requests);
-                                                } else {
-                                                    let complete = state.chunks.iter().all(Option::is_some);
-                                                    if complete {
-                                                        let finished = downloads.remove(&pending.transfer_id).expect("download state exists");
-                                                        let chunks = finished.chunks.into_iter().map(|chunk| chunk.expect("complete download chunk")).collect();
-                                                        let result = transfer::save_verified_offer(
-                                                            &downloads_dir,
-                                                            &finished.offer,
-                                                            chunks,
-                                                        ).await;
+                                                } else if let Some(ciphertext) = state.ciphertext.take() {
+                                                    let finished = downloads.remove(&pending.transfer_id).expect("download state exists");
+                                                    let result = transfer::save_verified_offer(
+                                                        &downloads_dir,
+                                                        &finished.offer,
+                                                        ciphertext,
+                                                    ).await;
                                                         match result {
                                                             Ok(path) => {
                                                                 let _ = download_updates.send(format!("Downloaded {} from {} to {}", finished.offer.filename, pending.provider, path.display()));
@@ -921,7 +938,7 @@ fn retry_provider(
     if let Some(state) = downloads.get_mut(transfer_id) {
         state.provider_index += 1;
         state.next_chunk = 0;
-        state.chunks.fill(None);
+        state.ciphertext = None;
         pending.retain(|_, request| request.transfer_id != transfer_id);
         if state.provider_index < state.providers.len() {
             let _ = updates.send(format!("Retrying {} from another provider…", state.offer.filename));
