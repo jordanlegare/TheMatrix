@@ -33,7 +33,10 @@ impl PeerDirectory {
  pub async fn load(dir:&Path)->Result<Self>{
   let path=dir.join("peer-directory.json");let mut out=Self{path,records:HashMap::new()};
   match fs::read(&out.path).await {
-   Ok(bytes)=>{let cache:Cache=serde_json::from_slice(&bytes).context("invalid peer directory cache")?;
+   Ok(bytes)=>{let cache:Cache=match serde_json::from_slice(&bytes) {
+     Ok(cache)=>cache,
+     Err(error)=>{warn!(%error,"ignoring corrupt peer directory cache");return Ok(out);}
+    };
     if cache.version!=VERSION{warn!(version=cache.version,"unsupported peer cache version");return Ok(out);}
     let now=unix_time();for mut r in cache.records.into_iter().take(MAX_PEERS){if (r.is_expired(now)&&r.trust!=TrustLevel::Blocked)||r.peer_id.parse::<libp2p::PeerId>().is_err(){continue;}
      r.addresses.retain(|a|valid_peer_address(a,&r.peer_id));r.addresses.truncate(MAX_ADDRESSES);
