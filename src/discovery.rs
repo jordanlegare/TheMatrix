@@ -85,7 +85,16 @@ pub fn verify_announcement(body: &str, matrix_sender: &str) -> Option<(String, O
         || payload.matrix_user_id != matrix_sender
         || payload.peer_id.trim().is_empty()
         || !payload.capabilities.iter().any(|capability| capability == "kad")
-        || payload.kind != "announce" && payload.kind != "withdraw"
+        || !matches!(payload.kind.as_str(), "announce" | "withdraw")
+        || payload.addresses.len() > 16
+        || payload.addresses.iter().any(|address| address.len() > 512)
+        || payload.capabilities.len() > 16
+    {
+        return None;
+    }
+
+    if (payload.kind == "withdraw" && !payload.addresses.is_empty())
+        || (payload.kind == "announce" && payload.addresses.is_empty())
     {
         return None;
     }
