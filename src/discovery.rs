@@ -1,5 +1,5 @@
 //! Signed, versioned peer announcements carried by an encrypted Matrix room.
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{str::FromStr, time::{SystemTime, UNIX_EPOCH}};
 
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
