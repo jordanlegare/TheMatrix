@@ -454,19 +454,17 @@ pub fn parse_p2p_offer(body: &str) -> Option<FileOffer> {
 }
 
 pub fn file_manifest(body: &str) -> Option<(String, u64)> {
-    if let Some(json) = body.strip_prefix(PACKET_PREFIX) {
-        if let WirePacket::Manifest { filename, total_bytes, .. } =
+    if let Some(json) = body.strip_prefix(PACKET_PREFIX)
+        && let WirePacket::Manifest { filename, total_bytes, .. } =
             serde_json::from_str::<WirePacket>(json).ok()?
-        {
-            return Some((filename, total_bytes));
-        }
+    {
+        return Some((filename, total_bytes));
     }
-    if let Some(json) = body.strip_prefix(LEGACY_PACKET_PREFIX) {
-        if let LegacyWirePacket::Manifest { filename, total_bytes, .. } =
+    if let Some(json) = body.strip_prefix(LEGACY_PACKET_PREFIX)
+        && let LegacyWirePacket::Manifest { filename, total_bytes, .. } =
             serde_json::from_str::<LegacyWirePacket>(json).ok()?
-        {
-            return Some((filename, total_bytes));
-        }
+    {
+        return Some((filename, total_bytes));
     }
     None
 }
