@@ -924,6 +924,7 @@ async fn run_node(
                                         swarm.behaviour_mut().kademlia.remove_address(&peer_id, &address);
                                     }
                                 }
+                                swarm.behaviour_mut().kademlia.remove_peer(&peer_id);
                                 connected_to_bootstrap = bootstrap_ids.iter().any(|known| swarm.is_connected(known));
                                 info!(%peer_id, "removed withdrawn Matrix peer from bootstrap candidates");
                             }
