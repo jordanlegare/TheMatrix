@@ -267,14 +267,14 @@ impl MatrixController {
                                     // Wait until the server echoes the join with the room's
                                     // full state so the chat snapshot sees an initialized room.
                                     room.sync_up().await;
+                                    // The app presents one active room at a time. Switch
+                                    // to the newly accepted room so the invite is immediately
+                                    // usable in the chat window; previous room memberships stay joined.
                                     let selected = match active_room.write() {
-                                        Ok(mut current) => match current.as_ref() {
-                                            None => {
-                                                *current = Some(room_id.clone());
-                                                true
-                                            }
-                                            Some(current) => current == &room_id,
-                                        },
+                                        Ok(mut current) => {
+                                            *current = Some(room_id.clone());
+                                            true
+                                        }
                                         Err(_) => false,
                                     };
                                     let _ = updates.send(RoomUpdate::InvitationJoined {
