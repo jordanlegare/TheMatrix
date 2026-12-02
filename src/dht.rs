@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use libp2p::{
     Multiaddr, StreamProtocol, SwarmBuilder,
+    identity::Keypair,
     autonat, dcutr, identify,
     kad::{self, store::{MemoryStore, RecordStore}},
     multiaddr::Protocol,
@@ -25,6 +26,7 @@ use tokio::{
 use tracing::{info, warn};
 
 use crate::{
+    discovery,
     matrix::MatrixController,
     transfer::{self, EncryptedChunk, FileOffer},
 };
@@ -40,11 +42,8 @@ const UPNP_RENEW_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const UPNP_MAPPING_DESCRIPTION: &str = "TheMatrix libp2p";
 const MAX_UPNP_MAPPING_ENTRIES: u32 = 1024;
 const IDENTIFY_PROTOCOL: &str = "/thematrix/1.0.0";
-const CANDIDATE_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_CANDIDATE/1 ";
-const RELAY_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_RELAY/1 ";
 const MAX_LOOKUP_RETRIES: u8 = 20;
 const MAX_BATCH_CHUNKS: u32 = 4;
-const FALLBACK_PREFIX: &str = "THEMATRIX_DHT_BOOTSTRAP/1 ";
 const FILE_TRANSFER_PROTOCOL: &str = "/thematrix/file-transfer/2";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -639,9 +638,11 @@ async fn run_node(
         transfer_updates,
     } = channels;
 
-    // This is only a dial candidate for a brand-new room. AutoNAT must
-    // independently verify inbound reachability before a confirmed address
-    // is advertised using the bootstrap prefix.
+    // Reuse a stable libp2p identity so Matrix announcements remain bound to
+    // the same peer across application restarts.
+    let identity = load_or_create_identity(&matrix.data_dir()).await?;
+
+    // A discovered public address is only a candidate until AutoNAT verifies it.
     let candidate_address = match discover_external_address(listen_port).await {
         Ok(address) => Some(address),
         Err(error) => {
@@ -652,7 +653,7 @@ async fn run_node(
 
     // Keep TCP for compatibility and add QUIC so DCUtR can try either
     // transport when peers are behind NAT or restrictive firewalls.
-    let mut swarm = SwarmBuilder::with_new_identity()
+    let mut swarm = SwarmBuilder::with_existing_identity(identity.clone())
         .with_tokio()
         .with_tcp(
             tcp::Config::default(),
@@ -720,6 +721,9 @@ async fn run_node(
     let mut candidate_address_announced = false;
     let mut announced_any_address = false;
     let mut nat_is_public = false;
+    let mut current_announcement_addresses = Vec::<String>::new();
+    let mut announcement_timer = tokio::time::interval(Duration::from_secs(5 * 60));
+    announcement_timer.tick().await;
 
     info!(peer_id = %swarm.local_peer_id(), port = listen_port, "DHT TCP and QUIC listeners started");
     let mut connected_to_bootstrap = false;
@@ -748,16 +752,16 @@ async fn run_node(
         // Peers may try it to bootstrap; AutoNAT later decides whether it is public.
         let mut advertised = candidate;
         advertised.push(Protocol::P2p(*swarm.local_peer_id()));
-        let announcement = format!(
-            "{CANDIDATE_ANNOUNCEMENT_PREFIX}{advertised}\nUnverified dial candidate; AutoNAT will determine reachability."
-        );
-        if let Err(error) = matrix.send_dht_announcement(&announcement).await {
-            warn!(%error, "could not publish the candidate bootstrap address");
+        current_announcement_addresses = vec![advertised.to_string()];
+        if let Err(error) = publish_peer_announcement(
+            &matrix, &identity, "announce", current_announcement_addresses.clone(),
+        ).await {
+            warn!(%error, "could not publish the candidate peer address");
         } else {
             announced_any_address = true;
             candidate_address_announced = true;
             let _ = bootstrap_address_tx.send(Some(advertised.to_string()));
-            info!(%advertised, "published an unverified bootstrap candidate");
+            info!(%advertised, "published a signed, unverified peer candidate");
         }
     }
 
@@ -771,6 +775,13 @@ async fn run_node(
     let mut shutdown_ack = None;
     loop {
         tokio::select! {
+            _ = announcement_timer.tick(), if !current_announcement_addresses.is_empty() => {
+                if let Err(error) = publish_peer_announcement(
+                    &matrix, &identity, "announce", current_announcement_addresses.clone(),
+                ).await {
+                    warn!(%error, "could not refresh the signed Matrix peer announcement");
+                }
+            }
             _ = upnp_timer.tick() => {
                 if let Some(mappings) = upnp_mappings.as_mut() {
                     let mapping_missing = mappings.tcp == UpnpMappingState::Missing
@@ -889,12 +900,10 @@ async fn run_node(
                     }
                     Command::Shutdown { completed } => {
                         if announced_any_address {
-                            let announcement = format!(
-                                "{FALLBACK_PREFIX}OFFLINE {}\nThis libp2p node is shutting down.",
-                                swarm.local_peer_id()
-                            );
-                            if let Err(error) = matrix.send_dht_announcement(&announcement).await {
-                                warn!(%error, "could not publish Kademlia shutdown announcement");
+                            if let Err(error) = publish_peer_announcement(
+                                &matrix, &identity, "withdraw", Vec::new(),
+                            ).await {
+                                warn!(%error, "could not publish signed peer withdrawal");
                             }
                         }
                         let _ = network_available_tx.send(false);
@@ -961,10 +970,10 @@ async fn run_node(
                                 {
                                     advertised.push(Protocol::P2p(*swarm.local_peer_id()));
                                 }
-                                let announcement = format!(
-                                    "{FALLBACK_PREFIX}{advertised}\nThis peer passed AutoNAT reachability checks and advertises a direct TCP/QUIC address."
-                                );
-                                match matrix.send_dht_announcement(&announcement).await {
+                                current_announcement_addresses = vec![advertised.to_string()];
+                                match publish_peer_announcement(
+                                    &matrix, &identity, "announce", current_announcement_addresses.clone(),
+                                ).await {
                                     Ok(()) => {
                                         public_address_announced = true;
                                         candidate_address_announced = false;
@@ -979,21 +988,19 @@ async fn run_node(
                             autonat::NatStatus::Private => {
                                 nat_is_public = false;
                                 if public_address_announced || candidate_address_announced {
-                                    let offline = format!(
-                                        "{FALLBACK_PREFIX}OFFLINE {}\nDirect reachability was lost.",
-                                        swarm.local_peer_id()
-                                    );
-                                    if let Err(error) = matrix.send_dht_announcement(&offline).await {
+                                    if let Err(error) = publish_peer_announcement(
+                                        &matrix, &identity, "withdraw", Vec::new(),
+                                    ).await {
                                         warn!(%error, "could not withdraw a stale direct address");
                                     }
                                     public_address_announced = false;
                                     candidate_address_announced = false;
 
                                     if let Some(relayed) = active_relay_address.as_ref() {
-                                        let announcement = format!(
-                                            "{RELAY_ANNOUNCEMENT_PREFIX}{relayed}\nReachable through a Circuit Relay v2 reservation."
-                                        );
-                                        if let Err(error) = matrix.send_dht_announcement(&announcement).await {
+                                        current_announcement_addresses = vec![relayed.to_string()];
+                                        if let Err(error) = publish_peer_announcement(
+                                            &matrix, &identity, "announce", current_announcement_addresses.clone(),
+                                        ).await {
                                             warn!(%error, "could not publish the relay fallback address");
                                         } else {
                                             announced_any_address = true;
@@ -1018,10 +1025,10 @@ async fn run_node(
                             active_relay_address = Some(relayed.clone());
 
                             if !nat_is_public {
-                                let announcement = format!(
-                                    "{RELAY_ANNOUNCEMENT_PREFIX}{relayed}\nReachable through a Circuit Relay v2 reservation."
-                                );
-                                match matrix.send_dht_announcement(&announcement).await {
+                                current_announcement_addresses = vec![relayed.to_string()];
+                                match publish_peer_announcement(
+                                    &matrix, &identity, "announce", current_announcement_addresses.clone(),
+                                ).await {
                                     Ok(()) => {
                                         announced_any_address = true;
                                         let _ = bootstrap_address_tx.send(Some(relayed.to_string()));
@@ -1282,6 +1289,49 @@ async fn run_node(
         let _ = completed.send(());
     }
     Ok(())
+}
+
+
+async fn load_or_create_identity(data_dir: &Path) -> Result<Keypair> {
+    let path = data_dir.join("libp2p-identity.key");
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => Keypair::from_protobuf_encoding(&bytes)
+            .context("saved libp2p identity is invalid; preserve this file to retain the peer ID"),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let identity = Keypair::generate_ed25519();
+            let encoded = identity.to_protobuf_encoding()
+                .context("could not encode new libp2p identity")?;
+            let temporary = path.with_extension(format!("key.{}.tmp", uuid::Uuid::new_v4()));
+            tokio::fs::write(&temporary, encoded).await
+                .context("could not persist new libp2p identity")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Err(error) = std::fs::set_permissions(
+                    &temporary,
+                    std::fs::Permissions::from_mode(0o600),
+                ) {
+                    let _ = tokio::fs::remove_file(&temporary).await;
+                    return Err(error).context("could not restrict libp2p identity file permissions");
+                }
+            }
+            tokio::fs::rename(&temporary, &path).await
+                .context("could not atomically install libp2p identity")?;
+            info!(peer_id = %identity.public().to_peer_id(), "created persistent libp2p identity");
+            Ok(identity)
+        }
+        Err(error) => Err(error).context("could not read persistent libp2p identity"),
+    }
+}
+
+async fn publish_peer_announcement(
+    matrix: &MatrixController,
+    identity: &Keypair,
+    kind: &str,
+    addresses: Vec<String>,
+) -> Result<()> {
+    let message = discovery::create_announcement(identity, &matrix.user_id(), kind, addresses)?;
+    matrix.send_dht_announcement(&message).await
 }
 
 fn promote_to_server(swarm: &mut libp2p::Swarm<Behaviour>) {
