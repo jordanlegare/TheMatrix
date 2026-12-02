@@ -170,6 +170,10 @@ impl DhtHandle {
         self.blocked_peer_ids.borrow().clone()
     }
 
+    pub fn blocked_peer_ids(&self) -> HashSet<String> {
+        self.blocked_peer_ids.borrow().clone()
+    }
+
     pub fn subscribe_download_updates(&self) -> broadcast::Receiver<String> {
         self.download_updates.subscribe()
     }
@@ -220,6 +224,7 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
     let (bootstrap_tx, bootstrap_rx) = watch::channel::<Option<String>>(None);
     let (network_tx, network_rx) = watch::channel(false);
     let (peer_ids_tx, peer_ids_rx) = watch::channel(HashSet::<String>::new());
+    let (blocked_peer_ids_tx, blocked_peer_ids_rx) = watch::channel(HashSet::<String>::new());
     let (blocked_peer_ids_tx, blocked_peer_ids_rx) = watch::channel(HashSet::<String>::new());
     let (download_updates, _) = broadcast::channel::<String>(128);
     let (transfer_updates, _) = broadcast::channel::<transfer::TransferProgress>(128);
@@ -659,6 +664,7 @@ async fn run_node(
     let identity = load_or_create_identity(&matrix.data_dir()).await?;
     let mut peer_directory = PeerDirectory::load(&matrix.data_dir()).await
         .context("could not load peer discovery cache")?;
+    let _ = blocked_peer_ids_tx.send(peer_directory.blocked_peer_ids());
     let _ = blocked_peer_ids_tx.send(peer_directory.blocked_peer_ids());
     let cached_addresses: Vec<String> = peer_directory.records()
         .flat_map(|record| record.addresses.iter().cloned()).collect();

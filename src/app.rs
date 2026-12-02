@@ -48,6 +48,7 @@ pub enum WindowKind {
     RoomPicker,
     Chat,
     Alert,
+    Network,
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +65,15 @@ pub enum Message {
     FilesHoveredLeft(window::Id),
     CloseAlert,
     OpenLog,
+    OpenNetwork,
+    CloseNetwork,
+    SelectPeer(String),
+    BlockPeer(String),
+    PeerBlockUpdated(Result<(String, bool), String>),
+    BootstrapAddressInputChanged(String),
+    AddBootstrapAddress,
+    BootstrapAddressAdded(Result<String, String>),
+    ExportDiagnostics,
     ToggleFilePopup,
     ToggleInvitePopup,
     CloseComposerPopup,
@@ -113,6 +123,10 @@ pub struct App {
     user_id: String,
     file_path: String,
     bootstrap_address_copy_field: String,
+    bootstrap_address_input: String,
+    selected_peer_id: String,
+    blocked_peer_ids: HashSet<String>,
+    peer_capabilities_by_id: HashMap<String, Vec<String>>,
     chat_draft: String,
     room_members: Vec<RoomMemberInfo>,
     member_search: String,
@@ -142,6 +156,7 @@ pub struct App {
     room_picker_window: Option<window::Id>,
     chat_window: Option<window::Id>,
     alert_window: Option<window::Id>,
+    network_window: Option<window::Id>,
     dht_starting: bool,
     room_transition_pending: bool,
     shutting_down: bool,
@@ -158,6 +173,10 @@ impl Default for App {
             user_id: String::new(),
             file_path: String::new(),
             bootstrap_address_copy_field: String::new(),
+            bootstrap_address_input: String::new(),
+            selected_peer_id: String::new(),
+            blocked_peer_ids: HashSet::new(),
+            peer_capabilities_by_id: HashMap::new(),
             chat_draft: String::new(),
             room_members: Vec::new(),
             member_search: String::new(),
@@ -187,6 +206,7 @@ impl Default for App {
             room_picker_window: None,
             chat_window: None,
             alert_window: None,
+            network_window: None,
             dht_starting: false,
             room_transition_pending: false,
             shutting_down: false,
@@ -238,6 +258,7 @@ pub fn title(state: &App, id: window::Id) -> String {
         Some(WindowKind::RoomPicker) => "TheMatrix — Create or join a room".to_owned(),
         Some(WindowKind::Chat) => "TheMatrix — Encrypted room".to_owned(),
         Some(WindowKind::Alert) => "TheMatrix — Activity log".to_owned(),
+        Some(WindowKind::Network) => "TheMatrix — Network".to_owned(),
         None => "TheMatrix".to_owned(),
     }
 }
@@ -256,6 +277,7 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
                 WindowKind::RoomPicker => state.room_picker_window = Some(id),
                 WindowKind::Chat => state.chat_window = Some(id),
                 WindowKind::Alert => state.alert_window = Some(id),
+                WindowKind::Network => state.network_window = Some(id),
             }
             let close_task = if let Some(previous_window) = close_after {
                 window::close(previous_window)
@@ -285,6 +307,7 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
             if state.alert_window == Some(id) {
                 state.alert_window = None;
             }
+            if state.network_window == Some(id) { state.network_window = None; }
             if state.windows.is_empty() {
                 begin_shutdown(state)
             } else {
@@ -331,6 +354,67 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
 
 fn update_action(state: &mut App, message: Message) -> Task<Message> {
     match message {
+        Message::OpenNetwork => {
+            if state.network_window.is_none() { return open_window(WindowKind::Network, None); }
+        }
+        Message::CloseNetwork => {
+            if let Some(id) = state.network_window { return window::close(id); }
+        }
+        Message::SelectPeer(peer_id) => state.selected_peer_id = peer_id,
+        Message::BootstrapAddressInputChanged(value) => state.bootstrap_address_input = value,
+        Message::AddBootstrapAddress => {
+            let Some(dht) = state.dht.clone() else {
+                state.set_status("Kademlia is not running; join an encrypted room first.".to_owned());
+                return Task::none();
+            };
+            let address = state.bootstrap_address_input.trim().to_owned();
+            if address.is_empty() { return Task::none(); }
+            return Task::perform(async move {
+                dht.add_bootstrap_address(address.clone()).await
+                    .map(|_| address.clone()).map_err(|error| format!("{error:#}"))
+            }, Message::BootstrapAddressAdded);
+        }
+        Message::BootstrapAddressAdded(result) => match result {
+            Ok(address) => {
+                state.bootstrap_address_input.clear();
+                state.set_status(format!("Added bootstrap peer: {address}"));
+            }
+            Err(error) => return show_alert(state, "Could not add bootstrap peer", &error),
+        },
+        Message::BlockPeer(peer_id) => {
+            let Some(dht) = state.dht.clone() else {
+                state.set_status("Kademlia is not running.".to_owned());
+                return Task::none();
+            };
+            let blocked = !state.blocked_peer_ids.contains(&peer_id);
+            return Task::perform(async move {
+                dht.set_peer_blocked(peer_id.clone(), blocked).await
+                    .map(|_| (peer_id, blocked)).map_err(|error| format!("{error:#}"))
+            }, Message::PeerBlockUpdated);
+        }
+        Message::PeerBlockUpdated(result) => match result {
+            Ok((peer_id, true)) => {
+                state.blocked_peer_ids.insert(peer_id.clone());
+                state.set_status(format!("Blocked peer {peer_id}; future dials will be suppressed."));
+            }
+            Ok((peer_id, false)) => {
+                state.blocked_peer_ids.remove(&peer_id);
+                state.set_status(format!("Unblocked peer {peer_id}; it can be rediscovered."));
+            }
+            Err(error) => return show_alert(state, "Could not update peer trust", &error),
+        },
+        Message::ExportDiagnostics => {
+            let diagnostics = diagnostics_report(state);
+            if let Some(path) = rfd::FileDialog::new()
+                .set_file_name("thematrix-diagnostics.txt")
+                .save_file()
+            {
+                match std::fs::write(&path, diagnostics) {
+                    Ok(()) => state.set_status(format!("Diagnostics exported to {}.", path.display())),
+                    Err(error) => return show_alert(state, "Diagnostics export failed", &error.to_string()),
+                }
+            }
+        }
         Message::OpenLog => {
             if state.alert_window.is_none() {
                 return open_window(WindowKind::Alert, None);
@@ -532,6 +616,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             match result {
                 Ok(handle) => {
                     state.dht_errors = Some(handle.subscribe_errors());
+                    state.blocked_peer_ids = handle.blocked_peer_ids();
                     state.bootstrap_address_updates = Some(handle.subscribe_bootstrap_address());
                     state.dht_download_updates = Some(handle.subscribe_download_updates());
                     state.dht_transfer_updates = Some(handle.subscribe_transfer_updates());
@@ -576,10 +661,12 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                             member.presence = presence;
                         }
                     }
-                    RoomUpdate::PeerAnnouncement { user_id, peer_id, online } => {
+                    RoomUpdate::PeerAnnouncement { user_id, peer_id, online, capabilities } => {
                         if online {
+                            state.peer_capabilities_by_id.insert(peer_id.clone(), capabilities);
                             state.peer_ids_by_user.entry(user_id).or_default().insert(peer_id);
                         } else {
+                            state.peer_capabilities_by_id.remove(&peer_id);
                             let remove_user = if let Some(peers) = state.peer_ids_by_user.get_mut(&user_id) {
                                 peers.remove(&peer_id);
                                 peers.is_empty()
@@ -615,6 +702,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
 
             if let Some(dht) = state.dht.as_ref() {
                 state.connected_peer_ids = dht.connected_peer_ids();
+                state.blocked_peer_ids = dht.blocked_peer_ids();
             } else {
                 state.connected_peer_ids.clear();
             }
@@ -928,6 +1016,7 @@ pub fn view(state: &App, window_id: window::Id) -> Element<'_, Message> {
         Some(WindowKind::RoomPicker) => room_picker_view(state),
         Some(WindowKind::Chat) => chat_view(state),
         Some(WindowKind::Alert) => alert_view(state),
+        Some(WindowKind::Network) => network_view(state),
         None => column![text("Window unavailable")].into()
     };
     content.map(move |message| Message::Ui(window_id, Box::new(message)))
@@ -1200,6 +1289,7 @@ fn chat_view(state: &App) -> Element<'_, Message> {
         button("✉").on_press(Message::ToggleInvitePopup),
         button("Send")
             .on_press_maybe((!state.busy && !state.chat_draft.trim().is_empty()).then_some(Message::SendChat)),
+        button("Network").on_press(Message::OpenNetwork),
         button("!").on_press(Message::OpenLog),
     ]
     .spacing(8);
@@ -1424,6 +1514,88 @@ fn member_presence_rank(presence: MemberPresence) -> u8 {
     }
 }
 
+fn network_view(state: &App) -> Element<'_, Message> {
+    let mut peers = state.peer_ids_by_user.iter()
+        .flat_map(|(user_id, peer_ids)| peer_ids.iter().map(move |peer_id| (user_id.clone(), peer_id.clone())))
+        .collect::<Vec<_>>();
+    peers.sort_by(|left, right| left.1.cmp(&right.1));
+    let rows = peers.into_iter().fold(column![], |list, (user_id, peer_id)| {
+        let connected = state.connected_peer_ids.contains(&peer_id);
+        let blocked = state.blocked_peer_ids.contains(&peer_id);
+        let status = if blocked { "BLOCKED" } else if connected { "CONNECTED" } else { "ANNOUNCED · NOT CONNECTED" };
+        let capabilities = state.peer_capabilities_by_id.get(&peer_id)
+            .map(|items| items.join(", ")).filter(|items| !items.is_empty())
+            .unwrap_or_else(|| "legacy / unknown capabilities".to_owned());
+        list.push(container(column![
+            row![
+                text(status).size(10),
+                space().width(Length::Fill),
+                button("Select ID").on_press(Message::SelectPeer(peer_id.clone())),
+                button(if blocked { "Unblock" } else { "Block" }).on_press(Message::BlockPeer(peer_id.clone())),
+            ].spacing(6),
+            text(peer_id).size(12),
+            text(user_id).size(11),
+            text(format!("Capabilities: {capabilities}")).size(10),
+        ].spacing(4)).padding(9).width(Length::Fill).style(container::rounded_box))
+    });
+    let network_connected = state.dht.as_ref().is_some_and(DhtHandle::is_connected_to_network);
+    let network_status = if state.dht.is_none() { "DHT worker not running" }
+        else if network_connected { "At least one libp2p connection is active" }
+        else { "DHT worker running · waiting for peers" };
+    container(column![
+        row![
+            column![text("Network").size(25), text(network_status).size(12)].spacing(3),
+            space().width(Length::Fill),
+            button("Close").on_press(Message::CloseNetwork),
+        ],
+        text("Your advertised bootstrap address · select and copy").size(12),
+        text_input("No verified local address advertised yet", &state.bootstrap_address_copy_field)
+            .on_input(Message::BootstrapAddressCopyFieldChanged),
+        text("Add another peer's shared bootstrap multiaddress").size(12),
+        row![
+            text_input("/ip4/.../tcp/.../p2p/<peer-id>", &state.bootstrap_address_input)
+                .on_input(Message::BootstrapAddressInputChanged).width(Length::Fill),
+            button("Add peer").on_press_maybe((!state.bootstrap_address_input.trim().is_empty() && state.dht.is_some()).then_some(Message::AddBootstrapAddress)),
+        ].spacing(8),
+        text(format!("Known room peers · {} · Connected · {} · Blocked · {}",
+            peers_count(&state.peer_ids_by_user), state.connected_peer_ids.len(), state.blocked_peer_ids.len())).size(12),
+        text("Select a peer ID below to copy it. Blocking persists locally and suppresses future dials.").size(11),
+        text_input("Selected Peer ID · select and copy", &state.selected_peer_id)
+            .on_input(Message::SelectPeer),
+        scrollable(rows).height(Length::Fill),
+    ].spacing(12).padding(20).width(Length::Fill).height(Length::Fill))
+        .width(Length::Fill).height(Length::Fill).into()
+}
+fn peers_count(peers: &HashMap<String, HashSet<String>>) -> usize {
+    peers.values().map(HashSet::len).sum()
+}
+fn diagnostics_report(state: &App) -> String {
+    let mut report = format!(
+        "TheMatrix diagnostics\nVersion: {}\nDHT running: {}\nConnected peers: {}\nBlocked peers: {}\nKnown room peers: {}\n",
+        env!("CARGO_PKG_VERSION"), state.dht.is_some(), state.connected_peer_ids.len(),
+        state.blocked_peer_ids.len(), peers_count(&state.peer_ids_by_user),
+    );
+    if let Some(address) = state.bootstrap_address_updates.as_ref()
+        .and_then(|receiver| receiver.borrow().clone())
+    { report.push_str(&format!("Local advertised address: {address}\n")); }
+    report.push_str("\nPeer inventory (Matrix user ID / Peer ID / connection state):\n");
+    let mut peers = state.peer_ids_by_user.iter()
+        .flat_map(|(user_id, ids)| ids.iter().map(move |id| (user_id, id))).collect::<Vec<_>>();
+    peers.sort_by(|a,b| a.1.cmp(b.1));
+    for (user_id, peer_id) in peers {
+        let status = if state.blocked_peer_ids.contains(peer_id) { "blocked" }
+            else if state.connected_peer_ids.contains(peer_id) { "connected" } else { "announced" };
+        let caps = state.peer_capabilities_by_id.get(peer_id).map(|v| v.join(", ")).unwrap_or_default();
+        report.push_str(&format!("{user_id} / {peer_id} / {status} / {caps}\n"));
+    }
+    report.push_str("\nRecent application activity (newest first):\n");
+    for entry in state.event_log.iter().rev().take(200) {
+        report.push_str(entry); report.push_str("\n\n");
+    }
+    report.push_str("\nThis report excludes Matrix passwords, access tokens, session files, and private libp2p keys. It may contain Matrix user IDs, Peer IDs, IP addresses, and diagnostic messages. Review before sharing.\n");
+    report
+}
+
 fn alert_view(state: &App) -> Element<'_, Message> {
     let log_text = state
         .event_log
@@ -1451,6 +1623,7 @@ fn alert_view(state: &App) -> Element<'_, Message> {
             .width(Length::Fill)
             .padding(10)
             .style(container::rounded_box),
+            button("Export diagnostics…").on_press(Message::ExportDiagnostics),
             row![
                 space().width(Length::Fill),
                 button("Close").on_press(Message::CloseAlert),
@@ -1481,6 +1654,7 @@ fn open_window(kind: WindowKind, close_after: Option<window::Id>) -> Task<Messag
         WindowKind::RoomPicker => iced::Size::new(700.0, 540.0),
         WindowKind::Chat => iced::Size::new(1280.0, 900.0),
         WindowKind::Alert => iced::Size::new(900.0, 700.0),
+        WindowKind::Network => iced::Size::new(980.0, 760.0),
     };
     let (id, open) = window::open(window::Settings {
         size,

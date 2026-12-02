@@ -133,6 +133,25 @@ pub fn verify_announcement(body: &str, matrix_sender: &str) -> Option<(String, O
     Some((peer_id.to_string(), Some(address)))
 }
 
+
+/// Capabilities this client understands for protocol v1.
+pub const SUPPORTED_CAPABILITIES: &[&str] = &["kad", "file-transfer", "relay", "quic"];
+
+/// Return the authenticated intersection between the remote announcement and
+/// this implementation's feature set. Unknown optional capabilities are
+/// ignored; Kademlia remains mandatory for discovery announcements.
+pub fn negotiated_capabilities(body: &str, matrix_sender: &str) -> Option<Vec<String>> {
+    verify_announcement(body, matrix_sender)?;
+    let envelope: SignedAnnouncement =
+        serde_json::from_str(body.strip_prefix(ANNOUNCEMENT_PREFIX)?).ok()?;
+    let mut negotiated = envelope.payload.capabilities.into_iter()
+        .filter(|capability| SUPPORTED_CAPABILITIES.contains(&capability.as_str()))
+        .collect::<Vec<_>>();
+    negotiated.sort();
+    negotiated.dedup();
+    Some(negotiated)
+}
+
 fn unix_time() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
