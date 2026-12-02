@@ -132,6 +132,7 @@ pub struct DhtHandle {
     network_available: watch::Receiver<bool>,
     connected_peer_ids: watch::Receiver<HashSet<String>>,
     download_updates: broadcast::Sender<String>,
+    transfer_updates: broadcast::Sender<transfer::TransferProgress>,
 }
 
 impl fmt::Debug for DhtHandle {
@@ -159,6 +160,12 @@ impl DhtHandle {
 
     pub fn subscribe_download_updates(&self) -> broadcast::Receiver<String> {
         self.download_updates.subscribe()
+    }
+
+    pub fn subscribe_transfer_updates(
+        &self,
+    ) -> broadcast::Receiver<transfer::TransferProgress> {
+        self.transfer_updates.subscribe()
     }
 
     pub fn is_connected_to_network(&self) -> bool {
@@ -202,6 +209,7 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
     let (network_tx, network_rx) = watch::channel(false);
     let (peer_ids_tx, peer_ids_rx) = watch::channel(HashSet::<String>::new());
     let (download_updates, _) = broadcast::channel::<String>(128);
+    let (transfer_updates, _) = broadcast::channel::<transfer::TransferProgress>(128);
     let (announcement_tx, mut announcement_rx) = mpsc::channel::<String>(64);
     let (offer_tx, mut offer_rx) = mpsc::channel::<FileOffer>(64);
     matrix.subscribe_dht_announcements(announcement_tx, offer_tx);
@@ -230,6 +238,7 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
 
     let worker_errors = errors_tx.clone();
     let worker_updates = download_updates.clone();
+    let worker_transfer_updates = transfer_updates.clone();
     let worker_command_sender = tx.clone();
     tokio::spawn(async move {
         if let Err(error) = run_node(
@@ -242,6 +251,7 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
                 network_available_tx: network_tx,
                 connected_peer_ids_tx: peer_ids_tx,
                 download_updates: worker_updates.clone(),
+                transfer_updates: worker_transfer_updates.clone(),
             },
         )
         .await
@@ -260,6 +270,7 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
         network_available: network_rx,
         connected_peer_ids: peer_ids_rx,
         download_updates,
+        transfer_updates,
     })
 }
 
@@ -324,6 +335,7 @@ struct WorkerChannels {
     network_available_tx: watch::Sender<bool>,
     connected_peer_ids_tx: watch::Sender<HashSet<String>>,
     download_updates: broadcast::Sender<String>,
+    transfer_updates: broadcast::Sender<transfer::TransferProgress>,
 }
 
 async fn run_node(
@@ -338,6 +350,7 @@ async fn run_node(
         network_available_tx,
         connected_peer_ids_tx,
         download_updates,
+        transfer_updates,
     } = channels;
 
     // This is only a dial candidate for a brand-new room. AutoNAT must
@@ -503,6 +516,14 @@ async fn run_node(
                             continue;
                         }
                         let _ = download_updates.send(format!("Looking for providers for {}…", offer.filename));
+                        let _ = transfer_updates.send(transfer::TransferProgress {
+                            transfer_id: offer.transfer_id.clone(),
+                            filename: offer.filename.clone(),
+                            direction: transfer::TransferDirection::Incoming,
+                            phase: transfer::TransferPhase::Discovering,
+                            completed_bytes: 0,
+                            total_bytes: offer.total_bytes,
+                        });
                         let query = swarm.behaviour_mut().kademlia.get_providers(provider_key(&offer.sha256));
                         pending_offer_queries.insert(query, (offer, attempt));
                     }
@@ -755,6 +776,14 @@ async fn run_node(
                             if entry.next_chunk == 0 && !entry.providers.is_empty() && pending_requests.values().all(|request| request.transfer_id != offer.transfer_id) {
                                 start_next_batch(&mut swarm, entry, &mut pending_requests);
                                 let _ = download_updates.send(format!("Found {} provider(s) for {}; starting direct download…", entry.providers.len(), offer.filename));
+                                let _ = transfer_updates.send(transfer::TransferProgress {
+                                    transfer_id: offer.transfer_id.clone(),
+                                    filename: offer.filename.clone(),
+                                    direction: transfer::TransferDirection::Incoming,
+                                    phase: transfer::TransferPhase::Transferring,
+                                    completed_bytes: 0,
+                                    total_bytes: offer.total_bytes,
+                                });
                             }
                             let _ = attempt;
                         }
@@ -774,6 +803,14 @@ async fn run_node(
                                 });
                             } else if !downloads.contains_key(&offer.transfer_id) {
                                 let _ = download_updates.send(format!("No provider found for {} after {} attempts.", offer.filename, MAX_LOOKUP_RETRIES));
+                                let _ = transfer_updates.send(transfer::TransferProgress {
+                                    transfer_id: offer.transfer_id.clone(),
+                                    filename: offer.filename.clone(),
+                                    direction: transfer::TransferDirection::Incoming,
+                                    phase: transfer::TransferPhase::Failed,
+                                    completed_bytes: 0,
+                                    total_bytes: offer.total_bytes,
+                                });
                             }
                         }
                     }
@@ -831,6 +868,17 @@ async fn run_node(
                                             }
                                             if batch_ok {
                                                 state.next_chunk = pending.first_chunk + pending.chunk_count;
+                                                let completed_bytes = (state.next_chunk as u64)
+                                                    .saturating_mul(transfer::CHUNK_SIZE as u64)
+                                                    .min(state.offer.total_bytes);
+                                                let _ = transfer_updates.send(transfer::TransferProgress {
+                                                    transfer_id: state.offer.transfer_id.clone(),
+                                                    filename: state.offer.filename.clone(),
+                                                    direction: transfer::TransferDirection::Incoming,
+                                                    phase: transfer::TransferPhase::Transferring,
+                                                    completed_bytes,
+                                                    total_bytes: state.offer.total_bytes,
+                                                });
                                                 if state.next_chunk < state.offer.total_chunks {
                                                     start_next_batch(&mut swarm, state, &mut pending_requests);
                                                 } else if let Some(ciphertext) = state.ciphertext.take() {
@@ -850,9 +898,25 @@ async fn run_node(
                                                                     warn!(%error, transfer_id = %finished.offer.transfer_id, "download succeeded but completed-transfer journal could not be saved; the offer may replay after restart");
                                                                 }
                                                                 let _ = download_updates.send(format!("Downloaded {} from {} to {}", finished.offer.filename, pending.provider, path.display()));
+                                                                let _ = transfer_updates.send(transfer::TransferProgress {
+                                                                    transfer_id: finished.offer.transfer_id.clone(),
+                                                                    filename: finished.offer.filename.clone(),
+                                                                    direction: transfer::TransferDirection::Incoming,
+                                                                    phase: transfer::TransferPhase::Complete,
+                                                                    completed_bytes: finished.offer.total_bytes,
+                                                                    total_bytes: finished.offer.total_bytes,
+                                                                });
                                                             }
                                                             Err(error) => {
                                                                 let _ = download_updates.send(format!("Download of {} failed verification/save: {error:#}", finished.offer.filename));
+                                                                let _ = transfer_updates.send(transfer::TransferProgress {
+                                                                    transfer_id: finished.offer.transfer_id.clone(),
+                                                                    filename: finished.offer.filename.clone(),
+                                                                    direction: transfer::TransferDirection::Incoming,
+                                                                    phase: transfer::TransferPhase::Failed,
+                                                                    completed_bytes: finished.offer.total_bytes,
+                                                                    total_bytes: finished.offer.total_bytes,
+                                                                });
                                                             }
                                                         }
                                                     }
@@ -863,6 +927,7 @@ async fn run_node(
                                                     &mut pending_requests,
                                                     &pending.transfer_id,
                                                     &download_updates,
+                                                    &transfer_updates,
                                                 );
                                             }
                                         }
@@ -873,6 +938,7 @@ async fn run_node(
                                             &mut pending_requests,
                                             &pending.transfer_id,
                                             &download_updates,
+                                            &transfer_updates,
                                         );
                                     }
                                 }
@@ -892,6 +958,7 @@ async fn run_node(
                                 &mut pending_requests,
                                 &pending.transfer_id,
                                 &download_updates,
+                                &transfer_updates,
                             );
                         }
                     }
@@ -956,6 +1023,7 @@ fn retry_provider(
     pending: &mut HashMap<request_response::OutboundRequestId, PendingFileRequest>,
     transfer_id: &str,
     updates: &broadcast::Sender<String>,
+    transfer_updates: &broadcast::Sender<transfer::TransferProgress>,
 ) {
     if let Some(state) = downloads.get_mut(transfer_id) {
         state.provider_index += 1;
@@ -966,9 +1034,20 @@ fn retry_provider(
             let _ = updates.send(format!("Retrying {} from another provider…", state.offer.filename));
             start_next_batch(swarm, state, pending);
         } else {
+            let failed = transfer::TransferProgress {
+                transfer_id: state.offer.transfer_id.clone(),
+                filename: state.offer.filename.clone(),
+                direction: transfer::TransferDirection::Incoming,
+                phase: transfer::TransferPhase::Failed,
+                completed_bytes: (state.next_chunk as u64)
+                    .saturating_mul(transfer::CHUNK_SIZE as u64)
+                    .min(state.offer.total_bytes),
+                total_bytes: state.offer.total_bytes,
+            };
             let name = state.offer.filename.clone();
             downloads.remove(transfer_id);
             let _ = updates.send(format!("All providers failed for {name}."));
+            let _ = transfer_updates.send(failed);
         }
     }
 }

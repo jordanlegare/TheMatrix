@@ -110,6 +110,7 @@ pub struct MatrixController {
     authorized_users: Arc<RwLock<HashMap<String, bool>>>,
     member_presence: Arc<RwLock<HashMap<String, MemberPresence>>>,
     room_updates: broadcast::Sender<RoomUpdate>,
+    transfer_updates: broadcast::Sender<transfer::TransferProgress>,
     packet_receiver: PacketReceiver,
     data_dir: PathBuf,
     downloads_dir: PathBuf,
@@ -183,6 +184,7 @@ impl MatrixController {
         let member_presence = Arc::new(RwLock::new(HashMap::<String, MemberPresence>::new()));
         let room_id = Arc::new(RwLock::new(None));
         let (room_updates, _) = broadcast::channel(256);
+        let (transfer_updates, _) = broadcast::channel(256);
 
         let downloads_dir = dirs::download_dir()
             .unwrap_or_else(|| data_dir.join("Downloads").to_path_buf())
@@ -192,7 +194,11 @@ impl MatrixController {
             .await
             .map(|value| value.trim().eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        let packet_receiver = PacketReceiver::new(downloads_dir.clone(), auto_download_enabled);
+        let packet_receiver = PacketReceiver::new(
+            downloads_dir.clone(),
+            auto_download_enabled,
+            transfer_updates.clone(),
+        );
         packet_receiver.register(
             &client,
             authorized_users.clone(),
@@ -373,6 +379,7 @@ impl MatrixController {
             authorized_users,
             member_presence,
             room_updates,
+            transfer_updates,
             packet_receiver,
             data_dir,
             downloads_dir,
@@ -388,6 +395,12 @@ impl MatrixController {
 
     pub fn subscribe_room_updates(&self) -> broadcast::Receiver<RoomUpdate> {
         self.room_updates.subscribe()
+    }
+
+    pub fn subscribe_transfer_updates(
+        &self,
+    ) -> broadcast::Receiver<transfer::TransferProgress> {
+        self.transfer_updates.subscribe()
     }
 
     pub fn active_room_id(&self) -> Option<String> {
@@ -550,9 +563,17 @@ impl MatrixController {
         let room_id = self.current_room_id()?;
         self.ensure_all_members_authorized(&room_id).await?;
         if let Some(dht) = dht.filter(|handle| handle.is_connected_to_network()) {
-            transfer::send_file_p2p(&self.client, &room_id, file_path, &self.data_dir, dht).await
+            transfer::send_file_p2p(
+                &self.client,
+                &room_id,
+                file_path,
+                &self.data_dir,
+                dht,
+                &self.transfer_updates,
+            )
+            .await
         } else {
-            transfer::send_file(&self.client, &room_id, file_path).await
+            transfer::send_file(&self.client, &room_id, file_path, &self.transfer_updates).await
         }
     }
 

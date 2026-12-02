@@ -15,7 +15,7 @@ use matrix_sdk::{
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
+use tokio::sync::{broadcast, Mutex};
 use tracing::{info, warn};
 
 use crate::{
@@ -48,6 +48,32 @@ pub struct FileOffer {
     pub key_b64: String,
     pub nonce_b64: String,
     pub capability_b64: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferDirection {
+    Incoming,
+    Outgoing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferPhase {
+    Preparing,
+    Discovering,
+    Transferring,
+    Offered,
+    Complete,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+pub struct TransferProgress {
+    pub transfer_id: String,
+    pub filename: String,
+    pub direction: TransferDirection,
+    pub phase: TransferPhase,
+    pub completed_bytes: u64,
+    pub total_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,6 +152,7 @@ struct IncomingTransfer {
     buffer: Option<Vec<u8>>,
     received_chunks: Vec<bool>,
     received_count: usize,
+    received_bytes: u64,
 }
 
 #[derive(Clone)]
@@ -133,14 +160,20 @@ pub struct PacketReceiver {
     downloads_dir: PathBuf,
     transfers: Arc<Mutex<HashMap<String, IncomingTransfer>>>,
     auto_download: Arc<AtomicBool>,
+    transfer_updates: broadcast::Sender<TransferProgress>,
 }
 
 impl PacketReceiver {
-    pub fn new(downloads_dir: PathBuf, auto_download: bool) -> Self {
+    pub fn new(
+        downloads_dir: PathBuf,
+        auto_download: bool,
+        transfer_updates: broadcast::Sender<TransferProgress>,
+    ) -> Self {
         Self {
             downloads_dir,
             transfers: Arc::new(Mutex::new(HashMap::new())),
             auto_download: Arc::new(AtomicBool::new(auto_download)),
+            transfer_updates,
         }
     }
 
@@ -245,8 +278,18 @@ impl PacketReceiver {
                         buffer: None,
                         received_chunks: vec![false; total_chunks as usize],
                         received_count: 0,
+                        received_bytes: 0,
+                    };
+                    let update = TransferProgress {
+                        transfer_id: transfer_id.clone(),
+                        filename: incoming.filename.clone(),
+                        direction: TransferDirection::Incoming,
+                        phase: TransferPhase::Transferring,
+                        completed_bytes: 0,
+                        total_bytes: incoming.total_bytes,
                     };
                     self.transfers.lock().await.insert(transfer_id, incoming);
+                    let _ = self.transfer_updates.send(update);
                 }
                 WirePacket::Chunk {
                     transfer_id,
@@ -267,7 +310,20 @@ impl PacketReceiver {
                             bail!("protocol-v2 chunk cannot be applied to a legacy transfer");
                         }
                         let expected_len = expected_chunk_len(state.encrypted_bytes, index)?;
+                        let was_received = state.received_chunks[index];
+                        let chunk_len = chunk.len() as u64;
                         let complete = store_transport_chunk(state, index, chunk, expected_len)?;
+                        if !was_received {
+                            state.received_bytes = state.received_bytes.saturating_add(chunk_len);
+                        }
+                        let _ = self.transfer_updates.send(TransferProgress {
+                            transfer_id: state.transfer_id.clone(),
+                            filename: state.filename.clone(),
+                            direction: TransferDirection::Incoming,
+                            phase: TransferPhase::Transferring,
+                            completed_bytes: state.received_bytes,
+                            total_bytes: state.total_bytes,
+                        });
                         if complete {
                             transfers.remove(&transfer_id)
                         } else {
@@ -331,8 +387,18 @@ impl PacketReceiver {
                         buffer: None,
                         received_chunks: vec![false; total_chunks],
                         received_count: 0,
+                        received_bytes: 0,
+                    };
+                    let update = TransferProgress {
+                        transfer_id: transfer_id.clone(),
+                        filename: incoming.filename.clone(),
+                        direction: TransferDirection::Incoming,
+                        phase: TransferPhase::Transferring,
+                        completed_bytes: 0,
+                        total_bytes: incoming.total_bytes,
                     };
                     self.transfers.lock().await.insert(transfer_id, incoming);
+                    let _ = self.transfer_updates.send(update);
                 }
                 LegacyWirePacket::Chunk {
                     transfer_id,
@@ -366,12 +432,25 @@ impl PacketReceiver {
                             let aad = aad_for(&transfer_id, index as u64, state.total_chunks as u32);
                             let plaintext = decrypt_chunk(&state.key, &nonce, &aad, &ciphertext)?;
                             let expected_len = expected_chunk_len(state.total_bytes, index_usize)?;
+                            let was_received = state.received_chunks[index_usize];
+                            let chunk_len = plaintext.len() as u64;
                             let complete = store_transport_chunk(
                                 state,
                                 index_usize,
                                 plaintext,
                                 expected_len,
                             )?;
+                            if !was_received {
+                                state.received_bytes = state.received_bytes.saturating_add(chunk_len);
+                            }
+                            let _ = self.transfer_updates.send(TransferProgress {
+                                transfer_id: state.transfer_id.clone(),
+                                filename: state.filename.clone(),
+                                direction: TransferDirection::Incoming,
+                                phase: TransferPhase::Transferring,
+                                completed_bytes: state.received_bytes,
+                                total_bytes: state.total_bytes,
+                            });
                             if complete {
                                 transfers.remove(&transfer_id)
                             } else {
@@ -390,7 +469,27 @@ impl PacketReceiver {
         Ok(())
     }
 
-    async fn finish_transfer(&self, mut state: IncomingTransfer) -> Result<()> {
+    async fn finish_transfer(&self, state: IncomingTransfer) -> Result<()> {
+        let pending = TransferProgress {
+            transfer_id: state.transfer_id.clone(),
+            filename: state.filename.clone(),
+            direction: TransferDirection::Incoming,
+            phase: TransferPhase::Transferring,
+            completed_bytes: state.total_bytes,
+            total_bytes: state.total_bytes,
+        };
+        let result = self.finish_transfer_inner(state).await;
+        let mut completed = pending;
+        completed.phase = if result.is_ok() {
+            TransferPhase::Complete
+        } else {
+            TransferPhase::Failed
+        };
+        let _ = self.transfer_updates.send(completed);
+        result
+    }
+
+    async fn finish_transfer_inner(&self, mut state: IncomingTransfer) -> Result<()> {
         if state.received_count != state.total_chunks {
             bail!("transfer was marked complete before all chunks arrived");
         }
@@ -616,6 +715,7 @@ pub async fn send_file_p2p(
     file_path: &Path,
     data_dir: &Path,
     dht: &DhtHandle,
+    updates: &broadcast::Sender<TransferProgress>,
 ) -> Result<String> {
     let mut bytes = tokio::fs::read(file_path)
         .await
@@ -634,6 +734,14 @@ pub async fn send_file_p2p(
     let total_bytes = bytes.len() as u64;
     let digest = hex::encode(Sha256::digest(&bytes));
     let transfer_id = uuid::Uuid::new_v4().to_string();
+    let _ = updates.send(TransferProgress {
+        transfer_id: transfer_id.clone(),
+        filename: filename.clone(),
+        direction: TransferDirection::Outgoing,
+        phase: TransferPhase::Preparing,
+        completed_bytes: 0,
+        total_bytes,
+    });
     let (key, _) = generate_transfer_material()?;
     let nonce = generate_file_nonce()?;
     let encrypted_bytes = total_bytes + GCM_TAG_LEN as u64;
@@ -692,6 +800,14 @@ pub async fn send_file_p2p(
         capability_b64: Some(offer.capability_b64.clone()),
     };
     send_packet(&room, &manifest).await?;
+    let _ = updates.send(TransferProgress {
+        transfer_id: offer.transfer_id.clone(),
+        filename: offer.filename.clone(),
+        direction: TransferDirection::Outgoing,
+        phase: TransferPhase::Offered,
+        completed_bytes: 0,
+        total_bytes,
+    });
     info!(digest = %digest, encrypted_bytes, "published whole-file encrypted P2P manifest to the Matrix room");
     Ok(digest)
 }
@@ -788,7 +904,12 @@ async fn save_verified_bytes(
     Ok(output)
 }
 
-pub async fn send_file(client: &Client, room_id: &matrix_sdk::ruma::RoomId, file_path: &Path) -> Result<String> {
+pub async fn send_file(
+    client: &Client,
+    room_id: &matrix_sdk::ruma::RoomId,
+    file_path: &Path,
+    updates: &broadcast::Sender<TransferProgress>,
+) -> Result<String> {
     let mut bytes = tokio::fs::read(file_path)
         .await
         .with_context(|| format!("could not read {}", file_path.display()))?;
@@ -806,6 +927,14 @@ pub async fn send_file(client: &Client, room_id: &matrix_sdk::ruma::RoomId, file
     let total_bytes = bytes.len() as u64;
     let digest = hex::encode(Sha256::digest(&bytes));
     let transfer_id = uuid::Uuid::new_v4().to_string();
+    let _ = updates.send(TransferProgress {
+        transfer_id: transfer_id.clone(),
+        filename: filename.clone(),
+        direction: TransferDirection::Outgoing,
+        phase: TransferPhase::Preparing,
+        completed_bytes: 0,
+        total_bytes,
+    });
     let (key, _) = generate_transfer_material()?;
     let nonce = generate_file_nonce()?;
     let encrypted_bytes = total_bytes + GCM_TAG_LEN as u64;
@@ -824,7 +953,7 @@ pub async fn send_file(client: &Client, room_id: &matrix_sdk::ruma::RoomId, file
 
     let manifest = WirePacket::Manifest {
         transfer_id: transfer_id.clone(),
-        filename,
+        filename: filename.clone(),
         total_bytes,
         encrypted_bytes,
         total_chunks,
@@ -844,7 +973,24 @@ pub async fn send_file(client: &Client, room_id: &matrix_sdk::ruma::RoomId, file
             ciphertext_b64: STANDARD.encode(ciphertext_slice),
         };
         send_packet(&room, &packet).await?;
+        let completed_bytes = (((index + 1) * CHUNK_SIZE).min(total_bytes as usize)) as u64;
+        let _ = updates.send(TransferProgress {
+            transfer_id: transfer_id.clone(),
+            filename: filename.clone(),
+            direction: TransferDirection::Outgoing,
+            phase: TransferPhase::Transferring,
+            completed_bytes,
+            total_bytes,
+        });
     }
+    let _ = updates.send(TransferProgress {
+        transfer_id,
+        filename,
+        direction: TransferDirection::Outgoing,
+        phase: TransferPhase::Complete,
+        completed_bytes: total_bytes,
+        total_bytes,
+    });
     Ok(digest)
 }
 
@@ -916,6 +1062,7 @@ mod tests {
             buffer: None,
             received_chunks: vec![false; total_chunks],
             received_count: 0,
+            received_bytes: 0,
         };
         for (index, chunk) in ciphertext.chunks(CHUNK_SIZE).enumerate().rev() {
             let expected_len = expected_chunk_len(encrypted_bytes as u64, index)
