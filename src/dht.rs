@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt,
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
     path::{Path, PathBuf},
     io::ErrorKind,
     time::Duration,
@@ -33,6 +33,12 @@ pub const DEFAULT_LISTEN_PORT: u16 = 4001;
 const FALLBACK_AFTER: Duration = Duration::from_secs(5 * 60);
 const LOOKUP_RETRY_DELAY: Duration = Duration::from_secs(15);
 const EXTERNAL_IP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(8);
+const UPNP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
+const UPNP_RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const UPNP_LEASE_DURATION_SECS: u32 = 60 * 60;
+const UPNP_RENEW_INTERVAL: Duration = Duration::from_secs(30 * 60);
+const UPNP_MAPPING_DESCRIPTION: &str = "TheMatrix libp2p";
+const MAX_UPNP_MAPPING_ENTRIES: u32 = 1024;
 const IDENTIFY_PROTOCOL: &str = "/thematrix/1.0.0";
 const CANDIDATE_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_CANDIDATE/1 ";
 const RELAY_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_RELAY/1 ";
@@ -329,6 +335,286 @@ struct PendingFileRequest {
     chunk_count: u32,
 }
 
+type UpnpGateway = igd_next::aio::Gateway<igd_next::aio::tokio::Tokio>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpnpMappingState {
+    Missing,
+    Existing,
+    Managed,
+}
+
+impl UpnpMappingState {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Missing => "unavailable",
+            Self::Existing => "already configured",
+            Self::Managed => "mapped",
+        }
+    }
+}
+
+struct UpnpPortMappings {
+    gateway: UpnpGateway,
+    local_addr: SocketAddr,
+    tcp: UpnpMappingState,
+    udp: UpnpMappingState,
+}
+
+async fn find_upnp_mapping(
+    gateway: &UpnpGateway,
+    protocol: igd_next::PortMappingProtocol,
+    external_port: u16,
+) -> Result<Option<igd_next::PortMappingEntry>> {
+    for index in 0..MAX_UPNP_MAPPING_ENTRIES {
+        match gateway.get_generic_port_mapping_entry(index).await {
+            Ok(entry)
+                if entry.external_port == external_port && entry.protocol == protocol =>
+            {
+                return Ok(Some(entry));
+            }
+            Ok(_) => {}
+            Err(igd_next::GetGenericPortMappingEntryError::SpecifiedArrayIndexInvalid) => {
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(error).context("could not inspect existing UPnP port mappings");
+            }
+        }
+    }
+
+    bail!(
+        "router has at least {MAX_UPNP_MAPPING_ENTRIES} UPnP entries; refusing to overwrite an uninspected mapping"
+    );
+}
+
+async fn ensure_upnp_mapping(
+    gateway: &UpnpGateway,
+    protocol: igd_next::PortMappingProtocol,
+    local_addr: SocketAddr,
+) -> Result<UpnpMappingState> {
+    if let Some(existing) =
+        find_upnp_mapping(gateway, protocol, local_addr.port()).await?
+    {
+        let maps_to_this_listener = existing.enabled
+            && existing.internal_client.parse::<IpAddr>().ok() == Some(local_addr.ip())
+            && existing.internal_port == local_addr.port()
+            && existing.remote_host.is_empty();
+
+        if maps_to_this_listener {
+            if existing.port_mapping_description == UPNP_MAPPING_DESCRIPTION {
+                // A prior TheMatrix run may have exited before it could remove
+                // its lease. Reassert the finite lease so this process owns it.
+                gateway
+                    .add_port(
+                        protocol,
+                        local_addr.port(),
+                        local_addr,
+                        UPNP_LEASE_DURATION_SECS,
+                        UPNP_MAPPING_DESCRIPTION,
+                    )
+                    .await
+                    .context("could not renew the existing TheMatrix UPnP mapping")?;
+                return Ok(UpnpMappingState::Managed);
+            }
+
+            // Do not take ownership of or delete a user's pre-existing rule.
+            return Ok(UpnpMappingState::Existing);
+        }
+
+        bail!(
+            "external {protocol:?} port {} is already mapped to {}:{}; leaving that router rule unchanged",
+            local_addr.port(),
+            existing.internal_client,
+            existing.internal_port
+        );
+    }
+
+    gateway
+        .add_port(
+            protocol,
+            local_addr.port(),
+            local_addr,
+            UPNP_LEASE_DURATION_SECS,
+            UPNP_MAPPING_DESCRIPTION,
+        )
+        .await
+        .with_context(|| format!("router refused the UPnP {protocol:?} mapping for port {}", local_addr.port()))?;
+
+    Ok(UpnpMappingState::Managed)
+}
+
+impl UpnpPortMappings {
+    async fn update_protocol(&mut self, protocol: igd_next::PortMappingProtocol) -> bool {
+        let state = match protocol {
+            igd_next::PortMappingProtocol::TCP => self.tcp,
+            igd_next::PortMappingProtocol::UDP => self.udp,
+        };
+
+        if state == UpnpMappingState::Existing {
+            return true;
+        }
+
+        if state == UpnpMappingState::Managed {
+            return match self
+                .gateway
+                .add_port(
+                    protocol,
+                    self.local_addr.port(),
+                    self.local_addr,
+                    UPNP_LEASE_DURATION_SECS,
+                    UPNP_MAPPING_DESCRIPTION,
+                )
+                .await
+            {
+                Ok(()) => {
+                    tracing::debug!(?protocol, port = self.local_addr.port(), "renewed UPnP port mapping");
+                    true
+                }
+                Err(error) => {
+                    warn!(%error, ?protocol, port = self.local_addr.port(), "could not renew UPnP port mapping; it remains leased until its current expiry");
+                    false
+                }
+            };
+        }
+
+        match ensure_upnp_mapping(&self.gateway, protocol, self.local_addr).await {
+            Ok(new_state) => {
+                tracing::info!(?protocol, state = new_state.label(), port = self.local_addr.port(), "UPnP mapping state updated");
+                match protocol {
+                    igd_next::PortMappingProtocol::TCP => self.tcp = new_state,
+                    igd_next::PortMappingProtocol::UDP => self.udp = new_state,
+                }
+                true
+            }
+            Err(error) => {
+                warn!(%error, ?protocol, port = self.local_addr.port(), "UPnP mapping attempt failed");
+                false
+            }
+        }
+    }
+
+    async fn refresh(&mut self) -> bool {
+        let tcp_ok = self.update_protocol(igd_next::PortMappingProtocol::TCP).await;
+        let udp_ok = self.update_protocol(igd_next::PortMappingProtocol::UDP).await;
+        tcp_ok && udp_ok
+    }
+
+    async fn remove_owned_mappings(&self) {
+        for (protocol, state) in [
+            (igd_next::PortMappingProtocol::TCP, self.tcp),
+            (igd_next::PortMappingProtocol::UDP, self.udp),
+        ] {
+            if state == UpnpMappingState::Managed {
+                if let Err(error) = self.gateway.remove_port(protocol, self.local_addr.port()).await {
+                    warn!(%error, ?protocol, port = self.local_addr.port(), "could not remove TheMatrix UPnP mapping during shutdown");
+                } else {
+                    info!(?protocol, port = self.local_addr.port(), "removed TheMatrix UPnP mapping");
+                }
+            }
+        }
+    }
+}
+
+fn local_ipv4_for_gateway(gateway_ip: IpAddr) -> Result<Ipv4Addr> {
+    let IpAddr::V4(gateway_ip) = gateway_ip else {
+        bail!("UPnP gateway did not advertise an IPv4 address");
+    };
+
+    // A connected UDP socket asks the OS which interface it would use to
+    // reach the router. No packet is sent; the selected address is used as
+    // the internal client in the router's port-mapping table.
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        .context("could not open a UDP socket to identify the LAN interface")?;
+    socket
+        .connect((gateway_ip, 80))
+        .context("could not determine the LAN route to the UPnP gateway")?;
+    let IpAddr::V4(local_ip) = socket
+        .local_addr()
+        .context("could not read the selected LAN interface address")?
+        .ip()
+    else {
+        bail!("selected LAN interface does not have an IPv4 address");
+    };
+
+    if local_ip.is_unspecified() || local_ip.is_loopback() {
+        bail!("selected LAN interface address is not usable for an UPnP mapping");
+    }
+    Ok(local_ip)
+}
+
+async fn discover_upnp_port_mappings(
+    listen_port: u16,
+    updates: &broadcast::Sender<String>,
+    report_unavailable: bool,
+) -> Option<UpnpPortMappings> {
+    use igd_next::{SearchOptions, aio::tokio::search_gateway};
+
+    let mut search = SearchOptions::default();
+    search.timeout = Some(UPNP_DISCOVERY_TIMEOUT);
+    let gateway = match tokio::time::timeout(
+        UPNP_DISCOVERY_TIMEOUT + Duration::from_secs(1),
+        search_gateway(search),
+    )
+    .await
+    {
+        Ok(Ok(gateway)) => gateway,
+        Ok(Err(error)) => {
+            if report_unavailable {
+                info!(%error, "no UPnP IGD gateway found; manual forwarding or relay connectivity remains available");
+                let _ = updates.send(format!("UPnP unavailable: {error}. Manual port forwarding or relay connectivity remains available."));
+            } else {
+                tracing::debug!(%error, "UPnP gateway is still unavailable");
+            }
+            return None;
+        }
+        Err(_) => {
+            if report_unavailable {
+                info!("UPnP gateway discovery timed out; manual forwarding or relay connectivity remains available");
+                let _ = updates.send("UPnP gateway discovery timed out. Manual port forwarding or relay connectivity remains available.".to_owned());
+            } else {
+                tracing::debug!("UPnP gateway discovery is still timing out");
+            }
+            return None;
+        }
+    };
+
+    let local_ip = match local_ipv4_for_gateway(gateway.addr.ip()) {
+        Ok(local_ip) => local_ip,
+        Err(error) => {
+            warn!(%error, gateway = %gateway.addr, "could not select the local IPv4 address for UPnP");
+            let _ = updates.send(format!("UPnP unavailable: {error}"));
+            return None;
+        }
+    };
+    let local_addr = SocketAddr::new(IpAddr::V4(local_ip), listen_port);
+
+    let mut mappings = UpnpPortMappings {
+        gateway,
+        local_addr,
+        tcp: UpnpMappingState::Missing,
+        udp: UpnpMappingState::Missing,
+    };
+    mappings.refresh().await;
+
+    let message = format!(
+        "UPnP router {} · TCP {listen_port}: {} · UDP {listen_port}: {}",
+        mappings.gateway.addr,
+        mappings.tcp.label(),
+        mappings.udp.label()
+    );
+    let _ = updates.send(message);
+    info!(
+        gateway = %mappings.gateway.addr,
+        local = %mappings.local_addr,
+        tcp = mappings.tcp.label(),
+        udp = mappings.udp.label(),
+        "UPnP port mapping discovery completed"
+    );
+
+    Some(mappings)
+}
+
 struct WorkerChannels {
     command_sender: mpsc::Sender<Command>,
     bootstrap_address_tx: watch::Sender<Option<String>>,
@@ -475,10 +761,30 @@ async fn run_node(
         }
     }
 
+    let mut upnp_mappings = discover_upnp_port_mappings(listen_port, &download_updates, true).await;
+    let mut upnp_timer = tokio::time::interval(UPNP_RETRY_INTERVAL);
+    upnp_timer.tick().await;
+    let mut last_upnp_renewal = tokio::time::Instant::now();
+
     let mut connected_peer_ids = HashSet::<String>::new();
 
+    let mut shutdown_ack = None;
     loop {
         tokio::select! {
+            _ = upnp_timer.tick() => {
+                if let Some(mappings) = upnp_mappings.as_mut() {
+                    let mapping_missing = mappings.tcp == UpnpMappingState::Missing
+                        || mappings.udp == UpnpMappingState::Missing;
+                    if (mapping_missing || last_upnp_renewal.elapsed() >= UPNP_RENEW_INTERVAL)
+                        && mappings.refresh().await
+                    {
+                        last_upnp_renewal = tokio::time::Instant::now();
+                    }
+                } else {
+                    upnp_mappings = discover_upnp_port_mappings(listen_port, &download_updates, false).await;
+                    last_upnp_renewal = tokio::time::Instant::now();
+                }
+            }
             _ = &mut fallback_timer, if !connected_to_bootstrap && !fallback_attempted && !server_mode => {
                 promote_to_server(&mut swarm);
                 fallback_attempted = true;
@@ -595,7 +901,7 @@ async fn run_node(
                         connected_peer_ids.clear();
                         let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
                         let _ = bootstrap_address_tx.send(None);
-                        let _ = completed.send(());
+                        shutdown_ack = Some(completed);
                         break;
                     }
                 }
@@ -967,6 +1273,13 @@ async fn run_node(
                 }
             }
         }
+    }
+
+    if let Some(mappings) = upnp_mappings.as_ref() {
+        mappings.remove_owned_mappings().await;
+    }
+    if let Some(completed) = shutdown_ack {
+        let _ = completed.send(());
     }
     Ok(())
 }
