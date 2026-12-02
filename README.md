@@ -11,7 +11,7 @@ TheMatrix is an experimental Rust desktop application for sharing files through 
 - Text chat, a room member list, and a recent-message timeline.
 - Local sender authorization, a confirmation step before sending an invitation, and a confirmation step before sharing a file.
 - Automatic acceptance of incoming Matrix room invitations. The client retries a failed join up to eight times with increasing delays, then switches the active chat to the newly joined room.
-- Per-file AES-256-GCM encryption, 24 KiB chunks, and receiver-side integrity checks.
+- Per-file AES-256-GCM encryption in one authenticated operation, followed by 24 KiB transport chunks and receiver-side integrity checks.
 - An opt-in automatic-download setting. It is off on a fresh installation and the preference is saved locally.
 - Automatic startup of the libp2p discovery worker after a room is selected.
 - Kademlia provider discovery, TCP and QUIC transports, AutoNAT reachability checks, Circuit Relay v2, and DCUtR hole punching.
@@ -25,17 +25,18 @@ Matrix is used for room communication, transfer offers, and peer-address announc
 
 ### Matrix file transfer
 
-When the sender's DHT worker is unavailable or has no connected libp2p peer at the time of sharing, the sender posts the encrypted manifest and encrypted chunks as Matrix room messages. The receiving client processes those packets only when automatic downloads are enabled and the sender is in that installation's local sender allow-list.
+When the sender's DHT worker is unavailable or has no connected libp2p peer at the time of sharing, the sender posts an encrypted manifest and ciphertext slices as Matrix room messages. The complete file is encrypted once with AES-256-GCM before it is split into 24 KiB transport packets; those packets are not independently encrypted. The receiving client reassembles the ciphertext, authenticates and decrypts the complete file once, verifies the plaintext length and SHA-256 digest, and only then writes it to Downloads. The receiving client processes those packets only when automatic downloads are enabled and the sender is in that installation's local sender allow-list. New sends use protocol v2. Matrix protocol-v1 transfers that were already in progress remain supported by the legacy receive path.
 
 ### Peer-to-peer file transfer
 
 When the sender's DHT worker has a libp2p peer connection at the time of sharing, the sender:
 
-1. Reads and validates the source file, computes its SHA-256 digest, and writes an immutable copy into the local **shared-files** directory.
-2. Advertises the digest as a Kademlia provider and posts a transfer manifest to the encrypted Matrix room.
-3. Includes the transfer ID, filename, byte and chunk counts, digest, AES key, nonce prefix, and a random transfer capability in that manifest.
+1. Reads and validates the source file and computes its plaintext SHA-256 digest.
+2. Encrypts the complete file in one AES-256-GCM operation. The 12-byte nonce is unique to the file; one 16-byte authentication tag is appended to the ciphertext.
+3. Writes the immutable ciphertext stream into the local **shared-files** directory.
+4. Advertises the plaintext digest as a Kademlia provider and posts a v2 transfer manifest to the encrypted Matrix room. The manifest carries the transfer ID, filename, plaintext and ciphertext byte counts, ciphertext chunk count, plaintext digest, AES key, file nonce, and random transfer capability.
 
-A receiving client processes the P2P offer only when automatic downloads are enabled and the Matrix sender is authorized locally. It looks up the digest in Kademlia, then requests encrypted chunks from a provider over an authenticated, encrypted libp2p connection. TCP connections use Noise; QUIC uses its transport security. The receiver authenticates each AES-GCM chunk, reassembles the file, checks its length and SHA-256 digest, and writes the verified result to the operating-system Downloads directory under **TheMatrix**.
+A receiving client processes the P2P offer only when automatic downloads are enabled and the Matrix sender is authorized locally. It looks up the digest in Kademlia, then requests 24 KiB slices of the already-encrypted file from a provider over an authenticated, encrypted libp2p connection. TCP connections use Noise; QUIC uses its transport security. These transport slices are reassembled before a single AES-256-GCM authentication/decryption operation. The receiver then checks the plaintext length and SHA-256 digest, and only then saves the verified result to the operating-system Downloads directory under **TheMatrix**. The libp2p file-transfer protocol and Kademlia provider namespace are versioned for v2 so old peers cannot interpret ciphertext slices as independently encrypted chunks.
 
 **Important routing limitation:** the choice is made when the sender shares the file. If a P2P offer is sent, TheMatrix does not automatically retransmit the file through Matrix when provider discovery or P2P delivery later fails. Provider discovery is retried when no provider is found, and the worker can try another discovered provider, but there is no P2P-to-Matrix fallback for that offer. The Matrix chunk path is used when the sender has no connected libp2p peer at share time or the DHT worker could not start.
 
@@ -43,19 +44,19 @@ P2P offers are not stored in a durable transfer queue and are not replayed from 
 
 ### File format and limits
 
-- Maximum file size: **512 MiB**.
-- Chunk size: **24 KiB**.
-- Each chunk is encrypted separately with AES-256-GCM.
-- The 12-byte nonce is the random 4-byte transfer prefix followed by the 8-byte big-endian chunk index.
-- Authenticated additional data binds the protocol version, transfer ID, chunk index, and expected chunk count.
-- The receiver verifies the expected nonce and authenticates each chunk, then checks the complete file's byte count and SHA-256 digest before saving it.
+- Maximum plaintext file size: **512 MiB**.
+- AES-256-GCM runs once over the complete plaintext file, producing one ciphertext stream and one 16-byte authentication tag.
+- Each file has one random 12-byte nonce. The transfer-specific authenticated additional data binds the protocol version, transfer ID, plaintext and ciphertext lengths, transport chunk count, and plaintext SHA-256 digest.
+- The resulting ciphertext (including its final authentication tag) is split into **24 KiB transport chunks**. Transport chunks are not separate AES-GCM messages and do not each carry a separate tag.
+- The receiver reassembles the full ciphertext, authenticates/decrypts it once, checks the plaintext byte count and SHA-256 digest, and only then atomically moves the verified temporary file into Downloads.
+- New Matrix and libp2p sends use protocol v2. The Matrix receive path still accepts in-flight protocol-v1 Matrix packets; new clients do not interpret old protocol-v1 P2P offers as v2 offers.
 - If the destination filename already exists, the receiver appends the first 12 characters of the file digest rather than overwriting the existing file.
 
-The sender reads the complete source file into memory before sending. A P2P provider then serves from the disk snapshot created during preparation; the receiver buffers downloaded chunks in memory until verification. P2P transfers are requested in small sequential batches; transfers cannot currently resume after an interruption.
+The sender reads the complete source file into memory and encrypts it in place before sending. A P2P provider serves ciphertext slices from the immutable encrypted disk snapshot. The receiver buffers the ciphertext in memory until the single GCM authentication/decryption operation and SHA-256 check complete. This avoids running a separate AES-GCM operation for every 24 KiB transport chunk, but it is not yet a streaming-to-disk pipeline: a maximum-size transfer can still require substantial memory. P2P transfers are requested in small sequential batches; transfers cannot currently resume after an interruption.
 
 ## Matrix rooms, members, and invitations
 
-The sign-in window defaults to **https://matrix.org**, but the homeserver URL can be changed. After signing in, create an encrypted room or enter a room ID or alias to join an existing room. The chat window shows the active room ID, active and invited members, chat messages, and file-share summaries. It loads the latest 50 room messages initially and retains up to 500 timeline entries in the running UI.
+The sign-in window defaults to **https://matrix.org**, but the homeserver URL can be changed. After signing in, create an encrypted room or enter a room ID or alias to join an existing room. The chat window shows the active room ID, active and invited members, chat messages, and file-share summaries. The searchable, sortable client panel distinguishes Matrix membership (joined/invited), Matrix presence (online/unavailable/offline/unknown), local sender authorization, and libp2p peer connectivity. Matrix presence is shown as unknown until the server supplies presence data; it is not inferred from room membership. The P2P indicator is based on a peer address announced by that Matrix user and an active libp2p connection to that peer. The timeline loads the latest 50 room messages initially and retains up to 500 entries in the running UI.
 
 The room-access controls have two actions:
 
@@ -189,7 +190,7 @@ The directory can contain:
 - **matrix-session.json** — saved Matrix session credentials.
 - **authorized-users.json** — this installation's local sender allow-list.
 - **auto-download.json** — persisted automatic-download preference.
-- **shared-files/** — immutable P2P provider snapshots created when files are shared through libp2p.
+- **shared-files/** — immutable, encrypted P2P provider snapshots created when files are shared through libp2p.
 
 Verified downloads are saved to the operating-system Downloads directory under **TheMatrix**. If the platform does not provide a Downloads directory, the application uses a Downloads directory under its application-data directory.
 
@@ -206,7 +207,7 @@ On Unix, the application attempts to set mode 0600 on session, allow-list, autom
 - The libp2p identity is generated when the DHT worker starts and is not persisted. A worker restart therefore changes the peer ID.
 - Kademlia provider records are held in an in-memory store and are not durable across worker restarts.
 - P2P offers are not persisted as a durable queue or replayed from room history. A P2P offer that cannot be completed does not automatically switch to Matrix chunk delivery.
-- There is no streaming-to-disk transfer pipeline. The sender reads the complete source file into memory during preparation, and the receiver buffers the full transfer in memory until verification. Transfers cannot be resumed and have no cancellation control or byte-level progress bar.
+- There is no streaming-to-disk transfer pipeline. The sender reads the complete source file into memory and encrypts it in place, while the receiver buffers the reassembled ciphertext until whole-file authentication/decryption and SHA-256 verification finish. Transfers cannot be resumed and have no cancellation control or byte-level progress bar.
 - The listeners are IPv4-only and the desktop application currently uses fixed port 4001; there is no IPv6 listener or port configuration UI.
 - The relay service is not restricted to Matrix room members. Its limits reduce resource exposure but do not make it a private relay.
 - The project has not had independent security review or automated multi-device NAT-traversal interoperability testing.
