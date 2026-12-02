@@ -133,6 +133,7 @@ pub struct App {
     member_sort: MemberSort,
     peer_ids_by_user: HashMap<String, HashSet<String>>,
     connected_peer_ids: HashSet<String>,
+    peer_connection_details: HashMap<String, (bool, u64)>,
     room_timeline: Vec<RoomTimelineEntry>,
     room_events: Option<broadcast::Receiver<RoomUpdate>>,
     matrix: Option<MatrixController>,
@@ -183,6 +184,7 @@ impl Default for App {
             member_sort: MemberSort::Name,
             peer_ids_by_user: HashMap::new(),
             connected_peer_ids: HashSet::new(),
+            peer_connection_details: HashMap::new(),
             room_timeline: Vec::new(),
             room_events: None,
             matrix: None,
@@ -489,6 +491,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             state.peer_ids_by_user.clear();
             state.peer_capabilities_by_id.clear();
             state.connected_peer_ids.clear();
+            state.peer_connection_details.clear();
             state.room_timeline.clear();
             state.busy = true;
             state.room_transition_pending = true;
@@ -618,6 +621,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 Ok(handle) => {
                     state.dht_errors = Some(handle.subscribe_errors());
                     state.blocked_peer_ids = handle.blocked_peer_ids();
+                    state.peer_connection_details = handle.peer_connection_details();
                     state.bootstrap_address_updates = Some(handle.subscribe_bootstrap_address());
                     state.dht_download_updates = Some(handle.subscribe_download_updates());
                     state.dht_transfer_updates = Some(handle.subscribe_transfer_updates());
@@ -682,6 +686,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                     RoomUpdate::InvitationJoined { room_id, selected: true } => {
                         state.peer_ids_by_user.clear();
                         state.peer_capabilities_by_id.clear();
+                        state.peer_connection_details.clear();
                         state.room_id = room_id.clone();
                         state.room_id_copy_field = room_id;
                         state.set_status("Automatically accepted the invitation and switched to the new encrypted room.".to_owned());
@@ -705,6 +710,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             if let Some(dht) = state.dht.as_ref() {
                 state.connected_peer_ids = dht.connected_peer_ids();
                 state.blocked_peer_ids = dht.blocked_peer_ids();
+                state.peer_connection_details = dht.peer_connection_details();
             } else {
                 state.connected_peer_ids.clear();
             }
@@ -1524,7 +1530,11 @@ fn network_view(state: &App) -> Element<'_, Message> {
     let rows = peers.into_iter().fold(column![], |list, (user_id, peer_id)| {
         let connected = state.connected_peer_ids.contains(&peer_id);
         let blocked = state.blocked_peer_ids.contains(&peer_id);
-        let status = if blocked { "BLOCKED" } else if connected { "CONNECTED" } else { "ANNOUNCED · NOT CONNECTED" };
+        let status = if blocked { "BLOCKED".to_owned() }
+            else if let Some((relayed, latency_ms)) = state.peer_connection_details.get(&peer_id) {
+                format!("CONNECTED · {} · {latency_ms} ms", if *relayed { "RELAYED" } else { "DIRECT" })
+            } else if connected { "CONNECTED".to_owned() }
+            else { "ANNOUNCED · NOT CONNECTED".to_owned() };
         let capabilities = state.peer_capabilities_by_id.get(&peer_id)
             .map(|items| items.join(", ")).filter(|items| !items.is_empty())
             .unwrap_or_else(|| "legacy / unknown capabilities".to_owned());
@@ -1585,8 +1595,11 @@ fn diagnostics_report(state: &App) -> String {
         .flat_map(|(user_id, ids)| ids.iter().map(move |id| (user_id, id))).collect::<Vec<_>>();
     peers.sort_by(|a,b| a.1.cmp(b.1));
     for (user_id, peer_id) in peers {
-        let status = if state.blocked_peer_ids.contains(peer_id) { "blocked" }
-            else if state.connected_peer_ids.contains(peer_id) { "connected" } else { "announced" };
+        let status = if state.blocked_peer_ids.contains(peer_id) { "blocked".to_owned() }
+            else if let Some((relayed, latency_ms)) = state.peer_connection_details.get(peer_id) {
+                format!("{} · {latency_ms} ms", if *relayed { "relayed" } else { "direct" })
+            } else if state.connected_peer_ids.contains(peer_id) { "connected".to_owned() }
+            else { "announced".to_owned() };
         let caps = state.peer_capabilities_by_id.get(peer_id).map(|v| v.join(", ")).unwrap_or_default();
         report.push_str(&format!("{user_id} / {peer_id} / {status} / {caps}\n"));
     }

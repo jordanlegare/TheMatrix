@@ -138,6 +138,7 @@ pub struct DhtHandle {
     network_available: watch::Receiver<bool>,
     connected_peer_ids: watch::Receiver<HashSet<String>>,
     blocked_peer_ids: watch::Receiver<HashSet<String>>,
+    peer_connection_details: watch::Receiver<HashMap<String, (bool, u64)>>,
     download_updates: broadcast::Sender<String>,
     transfer_updates: broadcast::Sender<transfer::TransferProgress>,
 }
@@ -168,6 +169,9 @@ impl DhtHandle {
     }
 
     pub fn blocked_peer_ids(&self) -> HashSet<String> { self.blocked_peer_ids.borrow().clone() }
+    pub fn peer_connection_details(&self) -> HashMap<String, (bool, u64)> {
+        self.peer_connection_details.borrow().clone()
+    }
 
     pub fn subscribe_download_updates(&self) -> broadcast::Receiver<String> {
         self.download_updates.subscribe()
@@ -231,6 +235,7 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
     let (network_tx, network_rx) = watch::channel(false);
     let (peer_ids_tx, peer_ids_rx) = watch::channel(HashSet::<String>::new());
     let (blocked_peer_ids_tx, blocked_peer_ids_rx) = watch::channel(HashSet::<String>::new());
+    let (peer_connection_details_tx, peer_connection_details_rx) = watch::channel(HashMap::<String, (bool, u64)>::new());
     let (download_updates, _) = broadcast::channel::<String>(128);
     let (transfer_updates, _) = broadcast::channel::<transfer::TransferProgress>(128);
     let (announcement_tx, mut announcement_rx) = mpsc::channel::<String>(64);
@@ -278,6 +283,7 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
                 network_available_tx: network_tx,
                 connected_peer_ids_tx: peer_ids_tx,
                 blocked_peer_ids_tx,
+                peer_connection_details_tx,
                 download_updates: worker_updates.clone(),
                 transfer_updates: worker_transfer_updates.clone(),
             },
@@ -298,6 +304,7 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
         network_available: network_rx,
         connected_peer_ids: peer_ids_rx,
         blocked_peer_ids: blocked_peer_ids_rx,
+        peer_connection_details: peer_connection_details_rx,
         download_updates,
         transfer_updates,
     })
@@ -644,6 +651,7 @@ struct WorkerChannels {
     network_available_tx: watch::Sender<bool>,
     connected_peer_ids_tx: watch::Sender<HashSet<String>>,
     blocked_peer_ids_tx: watch::Sender<HashSet<String>>,
+    peer_connection_details_tx: watch::Sender<HashMap<String, (bool, u64)>>,
     download_updates: broadcast::Sender<String>,
     transfer_updates: broadcast::Sender<transfer::TransferProgress>,
 }
@@ -660,6 +668,7 @@ async fn run_node(
         network_available_tx,
         connected_peer_ids_tx,
         blocked_peer_ids_tx,
+        peer_connection_details_tx,
         download_updates,
         transfer_updates,
     } = channels;
@@ -813,6 +822,7 @@ async fn run_node(
     let mut last_upnp_renewal = tokio::time::Instant::now();
 
     let mut connected_peer_ids = HashSet::<String>::new();
+    let mut peer_connection_details = HashMap::<String, (bool, u64)>::new();
     let mut peer_cache_timer = tokio::time::interval(Duration::from_secs(60));
     peer_cache_timer.tick().await;
     let mut reconnect_timer = tokio::time::interval(Duration::from_secs(20));
@@ -1011,6 +1021,8 @@ async fn run_node(
                                     }
                                     relay_addresses.remove(&peer_id);
                                     relay_reservations.remove(&peer_id);
+                                    peer_connection_details.remove(&peer_id.to_string());
+                                    let _ = peer_connection_details_tx.send(peer_connection_details.clone());
                                     let _ = swarm.disconnect_peer_id(peer_id);
                                 } else {
                                     peer_directory.set_trust(&peer_id.to_string(), crate::peer_manager::TrustLevel::Trusted);
@@ -1069,6 +1081,8 @@ async fn run_node(
                         }
                         let _ = network_available_tx.send(true);
                         connected_peer_ids.insert(peer_id.to_string());
+                        peer_connection_details.insert(peer_id.to_string(), (endpoint.is_relayed(), established_in.as_millis() as u64));
+                        let _ = peer_connection_details_tx.send(peer_connection_details.clone());
                         peer_directory.mark_connected(&peer_id.to_string(), Some(established_in.as_millis() as u64));
                         if let Err(error) = peer_directory.save().await { warn!(%error, "could not persist peer health"); }
                         let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
@@ -1093,6 +1107,8 @@ async fn run_node(
                         if !still_connected {
                             bootstrap_ids.retain(|known| *known != peer_id);
                             connected_peer_ids.remove(&peer_id.to_string());
+                            peer_connection_details.remove(&peer_id.to_string());
+                            let _ = peer_connection_details_tx.send(peer_connection_details.clone());
                             peer_directory.mark_failed(&peer_id.to_string());
                             if let Err(error) = peer_directory.save().await { warn!(%error, "could not persist peer failure"); }
                             let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
