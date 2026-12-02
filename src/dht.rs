@@ -894,6 +894,12 @@ async fn run_node(
 
                                 let known_addresses = bootstrap_addresses.entry(peer_id).or_default();
                                 if !known_addresses.contains(&transport_address) {
+                                    for stale_address in known_addresses.drain(..) {
+                                        swarm.behaviour_mut().kademlia.remove_address(
+                                            &peer_id,
+                                            &stale_address,
+                                        );
+                                    }
                                     known_addresses.push(transport_address.clone());
                                     swarm.behaviour_mut().kademlia.add_address(
                                         &peer_id,
