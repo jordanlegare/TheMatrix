@@ -912,6 +912,8 @@ async fn run_node(
                         match peer_id.parse::<libp2p::PeerId>() {
                             Ok(peer_id) => {
                                 bootstrap_ids.retain(|known| *known != peer_id);
+                                relay_addresses.remove(&peer_id);
+                                relay_reservations.remove(&peer_id);
                                 if let Some(addresses) = bootstrap_addresses.remove(&peer_id) {
                                     for address in addresses {
                                         swarm.behaviour_mut().kademlia.remove_address(&peer_id, &address);
