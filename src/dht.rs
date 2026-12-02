@@ -151,6 +151,7 @@ enum Command {
     ProvideFile { offer: FileOffer, path: PathBuf },
     DownloadOffer { offer: FileOffer, attempt: u8 },
     AddBootstrap(String),
+    RemoveBootstrap(String),
     Shutdown { completed: oneshot::Sender<()> },
 }
 
@@ -712,6 +713,7 @@ async fn run_node(
         .context("could not bind the DHT QUIC listener")?;
 
     let mut bootstrap_ids = Vec::new();
+    let mut bootstrap_addresses: HashMap<libp2p::PeerId, Vec<Multiaddr>> = HashMap::new();
     // Direct bootstrap peers can provide relay reservations. A relayed peer
     // address is a valid DHT route but must not be mistaken for a relay server.
     let mut relay_addresses: HashMap<libp2p::PeerId, Multiaddr> = HashMap::new();
@@ -879,6 +881,10 @@ async fn run_node(
                                 }
 
                                 if !bootstrap_ids.contains(&peer_id) {
+                                    bootstrap_addresses
+                                        .entry(peer_id)
+                                        .or_default()
+                                        .push(transport_address.clone());
                                     swarm.behaviour_mut().kademlia.add_address(
                                         &peer_id,
                                         transport_address,
@@ -896,6 +902,21 @@ async fn run_node(
                                 }
                             }
                             Err(error) => warn!(%error, "ignored invalid DHT bootstrap announcement"),
+                        }
+                    }
+                    Command::RemoveBootstrap(peer_id) => {
+                        match peer_id.parse::<libp2p::PeerId>() {
+                            Ok(peer_id) => {
+                                bootstrap_ids.retain(|known| *known != peer_id);
+                                if let Some(addresses) = bootstrap_addresses.remove(&peer_id) {
+                                    for address in addresses {
+                                        swarm.behaviour_mut().kademlia.remove_address(&peer_id, &address);
+                                    }
+                                }
+                                connected_to_bootstrap = bootstrap_ids.iter().any(|known| swarm.is_connected(known));
+                                info!(%peer_id, "removed withdrawn Matrix peer from bootstrap candidates");
+                            }
+                            Err(error) => warn!(%error, peer_id, "ignored invalid Matrix peer withdrawal"),
                         }
                     }
                     Command::Shutdown { completed } => {
