@@ -376,7 +376,7 @@ impl MatrixController {
 
         // Do not issue a second invite when the target is already in the room or
         // has a pending invitation. This also gives the UI an accurate outcome.
-        let status = match active_members.iter().find(|member| member.user_id() == &parsed) {
+        let status = match active_members.iter().find(|member| member.user_id() == parsed.as_ref()) {
             Some(member) if member.membership() == &MembershipState::Join => {
                 InviteStatus::AlreadyJoined
             }
