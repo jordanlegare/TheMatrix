@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, path::Path, path::PathBuf};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::Path,
+    path::PathBuf,
+};
 
 use iced::{
     Element, Length, Subscription, Task, window,
@@ -12,8 +16,8 @@ use tokio::sync::{broadcast, watch};
 use crate::{
     dht::DhtHandle,
     matrix::{
-        InviteStatus, MatrixController, RoomMemberInfo, RoomSnapshot, RoomTimelineContent,
-        RoomTimelineEntry, RoomUpdate,
+        InviteStatus, MatrixController, MemberPresence, RoomMemberInfo, RoomSnapshot,
+        RoomTimelineContent, RoomTimelineEntry, RoomUpdate,
     },
 };
 
@@ -29,6 +33,13 @@ enum ComposerPopup {
     None,
     File,
     Invite,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberSort {
+    Name,
+    Presence,
+    Membership,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +64,8 @@ pub enum Message {
     ToggleFilePopup,
     ToggleInvitePopup,
     CloseComposerPopup,
+    MemberSearchChanged(String),
+    MemberSortChanged(MemberSort),
     HomeserverChanged(String),
     UsernameChanged(String),
     PasswordChanged(String),
@@ -99,6 +112,10 @@ pub struct App {
     bootstrap_address_copy_field: String,
     chat_draft: String,
     room_members: Vec<RoomMemberInfo>,
+    member_search: String,
+    member_sort: MemberSort,
+    peer_ids_by_user: HashMap<String, HashSet<String>>,
+    connected_peer_ids: HashSet<String>,
     room_timeline: Vec<RoomTimelineEntry>,
     room_events: Option<broadcast::Receiver<RoomUpdate>>,
     matrix: Option<MatrixController>,
@@ -136,6 +153,10 @@ impl Default for App {
             bootstrap_address_copy_field: String::new(),
             chat_draft: String::new(),
             room_members: Vec::new(),
+            member_search: String::new(),
+            member_sort: MemberSort::Name,
+            peer_ids_by_user: HashMap::new(),
+            connected_peer_ids: HashSet::new(),
             room_timeline: Vec::new(),
             room_events: None,
             matrix: None,
@@ -286,6 +307,8 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             };
         }
         Message::CloseComposerPopup => state.composer_popup = ComposerPopup::None,
+        Message::MemberSearchChanged(value) => state.member_search = value,
+        Message::MemberSortChanged(sort) => state.member_sort = sort,
         Message::HomeserverChanged(value) => state.homeserver = value,
         Message::UsernameChanged(value) => state.username = value,
         Message::PasswordChanged(value) => state.password = value,
@@ -334,6 +357,8 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 return Task::none();
             };
             state.room_members.clear();
+            state.peer_ids_by_user.clear();
+            state.connected_peer_ids.clear();
             state.room_timeline.clear();
             state.busy = true;
             state.room_transition_pending = true;
@@ -370,6 +395,8 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             };
             let room_id = state.room_id.clone();
             state.room_members.clear();
+            state.peer_ids_by_user.clear();
+            state.connected_peer_ids.clear();
             state.room_timeline.clear();
             state.busy = true;
             state.room_transition_pending = true;
@@ -498,7 +525,28 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                         append_timeline_entry(&mut state.room_timeline, entry)
                     }
                     RoomUpdate::Members(members) => state.room_members = members,
+                    RoomUpdate::MemberPresence { user_id, presence } => {
+                        if let Some(member) = state.room_members.iter_mut().find(|member| member.user_id == user_id) {
+                            member.presence = presence;
+                        }
+                    }
+                    RoomUpdate::PeerAnnouncement { user_id, peer_id, online } => {
+                        if online {
+                            state.peer_ids_by_user.entry(user_id).or_default().insert(peer_id);
+                        } else {
+                            let remove_user = if let Some(peers) = state.peer_ids_by_user.get_mut(&user_id) {
+                                peers.remove(&peer_id);
+                                peers.is_empty()
+                            } else {
+                                false
+                            };
+                            if remove_user {
+                                state.peer_ids_by_user.remove(&user_id);
+                            }
+                        }
+                    }
                     RoomUpdate::InvitationJoined { room_id, selected: true } => {
+                        state.peer_ids_by_user.clear();
                         state.room_id = room_id.clone();
                         state.room_id_copy_field = room_id;
                         state.set_status("Automatically accepted the invitation and switched to the new encrypted room.".to_owned());
@@ -517,6 +565,12 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                         );
                     }
                 }
+            }
+
+            if let Some(dht) = state.dht.as_ref() {
+                state.connected_peer_ids = dht.connected_peer_ids();
+            } else {
+                state.connected_peer_ids.clear();
             }
 
             let bootstrap_address = state.bootstrap_address_updates.as_ref()
@@ -879,25 +933,80 @@ fn room_picker_view(state: &App) -> Element<'_, Message> {
 }
 
 fn chat_view(state: &App) -> Element<'_, Message> {
-    let members = state.room_members.iter().fold(
-        column![],
-        |list, member| {
-            let trust = if member.trusted { "trusted" } else { "not trusted" };
-            list.push(
-                container(
+    let search = state.member_search.trim().to_lowercase();
+    let mut visible_members = state
+        .room_members
+        .iter()
+        .filter(|member| {
+            search.is_empty()
+                || member.display_name.to_lowercase().contains(&search)
+                || member.user_id.to_lowercase().contains(&search)
+        })
+        .collect::<Vec<_>>();
+
+    match state.member_sort {
+        MemberSort::Name => visible_members.sort_by_key(|member| {
+            (member.display_name.to_lowercase(), member.user_id.clone())
+        }),
+        MemberSort::Presence => visible_members.sort_by_key(|member| {
+            (member_presence_rank(member.presence), member.display_name.to_lowercase())
+        }),
+        MemberSort::Membership => visible_members.sort_by_key(|member| {
+            (if member.membership == "joined" { 0 } else { 1 }, member.display_name.to_lowercase())
+        }),
+    }
+
+    let members = visible_members.into_iter().fold(column![], |list, member| {
+        let membership = if member.membership == "joined" { "JOINED" } else { "INVITED" };
+        let trust = if member.trusted { "TRUSTED" } else { "NOT TRUSTED" };
+        let presence = match member.presence {
+            MemberPresence::Online => "Matrix online",
+            MemberPresence::Unavailable => "Matrix away",
+            MemberPresence::Offline => "Matrix offline",
+            MemberPresence::Unknown => "Matrix unknown",
+        };
+        let peer_ids = state.peer_ids_by_user.get(&member.user_id);
+        let p2p_connected = peer_ids.is_some_and(|peers| {
+            peers.iter().any(|peer_id| state.connected_peer_ids.contains(peer_id))
+        });
+        let p2p_known = peer_ids.is_some_and(|peers| !peers.is_empty());
+        let p2p_status = if p2p_connected {
+            "P2P connected"
+        } else if p2p_known {
+            "P2P announced, not connected"
+        } else {
+            "P2P unknown"
+        };
+        let initials = member_initials(&member.display_name, &member.user_id);
+        list.push(
+            container(
+                row![
+                    container(text(initials).size(14))
+                        .width(Length::Fixed(38.0))
+                        .height(Length::Fixed(38.0))
+                        .center_x(Length::Fill)
+                        .center_y(Length::Fill)
+                        .style(container::rounded_box),
                     column![
-                        text(&member.display_name).size(14),
+                        row![
+                            text(&member.display_name).size(14),
+                            space().width(Length::Fill),
+                            text(membership).size(10),
+                        ],
                         text(&member.user_id).size(11),
-                        text(format!("{} · {}", member.membership, trust)).size(11),
+                        text(format!("{presence} · {p2p_status}")).size(11),
+                        text(trust).size(10),
                     ]
-                    .spacing(3),
-                )
-                .padding(8)
-                .width(Length::Fill)
-                .style(container::rounded_box),
+                    .spacing(3)
+                    .width(Length::Fill),
+                ]
+                .spacing(8),
             )
-        },
-    );
+            .padding(8)
+            .width(Length::Fill)
+            .style(container::rounded_box),
+        )
+    });
 
     let timeline = state.room_timeline.iter().fold(
         column![text("Conversation").size(18)],
@@ -988,9 +1097,29 @@ fn chat_view(state: &App) -> Element<'_, Message> {
         ),
     };
 
-    // Keep the heading visible while the connected-client list scrolls.
+    // Search and sort controls remain fixed while the room's full member list scrolls.
     let sidebar = column![
-        text(format!("Connected clients · {}", state.room_members.len())).size(17),
+        row![
+            text(format!("Room members · {}", state.room_members.len())).size(17),
+            space().width(Length::Fill),
+            text(format!("{} shown", state.room_members.iter().filter(|member| {
+                let query = state.member_search.trim().to_lowercase();
+                query.is_empty()
+                    || member.display_name.to_lowercase().contains(&query)
+                    || member.user_id.to_lowercase().contains(&query)
+            }).count())).size(11),
+        ],
+        text_input("Search name or Matrix ID", &state.member_search)
+            .on_input(Message::MemberSearchChanged),
+        row![
+            button(if state.member_sort == MemberSort::Name { "✓ Name" } else { "Name" })
+                .on_press(Message::MemberSortChanged(MemberSort::Name)),
+            button(if state.member_sort == MemberSort::Presence { "✓ Presence" } else { "Presence" })
+                .on_press(Message::MemberSortChanged(MemberSort::Presence)),
+            button(if state.member_sort == MemberSort::Membership { "✓ Membership" } else { "Membership" })
+                .on_press(Message::MemberSortChanged(MemberSort::Membership)),
+        ]
+        .spacing(4),
         scrollable(members).height(Length::Fill),
     ]
     .spacing(8)
@@ -1115,6 +1244,36 @@ fn chat_view(state: &App) -> Element<'_, Message> {
     }
 }
 
+
+
+fn member_presence_rank(presence: MemberPresence) -> u8 {
+    match presence {
+        MemberPresence::Online => 0,
+        MemberPresence::Unavailable => 1,
+        MemberPresence::Offline => 2,
+        MemberPresence::Unknown => 3,
+    }
+}
+
+fn member_initials(display_name: &str, user_id: &str) -> String {
+    let display_name = display_name.trim();
+    let source = if display_name.is_empty() {
+        user_id.trim_start_matches('@')
+    } else {
+        display_name
+    };
+    let initials = source
+        .split_whitespace()
+        .take(2)
+        .filter_map(|part| part.chars().next())
+        .collect::<String>()
+        .to_uppercase();
+    if initials.is_empty() {
+        "?".to_owned()
+    } else {
+        initials
+    }
+}
 
 fn alert_view(state: &App) -> Element<'_, Message> {
     let log_text = state
