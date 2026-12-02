@@ -12,8 +12,8 @@ use tokio::sync::{broadcast, watch};
 use crate::{
     dht::DhtHandle,
     matrix::{
-        MatrixController, RoomMemberInfo, RoomSnapshot, RoomTimelineContent, RoomTimelineEntry,
-        RoomUpdate,
+        InviteStatus, MatrixController, RoomMemberInfo, RoomSnapshot, RoomTimelineContent,
+        RoomTimelineEntry, RoomUpdate,
     },
 };
 
@@ -194,11 +194,25 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
                 WindowKind::Chat => state.chat_window = Some(id),
                 WindowKind::Alert => state.alert_window = Some(id),
             }
-            if let Some(previous_window) = close_after {
+            let close_task = if let Some(previous_window) = close_after {
                 window::close(previous_window)
             } else {
                 Task::none()
+            };
+            if kind == WindowKind::RoomPicker
+                && let Some(controller) = state.matrix.as_ref()
+                && let Some(room_id) = controller.active_room_id()
+                && state.room_id_copy_field != room_id
+            {
+                // A pending invite may have arrived before the room-picker window
+                // finished opening. Select the already-joined room and go straight
+                // to its encrypted chat instead of asking the user to join manually.
+                state.room_id = room_id.clone();
+                state.room_id_copy_field = room_id;
+                state._status = "Automatically accepted a Matrix room invitation.".to_owned();
+                return Task::batch(vec![close_task, load_room_snapshot(state)]);
             }
+            close_task
         }
         Message::WindowClosed(id) => {
             state.windows.remove(&id);
@@ -361,7 +375,10 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
 
                 let mut tasks = Vec::new();
                 if state.chat_window.is_none() {
-                    tasks.push(open_window(WindowKind::Chat, state.room_picker_window));
+                    tasks.push(open_window(
+                        WindowKind::Chat,
+                        state.room_picker_window.or(state.login_window),
+                    ));
                 }
                 if state.dht.is_none() && !state.dht_starting
                     && let Some(controller) = state.matrix.clone()
@@ -442,6 +459,24 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                         append_timeline_entry(&mut state.room_timeline, entry)
                     }
                     RoomUpdate::Members(members) => state.room_members = members,
+                    RoomUpdate::InvitationJoined { room_id, selected: true } => {
+                        state.room_id = room_id.clone();
+                        state.room_id_copy_field = room_id;
+                        state._status = "Automatically accepted the invitation and switched to the new encrypted room.".to_owned();
+                        return load_room_snapshot(state);
+                    }
+                    RoomUpdate::InvitationJoined { room_id, selected: false } => {
+                        state._status = format!(
+                            "Joined invited room {room_id}, but could not switch the active chat because room state is unavailable."
+                        );
+                    }
+                    RoomUpdate::InvitationJoinFailed { room_id, error } => {
+                        return show_alert(
+                            state,
+                            "Could not accept Matrix invitation",
+                            &format!("Automatic join failed for {room_id}: {error}"),
+                        );
+                    }
                 }
             }
 
@@ -547,7 +582,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                     controller
                         .authorize_user(&user_id)
                         .await
-                        .map(|_| format!("Authorized {user_id} on this device."))
+                        .map(|_| format!("Added {user_id} to this installation's local sender allow-list."))
                         .map_err(|e| format!("{e:#}"))
                 },
                 Message::Authorized,
@@ -576,10 +611,16 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                     controller
                         .authorize_and_invite(&user_id)
                         .await
-                        .map(|_| {
-                            format!(
-                                "Authorized and invited {user_id}. They must accept the Matrix invitation to join."
-                            )
+                        .map(|status| match status {
+                            InviteStatus::Invited => format!(
+                                "Invited {user_id}. They can receive new encrypted room messages; pre-invitation history is not shared automatically."
+                            ),
+                            InviteStatus::AlreadyInvited => format!(
+                                "{user_id} already has a pending invitation. Local sender authorization is enabled."
+                            ),
+                            InviteStatus::AlreadyJoined => format!(
+                                "{user_id} is already a joined room member. Local sender authorization is enabled."
+                            ),
                         })
                         .map_err(|e| format!("{e:#}"))
                 },
@@ -779,7 +820,7 @@ fn room_picker_view(state: &App) -> Element<'_, Message> {
             )
             .width(Length::Fill)
             .style(container::rounded_box),
-            text("After joining, the room opens in its own chat window.").size(13),
+            text("Pending Matrix invitations are accepted automatically. After the room is fully synced, TheMatrix opens it in the chat window.").size(13),
         ]
         .spacing(18)
         .padding(28)
@@ -887,9 +928,9 @@ fn chat_view(state: &App) -> Element<'_, Message> {
         text_input("Matrix user ID to invite", &state.user_id)
             .on_input(Message::UserIdChanged),
         row![
-            button("Trust on this device")
+            button("Allow as sender (local)")
                 .on_press_maybe((!state.busy && !state.user_id.trim().is_empty()).then_some(Message::AuthorizeOnly)),
-            button("Authorize + invite")
+            button("Allow + invite")
                 .on_press_maybe((!state.busy && !state.user_id.trim().is_empty()).then_some(Message::InviteClicked)),
         ]
         .spacing(8),
@@ -966,7 +1007,7 @@ fn chat_view(state: &App) -> Element<'_, Message> {
             column![
                 text("Confirm Matrix invitation").size(21),
                 text(format!(
-                    "Authorize {} on this device and invite that account to the selected room?",
+                    "Add {} to this installation's local sender allow-list and invite that account to the selected room? Pre-invitation encrypted history will not be shared automatically; future room messages remain end-to-end encrypted.",
                     state.user_id
                 )),
                 row![
