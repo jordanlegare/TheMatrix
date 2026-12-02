@@ -189,6 +189,7 @@ impl DhtHandle {
     }
 
     pub async fn add_bootstrap_address(&self, address: String) -> Result<()> {
+        split_peer_address(&address).context("bootstrap address must be a valid multiaddress ending in /p2p/<peer-id>")?;
         self.commands.send(Command::AddBootstrap(address)).await
             .context("DHT worker is not running while adding a bootstrap peer")
     }
@@ -1056,10 +1057,14 @@ async fn run_node(
             }
             event = swarm.select_next_some() => {
                 match event {
-                    libp2p::swarm::SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
+                    libp2p::swarm::SwarmEvent::ConnectionEstablished { peer_id, endpoint, established_in, .. } => {
+                        if peer_directory.is_blocked(&peer_id.to_string()) {
+                            let _ = swarm.disconnect_peer_id(peer_id);
+                            continue;
+                        }
                         let _ = network_available_tx.send(true);
                         connected_peer_ids.insert(peer_id.to_string());
-                        peer_directory.mark_connected(&peer_id.to_string(), None);
+                        peer_directory.mark_connected(&peer_id.to_string(), Some(established_in.as_millis() as u64));
                         if let Err(error) = peer_directory.save().await { warn!(%error, "could not persist peer health"); }
                         let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
                         if bootstrap_ids.contains(&peer_id) {
