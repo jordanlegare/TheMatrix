@@ -672,11 +672,16 @@ async fn run_node(
     let _ = blocked_peer_ids_tx.send(peer_directory.blocked_peer_ids());
     let cached_addresses: Vec<String> = peer_directory.records()
         .flat_map(|record| record.addresses.iter().cloned()).collect();
-    for address in cached_addresses {
-        if let Err(error) = command_sender.send(Command::AddBootstrap(address)).await {
-            warn!(%error, "could not queue cached peer"); break;
+    // Queue cached peers asynchronously: filling the command channel before
+    // the swarm enters its select loop would otherwise deadlock startup.
+    let cached_command_sender = command_sender.clone();
+    tokio::spawn(async move {
+        for address in cached_addresses {
+            if cached_command_sender.send(Command::AddBootstrap(address)).await.is_err() {
+                break;
+            }
         }
-    }
+    });
 
     // A discovered public address is only a candidate until AutoNAT verifies it.
     let candidate_address = match discover_external_address(listen_port).await {
