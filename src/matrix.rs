@@ -695,8 +695,6 @@ impl MatrixController {
             let replay_users = self.authorized_users.clone();
             let replay_updates = self.room_updates.clone();
             let replay_offer_sender = replay_offers;
-            let replay_packet_receiver = replay_packet_receiver;
-            let replay_self_user_id = replay_self_user_id;
             tokio::spawn(async move {
                 let mut cursor: Option<String> = None;
                 let mut seen_peers = HashSet::new();
