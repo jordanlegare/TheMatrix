@@ -74,6 +74,7 @@ pub enum RoomUpdate {
     Timeline(RoomTimelineEntry),
     Members(Vec<RoomMemberInfo>),
     InvitationJoined { room_id: String, selected: bool },
+    InvitationJoinFailed { room_id: String, error: String },
 }
 
 #[derive(Clone)]
@@ -230,10 +231,13 @@ impl MatrixController {
         // first sync as well as invitations that arrive while the app is running.
         let invite_active_room = room_id.clone();
         let invite_updates = room_updates.clone();
+        let joining_invites = Arc::new(RwLock::new(HashSet::<String>::new()));
+        let invite_joining_invites = joining_invites.clone();
         client.add_event_handler(
             move |event: StrippedRoomMemberEvent, client: Client, room: matrix_sdk::room::Room| {
                 let active_room = invite_active_room.clone();
                 let updates = invite_updates.clone();
+                let joining_invites = invite_joining_invites.clone();
                 async move {
                     let Some(own_user_id) = client.user_id() else {
                         return;
@@ -245,9 +249,18 @@ impl MatrixController {
                     }
 
                     let room_id = room.room_id().to_owned();
+                    let room_key = room_id.to_string();
+                    let should_join = joining_invites
+                        .write()
+                        .map(|mut pending| pending.insert(room_key.clone()))
+                        .unwrap_or(false);
+                    if !should_join {
+                        return;
+                    }
                     tokio::spawn(async move {
                         let mut retry_delay = std::time::Duration::from_secs(2);
                         const MAX_JOIN_ATTEMPTS: u8 = 8;
+                        let mut joined = false;
                         for attempt in 1..=MAX_JOIN_ATTEMPTS {
                             match room.join().await {
                                 Ok(()) => {
@@ -269,10 +282,15 @@ impl MatrixController {
                                         selected,
                                     });
                                     info!(%room_id, "automatically accepted Matrix room invitation");
-                                    return;
+                                    joined = true;
+                                    break;
                                 }
                                 Err(error) if attempt == MAX_JOIN_ATTEMPTS => {
                                     error!(%error, %room_id, "could not auto-join Matrix invitation after retries");
+                                    let _ = updates.send(RoomUpdate::InvitationJoinFailed {
+                                        room_id: room_id.to_string(),
+                                        error: format!("{error:#}"),
+                                    });
                                 }
                                 Err(error) => {
                                     warn!(%error, %room_id, attempt, "Matrix invite join failed; retrying");
@@ -282,6 +300,12 @@ impl MatrixController {
                                     );
                                 }
                             }
+                        }
+                        if let Ok(mut pending) = joining_invites.write() {
+                            pending.remove(&room_key);
+                        }
+                        if !joined {
+                            warn!(%room_id, "Matrix invitation remains pending after automatic-join retries");
                         }
                     });
                 }
