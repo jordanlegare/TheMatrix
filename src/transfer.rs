@@ -902,12 +902,35 @@ mod tests {
             .expect("encrypt complete file");
 
         // Simulate out-of-order 24 KiB transport slices copied into one
-        // contiguous ciphertext receive buffer.
-        let mut reassembled = vec![0_u8; ciphertext.len()];
+        // contiguous ciphertext receive buffer, exactly as Matrix reception does.
+        let mut receive = IncomingTransfer {
+            transfer_id: transfer_id.clone(),
+            filename: "round-trip.bin".to_owned(),
+            total_bytes: original.len() as u64,
+            encrypted_bytes: encrypted_bytes as u64,
+            total_chunks,
+            expected_sha256: digest.clone(),
+            key: key.clone(),
+            cipher: IncomingCipher::WholeFile { nonce },
+            buffer_len: ciphertext.len(),
+            buffer: None,
+            received_chunks: vec![false; total_chunks],
+            received_count: 0,
+        };
         for (index, chunk) in ciphertext.chunks(CHUNK_SIZE).enumerate().rev() {
-            let offset = index * CHUNK_SIZE;
-            reassembled[offset..offset + chunk.len()].copy_from_slice(chunk);
+            let expected_len = expected_chunk_len(encrypted_bytes as u64, index)
+                .expect("valid transport chunk index");
+            let complete = store_transport_chunk(
+                &mut receive,
+                index,
+                chunk.to_vec(),
+                expected_len,
+            )
+            .expect("store ciphertext slice");
+            assert_eq!(complete, index == 0);
         }
+        assert_eq!(receive.received_count, total_chunks);
+        let reassembled = receive.buffer.take().expect("single contiguous buffer");
         let offer = FileOffer {
             transfer_id,
             filename: "round-trip.bin".to_owned(),
