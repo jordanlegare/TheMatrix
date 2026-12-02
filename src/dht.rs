@@ -445,18 +445,18 @@ async fn ensure_upnp_mapping(
 }
 
 impl UpnpPortMappings {
-    async fn update_protocol(&mut self, protocol: igd_next::PortMappingProtocol) {
+    async fn update_protocol(&mut self, protocol: igd_next::PortMappingProtocol) -> bool {
         let state = match protocol {
             igd_next::PortMappingProtocol::TCP => self.tcp,
             igd_next::PortMappingProtocol::UDP => self.udp,
         };
 
         if state == UpnpMappingState::Existing {
-            return;
+            return true;
         }
 
         if state == UpnpMappingState::Managed {
-            match self
+            return match self
                 .gateway
                 .add_port(
                     protocol,
@@ -469,12 +469,13 @@ impl UpnpPortMappings {
             {
                 Ok(()) => {
                     tracing::debug!(?protocol, port = self.local_addr.port(), "renewed UPnP port mapping");
+                    true
                 }
                 Err(error) => {
                     warn!(%error, ?protocol, port = self.local_addr.port(), "could not renew UPnP port mapping; it remains leased until its current expiry");
+                    false
                 }
-            }
-            return;
+            };
         }
 
         match ensure_upnp_mapping(&self.gateway, protocol, self.local_addr).await {
@@ -484,16 +485,19 @@ impl UpnpPortMappings {
                     igd_next::PortMappingProtocol::TCP => self.tcp = new_state,
                     igd_next::PortMappingProtocol::UDP => self.udp = new_state,
                 }
+                true
             }
             Err(error) => {
                 warn!(%error, ?protocol, port = self.local_addr.port(), "UPnP mapping attempt failed");
+                false
             }
         }
     }
 
-    async fn refresh(&mut self) {
-        self.update_protocol(igd_next::PortMappingProtocol::TCP).await;
-        self.update_protocol(igd_next::PortMappingProtocol::UDP).await;
+    async fn refresh(&mut self) -> bool {
+        let tcp_ok = self.update_protocol(igd_next::PortMappingProtocol::TCP).await;
+        let udp_ok = self.update_protocol(igd_next::PortMappingProtocol::UDP).await;
+        tcp_ok && udp_ok
     }
 
     async fn remove_owned_mappings(&self) {
@@ -544,7 +548,7 @@ async fn discover_upnp_port_mappings(
     updates: &broadcast::Sender<String>,
     report_unavailable: bool,
 ) -> Option<UpnpPortMappings> {
-    use igd_next::{PortMappingProtocol, SearchOptions, aio::tokio::search_gateway};
+    use igd_next::{SearchOptions, aio::tokio::search_gateway};
 
     let search = SearchOptions {
         timeout: Some(UPNP_DISCOVERY_TIMEOUT),
@@ -771,9 +775,12 @@ async fn run_node(
         tokio::select! {
             _ = upnp_timer.tick() => {
                 if let Some(mappings) = upnp_mappings.as_mut() {
-                    if last_upnp_renewal.elapsed() >= UPNP_RENEW_INTERVAL {
-                        mappings.refresh().await;
-                        last_upnp_renewal = tokio::time::Instant::now();
+                    let mapping_missing = mappings.tcp == UpnpMappingState::Missing
+                        || mappings.udp == UpnpMappingState::Missing;
+                    if mapping_missing || last_upnp_renewal.elapsed() >= UPNP_RENEW_INTERVAL {
+                        if mappings.refresh().await {
+                            last_upnp_renewal = tokio::time::Instant::now();
+                        }
                     }
                 } else {
                     upnp_mappings = discover_upnp_port_mappings(listen_port, &download_updates, false).await;
