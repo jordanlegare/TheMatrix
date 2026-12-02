@@ -32,6 +32,7 @@ use crate::{
 };
 
 const DHT_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_BOOTSTRAP/1 ";
+const DHT_RELAY_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_RELAY/1 ";
 const MAX_BOOTSTRAP_HISTORY_PAGES: usize = 25;
 const BOOTSTRAP_HISTORY_PAGE_SIZE: u32 = 100;
 
@@ -729,7 +730,9 @@ impl MatrixController {
 }
 
 fn parse_dht_room_event(body: &str) -> Option<(String, Option<String>)> {
-    let payload = body.strip_prefix(DHT_ANNOUNCEMENT_PREFIX)?;
+    let payload = body
+        .strip_prefix(DHT_ANNOUNCEMENT_PREFIX)
+        .or_else(|| body.strip_prefix(DHT_RELAY_ANNOUNCEMENT_PREFIX))?;
     let line = payload.lines().next()?.trim();
 
     if let Some(peer_id) = line.strip_prefix("OFFLINE ") {
@@ -759,7 +762,10 @@ fn timeline_entry(event_id: String, sender: String, body: &str) -> Option<RoomTi
         return None;
     }
 
-    if body.starts_with(DHT_ANNOUNCEMENT_PREFIX) || body.trim().is_empty() {
+    if body.starts_with(DHT_ANNOUNCEMENT_PREFIX)
+        || body.starts_with(DHT_RELAY_ANNOUNCEMENT_PREFIX)
+        || body.trim().is_empty()
+    {
         return None;
     }
 
@@ -861,6 +867,25 @@ mod tests {
     #[test]
     fn parses_bootstrap_withdrawal() {
         let body = "THEMATRIX_DHT_BOOTSTRAP/1 OFFLINE 12D3KooWExamplePeerId\nnode stopped";
+        assert_eq!(
+            parse_dht_room_event(body),
+            Some(("12D3KooWExamplePeerId".to_owned(), None))
+        );
+    }
+
+    #[test]
+    fn parses_relay_announcement_with_circuit_multiaddr() {
+        let address = "/ip4/203.0.113.20/tcp/4001/p2p/12D3KooWRelayPeer/p2p-circuit/p2p/12D3KooWClientPeer";
+        let body = format!("THEMATRIX_DHT_RELAY/1 {address}\\nrelay fallback");
+        assert_eq!(
+            parse_dht_room_event(&body),
+            Some(("12D3KooWClientPeer".to_owned(), Some(address.to_owned())))
+        );
+    }
+
+    #[test]
+    fn relay_announcement_withdrawal_uses_peer_id() {
+        let body = "THEMATRIX_DHT_RELAY/1 OFFLINE 12D3KooWExamplePeerId\\nnode stopped";
         assert_eq!(
             parse_dht_room_event(body),
             Some(("12D3KooWExamplePeerId".to_owned(), None))
