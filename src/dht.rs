@@ -154,6 +154,7 @@ enum Command {
     DownloadOffer { offer: FileOffer, attempt: u8 },
     AddBootstrap(String),
     RemoveBootstrap(String),
+    SetPeerBlocked { peer_id: String, blocked: bool },
     Shutdown { completed: oneshot::Sender<()> },
 }
 
@@ -166,13 +167,7 @@ impl DhtHandle {
         self.bootstrap_address.clone()
     }
 
-    pub fn blocked_peer_ids(&self) -> HashSet<String> {
-        self.blocked_peer_ids.borrow().clone()
-    }
-
-    pub fn blocked_peer_ids(&self) -> HashSet<String> {
-        self.blocked_peer_ids.borrow().clone()
-    }
+    pub fn blocked_peer_ids(&self) -> HashSet<String> { self.blocked_peer_ids.borrow().clone() }
 
     pub fn subscribe_download_updates(&self) -> broadcast::Receiver<String> {
         self.download_updates.subscribe()
@@ -191,6 +186,16 @@ impl DhtHandle {
     /// Peer IDs with an active libp2p connection, independent of Matrix presence.
     pub fn connected_peer_ids(&self) -> HashSet<String> {
         self.connected_peer_ids.borrow().clone()
+    }
+
+    pub async fn add_bootstrap_address(&self, address: String) -> Result<()> {
+        self.commands.send(Command::AddBootstrap(address)).await
+            .context("DHT worker is not running while adding a bootstrap peer")
+    }
+
+    pub async fn set_peer_blocked(&self, peer_id: String, blocked: bool) -> Result<()> {
+        self.commands.send(Command::SetPeerBlocked { peer_id, blocked }).await
+            .context("DHT worker is not running while changing peer trust")
     }
 
     pub async fn shutdown(&self) -> Result<()> {
@@ -224,7 +229,6 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
     let (bootstrap_tx, bootstrap_rx) = watch::channel::<Option<String>>(None);
     let (network_tx, network_rx) = watch::channel(false);
     let (peer_ids_tx, peer_ids_rx) = watch::channel(HashSet::<String>::new());
-    let (blocked_peer_ids_tx, blocked_peer_ids_rx) = watch::channel(HashSet::<String>::new());
     let (blocked_peer_ids_tx, blocked_peer_ids_rx) = watch::channel(HashSet::<String>::new());
     let (download_updates, _) = broadcast::channel::<String>(128);
     let (transfer_updates, _) = broadcast::channel::<transfer::TransferProgress>(128);
@@ -665,7 +669,6 @@ async fn run_node(
     let mut peer_directory = PeerDirectory::load(&matrix.data_dir()).await
         .context("could not load peer discovery cache")?;
     let _ = blocked_peer_ids_tx.send(peer_directory.blocked_peer_ids());
-    let _ = blocked_peer_ids_tx.send(peer_directory.blocked_peer_ids());
     let cached_addresses: Vec<String> = peer_directory.records()
         .flat_map(|record| record.addresses.iter().cloned()).collect();
     for address in cached_addresses {
@@ -820,9 +823,12 @@ async fn run_node(
             _ = reconnect_timer.tick() => {
                 for address in peer_directory.retry_candidates(unix_time()) {
                     let Ok((_, peer_id)) = split_peer_address(&address) else { continue; };
-                    if peer_id == *swarm.local_peer_id() || swarm.is_connected(&peer_id) { continue; }
+                    if peer_id == *swarm.local_peer_id() || swarm.is_connected(&peer_id) || bootstrap_ids.contains(&peer_id) { continue; }
                     match address.parse::<Multiaddr>().map_err(anyhow::Error::from).and_then(|addr| swarm.dial(addr).map_err(anyhow::Error::from)) {
-                        Ok(_) => { if !bootstrap_ids.contains(&peer_id) { bootstrap_ids.push(peer_id); } }
+                        Ok(_) => {
+                            if !bootstrap_ids.contains(&peer_id) { bootstrap_ids.push(peer_id); }
+                            peer_directory.mark_dialing(&peer_id.to_string(), unix_time());
+                        }
                         Err(error) => { peer_directory.mark_failed(&peer_id.to_string()); tracing::debug!(%error, "cached peer retry failed"); }
                     }
                 }
@@ -905,7 +911,7 @@ async fn run_node(
                     Command::AddBootstrap(address) => {
                         match split_peer_address(&address) {
                             Ok((transport_address, peer_id)) => {
-                                if &peer_id == swarm.local_peer_id() {
+                                if &peer_id == swarm.local_peer_id() || peer_directory.is_blocked(&peer_id.to_string()) { continue; }
                                     continue;
                                 }
 
@@ -968,16 +974,45 @@ async fn run_node(
                                             .context("invalid announced bootstrap multiaddress")?,
                                     ) {
                                         Ok(_connection_id) => {
+                                            peer_directory.mark_dialing(&peer_id.to_string(), unix_time());
                                             if !bootstrap_ids.contains(&peer_id) {
                                                 bootstrap_ids.push(peer_id);
                                             }
                                             info!(%peer_id, relayed = is_relayed, "dialing peer discovered in encrypted Matrix room");
                                         }
-                                        Err(error) => warn!(%error, %peer_id, "could not dial announced bootstrap peer"),
+                                        Err(error) => {
+                                            peer_directory.mark_failed(&peer_id.to_string());
+                                            warn!(%error, %peer_id, "could not dial announced bootstrap peer");
+                                        },
                                     }
                                 }
                             }
                             Err(error) => warn!(%error, "ignored invalid DHT bootstrap announcement"),
+                        }
+                    }
+                    Command::SetPeerBlocked { peer_id, blocked } => {
+                        match peer_id.parse::<libp2p::PeerId>() {
+                            Ok(peer_id) if peer_id != *swarm.local_peer_id() => {
+                                if blocked {
+                                    peer_directory.remember_block(&peer_id.to_string());
+                                    bootstrap_ids.retain(|known| *known != peer_id);
+                                    if let Some(addresses) = bootstrap_addresses.remove(&peer_id) {
+                                        for address in addresses {
+                                            swarm.behaviour_mut().kademlia.remove_address(&peer_id, &address);
+                                        }
+                                    }
+                                    relay_addresses.remove(&peer_id);
+                                    relay_reservations.remove(&peer_id);
+                                    let _ = swarm.disconnect_peer_id(peer_id);
+                                } else {
+                                    peer_directory.set_trust(&peer_id.to_string(), crate::peer_manager::TrustLevel::Trusted);
+                                }
+                                peer_directory.save().await.context("could not persist peer trust decision")?;
+                                let _ = blocked_peer_ids_tx.send(peer_directory.blocked_peer_ids());
+                                info!(%peer_id, blocked, "updated local peer trust");
+                            }
+                            Ok(_) => warn!("refusing to block the local peer identity"),
+                            Err(error) => warn!(%error, %peer_id, "ignored invalid peer trust command"),
                         }
                     }
                     Command::RemoveBootstrap(peer_id) => {
@@ -1035,9 +1070,16 @@ async fn run_node(
                             info!(%peer_id, relayed = endpoint.is_relayed(), "connected to a Matrix-discovered bootstrap peer");
                         }
                     }
+                    libp2p::swarm::SwarmEvent::OutgoingConnectionError { peer_id: Some(peer_id), error, .. } => {
+                        bootstrap_ids.retain(|known| *known != peer_id);
+                        peer_directory.mark_failed(&peer_id.to_string());
+                        if let Err(save_error) = peer_directory.save().await { warn!(%save_error, "could not persist outgoing connection failure"); }
+                        tracing::debug!(%peer_id, %error, "outgoing peer connection failed");
+                    }
                     libp2p::swarm::SwarmEvent::ConnectionClosed { peer_id, .. } => {
                         let still_connected = swarm.is_connected(&peer_id);
                         if !still_connected {
+                            bootstrap_ids.retain(|known| *known != peer_id);
                             connected_peer_ids.remove(&peer_id.to_string());
                             peer_directory.mark_failed(&peer_id.to_string());
                             if let Err(error) = peer_directory.save().await { warn!(%error, "could not persist peer failure"); }
