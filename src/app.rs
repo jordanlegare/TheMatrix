@@ -36,7 +36,7 @@ enum ComposerPopup {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MemberSort {
+pub enum MemberSort {
     Name,
     Presence,
     Membership,
@@ -1100,7 +1100,7 @@ fn chat_view(state: &App) -> Element<'_, Message> {
     // Search and sort controls remain fixed while the room's full member list scrolls.
     let sidebar = column![
         row![
-            text(format!("Clients · {}", state.room_members.len())).size(17),
+            text(format!("Room members · {}", state.room_members.len())).size(17),
             space().width(Length::Fill),
             text(format!("{} shown", state.room_members.iter().filter(|member| {
                 let query = state.member_search.trim().to_lowercase();
