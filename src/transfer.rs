@@ -30,10 +30,14 @@ use crate::{
 pub const PACKET_PREFIX: &str = "THEMATRIX/2 ";
 pub const LEGACY_PACKET_PREFIX: &str = "THEMATRIX/1 ";
 pub const CHUNK_SIZE: usize = 24 * 1024;
-pub const MAX_FILE_SIZE: usize = 512 * 1024 * 1024;
-pub const MAX_ENCRYPTED_FILE_SIZE: usize = MAX_FILE_SIZE + GCM_TAG_LEN;
+pub const MATRIX_MAX_FILE_SIZE: usize = 512 * 1024 * 1024;
+/// NIST SP 800-38D limits one AES-GCM invocation to 2^39 - 256 plaintext bits.
+pub const MAX_P2P_FILE_SIZE: u64 = (1_u64 << 36) - 32;
+const MAX_ENCRYPTED_FILE_SIZE: usize = MATRIX_MAX_FILE_SIZE + GCM_TAG_LEN;
+const MAX_P2P_ENCRYPTED_FILE_SIZE: u64 = MAX_P2P_FILE_SIZE + GCM_TAG_LEN as u64;
 const MAX_CHUNKS: usize = MAX_ENCRYPTED_FILE_SIZE.div_ceil(CHUNK_SIZE);
-const LEGACY_MAX_CHUNKS: usize = MAX_FILE_SIZE.div_ceil(CHUNK_SIZE);
+const LEGACY_MAX_CHUNKS: usize = MATRIX_MAX_FILE_SIZE.div_ceil(CHUNK_SIZE);
+const MAX_P2P_CHUNKS: u64 = MAX_P2P_ENCRYPTED_FILE_SIZE.div_ceil(CHUNK_SIZE as u64);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileOffer {
@@ -365,7 +369,7 @@ impl PacketReceiver {
                     {
                         bail!("invalid legacy chunk count in transfer manifest");
                     }
-                    if total_bytes > MAX_FILE_SIZE as u64 {
+                    if total_bytes > MATRIX_MAX_FILE_SIZE as u64 {
                         bail!("incoming transfer exceeds the local size limit");
                     }
                     let prefix_bytes = STANDARD.decode(nonce_prefix_b64)?;
@@ -624,8 +628,8 @@ fn store_transport_chunk(
 }
 
 fn validate_v2_manifest(total_bytes: u64, encrypted_bytes: u64, total_chunks: u32) -> Result<()> {
-    if total_bytes > MAX_FILE_SIZE as u64 {
-        bail!("incoming transfer exceeds the local size limit");
+    if total_bytes > MATRIX_MAX_FILE_SIZE as u64 {
+        bail!("incoming Matrix transfer exceeds the local size limit");
     }
     let expected_encrypted = total_bytes
         .checked_add(GCM_TAG_LEN as u64)
@@ -643,6 +647,26 @@ fn validate_v2_manifest(total_bytes: u64, encrypted_bytes: u64, total_chunks: u3
     Ok(())
 }
 
+fn validate_p2p_manifest(total_bytes: u64, encrypted_bytes: u64, total_chunks: u32) -> Result<()> {
+    if total_bytes > MAX_P2P_FILE_SIZE {
+        bail!("P2P transfer exceeds the maximum size supported by one AES-256-GCM invocation");
+    }
+    let expected_encrypted = total_bytes
+        .checked_add(GCM_TAG_LEN as u64)
+        .context("encrypted P2P file size overflow")?;
+    if encrypted_bytes != expected_encrypted {
+        bail!("encrypted P2P file length does not match the plaintext length and GCM tag");
+    }
+    let expected_chunks = encrypted_bytes.div_ceil(CHUNK_SIZE as u64);
+    if total_chunks == 0
+        || total_chunks as u64 > MAX_P2P_CHUNKS
+        || total_chunks as u64 != expected_chunks
+    {
+        bail!("invalid P2P ciphertext chunk count in transfer manifest");
+    }
+    Ok(())
+}
+
 fn expected_chunk_len(encrypted_bytes: u64, index: usize) -> Result<usize> {
     let offset = (index as u64)
         .checked_mul(CHUNK_SIZE as u64)
@@ -653,11 +677,18 @@ fn expected_chunk_len(encrypted_bytes: u64, index: usize) -> Result<usize> {
     Ok(remaining.min(CHUNK_SIZE as u64) as usize)
 }
 
+fn validate_p2p_size(size: usize) -> Result<()> {
+    let size = u64::try_from(size).context("P2P file size does not fit the wire format")?;
+    if size > MAX_P2P_FILE_SIZE {
+        bail!("P2P transfer exceeds the maximum size supported by one AES-256-GCM invocation");
+    }
+    Ok(())
+}
+
 pub fn validate_file_offer(offer: &FileOffer) -> Result<()> {
-    validate_size(
-        usize::try_from(offer.total_bytes).context("file size does not fit this platform")?,
-        MAX_FILE_SIZE,
-    )?;
+    let _ = usize::try_from(offer.total_bytes)
+        .context("P2P file size does not fit this platform")?;
+    validate_p2p_manifest(offer.total_bytes, offer.encrypted_bytes, offer.total_chunks)?;
     if offer.sha256.len() != 64 || !offer.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         bail!("file offer contains an invalid SHA-256 digest");
     }
@@ -720,7 +751,7 @@ pub async fn send_file_p2p(
     let mut bytes = tokio::fs::read(file_path)
         .await
         .with_context(|| format!("could not read {}", file_path.display()))?;
-    validate_size(bytes.len(), MAX_FILE_SIZE)?;
+    validate_p2p_size(bytes.len())?;
     let room = client
         .get_room(room_id)
         .context("selected Matrix room is not available")?;
@@ -745,7 +776,8 @@ pub async fn send_file_p2p(
     let (key, _) = generate_transfer_material()?;
     let nonce = generate_file_nonce()?;
     let encrypted_bytes = total_bytes + GCM_TAG_LEN as u64;
-    let total_chunks = encrypted_bytes.div_ceil(CHUNK_SIZE as u64) as u32;
+    let total_chunks = u32::try_from(encrypted_bytes.div_ceil(CHUNK_SIZE as u64))
+        .context("file requires more transport chunks than the protocol can represent")?;
     let aad = aad_for_file(
         &transfer_id,
         total_bytes,
@@ -938,7 +970,8 @@ pub async fn send_file(
     let (key, _) = generate_transfer_material()?;
     let nonce = generate_file_nonce()?;
     let encrypted_bytes = total_bytes + GCM_TAG_LEN as u64;
-    let total_chunks = encrypted_bytes.div_ceil(CHUNK_SIZE as u64) as u32;
+    let total_chunks = u32::try_from(encrypted_bytes.div_ceil(CHUNK_SIZE as u64))
+        .context("file requires more transport chunks than the protocol can represent")?;
     let aad = aad_for_file(
         &transfer_id,
         total_bytes,
@@ -1099,6 +1132,36 @@ mod tests {
         tokio::fs::remove_dir_all(directory)
             .await
             .expect("remove test directory");
+    }
+
+    #[test]
+    fn p2p_offer_accepts_files_larger_than_the_matrix_limit() {
+        let total_bytes = MATRIX_MAX_FILE_SIZE as u64 + 1;
+        let encrypted_bytes = total_bytes + GCM_TAG_LEN as u64;
+        let total_chunks = encrypted_bytes.div_ceil(CHUNK_SIZE as u64) as u32;
+        let offer = FileOffer {
+            transfer_id: "large-p2p-test".to_owned(),
+            filename: "large-file.bin".to_owned(),
+            total_bytes,
+            encrypted_bytes,
+            total_chunks,
+            sha256: "a".repeat(64),
+            key_b64: STANDARD.encode([0_u8; 32]),
+            nonce_b64: STANDARD.encode([0_u8; 12]),
+            capability_b64: STANDARD.encode([1_u8; 32]),
+        };
+
+        assert!(validate_file_offer(&offer).is_ok());
+        assert!(validate_v2_manifest(total_bytes, encrypted_bytes, total_chunks).is_err());
+    }
+
+    #[test]
+    fn p2p_manifest_rejects_sizes_beyond_the_aes_gcm_invocation_limit() {
+        let total_bytes = MAX_P2P_FILE_SIZE + 1;
+        let encrypted_bytes = total_bytes + GCM_TAG_LEN as u64;
+        let total_chunks = encrypted_bytes.div_ceil(CHUNK_SIZE as u64) as u32;
+
+        assert!(validate_p2p_manifest(total_bytes, encrypted_bytes, total_chunks).is_err());
     }
 
     #[test]
