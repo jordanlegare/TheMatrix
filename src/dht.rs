@@ -834,8 +834,10 @@ async fn run_node(
     loop {
         tokio::select! {
             _ = peer_cache_timer.tick() => {
-                if peer_directory.expire(unix_time()) > 0 {
-                    if let Err(error) = peer_directory.save().await { warn!(%error, "could not save expired peer cache"); }
+                if peer_directory.expire(unix_time()) > 0
+                    && let Err(error) = peer_directory.save().await
+                {
+                    warn!(%error, "could not save expired peer cache");
                 }
             }
             _ = reconnect_timer.tick() => {
@@ -935,8 +937,10 @@ async fn run_node(
                                     continue;
                                 }
 
-                                if peer_directory.remember(&address, discovery::ANNOUNCEMENT_TTL_SECS) {
-                                    if let Err(error) = peer_directory.save().await { warn!(%error, "could not persist discovered peer"); }
+                                if peer_directory.remember(&address, discovery::ANNOUNCEMENT_TTL_SECS)
+                                    && let Err(error) = peer_directory.save().await
+                                {
+                                    warn!(%error, "could not persist discovered peer");
                                 }
                                 let is_relayed = transport_address
                                     .iter()
@@ -1031,7 +1035,7 @@ async fn run_node(
                                 relay_reservations.remove(&peer_id);
                                 peer_connection_details.remove(&peer_id.to_string());
                                 let _ = peer_connection_details_tx.send(peer_connection_details.clone());
-                                let _ = swarm.disconnect_peer_id(peer_id.clone());
+                                let _ = swarm.disconnect_peer_id(peer_id);
                             } else if !peer_directory.set_trust(
                                 &peer_id.to_string(),
                                 crate::peer_manager::TrustLevel::Trusted,
