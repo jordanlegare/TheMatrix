@@ -470,6 +470,13 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                             "Automatically joined invited room {room_id}. The currently displayed room was left selected."
                         );
                     }
+                    RoomUpdate::InvitationJoinFailed { room_id, error } => {
+                        return show_alert(
+                            state,
+                            "Could not accept Matrix invitation",
+                            &format!("Automatic join failed for {room_id}: {error}"),
+                        );
+                    }
                 }
             }
 
@@ -813,7 +820,7 @@ fn room_picker_view(state: &App) -> Element<'_, Message> {
             )
             .width(Length::Fill)
             .style(container::rounded_box),
-            text("After joining, the room opens in its own chat window.").size(13),
+            text("Pending Matrix invitations are accepted automatically. After the room is fully synced, TheMatrix opens it in the chat window.").size(13),
         ]
         .spacing(18)
         .padding(28)
