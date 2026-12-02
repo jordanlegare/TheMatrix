@@ -870,7 +870,12 @@ async fn run_node(
                                     let relay_address = transport_address
                                         .clone()
                                         .with(Protocol::P2p(peer_id));
-                                    relay_addresses.insert(peer_id, relay_address.clone());
+                                    let relay_address_changed = relay_addresses
+                                        .insert(peer_id, relay_address.clone())
+                                        .is_some_and(|previous| previous != relay_address);
+                                    if relay_address_changed {
+                                        relay_reservations.remove(&peer_id);
+                                    }
 
                                     if !relay_reservations.contains(&peer_id) {
                                         match swarm.listen_on(
