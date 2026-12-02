@@ -927,7 +927,15 @@ fn set_private_file_permissions(path: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_dht_room_event;
+    use super::{MemberPresence, parse_dht_room_event};
+
+    #[test]
+    fn maps_matrix_presence_without_conflating_unknown_with_offline() {
+        assert_eq!(MemberPresence::from_matrix_state("online"), MemberPresence::Online);
+        assert_eq!(MemberPresence::from_matrix_state("unavailable"), MemberPresence::Unavailable);
+        assert_eq!(MemberPresence::from_matrix_state("offline"), MemberPresence::Offline);
+        assert_eq!(MemberPresence::from_matrix_state("new-custom-state"), MemberPresence::Unknown);
+    }
 
     #[test]
     fn parses_bootstrap_announcement() {
