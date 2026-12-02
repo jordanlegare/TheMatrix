@@ -870,9 +870,7 @@ async fn run_node(
                                     let relay_address = transport_address
                                         .clone()
                                         .with(Protocol::P2p(peer_id));
-                                    relay_addresses
-                                        .entry(peer_id)
-                                        .or_insert_with(|| relay_address.clone());
+                                    relay_addresses.insert(peer_id, relay_address.clone());
 
                                     if !relay_reservations.contains(&peer_id) {
                                         match swarm.listen_on(
@@ -889,21 +887,26 @@ async fn run_node(
                                     }
                                 }
 
-                                if !bootstrap_ids.contains(&peer_id) {
-                                    bootstrap_addresses
-                                        .entry(peer_id)
-                                        .or_default()
-                                        .push(transport_address.clone());
+                                let known_addresses = bootstrap_addresses.entry(peer_id).or_default();
+                                if !known_addresses.contains(&transport_address) {
+                                    known_addresses.push(transport_address.clone());
                                     swarm.behaviour_mut().kademlia.add_address(
                                         &peer_id,
                                         transport_address,
                                     );
+                                }
+                                // Re-announcements can carry a changed NAT or relay
+                                // address. Refresh the routing table and retry a peer
+                                // whenever it is currently disconnected.
+                                if !swarm.is_connected(&peer_id) {
                                     match swarm.dial(
                                         address.parse::<Multiaddr>()
                                             .context("invalid announced bootstrap multiaddress")?,
                                     ) {
                                         Ok(_connection_id) => {
-                                            bootstrap_ids.push(peer_id);
+                                            if !bootstrap_ids.contains(&peer_id) {
+                                                bootstrap_ids.push(peer_id);
+                                            }
                                             info!(%peer_id, relayed = is_relayed, "dialing peer discovered in encrypted Matrix room");
                                         }
                                         Err(error) => warn!(%error, %peer_id, "could not dial announced bootstrap peer"),
