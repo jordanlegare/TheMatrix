@@ -84,6 +84,7 @@ pub fn verify_announcement(body: &str, matrix_sender: &str) -> Option<(String, O
         || payload.version != VERSION
         || payload.matrix_user_id != matrix_sender
         || payload.peer_id.trim().is_empty()
+        || !payload.capabilities.iter().any(|capability| capability == "kad")
         || payload.kind != "announce" && payload.kind != "withdraw"
     {
         return None;
