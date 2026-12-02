@@ -6,7 +6,7 @@ use std::{
 use iced::{
     Element, Event, Length, Subscription, Task, event, window,
     widget::{
-        button, checkbox, column, container, opaque, popover, progress_bar, row, scrollable,
+        button, checkbox, column, container, opaque, progress_bar, row, scrollable,
         space, stack, text, text_input,
     },
 };
@@ -1193,19 +1193,27 @@ fn chat_view(state: &App) -> Element<'_, Message> {
     .spacing(8)
     .height(Length::Fill);
 
-    let file_button = popover(
+    // Keep each popup directly above its own composer action. The popup and
+    // trigger share one column so opening a panel does not detach it from the
+    // button that controls it.
+    let file_popup_slot: Element<'_, Message> = if state.composer_popup == ComposerPopup::File {
+        file_popup
+    } else {
+        space().height(Length::Fixed(0.0)).into()
+    };
+    let invite_popup_slot: Element<'_, Message> = if state.composer_popup == ComposerPopup::Invite {
+        invite_popup
+    } else {
+        space().height(Length::Fixed(0.0)).into()
+    };
+    let file_button = column![
+        file_popup_slot,
         button("📎").on_press(Message::ToggleFilePopup),
-        (state.composer_popup == ComposerPopup::File).then_some(file_popup),
-    )
-    .position(iced::widget::popover::Position::Top)
-    .on_close(Message::CloseComposerPopup);
-
-    let invite_button = popover(
+    ].spacing(6);
+    let invite_button = column![
+        invite_popup_slot,
         button("✉").on_press(Message::ToggleInvitePopup),
-        (state.composer_popup == ComposerPopup::Invite).then_some(invite_popup),
-    )
-    .position(iced::widget::popover::Position::Top)
-    .on_close(Message::CloseComposerPopup);
+    ].spacing(6);
 
     let composer_bar = row![
         text_input("Write a message to this room…", &state.chat_draft)
@@ -1250,7 +1258,7 @@ fn chat_view(state: &App) -> Element<'_, Message> {
                     .size(10)
                     .into()
             } else {
-                progress_bar(0.0..=1.0, ratio).width(Length::Fill).into()
+                container(progress_bar(0.0..=1.0, ratio)).width(Length::Fill).into()
             };
             let amount = if is_offer {
                 "Encrypted offer published to the room".to_owned()
