@@ -866,7 +866,10 @@ async fn run_node(
                                     .iter()
                                     .any(|protocol| protocol == Protocol::P2pCircuit);
 
-                                if !is_relayed {
+                                if is_relayed {
+                                    relay_addresses.remove(&peer_id);
+                                    relay_reservations.remove(&peer_id);
+                                } else {
                                     let relay_address = transport_address
                                         .clone()
                                         .with(Protocol::P2p(peer_id));
