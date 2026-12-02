@@ -701,9 +701,9 @@ impl MatrixController {
                 let mut seen_transfers = HashSet::new();
                 let mut addresses = Vec::new();
 
-                for _ in 0..MAX_BOOTSTRAP_HISTORY_PAGES {
+                for _ in 0..MAX_ROOM_HISTORY_REPLAY_PAGES {
                     let mut options = MessagesOptions::backward();
-                    options.limit = BOOTSTRAP_HISTORY_PAGE_SIZE.into();
+                    options.limit = ROOM_HISTORY_REPLAY_PAGE_SIZE.into();
                     options.from = cursor.clone();
                     let page = match room.messages(options).await {
                         Ok(page) => page,
