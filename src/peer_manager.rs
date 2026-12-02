@@ -1,4 +1,4 @@
-use std::{collections::HashMap,path::{Path,PathBuf},time::{Duration,SystemTime,UNIX_EPOCH}};
+use std::{collections::{HashMap,HashSet},path::{Path,PathBuf},time::{Duration,SystemTime,UNIX_EPOCH}};
 use anyhow::{Context,Result};
 use serde::{Deserialize,Serialize};
 use tokio::fs;
@@ -45,6 +45,7 @@ impl PeerDirectory {
   } Ok(out)
  }
  pub fn records(&self)->impl Iterator<Item=&PeerRecord>{self.records.values()}
+ pub fn blocked_peer_ids(&self)->HashSet<String>{self.records.values().filter(|r|r.trust==TrustLevel::Blocked).map(|r|r.peer_id.clone()).collect()}
  pub fn remember(&mut self,address:&str,ttl:u64)->bool{
   if address.len()>MAX_ADDRESS_LEN{return false;}let Some((_,id))=address.rsplit_once("/p2p/") else{return false;};
   if id.is_empty()||id.contains('/') {return false;}let now=unix_time();

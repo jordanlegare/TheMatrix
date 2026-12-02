@@ -137,6 +137,7 @@ pub struct DhtHandle {
     bootstrap_address: watch::Receiver<Option<String>>,
     network_available: watch::Receiver<bool>,
     connected_peer_ids: watch::Receiver<HashSet<String>>,
+    blocked_peer_ids: watch::Receiver<HashSet<String>>,
     download_updates: broadcast::Sender<String>,
     transfer_updates: broadcast::Sender<transfer::TransferProgress>,
 }
@@ -163,6 +164,10 @@ impl DhtHandle {
 
     pub fn subscribe_bootstrap_address(&self) -> watch::Receiver<Option<String>> {
         self.bootstrap_address.clone()
+    }
+
+    pub fn blocked_peer_ids(&self) -> HashSet<String> {
+        self.blocked_peer_ids.borrow().clone()
     }
 
     pub fn subscribe_download_updates(&self) -> broadcast::Receiver<String> {
@@ -215,6 +220,7 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
     let (bootstrap_tx, bootstrap_rx) = watch::channel::<Option<String>>(None);
     let (network_tx, network_rx) = watch::channel(false);
     let (peer_ids_tx, peer_ids_rx) = watch::channel(HashSet::<String>::new());
+    let (blocked_peer_ids_tx, blocked_peer_ids_rx) = watch::channel(HashSet::<String>::new());
     let (download_updates, _) = broadcast::channel::<String>(128);
     let (transfer_updates, _) = broadcast::channel::<transfer::TransferProgress>(128);
     let (announcement_tx, mut announcement_rx) = mpsc::channel::<String>(64);
@@ -261,6 +267,7 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
                 bootstrap_address_tx: bootstrap_tx,
                 network_available_tx: network_tx,
                 connected_peer_ids_tx: peer_ids_tx,
+                blocked_peer_ids_tx,
                 download_updates: worker_updates.clone(),
                 transfer_updates: worker_transfer_updates.clone(),
             },
@@ -280,6 +287,7 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
         bootstrap_address: bootstrap_rx,
         network_available: network_rx,
         connected_peer_ids: peer_ids_rx,
+        blocked_peer_ids: blocked_peer_ids_rx,
         download_updates,
         transfer_updates,
     })
@@ -625,6 +633,7 @@ struct WorkerChannels {
     bootstrap_address_tx: watch::Sender<Option<String>>,
     network_available_tx: watch::Sender<bool>,
     connected_peer_ids_tx: watch::Sender<HashSet<String>>,
+    blocked_peer_ids_tx: watch::Sender<HashSet<String>>,
     download_updates: broadcast::Sender<String>,
     transfer_updates: broadcast::Sender<transfer::TransferProgress>,
 }
@@ -640,6 +649,7 @@ async fn run_node(
         bootstrap_address_tx,
         network_available_tx,
         connected_peer_ids_tx,
+        blocked_peer_ids_tx,
         download_updates,
         transfer_updates,
     } = channels;
@@ -649,6 +659,7 @@ async fn run_node(
     let identity = load_or_create_identity(&matrix.data_dir()).await?;
     let mut peer_directory = PeerDirectory::load(&matrix.data_dir()).await
         .context("could not load peer discovery cache")?;
+    let _ = blocked_peer_ids_tx.send(peer_directory.blocked_peer_ids());
     let cached_addresses: Vec<String> = peer_directory.records()
         .flat_map(|record| record.addresses.iter().cloned()).collect();
     for address in cached_addresses {
