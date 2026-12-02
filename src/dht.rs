@@ -949,12 +949,12 @@ async fn run_node(
                         }
                     }
                     Command::Shutdown { completed } => {
-                        if announced_any_address {
-                            if let Err(error) = publish_peer_announcement(
+                        if announced_any_address
+                            && let Err(error) = publish_peer_announcement(
                                 &matrix, &identity, "withdraw", Vec::new(),
-                            ).await {
-                                warn!(%error, "could not publish signed peer withdrawal");
-                            }
+                            ).await
+                        {
+                            warn!(%error, "could not publish signed peer withdrawal");
                         }
                         let _ = network_available_tx.send(false);
                         connected_peer_ids.clear();
