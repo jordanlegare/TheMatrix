@@ -775,10 +775,10 @@ async fn run_node(
                 if let Some(mappings) = upnp_mappings.as_mut() {
                     let mapping_missing = mappings.tcp == UpnpMappingState::Missing
                         || mappings.udp == UpnpMappingState::Missing;
-                    if mapping_missing || last_upnp_renewal.elapsed() >= UPNP_RENEW_INTERVAL {
-                        if mappings.refresh().await {
-                            last_upnp_renewal = tokio::time::Instant::now();
-                        }
+                    if (mapping_missing || last_upnp_renewal.elapsed() >= UPNP_RENEW_INTERVAL)
+                        && mappings.refresh().await
+                    {
+                        last_upnp_renewal = tokio::time::Instant::now();
                     }
                 } else {
                     upnp_mappings = discover_upnp_port_mappings(listen_port, &download_updates, false).await;
