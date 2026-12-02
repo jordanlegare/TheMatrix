@@ -462,12 +462,12 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                     RoomUpdate::InvitationJoined { room_id, selected: true } => {
                         state.room_id = room_id.clone();
                         state.room_id_copy_field = room_id;
-                        state._status = "Automatically accepted the Matrix invitation and joined the encrypted room.".to_owned();
+                        state._status = "Automatically accepted the invitation and switched to the new encrypted room.".to_owned();
                         return load_room_snapshot(state);
                     }
                     RoomUpdate::InvitationJoined { room_id, selected: false } => {
                         state._status = format!(
-                            "Automatically joined invited room {room_id}. The currently displayed room was left selected."
+                            "Joined invited room {room_id}, but could not switch the active chat because room state is unavailable."
                         );
                     }
                     RoomUpdate::InvitationJoinFailed { room_id, error } => {
