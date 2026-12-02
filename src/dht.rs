@@ -723,8 +723,9 @@ async fn run_node(
                 max_circuits: 8,
                 max_circuits_per_peer: 2,
                 max_circuit_duration: Duration::from_secs(60 * 60),
-                // TheMatrix supports 512 MiB files; reserve headroom for a full transfer.
-                max_circuit_bytes: 1 << 30,
+                // Zero disables the per-circuit byte counter; keep the separate
+                // one-hour circuit lifetime and concurrency limits as safeguards.
+                max_circuit_bytes: 0,
                 ..Default::default()
             };
 
