@@ -35,8 +35,8 @@ use crate::{
 const DHT_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_BOOTSTRAP/1 ";
 const DHT_RELAY_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_RELAY/1 ";
 const DHT_CANDIDATE_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_CANDIDATE/1 ";
-const MAX_BOOTSTRAP_HISTORY_PAGES: usize = 25;
-const BOOTSTRAP_HISTORY_PAGE_SIZE: u32 = 100;
+const MAX_ROOM_HISTORY_REPLAY_PAGES: usize = 25;
+const ROOM_HISTORY_REPLAY_PAGE_SIZE: u32 = 100;
 
 #[derive(Debug, Clone)]
 pub enum RoomTimelineContent {
@@ -560,6 +560,10 @@ impl MatrixController {
         self.downloads_dir.clone()
     }
 
+    pub(crate) fn data_dir(&self) -> PathBuf {
+        self.data_dir.clone()
+    }
+
     pub async fn start_dht(&self, listen_port: u16) -> Result<DhtHandle> {
         let room_id = self.current_room_id()?;
         self.ensure_all_members_authorized(&room_id).await?;
@@ -630,7 +634,11 @@ impl MatrixController {
     ) {
         let allowed_users = self.authorized_users.clone();
         let active_room = self.room_id.clone();
+        let self_user_id = self.client.user_id().map(ToString::to_string);
+        let replay_self_user_id = self_user_id.clone();
         let history_sender = sender.clone();
+        let replay_offers = offers.clone();
+        let replay_packet_receiver = self.packet_receiver.clone();
         let room_updates = self.room_updates.clone();
         let packet_receiver = self.packet_receiver.clone();
         self.client.add_event_handler(move |event: SyncRoomMessageEvent, room: matrix_sdk::room::Room| {
@@ -640,6 +648,7 @@ impl MatrixController {
             let active_room = active_room.clone();
             let packet_receiver = packet_receiver.clone();
             let room_updates = room_updates.clone();
+            let self_user_id = self_user_id.clone();
             async move {
                 let selected_room = active_room.read().ok().and_then(|id| id.clone());
                 if selected_room.as_deref() != Some(room.room_id()) {
@@ -664,7 +673,8 @@ impl MatrixController {
                         if let Some(address) = address {
                             let _ = sender.send(address).await;
                         }
-                    } else if packet_receiver.auto_download_enabled()
+                    } else if self_user_id.as_deref() != Some(user_id.as_str())
+                        && packet_receiver.auto_download_enabled()
                         && let Some(offer) = transfer::parse_p2p_offer(body)
                     {
                         let _ = offers.send(offer).await;
@@ -684,19 +694,21 @@ impl MatrixController {
             let replay_sender = history_sender;
             let replay_users = self.authorized_users.clone();
             let replay_updates = self.room_updates.clone();
+            let replay_offer_sender = replay_offers;
             tokio::spawn(async move {
                 let mut cursor: Option<String> = None;
                 let mut seen_peers = HashSet::new();
+                let mut seen_transfers = HashSet::new();
                 let mut addresses = Vec::new();
 
-                for _ in 0..MAX_BOOTSTRAP_HISTORY_PAGES {
+                for _ in 0..MAX_ROOM_HISTORY_REPLAY_PAGES {
                     let mut options = MessagesOptions::backward();
-                    options.limit = BOOTSTRAP_HISTORY_PAGE_SIZE.into();
+                    options.limit = ROOM_HISTORY_REPLAY_PAGE_SIZE.into();
                     options.from = cursor.clone();
                     let page = match room.messages(options).await {
                         Ok(page) => page,
                         Err(error) => {
-                            warn!(%error, "could not replay Matrix history for Kademlia bootstrap nodes");
+                            warn!(%error, "could not replay Matrix room history for peer announcements and P2P offers");
                             break;
                         }
                     };
@@ -720,20 +732,29 @@ impl MatrixController {
                         if !approved {
                             continue;
                         }
-                        let Some((peer_id, address)) =
-                            parse_dht_room_event(original.content.body())
-                        else {
-                            continue;
-                        };
-                        if seen_peers.insert(peer_id.clone()) {
-                            let online = address.is_some();
-                            let _ = replay_updates.send(RoomUpdate::PeerAnnouncement {
-                                user_id,
-                                peer_id,
-                                online,
-                            });
-                            if let Some(address) = address {
-                                addresses.push(address);
+                        let body = original.content.body();
+                        if let Some((peer_id, address)) = parse_dht_room_event(body) {
+                            if seen_peers.insert(peer_id.clone()) {
+                                let online = address.is_some();
+                                let _ = replay_updates.send(RoomUpdate::PeerAnnouncement {
+                                    user_id,
+                                    peer_id,
+                                    online,
+                                });
+                                if let Some(address) = address {
+                                    addresses.push(address);
+                                }
+                            }
+                        } else if replay_self_user_id.as_deref() != Some(user_id.as_str())
+                            && replay_packet_receiver.auto_download_enabled()
+                            && let Some(offer) = transfer::parse_p2p_offer(body)
+                            && seen_transfers.insert(offer.transfer_id.clone())
+                        {
+                            // Matrix room history is the durable offer log. Replay
+                            // only authorized senders' v2 P2P manifests; the DHT
+                            // worker filters IDs already completed on this device.
+                            if replay_offer_sender.send(offer).await.is_err() {
+                                break;
                             }
                         }
                     }

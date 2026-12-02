@@ -2,7 +2,8 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     net::Ipv4Addr,
-    path::PathBuf,
+    path::{Path, PathBuf},
+    io::ErrorKind,
     time::Duration,
 };
 
@@ -431,6 +432,14 @@ async fn run_node(
     let mut pending_requests: HashMap<request_response::OutboundRequestId, PendingFileRequest> =
         HashMap::new();
     let downloads_dir = matrix.downloads_dir();
+    let completed_transfer_ids_path = matrix.data_dir().join("completed-p2p-transfers.json");
+    let mut completed_transfer_ids = match load_completed_transfer_ids(&completed_transfer_ids_path).await {
+        Ok(ids) => ids,
+        Err(error) => {
+            warn!(%error, "could not load completed P2P transfer journal; previously received offers may be replayed");
+            HashSet::new()
+        }
+    };
     let fallback_timer = tokio::time::sleep(FALLBACK_AFTER);
     tokio::pin!(fallback_timer);
     let mut fallback_attempted = false;
@@ -479,6 +488,13 @@ async fn run_node(
                         }
                     }
                     Command::DownloadOffer { offer, attempt } => {
+                        if !matrix.auto_download_enabled() {
+                            continue;
+                        }
+                        if completed_transfer_ids.contains(&offer.transfer_id) {
+                            info!(transfer_id = %offer.transfer_id, filename = %offer.filename, "ignored replayed P2P offer for an already completed transfer");
+                            continue;
+                        }
                         if !server_mode && bootstrap_ids.is_empty() && attempt == 0 {
                             // A client may still search for providers. Its lookup below
                             // uses the DHT routing information learned via Matrix peers.
@@ -826,6 +842,13 @@ async fn run_node(
                                                     ).await;
                                                         match result {
                                                             Ok(path) => {
+                                                                completed_transfer_ids.insert(finished.offer.transfer_id.clone());
+                                                                if let Err(error) = save_completed_transfer_ids(
+                                                                    &completed_transfer_ids_path,
+                                                                    &completed_transfer_ids,
+                                                                ).await {
+                                                                    warn!(%error, transfer_id = %finished.offer.transfer_id, "download succeeded but completed-transfer journal could not be saved; the offer may replay after restart");
+                                                                }
                                                                 let _ = download_updates.send(format!("Downloaded {} from {} to {}", finished.offer.filename, pending.provider, path.display()));
                                                             }
                                                             Err(error) => {
@@ -1005,7 +1028,101 @@ async fn serve_file_request(
     }
 }
 
+
+async fn load_completed_transfer_ids(path: &Path) -> Result<HashSet<String>> {
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(error) => return Err(error).context("could not read completed P2P transfer journal"),
+    };
+    let ids: Vec<String> = serde_json::from_slice(&bytes)
+        .context("completed P2P transfer journal is not valid JSON")?;
+    Ok(ids
+        .into_iter()
+        .filter(|id| !id.trim().is_empty())
+        .collect())
+}
+
+async fn save_completed_transfer_ids(path: &Path, ids: &HashSet<String>) -> Result<()> {
+    let mut sorted_ids = ids.iter().cloned().collect::<Vec<_>>();
+    sorted_ids.sort_unstable();
+    let bytes = serde_json::to_vec_pretty(&sorted_ids)
+        .context("could not serialize completed P2P transfer IDs")?;
+    let temporary = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+    tokio::fs::write(&temporary, bytes).await
+        .context("could not write completed P2P transfer journal")?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(error) = std::fs::set_permissions(
+            &temporary,
+            std::fs::Permissions::from_mode(0o600),
+        ) {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(error).context("could not restrict completed P2P transfer journal permissions");
+        }
+    }
+
+    // Windows rename does not replace an existing destination. Remove the old
+    // small receipt file first; on Unix the rename atomically replaces it.
+    #[cfg(windows)]
+    if tokio::fs::try_exists(path).await.unwrap_or(false) {
+        if let Err(error) = tokio::fs::remove_file(path).await {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(error).context("could not replace completed P2P transfer journal");
+        }
+    }
+
+    if let Err(error) = tokio::fs::rename(&temporary, path).await {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(error).context("could not atomically update completed P2P transfer journal");
+    }
+    Ok(())
+}
+
 fn provider_key(digest: &str) -> kad::RecordKey {
     let key = format!("thematrix:file:v2:{digest}");
     kad::RecordKey::new(&key)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::{load_completed_transfer_ids, save_completed_transfer_ids};
+    use std::collections::HashSet;
+
+    #[tokio::test]
+    async fn completed_transfer_journal_round_trips() {
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-transfer-journal-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.expect("create temp directory");
+        let path = directory.join("completed-p2p-transfers.json");
+        let expected = HashSet::from([
+            "transfer-a".to_owned(),
+            "transfer-b".to_owned(),
+        ]);
+
+        save_completed_transfer_ids(&path, &expected)
+            .await
+            .expect("save completed transfer journal");
+        let actual = load_completed_transfer_ids(&path)
+            .await
+            .expect("load completed transfer journal");
+        assert_eq!(actual, expected);
+
+        tokio::fs::remove_dir_all(directory)
+            .await
+            .expect("remove temp directory");
+    }
+
+    #[tokio::test]
+    async fn missing_completed_transfer_journal_starts_empty() {
+        let path = std::env::temp_dir()
+            .join(format!("thematrix-missing-journal-{}.json", uuid::Uuid::new_v4()));
+        let actual = load_completed_transfer_ids(&path)
+            .await
+            .expect("a missing journal is a normal first-run state");
+        assert!(actual.is_empty());
+    }
 }
