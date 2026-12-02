@@ -76,7 +76,7 @@ enum BehaviourEvent {
     FileTransfer(request_response::Event<FileRequest, FileResponse>),
     Autonat(autonat::Event),
     Dcutr(dcutr::Event),
-    Identify(identify::Event),
+    Identify(Box<identify::Event>),
     RelayClient(relay::client::Event),
     RelayServer(relay::Event),
 }
@@ -107,7 +107,7 @@ impl From<dcutr::Event> for BehaviourEvent {
 
 impl From<identify::Event> for BehaviourEvent {
     fn from(event: identify::Event) -> Self {
-        Self::Identify(event)
+        Self::Identify(Box::new(event))
     }
 }
 
@@ -352,15 +352,17 @@ async fn run_node(
         .with_relay_client(noise::Config::new, yamux::Config::default)?
         .with_behaviour(|key, relay_client| {
             let peer_id = key.public().to_peer_id();
-            let mut relay_config = relay::Config::default();
             // Keep the publicly exposed relay service bounded.
-            relay_config.max_reservations = 32;
-            relay_config.max_reservations_per_peer = 1;
-            relay_config.max_circuits = 8;
-            relay_config.max_circuits_per_peer = 2;
-            relay_config.max_circuit_duration = Duration::from_secs(60 * 60);
-            // TheMatrix supports 512 MiB files; reserve headroom for a full transfer.
-            relay_config.max_circuit_bytes = 1 << 30;
+            let relay_config = relay::Config {
+                max_reservations: 32,
+                max_reservations_per_peer: 1,
+                max_circuits: 8,
+                max_circuits_per_peer: 2,
+                max_circuit_duration: Duration::from_secs(60 * 60),
+                // TheMatrix supports 512 MiB files; reserve headroom for a full transfer.
+                max_circuit_bytes: 1 << 30,
+                ..Default::default()
+            };
 
             Behaviour {
                 kademlia: kad::Behaviour::new(peer_id, MemoryStore::new(peer_id)),
@@ -566,13 +568,15 @@ async fn run_node(
                     libp2p::swarm::SwarmEvent::NewListenAddr { address, .. } => {
                         info!(%address, "DHT transport is listening");
                     }
-                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Identify(
-                        identify::Event::Received { info, .. },
-                    )) => {
-                        // Identify observations are candidates. AutoNAT, not an IP lookup
-                        // service, decides whether they are externally reachable.
-                        swarm.behaviour_mut().autonat.probe_address(info.observed_addr.clone());
-                        swarm.add_external_address(info.observed_addr);
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Identify(event)) => {
+                        if let identify::Event::Received { info, .. } = *event {
+                            // Identify observations are candidates. AutoNAT, not an IP lookup
+                            // service, decides whether they are externally reachable.
+                            swarm.behaviour_mut().autonat.probe_address(info.observed_addr.clone());
+                            swarm.add_external_address(info.observed_addr);
+                        } else {
+                            tracing::debug!(?event, "Identify event");
+                        }
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Autonat(
                         autonat::Event::StatusChanged { new, .. },
@@ -679,9 +683,6 @@ async fn run_node(
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::RelayClient(event)) => {
                         tracing::debug!(?event, "Circuit Relay v2 client event");
-                    }
-                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Identify(event)) => {
-                        tracing::debug!(?event, "Identify event");
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Autonat(event)) => {
                         tracing::debug!(?event, "AutoNAT event");
