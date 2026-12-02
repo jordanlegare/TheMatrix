@@ -147,6 +147,7 @@ pub fn validate_size(size: usize, max_size: usize) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use sha2::Digest;
     use super::*;
 
     #[test]
