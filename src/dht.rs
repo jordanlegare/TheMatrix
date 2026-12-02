@@ -759,7 +759,7 @@ async fn run_node(
         }
     }
 
-    let mut upnp_mappings = discover_upnp_port_mappings(listen_port, &download_updates, false).await;
+    let mut upnp_mappings = discover_upnp_port_mappings(listen_port, &download_updates, true).await;
     let mut upnp_timer = tokio::time::interval(UPNP_RETRY_INTERVAL);
     upnp_timer.tick().await;
     let mut last_upnp_renewal = tokio::time::Instant::now();
@@ -776,7 +776,7 @@ async fn run_node(
                         last_upnp_renewal = tokio::time::Instant::now();
                     }
                 } else {
-                    upnp_mappings = discover_upnp_port_mappings(listen_port, &download_updates).await;
+                    upnp_mappings = discover_upnp_port_mappings(listen_port, &download_updates, false).await;
                     last_upnp_renewal = tokio::time::Instant::now();
                 }
             }
