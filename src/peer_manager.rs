@@ -75,6 +75,11 @@ impl PeerDirectory {
  }
  pub fn remember_block(&mut self,id:&str)->bool{
   if id.parse::<libp2p::PeerId>().is_err(){return false;}
+  if !self.records.contains_key(id) && self.records.len()>=MAX_PEERS {
+   let oldest=self.records.values().filter(|record|record.trust!=TrustLevel::Blocked)
+    .min_by_key(|record|record.last_seen).map(|record|record.peer_id.clone());
+   if let Some(oldest)=oldest {self.records.remove(&oldest);} else {return false;}
+  }
   let now=unix_time();
   let r=self.records.entry(id.to_owned()).or_insert_with(||PeerRecord{peer_id:id.to_owned(),addresses:vec![],first_seen:now,last_seen:now,expires_at:u64::MAX,trust:TrustLevel::Blocked,last_connected:None,last_latency_ms:None,consecutive_failures:0,retry_after:None});
   r.trust=TrustLevel::Blocked;r.addresses.clear();r.retry_after=None;r.expires_at=u64::MAX;true
