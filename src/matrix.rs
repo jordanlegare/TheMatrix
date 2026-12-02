@@ -29,6 +29,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     dht::{self, DhtHandle},
+    discovery,
     transfer::{self, PacketReceiver},
 };
 
@@ -685,7 +686,7 @@ impl MatrixController {
                         return;
                     }
                     let body = original.content.body();
-                    if let Some((peer_id, address)) = parse_dht_room_event(body) {
+                    if let Some((peer_id, address)) = parse_dht_room_event(body, &user_id) {
                         let _ = room_updates.send(RoomUpdate::PeerAnnouncement {
                             user_id: user_id.clone(),
                             peer_id,
@@ -754,7 +755,7 @@ impl MatrixController {
                             continue;
                         }
                         let body = original.content.body();
-                        if let Some((peer_id, address)) = parse_dht_room_event(body) {
+                        if let Some((peer_id, address)) = parse_dht_room_event(body, LEGACY_SENDER) {
                             if seen_peers.insert(peer_id.clone()) {
                                 let online = address.is_some();
                                 let _ = replay_updates.send(RoomUpdate::PeerAnnouncement {
@@ -839,7 +840,13 @@ impl MatrixController {
     }
 }
 
-fn parse_dht_room_event(body: &str) -> Option<(String, Option<String>)> {
+fn parse_dht_room_event(body: &str, matrix_sender: &str) -> Option<(String, Option<String>)> {
+    if let Some(announcement) = discovery::verify_announcement(body, matrix_sender) {
+        return Some(announcement);
+    }
+
+    // Read legacy announcements during the migration window. New clients only
+    // publish signed discovery envelopes, while old clients can still seed them.
     let payload = body
         .strip_prefix(DHT_ANNOUNCEMENT_PREFIX)
         .or_else(|| body.strip_prefix(DHT_RELAY_ANNOUNCEMENT_PREFIX))
@@ -873,7 +880,8 @@ fn timeline_entry(event_id: String, sender: String, body: &str) -> Option<RoomTi
         return None;
     }
 
-    if body.starts_with(DHT_ANNOUNCEMENT_PREFIX)
+    if body.starts_with(discovery::ANNOUNCEMENT_PREFIX)
+        || body.starts_with(DHT_ANNOUNCEMENT_PREFIX)
         || body.starts_with(DHT_RELAY_ANNOUNCEMENT_PREFIX)
         || body.starts_with(DHT_CANDIDATE_ANNOUNCEMENT_PREFIX)
         || body.trim().is_empty()
@@ -972,6 +980,7 @@ fn set_private_file_permissions(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{MemberPresence, parse_dht_room_event};
+    const LEGACY_SENDER: &str = "@alice:example.org";
 
     #[test]
     fn maps_matrix_presence_without_conflating_unknown_with_offline() {
@@ -986,7 +995,7 @@ mod tests {
         let address = "/ip4/203.0.113.10/tcp/4001/p2p/12D3KooWExamplePeerId";
         let body = format!("THEMATRIX_DHT_BOOTSTRAP/1 {address}\nbootstrap node");
         assert_eq!(
-            parse_dht_room_event(&body),
+            parse_dht_room_event(&body, LEGACY_SENDER),
             Some(("12D3KooWExamplePeerId".to_owned(), Some(address.to_owned())))
         );
     }
@@ -1031,9 +1040,9 @@ mod tests {
 
     #[test]
     fn ignores_invalid_bootstrap_messages() {
-        assert_eq!(parse_dht_room_event("ordinary room message"), None);
+        assert_eq!(parse_dht_room_event("ordinary room message", LEGACY_SENDER), None);
         assert_eq!(
-            parse_dht_room_event("THEMATRIX_DHT_BOOTSTRAP/1 not-a-multiaddress"),
+            parse_dht_room_event("THEMATRIX_DHT_BOOTSTRAP/1 not-a-multiaddress", LEGACY_SENDER),
             None
         );
     }
