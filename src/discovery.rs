@@ -108,7 +108,7 @@ pub fn verify_announcement(body: &str, matrix_sender: &str) -> Option<(String, O
         return None;
     }
 
-    let public_bytes = STANDARD.decode(payload.public_key).ok()?;
+    let public_bytes = STANDARD.decode(&payload.public_key).ok()?;
     let public_key = PublicKey::try_decode_protobuf(&public_bytes).ok()?;
     let peer_id = PeerId::from_str(&payload.peer_id).ok()?;
     if public_key.to_peer_id() != peer_id {
