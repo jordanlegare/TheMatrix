@@ -833,7 +833,6 @@ async fn run_node(
                                                             }
                                                         }
                                                     }
-                                                }
                                             } else {
                                                 retry_provider(
                                                     &mut swarm,
