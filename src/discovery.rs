@@ -162,6 +162,7 @@ fn unix_time() -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::{create_announcement, negotiated_capabilities, verify_announcement, SignedAnnouncement, ANNOUNCEMENT_PREFIX, STANDARD};
+    use base64::Engine as _;
     use libp2p::identity::Keypair;
 
 
