@@ -1135,7 +1135,7 @@ fn chat_view(state: &App) -> Element<'_, Message> {
         .spacing(9),
     )
     .padding(12)
-    .width(Length::Fixed(360.0))
+    .width(Length::Fill)
     .style(container::rounded_box)
     .into();
 
@@ -1161,7 +1161,7 @@ fn chat_view(state: &App) -> Element<'_, Message> {
         .spacing(9),
     )
     .padding(12)
-    .width(Length::Fixed(380.0))
+    .width(Length::Fill)
     .style(container::rounded_box)
     .into();
 
@@ -1193,35 +1193,21 @@ fn chat_view(state: &App) -> Element<'_, Message> {
     .spacing(8)
     .height(Length::Fill);
 
-    // Keep each popup directly above its own composer action. The popup and
-    // trigger share one column so opening a panel does not detach it from the
-    // button that controls it.
-    let file_popup_slot: Element<'_, Message> = if state.composer_popup == ComposerPopup::File {
-        file_popup
-    } else {
-        space().height(Length::Fixed(0.0)).into()
+    // Share and invite panels open below the composer row and span the full
+    // width of the conversation pane instead of staying beside their icons.
+    let composer_popup: Element<'_, Message> = match state.composer_popup {
+        ComposerPopup::None => space().height(Length::Fixed(0.0)).into(),
+        ComposerPopup::File => file_popup,
+        ComposerPopup::Invite => invite_popup,
     };
-    let invite_popup_slot: Element<'_, Message> = if state.composer_popup == ComposerPopup::Invite {
-        invite_popup
-    } else {
-        space().height(Length::Fixed(0.0)).into()
-    };
-    let file_button = column![
-        file_popup_slot,
-        button("📎").on_press(Message::ToggleFilePopup),
-    ].spacing(6);
-    let invite_button = column![
-        invite_popup_slot,
-        button("✉").on_press(Message::ToggleInvitePopup),
-    ].spacing(6);
 
     let composer_bar = row![
         text_input("Write a message to this room…", &state.chat_draft)
             .on_input(Message::ChatDraftChanged)
             .on_submit(Message::SendChat)
             .width(Length::Fill),
-        file_button,
-        invite_button,
+        button("📎").on_press(Message::ToggleFilePopup),
+        button("✉").on_press(Message::ToggleInvitePopup),
         button("Send")
             .on_press_maybe((!state.busy && !state.chat_draft.trim().is_empty()).then_some(Message::SendChat)),
         button("!").on_press(Message::OpenLog),
@@ -1302,7 +1288,7 @@ fn chat_view(state: &App) -> Element<'_, Message> {
     } else {
         space().into()
     };
-    let composer = column![drag_hint, transfer_panel, composer_bar].spacing(8);
+    let composer = column![drag_hint, transfer_panel, composer_bar, composer_popup].spacing(8);
 
     let conversation = column![
         scrollable(timeline).height(Length::Fill),
