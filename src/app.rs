@@ -547,7 +547,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                     controller
                         .authorize_user(&user_id)
                         .await
-                        .map(|_| format!("Authorized {user_id} on this device."))
+                        .map(|_| format!("Added {user_id} to this installation's local sender allow-list."))
                         .map_err(|e| format!("{e:#}"))
                 },
                 Message::Authorized,
@@ -893,9 +893,9 @@ fn chat_view(state: &App) -> Element<'_, Message> {
         text_input("Matrix user ID to invite", &state.user_id)
             .on_input(Message::UserIdChanged),
         row![
-            button("Trust on this device")
+            button("Allow as sender (local)")
                 .on_press_maybe((!state.busy && !state.user_id.trim().is_empty()).then_some(Message::AuthorizeOnly)),
-            button("Authorize + invite")
+            button("Allow + invite")
                 .on_press_maybe((!state.busy && !state.user_id.trim().is_empty()).then_some(Message::InviteClicked)),
         ]
         .spacing(8),
@@ -972,7 +972,7 @@ fn chat_view(state: &App) -> Element<'_, Message> {
             column![
                 text("Confirm Matrix invitation").size(21),
                 text(format!(
-                    "Authorize {} on this device and invite that account to the selected room? Pre-invitation encrypted history will not be shared automatically; future room messages remain encrypted.",
+                    "Add {} to this installation's local sender allow-list and invite that account to the selected room? Pre-invitation encrypted history will not be shared automatically; future room messages remain end-to-end encrypted.",
                     state.user_id
                 )),
                 row![
