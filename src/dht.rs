@@ -976,7 +976,7 @@ async fn run_node(
                                 // Re-announcements can carry a changed NAT or relay
                                 // address. Refresh the routing table and retry a peer
                                 // whenever it is currently disconnected.
-                                if !swarm.is_connected(&peer_id) {
+                                if !swarm.is_connected(&peer_id) && !bootstrap_ids.contains(&peer_id) {
                                     match swarm.dial(
                                         address.parse::<Multiaddr>()
                                             .context("invalid announced bootstrap multiaddress")?,
