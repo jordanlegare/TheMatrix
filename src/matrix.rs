@@ -232,19 +232,21 @@ impl MatrixController {
         let membership_room = room_id.clone();
         let membership_updates = room_updates.clone();
         let membership_authorized = authorized_users.clone();
+        let membership_presence = member_presence.clone();
         let membership_data_dir = data_dir.clone();
         client.add_event_handler(
             move |_event: SyncRoomMemberEvent, room: matrix_sdk::room::Room| {
                 let active_room = membership_room.clone();
                 let updates = membership_updates.clone();
                 let allowed = membership_authorized.clone();
+                let presences = membership_presence.clone();
                 let directory = membership_data_dir.clone();
                 async move {
                     let selected_room = active_room.read().ok().and_then(|id| id.clone());
                     if selected_room.as_deref() != Some(room.room_id()) {
                         return;
                     }
-                    match collect_room_members(&room, &allowed, &directory).await {
+                    match collect_room_members(&room, &allowed, &presences, &directory).await {
                         Ok(members) => {
                             let _ = updates.send(RoomUpdate::Members(members));
                         }
