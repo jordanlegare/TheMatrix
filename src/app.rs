@@ -1526,6 +1526,13 @@ fn network_view(state: &App) -> Element<'_, Message> {
     let mut peers = state.peer_ids_by_user.iter()
         .flat_map(|(user_id, peer_ids)| peer_ids.iter().map(move |peer_id| (user_id.clone(), peer_id.clone())))
         .collect::<Vec<_>>();
+    // Keep disconnected and blocked records visible so an operator can still
+    // inspect or unblock a peer after its Matrix withdrawal event.
+    for peer_id in state.blocked_peer_ids.union(&state.connected_peer_ids) {
+        if !peers.iter().any(|(_, known_peer_id)| known_peer_id == peer_id) {
+            peers.push(("(not currently announced)".to_owned(), peer_id.clone()));
+        }
+    }
     peers.sort_by(|left, right| left.1.cmp(&right.1));
     let rows = peers.into_iter().fold(column![], |list, (user_id, peer_id)| {
         let connected = state.connected_peer_ids.contains(&peer_id);
