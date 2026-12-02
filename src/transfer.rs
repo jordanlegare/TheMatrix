@@ -833,6 +833,7 @@ fn set_private_file_permissions(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::crypto::{encrypt_file_in_place, generate_file_nonce};
+    use sha2::Digest;
 
     #[tokio::test]
     async fn whole_file_ciphertext_chunks_reassemble_and_save_original_bytes() {
