@@ -194,11 +194,25 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
                 WindowKind::Chat => state.chat_window = Some(id),
                 WindowKind::Alert => state.alert_window = Some(id),
             }
-            if let Some(previous_window) = close_after {
+            let close_task = if let Some(previous_window) = close_after {
                 window::close(previous_window)
             } else {
                 Task::none()
+            };
+            if kind == WindowKind::RoomPicker
+                && let Some(controller) = state.matrix.as_ref()
+                && let Some(room_id) = controller.active_room_id()
+                && state.room_id_copy_field != room_id
+            {
+                // A pending invite may have arrived before the room-picker window
+                // finished opening. Select the already-joined room and go straight
+                // to its encrypted chat instead of asking the user to join manually.
+                state.room_id = room_id.clone();
+                state.room_id_copy_field = room_id;
+                state._status = "Automatically accepted a Matrix room invitation.".to_owned();
+                return Task::batch(vec![close_task, load_room_snapshot(state)]);
             }
+            close_task
         }
         Message::WindowClosed(id) => {
             state.windows.remove(&id);
@@ -361,7 +375,10 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
 
                 let mut tasks = Vec::new();
                 if state.chat_window.is_none() {
-                    tasks.push(open_window(WindowKind::Chat, state.room_picker_window));
+                    tasks.push(open_window(
+                        WindowKind::Chat,
+                        state.room_picker_window.or(state.login_window),
+                    ));
                 }
                 if state.dht.is_none() && !state.dht_starting
                     && let Some(controller) = state.matrix.clone()
@@ -442,6 +459,17 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                         append_timeline_entry(&mut state.room_timeline, entry)
                     }
                     RoomUpdate::Members(members) => state.room_members = members,
+                    RoomUpdate::InvitationJoined { room_id, selected: true } => {
+                        state.room_id = room_id.clone();
+                        state.room_id_copy_field = room_id;
+                        state._status = "Automatically accepted the Matrix invitation and joined the encrypted room.".to_owned();
+                        return load_room_snapshot(state);
+                    }
+                    RoomUpdate::InvitationJoined { room_id, selected: false } => {
+                        state._status = format!(
+                            "Automatically joined invited room {room_id}. The currently displayed room was left selected."
+                        );
+                    }
                 }
             }
 
