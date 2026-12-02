@@ -20,9 +20,11 @@ TheMatrix is an experimental Rust desktop application for distributing files thr
 - Receiver-side chunk authentication, sequence/nonce validation, final SHA-256 verification, and safe basename-only output naming.
 - Asynchronous file operations, Matrix sync, and DHT worker using Tokio tasks.
 - Automatic libp2p Kademlia startup after joining an encrypted Matrix room.
-- Automatic public IPv4 discovery and publication of the node's full bootstrap multiaddress into the encrypted room.
-- New clients replay room history to discover current bootstrap nodes and dial them without manual configuration.
-- Direct file delivery over libp2p request-response streams when a DHT peer is reachable; encrypted Matrix file transfer remains the fallback.
+- Automatic NAT reachability detection with libp2p AutoNAT; public-IP lookup alone is never treated as proof of reachability.
+- Circuit Relay v2 reservations through reachable room peers, with relay multiaddresses distributed through the encrypted room.
+- DCUtR hole punching upgrades relayed connections to direct TCP/QUIC connections whenever the NAT mappings allow it.
+- New clients replay room history to discover current direct and relayed peers without manual configuration.
+- Direct or relayed libp2p request-response file delivery; encrypted Matrix file transfer remains the fallback.
 - A selectable bootstrap-address field in the chat window for diagnostics and manual copying.
 
 ## Architecture
@@ -56,7 +58,7 @@ TheMatrix is an experimental Rust desktop application for distributing files thr
 - Rust toolchain 1.96 or newer, including Cargo.
 - A Matrix account on a homeserver that supports end-to-end encrypted rooms.
 - A desktop environment supported by Iced and the native file picker.
-- For public DHT hosting: a reachable TCP port and a public IP address or DNS name. A router/firewall port-forward may be required.
+- At least one peer in a Matrix room must be publicly reachable to provide a Circuit Relay v2 path. A router/firewall port-forward or public IPv6 address may be required for that relay peer. Clients behind NAT do not need inbound port forwarding.
 
 ## Build and run
 
@@ -144,32 +146,46 @@ Incoming transfers are saved automatically after verification; there is no recei
 
 If a file with the same output name already exists, the receiver appends a digest fragment to the new filename instead of overwriting the existing file.
 
-## DHT discovery
+## NAT traversal and DHT discovery
 
-Kademlia starts automatically after a client joins or creates an encrypted Matrix room. There are no bootstrap-address or public-address configuration fields in the UI.
+Kademlia starts automatically after a client joins or creates an encrypted Matrix room. The transport listens on TCP and QUIC using the configured DHT port (default **4001**).
 
-At startup, TheMatrix asks `https://api4.ipify.org` for the externally visible IPv4 address and listens on TCP port **4001**. It combines that address and port with its current libp2p peer ID, registers the resulting multiaddress with libp2p, and publishes it in the encrypted Matrix room using the versioned `THEMATRIX_DHT_BOOTSTRAP/1` message prefix.
+The NAT strategy combines three libp2p mechanisms:
 
-Other clients discover bootstrap nodes in two ways:
+1. **AutoNAT** probes candidate addresses through connected peers. A public address is announced only after remote peers can dial it successfully; a third-party public-IP lookup is never treated as proof of reachability.
+2. **Circuit Relay v2** provides a fallback path. A publicly reachable TheMatrix peer runs a bounded relay service. Clients discover those peers through the encrypted Matrix room and request relay reservations. Accepted reservations create relayed multiaddresses that are announced to other room members.
+3. **DCUtR** attempts a coordinated hole punch after peers establish a relayed connection. When NAT mappings and firewalls permit it, libp2p upgrades the connection to a direct path. If hole punching fails, the relayed path remains usable.
 
-1. The live Matrix sync handler processes new announcements from approved room members.
-2. When Kademlia starts, the client paginates backwards through existing Matrix room history. The newest announcement or `OFFLINE` marker for each peer ID wins, so clients joining later find nodes that announced before they arrived without dialing nodes that have already withdrawn.
+**Identify** exchanges observed addresses and protocol support. Those observations become AutoNAT candidates rather than unverified addresses to publish. A public-IP lookup is also posted as a versioned *candidate* announcement so a first peer can be dialed; this hint is not proof of reachability. AutoNAT-verified direct announcements supersede the candidate.
 
-A bootstrap multiaddress has this form:
+A direct bootstrap address has the form:
 
 ~~~text
-/ip4/<external-ip>/tcp/4001/p2p/<libp2p-peer-id>
+/ip4/<public-ip>/tcp/4001/p2p/<libp2p-peer-id>
 ~~~
 
-The address is displayed in the chat window as a selectable value for diagnostics. New clients do not need to copy or paste it.
+A relayed peer address has the form:
 
-**Network reachability still matters.** Public-IP discovery identifies the address seen by the internet; it does not configure a router, create a firewall rule, or guarantee inbound TCP port 4001 is reachable. A host behind NAT may need a TCP port-forward to the machine running TheMatrix. If external-IP discovery fails, the DHT worker still starts but does not publish an unverified address.
+~~~text
+/ip4/<relay-ip>/tcp/4001/p2p/<relay-peer-id>/p2p-circuit/p2p/<client-peer-id>
+~~~
+
+New clients discover peers in two ways:
+
+1. The live Matrix sync handler processes direct and relay announcements from approved room members.
+2. When Kademlia starts, the client paginates backwards through existing Matrix room history. The newest direct announcement, relay announcement, or `OFFLINE` marker for each peer ID wins.
+
+At least one peer must be publicly reachable to bootstrap a room with no existing reachable peer. That peer can be a TheMatrix installation with a public IPv6 address or a configured inbound TCP/QUIC path. Once a reachable peer advertises itself, private clients can reserve relay capacity without configuring port forwarding on their own routers.
+
+### Relay resource and trust model
+
+A publicly reachable TheMatrix client also exposes a Circuit Relay v2 service. The service has bounded reservations, concurrent circuits, per-peer limits, and a hard per-circuit byte ceiling. Circuit Relay v2 itself does not authenticate Matrix room membership: **other libp2p peers that can reach the relay can request and consume its limited relay capacity**. Run a public relay only on a machine/network whose operator accepts that bandwidth and exposure. Matrix authorization controls which peers receive TheMatrix DHT and file-transfer announcements; it is not a relay-server access-control list.
 
 ### Matrix fallback
 
-Matrix remains the control plane and the reliable file-transfer fallback. The client uses direct libp2p file transfer when it has a live DHT peer connection. Until a peer is reachable, file sharing continues through the existing encrypted Matrix manifest-and-chunk transport. If Kademlia is unavailable or no bootstrap node can be reached, users can still share files through the Matrix room.
+Matrix remains the encrypted control plane and the reliable file-transfer fallback. The client uses direct libp2p file transfer when a direct peer connection exists, uses Circuit Relay v2 when a direct connection is not possible, and retains the existing encrypted Matrix manifest-and-chunk transport when no libp2p provider connection can be established.
 
-When a client exits, it first publishes a Kademlia `OFFLINE` marker (when it previously advertised an external address), sends a human-readable shutdown notice to the room, and asks the Matrix homeserver to remove its membership. This prevents future clients from treating an old bootstrap announcement as current.
+When a client exits, it publishes an `OFFLINE` marker if it previously announced a direct or relayed address, sends a human-readable shutdown notice to the room, and asks the Matrix homeserver to remove its membership. This prevents future clients from treating an old address announcement as current.
 
 The Kademlia provider key remains:
 
@@ -177,16 +193,16 @@ The Kademlia provider key remains:
 thematrix:file:<lowercase SHA-256 hex digest>
 ~~~
 
-Provider lookup is automatic: incoming P2P manifests trigger discovery. If a sender has no live DHT peer connection, it uses Matrix file transfer instead.
-
-If the external-IP service is unavailable or the advertised port cannot be reached, Kademlia bootstrap may fail, but Matrix room messaging and encrypted Matrix file transfer remain available.
+Provider lookup is automatic: incoming P2P manifests trigger discovery. If NAT traversal cannot establish a direct or relayed provider connection, encrypted Matrix file transfer remains available.
 
 ## Cryptographic packet format
 
 Room message bodies use a versioned prefix followed by JSON:
 
 - THEMATRIX/1 — a transfer manifest or encrypted file chunk.
-- THEMATRIX_DHT_BOOTSTRAP/1 — a DHT bootstrap multiaddress announcement.
+- THEMATRIX_DHT_CANDIDATE/1 — an unverified dial candidate used to bootstrap a room with no known peers.
+- THEMATRIX_DHT_BOOTSTRAP/1 — an AutoNAT-verified direct address or peer withdrawal marker.
+- THEMATRIX_DHT_RELAY/1 — a Circuit Relay v2 multiaddress announcement or peer withdrawal marker.
 
 A manifest includes a transfer ID, filename, byte count, chunk count, SHA-256 digest, a randomly generated 32-byte AES key, and a 4-byte nonce prefix. Each chunk carries its transfer ID, sequence index, nonce, and base64-encoded AES-GCM ciphertext and authentication tag.
 
@@ -221,7 +237,8 @@ To log in with a different Matrix account, close the app and remove matrix-sessi
 - An authorized Matrix user may have multiple devices that can read the room and its transfer key.
 - DHT provider metadata is not proof that a peer is online, trustworthy, or still has the file.
 - The DHT provider store is in-memory, and the libp2p identity is generated at each worker start. Cached shared-file snapshots remain on disk, but a restart changes the peer ID and requires a new bootstrap announcement and provider publication.
-- No NAT traversal or relay service is configured. Public inbound TCP reachability, firewall rules, and port forwarding are still required for direct downloads.
+- Public relay peers consume bandwidth and are not authenticated against Matrix room membership. The built-in relay service has conservative resource caps, but operators must still account for public relay traffic.
+- If a room has no publicly reachable peer, peers behind restrictive NATs cannot create a relay path from nothing; Matrix file-transfer fallback remains available.
 - No streaming-to-disk transfer pipeline, resumable transfer state, concurrency limits, transfer progress, or cancellation has been implemented.
 - When auto-download is enabled, a receiver automatically writes a successfully verified file; there is no per-transfer receive approval dialog. Disable the checkbox to ignore incoming TheMatrix file packets.
 - The protocol and application have not been independently security-audited.
@@ -238,7 +255,7 @@ Useful next steps include:
 - Disk-streamed chunk processing, bounded concurrent transfers, retries, cancellation, and safe resume.
 - Receive-side approval, transfer history, and progress reporting.
 - Persistent libp2p identities and durable provider metadata.
-- NAT traversal, relay support, and a managed/bootstrap node deployment guide.
+- A managed relay/bootstrap deployment option with explicit operator controls and usage monitoring.
 - Resumable P2P transfers, parallel provider selection, and transfer cancellation/progress controls.
 - Hardening around Matrix membership changes, event-size limits, malformed input, rate limits, and local secret storage.
 
