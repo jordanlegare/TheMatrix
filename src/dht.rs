@@ -1091,6 +1091,10 @@ async fn run_node(
                             peer_directory.mark_failed(&peer_id.to_string());
                             if let Err(error) = peer_directory.save().await { warn!(%error, "could not persist peer failure"); }
                             let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
+                            connected_to_bootstrap = bootstrap_ids.iter().any(|known| swarm.is_connected(known));
+                            if connected_to_bootstrap {
+                                let _ = swarm.behaviour_mut().kademlia.bootstrap();
+                            }
                         }
                         let _ = network_available_tx.send(swarm.connected_peers().next().is_some());
                     }

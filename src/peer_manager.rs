@@ -53,6 +53,11 @@ impl PeerDirectory {
   if address.len()>MAX_ADDRESS_LEN{return false;}
   let Some(id)=peer_id_from_address(address) else{return false;};
   if self.is_blocked(&id){return false;}
+  if !self.records.contains_key(&id) && self.records.len()>=MAX_PEERS {
+   let oldest=self.records.values().filter(|record|record.trust!=TrustLevel::Blocked)
+    .min_by_key(|record|record.last_seen).map(|record|record.peer_id.clone());
+   if let Some(oldest)=oldest {self.records.remove(&oldest);} else {return false;}
+  }
   let now=unix_time();
   let r=self.records.entry(id.clone()).or_insert_with(||PeerRecord{peer_id:id,addresses:vec![],first_seen:now,last_seen:now,expires_at:now.saturating_add(ttl),trust:TrustLevel::Unknown,last_connected:None,last_latency_ms:None,consecutive_failures:0,retry_after:None});
   r.last_seen=now;r.expires_at=now.saturating_add(ttl);if !r.addresses.iter().any(|a|a==address){if r.addresses.len()==MAX_ADDRESSES{r.addresses.remove(0);}r.addresses.push(address.to_owned());}true
@@ -63,13 +68,13 @@ impl PeerDirectory {
  }
  pub fn set_trust(&mut self,id:&str,trust:TrustLevel)->bool{
   let Some(r)=self.records.get_mut(id) else{return false;};
-  r.trust=trust;if trust==TrustLevel::Blocked{r.addresses.clear();r.retry_after=None;}true
+  r.trust=trust;if trust==TrustLevel::Blocked{r.addresses.clear();r.retry_after=None;r.expires_at=u64::MAX;}true
  }
  pub fn remember_block(&mut self,id:&str)->bool{
   if id.parse::<libp2p::PeerId>().is_err(){return false;}
   let now=unix_time();
   let r=self.records.entry(id.to_owned()).or_insert_with(||PeerRecord{peer_id:id.to_owned(),addresses:vec![],first_seen:now,last_seen:now,expires_at:u64::MAX,trust:TrustLevel::Blocked,last_connected:None,last_latency_ms:None,consecutive_failures:0,retry_after:None});
-  r.trust=TrustLevel::Blocked;r.addresses.clear();r.retry_after=None;true
+  r.trust=TrustLevel::Blocked;r.addresses.clear();r.retry_after=None;r.expires_at=u64::MAX;true
  }
  pub fn is_blocked(&self,id:&str)->bool{self.records.get(id).is_some_and(|r|r.trust==TrustLevel::Blocked)}
  pub fn mark_dialing(&mut self,id:&str,now:u64){if let Some(r)=self.records.get_mut(id){r.retry_after=Some(now.saturating_add(30));}}
@@ -104,6 +109,25 @@ pub fn retry_delay(failures:u32)->Duration{let e=failures.saturating_sub(1).min(
  assert!(d.remember(&address,600));assert!(d.set_trust(&key,TrustLevel::Blocked));
  assert!(!d.remember(&address,600));assert!(d.is_blocked(&key));
  assert!(d.retry_candidates(unix_time()).is_empty());assert_eq!(d.expire(unix_time()),0);
+}
+#[test]fn three_peer_topology_retains_multiple_bootstrap_candidates(){
+ let mut d=PeerDirectory{path:PathBuf::from("unused"),records:HashMap::new()};
+ let peers=(0..3).map(|_|libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string()).collect::<Vec<_>>();
+ for id in &peers {let address=format!("/ip4/127.0.0.1/tcp/4001/p2p/{id}");assert!(d.remember(&address,600));}
+ assert_eq!(d.retry_candidates(unix_time()).len(),3);
+ assert!(d.set_trust(&peers[1],TrustLevel::Blocked));
+ assert_eq!(d.retry_candidates(unix_time()).len(),2);
+}
+#[tokio::test]async fn peer_cache_persists_records_and_block_decisions(){
+ let dir=std::env::temp_dir().join(format!("thematrix-peer-cache-{}",uuid::Uuid::new_v4()));
+ let id=libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string();
+ let address=format!("/ip4/127.0.0.1/tcp/4001/p2p/{id}");
+ let mut directory=PeerDirectory::load(&dir).await.expect("load cache");
+ assert!(directory.remember(&address,600));assert!(directory.remember_block(&id));
+ directory.save().await.expect("save cache");drop(directory);
+ let loaded=PeerDirectory::load(&dir).await.expect("reload cache");
+ assert!(loaded.is_blocked(&id));assert_eq!(loaded.records().count(),1);
+ let _=fs::remove_dir_all(dir).await;
 }
 #[test]fn remembers_valid_peer_multiaddresses(){
  let mut d=PeerDirectory{path:PathBuf::from("unused"),records:HashMap::new()};
