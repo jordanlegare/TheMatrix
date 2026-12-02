@@ -16,7 +16,7 @@ use matrix_sdk::{
         api::client::room::create_room::v3::Request as CreateRoomRequest,
         events::{
             room::{
-                member::{MembershipState, SyncRoomMemberEvent},
+                member::{MembershipState, StrippedRoomMemberEvent, SyncRoomMemberEvent},
                 message::{RoomMessageEventContent, SyncRoomMessageEvent},
             },
         },
@@ -73,6 +73,7 @@ pub struct RoomSnapshot {
 pub enum RoomUpdate {
     Timeline(RoomTimelineEntry),
     Members(Vec<RoomMemberInfo>),
+    InvitationJoined { room_id: String, selected: bool },
 }
 
 #[derive(Clone)]
@@ -224,6 +225,69 @@ impl MatrixController {
             },
         );
 
+        // Invited rooms deliver stripped membership events, not SyncRoomMemberEvent.
+        // Register this before starting sync so pending invitations are handled on the
+        // first sync as well as invitations that arrive while the app is running.
+        let invite_active_room = room_id.clone();
+        let invite_updates = room_updates.clone();
+        client.add_event_handler(
+            move |event: StrippedRoomMemberEvent, client: Client, room: matrix_sdk::room::Room| {
+                let active_room = invite_active_room.clone();
+                let updates = invite_updates.clone();
+                async move {
+                    let Some(own_user_id) = client.user_id() else {
+                        return;
+                    };
+                    if event.state_key != own_user_id
+                        || event.content.membership != MembershipState::Invite
+                    {
+                        return;
+                    }
+
+                    let room_id = room.room_id().to_owned();
+                    tokio::spawn(async move {
+                        let mut retry_delay = std::time::Duration::from_secs(2);
+                        const MAX_JOIN_ATTEMPTS: u8 = 8;
+                        for attempt in 1..=MAX_JOIN_ATTEMPTS {
+                            match room.join().await {
+                                Ok(()) => {
+                                    // Wait until the server echoes the join with the room's
+                                    // full state so the chat snapshot sees an initialized room.
+                                    room.sync_up().await;
+                                    let selected = match active_room.write() {
+                                        Ok(mut current) => match current.as_ref() {
+                                            None => {
+                                                *current = Some(room_id.clone());
+                                                true
+                                            }
+                                            Some(current) => current == &room_id,
+                                        },
+                                        Err(_) => false,
+                                    };
+                                    let _ = updates.send(RoomUpdate::InvitationJoined {
+                                        room_id: room_id.to_string(),
+                                        selected,
+                                    });
+                                    info!(%room_id, "automatically accepted Matrix room invitation");
+                                    return;
+                                }
+                                Err(error) if attempt == MAX_JOIN_ATTEMPTS => {
+                                    error!(%error, %room_id, "could not auto-join Matrix invitation after retries");
+                                }
+                                Err(error) => {
+                                    warn!(%error, %room_id, attempt, "Matrix invite join failed; retrying");
+                                    tokio::time::sleep(retry_delay).await;
+                                    retry_delay = std::time::Duration::from_secs(
+                                        (retry_delay.as_secs() * 2).min(60),
+                                    );
+                                }
+                            }
+                        }
+                    });
+                }
+            },
+        );
+
         let sync_client = client.clone();
         tokio::spawn(async move {
             if let Err(sync_error) = sync_client.sync(SyncSettings::default()).await {
@@ -252,6 +316,13 @@ impl MatrixController {
 
     pub fn subscribe_room_updates(&self) -> broadcast::Receiver<RoomUpdate> {
         self.room_updates.subscribe()
+    }
+
+    pub fn active_room_id(&self) -> Option<String> {
+        self.room_id
+            .read()
+            .ok()
+            .and_then(|room_id| room_id.as_ref().map(ToString::to_string))
     }
 
     pub fn auto_download_enabled(&self) -> bool {
@@ -376,7 +447,7 @@ impl MatrixController {
 
         // Do not issue a second invite when the target is already in the room or
         // has a pending invitation. This also gives the UI an accurate outcome.
-        let status = match active_members.iter().find(|member| member.user_id() == parsed.as_ref()) {
+        let status = match active_members.iter().find(|member| member.user_id().to_string() == normalized_user_id) {
             Some(member) if member.membership() == &MembershipState::Join => {
                 InviteStatus::AlreadyJoined
             }
