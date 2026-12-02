@@ -51,7 +51,7 @@ P2P offers are not stored in a durable transfer queue and are not replayed from 
 - The receiver verifies the expected nonce and authenticates each chunk, then checks the complete file's byte count and SHA-256 digest before saving it.
 - If the destination filename already exists, the receiver appends the first 12 characters of the file digest rather than overwriting the existing file.
 
-The sender reads the complete source file into memory. The receiver retains chunks in memory until the complete file has been verified. P2P transfers are requested in small sequential batches; transfers cannot currently resume after an interruption.
+The sender reads the complete source file into memory before sending. A P2P provider then serves from the disk snapshot created during preparation; the receiver buffers downloaded chunks in memory until verification. P2P transfers are requested in small sequential batches; transfers cannot currently resume after an interruption.
 
 ## Matrix rooms, members, and invitations
 
@@ -69,6 +69,8 @@ The **Automatically download verified files** checkbox is off for a new installa
 ## NAT traversal and libp2p discovery
 
 The libp2p worker starts automatically after the application creates or joins a room. It uses a room-scoped discovery overlay: Matrix room messages introduce peers and addresses, and Kademlia discovers file providers among the connected peers. The repository does not configure a separate, global public Kademlia bootstrap service.
+
+Kademlia starts in client mode. It promotes to server mode after connecting to a peer announced in the room, after AutoNAT confirms public reachability, after a relay reservation is accepted, or after a five-minute fallback timer when no bootstrap peer connects. The mode change alone does not make a node reachable: provider records are published only when the node has a verified public address or an accepted relay route.
 
 ### Listener and firewall ports
 
@@ -204,7 +206,7 @@ On Unix, the application attempts to set mode 0600 on session, allow-list, autom
 - The libp2p identity is generated when the DHT worker starts and is not persisted. A worker restart therefore changes the peer ID.
 - Kademlia provider records are held in an in-memory store and are not durable across worker restarts.
 - P2P offers are not persisted as a durable queue or replayed from room history. A P2P offer that cannot be completed does not automatically switch to Matrix chunk delivery.
-- File transfers are not streamed to disk, cannot be resumed, and have no cancellation control or byte-level progress bar. The sender and receiver hold file data in memory.
+- There is no streaming-to-disk transfer pipeline. The sender reads the complete source file into memory during preparation, and the receiver buffers the full transfer in memory until verification. Transfers cannot be resumed and have no cancellation control or byte-level progress bar.
 - The listeners are IPv4-only and the desktop application currently uses fixed port 4001; there is no IPv6 listener or port configuration UI.
 - The relay service is not restricted to Matrix room members. Its limits reduce resource exposure but do not make it a private relay.
 - The project has not had independent security review or automated multi-device NAT-traversal interoperability testing.
