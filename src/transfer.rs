@@ -945,7 +945,7 @@ pub async fn send_file(
     let mut bytes = tokio::fs::read(file_path)
         .await
         .with_context(|| format!("could not read {}", file_path.display()))?;
-    validate_size(bytes.len(), MAX_FILE_SIZE)?;
+    validate_size(bytes.len(), MATRIX_MAX_FILE_SIZE)?;
     let room = client
         .get_room(room_id)
         .context("selected Matrix room is not available in this client")?;
