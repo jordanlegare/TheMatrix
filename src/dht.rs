@@ -911,7 +911,9 @@ async fn run_node(
                     Command::AddBootstrap(address) => {
                         match split_peer_address(&address) {
                             Ok((transport_address, peer_id)) => {
-                                if &peer_id == swarm.local_peer_id() || peer_directory.is_blocked(&peer_id.to_string()) { continue; }
+                                if &peer_id == swarm.local_peer_id()
+                                    || peer_directory.is_blocked(&peer_id.to_string())
+                                {
                                     continue;
                                 }
 

@@ -46,6 +46,9 @@ impl PeerDirectory {
   } Ok(out)
  }
  pub fn records(&self)->impl Iterator<Item=&PeerRecord>{self.records.values()}
+ pub fn blocked_peer_ids(&self)->HashSet<String>{
+  self.records.values().filter(|r|r.trust==TrustLevel::Blocked).map(|r|r.peer_id.clone()).collect()
+ }
  pub fn remember(&mut self,address:&str,ttl:u64)->bool{
   if address.len()>MAX_ADDRESS_LEN{return false;}
   let Some(id)=peer_id_from_address(address) else{return false;};
