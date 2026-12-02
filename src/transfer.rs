@@ -857,3 +857,77 @@ fn set_private_file_permissions(path: &Path) -> Result<()> {
     let _ = path;
     Ok(())
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::{encrypt_file_in_place, generate_file_nonce};
+
+    #[tokio::test]
+    async fn whole_file_ciphertext_chunks_reassemble_and_save_original_bytes() {
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-transfer-test-{}", uuid::Uuid::new_v4()));
+        let original = (0..(CHUNK_SIZE * 2 + 113))
+            .map(|index| (index % 251) as u8)
+            .collect::<Vec<_>>();
+        let digest = hex::encode(Sha256::digest(&original));
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let (key, _) = generate_transfer_material().expect("generate key");
+        let nonce = generate_file_nonce().expect("generate nonce");
+        let encrypted_bytes = original.len() + GCM_TAG_LEN;
+        let total_chunks = encrypted_bytes.div_ceil(CHUNK_SIZE);
+        let aad = aad_for_file(
+            &transfer_id,
+            original.len() as u64,
+            encrypted_bytes as u64,
+            total_chunks as u32,
+            &digest,
+        );
+        let mut ciphertext = original.clone();
+        encrypt_file_in_place(&key, &nonce, &aad, &mut ciphertext)
+            .expect("encrypt complete file");
+
+        let chunks = ciphertext
+            .chunks(CHUNK_SIZE)
+            .map(|chunk| chunk.to_vec())
+            .collect::<Vec<_>>();
+        let offer = FileOffer {
+            transfer_id,
+            filename: "round-trip.bin".to_owned(),
+            total_bytes: original.len() as u64,
+            encrypted_bytes: encrypted_bytes as u64,
+            total_chunks: total_chunks as u32,
+            sha256: digest,
+            key_b64: STANDARD.encode(key.0),
+            nonce_b64: STANDARD.encode(nonce),
+            capability_b64: STANDARD.encode([7_u8; 32]),
+        };
+
+        let saved = save_verified_offer(&directory, &offer, chunks)
+            .await
+            .expect("reassemble, authenticate, and save");
+        let received = tokio::fs::read(&saved).await.expect("read saved file");
+        assert_eq!(received, original);
+
+        tokio::fs::remove_dir_all(directory)
+            .await
+            .expect("remove test directory");
+    }
+
+    #[test]
+    fn v2_manifest_chunk_count_includes_the_single_gcm_tag() {
+        assert!(validate_v2_manifest(0, GCM_TAG_LEN as u64, 1).is_ok());
+        assert!(validate_v2_manifest(
+            (CHUNK_SIZE - GCM_TAG_LEN) as u64,
+            CHUNK_SIZE as u64,
+            1
+        ).is_ok());
+        assert!(validate_v2_manifest(
+            CHUNK_SIZE as u64,
+            (CHUNK_SIZE + GCM_TAG_LEN) as u64,
+            2
+        ).is_ok());
+        assert!(validate_v2_manifest(0, 0, 1).is_err());
+    }
+}
