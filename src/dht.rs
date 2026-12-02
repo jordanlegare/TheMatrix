@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use libp2p::{
     Multiaddr, StreamProtocol, SwarmBuilder,
+    identity::Keypair,
     autonat, dcutr, identify,
     kad::{self, store::{MemoryStore, RecordStore}},
     multiaddr::Protocol,
@@ -25,6 +26,7 @@ use tokio::{
 use tracing::{info, warn};
 
 use crate::{
+    discovery,
     matrix::MatrixController,
     transfer::{self, EncryptedChunk, FileOffer},
 };
@@ -40,11 +42,8 @@ const UPNP_RENEW_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const UPNP_MAPPING_DESCRIPTION: &str = "TheMatrix libp2p";
 const MAX_UPNP_MAPPING_ENTRIES: u32 = 1024;
 const IDENTIFY_PROTOCOL: &str = "/thematrix/1.0.0";
-const CANDIDATE_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_CANDIDATE/1 ";
-const RELAY_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_RELAY/1 ";
 const MAX_LOOKUP_RETRIES: u8 = 20;
 const MAX_BATCH_CHUNKS: u32 = 4;
-const FALLBACK_PREFIX: &str = "THEMATRIX_DHT_BOOTSTRAP/1 ";
 const FILE_TRANSFER_PROTOCOL: &str = "/thematrix/file-transfer/2";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,6 +151,7 @@ enum Command {
     ProvideFile { offer: FileOffer, path: PathBuf },
     DownloadOffer { offer: FileOffer, attempt: u8 },
     AddBootstrap(String),
+    RemoveBootstrap(String),
     Shutdown { completed: oneshot::Sender<()> },
 }
 
@@ -223,7 +223,11 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
     let command_tx = tx.clone();
     tokio::spawn(async move {
         while let Some(address) = announcement_rx.recv().await {
-            if command_tx.send(Command::AddBootstrap(address)).await.is_err() {
+            if let Some(peer_id) = address.strip_prefix("OFFLINE ") {
+                if command_tx.send(Command::RemoveBootstrap(peer_id.to_owned())).await.is_err() {
+                    break;
+                }
+            } else if command_tx.send(Command::AddBootstrap(address)).await.is_err() {
                 break;
             }
         }
@@ -639,9 +643,11 @@ async fn run_node(
         transfer_updates,
     } = channels;
 
-    // This is only a dial candidate for a brand-new room. AutoNAT must
-    // independently verify inbound reachability before a confirmed address
-    // is advertised using the bootstrap prefix.
+    // Reuse a stable libp2p identity so Matrix announcements remain bound to
+    // the same peer across application restarts.
+    let identity = load_or_create_identity(&matrix.data_dir()).await?;
+
+    // A discovered public address is only a candidate until AutoNAT verifies it.
     let candidate_address = match discover_external_address(listen_port).await {
         Ok(address) => Some(address),
         Err(error) => {
@@ -652,7 +658,7 @@ async fn run_node(
 
     // Keep TCP for compatibility and add QUIC so DCUtR can try either
     // transport when peers are behind NAT or restrictive firewalls.
-    let mut swarm = SwarmBuilder::with_new_identity()
+    let mut swarm = SwarmBuilder::with_existing_identity(identity.clone())
         .with_tokio()
         .with_tcp(
             tcp::Config::default(),
@@ -711,6 +717,7 @@ async fn run_node(
         .context("could not bind the DHT QUIC listener")?;
 
     let mut bootstrap_ids = Vec::new();
+    let mut bootstrap_addresses: HashMap<libp2p::PeerId, Vec<Multiaddr>> = HashMap::new();
     // Direct bootstrap peers can provide relay reservations. A relayed peer
     // address is a valid DHT route but must not be mistaken for a relay server.
     let mut relay_addresses: HashMap<libp2p::PeerId, Multiaddr> = HashMap::new();
@@ -720,6 +727,9 @@ async fn run_node(
     let mut candidate_address_announced = false;
     let mut announced_any_address = false;
     let mut nat_is_public = false;
+    let mut current_announcement_addresses = Vec::<String>::new();
+    let mut announcement_timer = tokio::time::interval(Duration::from_secs(5 * 60));
+    announcement_timer.tick().await;
 
     info!(peer_id = %swarm.local_peer_id(), port = listen_port, "DHT TCP and QUIC listeners started");
     let mut connected_to_bootstrap = false;
@@ -748,16 +758,16 @@ async fn run_node(
         // Peers may try it to bootstrap; AutoNAT later decides whether it is public.
         let mut advertised = candidate;
         advertised.push(Protocol::P2p(*swarm.local_peer_id()));
-        let announcement = format!(
-            "{CANDIDATE_ANNOUNCEMENT_PREFIX}{advertised}\nUnverified dial candidate; AutoNAT will determine reachability."
-        );
-        if let Err(error) = matrix.send_dht_announcement(&announcement).await {
-            warn!(%error, "could not publish the candidate bootstrap address");
+        current_announcement_addresses = vec![advertised.to_string()];
+        if let Err(error) = publish_peer_announcement(
+            &matrix, &identity, "announce", current_announcement_addresses.clone(),
+        ).await {
+            warn!(%error, "could not publish the candidate peer address");
         } else {
             announced_any_address = true;
             candidate_address_announced = true;
             let _ = bootstrap_address_tx.send(Some(advertised.to_string()));
-            info!(%advertised, "published an unverified bootstrap candidate");
+            info!(%advertised, "published a signed, unverified peer candidate");
         }
     }
 
@@ -771,6 +781,18 @@ async fn run_node(
     let mut shutdown_ack = None;
     loop {
         tokio::select! {
+            _ = announcement_timer.tick(), if !current_announcement_addresses.is_empty() => {
+                match publish_peer_announcement(
+                    &matrix, &identity, "announce", current_announcement_addresses.clone(),
+                ).await {
+                    Ok(()) => {
+                        announced_any_address = true;
+                        public_address_announced = nat_is_public;
+                        candidate_address_announced = !nat_is_public && active_relay_address.is_none();
+                    }
+                    Err(error) => warn!(%error, "could not refresh the signed Matrix peer announcement"),
+                }
+            }
             _ = upnp_timer.tick() => {
                 if let Some(mappings) = upnp_mappings.as_mut() {
                     let mapping_missing = mappings.tcp == UpnpMappingState::Missing
@@ -844,13 +866,19 @@ async fn run_node(
                                     .iter()
                                     .any(|protocol| protocol == Protocol::P2pCircuit);
 
-                                if !is_relayed {
+                                if is_relayed {
+                                    relay_addresses.remove(&peer_id);
+                                    relay_reservations.remove(&peer_id);
+                                } else {
                                     let relay_address = transport_address
                                         .clone()
                                         .with(Protocol::P2p(peer_id));
-                                    relay_addresses
-                                        .entry(peer_id)
-                                        .or_insert_with(|| relay_address.clone());
+                                    let relay_address_changed = relay_addresses
+                                        .insert(peer_id, relay_address.clone())
+                                        .is_some_and(|previous| previous != relay_address);
+                                    if relay_address_changed {
+                                        relay_reservations.remove(&peer_id);
+                                    }
 
                                     if !relay_reservations.contains(&peer_id) {
                                         match swarm.listen_on(
@@ -867,17 +895,32 @@ async fn run_node(
                                     }
                                 }
 
-                                if !bootstrap_ids.contains(&peer_id) {
+                                let known_addresses = bootstrap_addresses.entry(peer_id).or_default();
+                                if !known_addresses.contains(&transport_address) {
+                                    for stale_address in known_addresses.drain(..) {
+                                        swarm.behaviour_mut().kademlia.remove_address(
+                                            &peer_id,
+                                            &stale_address,
+                                        );
+                                    }
+                                    known_addresses.push(transport_address.clone());
                                     swarm.behaviour_mut().kademlia.add_address(
                                         &peer_id,
                                         transport_address,
                                     );
+                                }
+                                // Re-announcements can carry a changed NAT or relay
+                                // address. Refresh the routing table and retry a peer
+                                // whenever it is currently disconnected.
+                                if !swarm.is_connected(&peer_id) {
                                     match swarm.dial(
                                         address.parse::<Multiaddr>()
                                             .context("invalid announced bootstrap multiaddress")?,
                                     ) {
                                         Ok(_connection_id) => {
-                                            bootstrap_ids.push(peer_id);
+                                            if !bootstrap_ids.contains(&peer_id) {
+                                                bootstrap_ids.push(peer_id);
+                                            }
                                             info!(%peer_id, relayed = is_relayed, "dialing peer discovered in encrypted Matrix room");
                                         }
                                         Err(error) => warn!(%error, %peer_id, "could not dial announced bootstrap peer"),
@@ -887,15 +930,31 @@ async fn run_node(
                             Err(error) => warn!(%error, "ignored invalid DHT bootstrap announcement"),
                         }
                     }
-                    Command::Shutdown { completed } => {
-                        if announced_any_address {
-                            let announcement = format!(
-                                "{FALLBACK_PREFIX}OFFLINE {}\nThis libp2p node is shutting down.",
-                                swarm.local_peer_id()
-                            );
-                            if let Err(error) = matrix.send_dht_announcement(&announcement).await {
-                                warn!(%error, "could not publish Kademlia shutdown announcement");
+                    Command::RemoveBootstrap(peer_id) => {
+                        match peer_id.parse::<libp2p::PeerId>() {
+                            Ok(peer_id) => {
+                                bootstrap_ids.retain(|known| *known != peer_id);
+                                relay_addresses.remove(&peer_id);
+                                relay_reservations.remove(&peer_id);
+                                if let Some(addresses) = bootstrap_addresses.remove(&peer_id) {
+                                    for address in addresses {
+                                        swarm.behaviour_mut().kademlia.remove_address(&peer_id, &address);
+                                    }
+                                }
+                                swarm.behaviour_mut().kademlia.remove_peer(&peer_id);
+                                connected_to_bootstrap = bootstrap_ids.iter().any(|known| swarm.is_connected(known));
+                                info!(%peer_id, "removed withdrawn Matrix peer from bootstrap candidates");
                             }
+                            Err(error) => warn!(%error, peer_id, "ignored invalid Matrix peer withdrawal"),
+                        }
+                    }
+                    Command::Shutdown { completed } => {
+                        if announced_any_address
+                            && let Err(error) = publish_peer_announcement(
+                                &matrix, &identity, "withdraw", Vec::new(),
+                            ).await
+                        {
+                            warn!(%error, "could not publish signed peer withdrawal");
                         }
                         let _ = network_available_tx.send(false);
                         connected_peer_ids.clear();
@@ -961,10 +1020,10 @@ async fn run_node(
                                 {
                                     advertised.push(Protocol::P2p(*swarm.local_peer_id()));
                                 }
-                                let announcement = format!(
-                                    "{FALLBACK_PREFIX}{advertised}\nThis peer passed AutoNAT reachability checks and advertises a direct TCP/QUIC address."
-                                );
-                                match matrix.send_dht_announcement(&announcement).await {
+                                current_announcement_addresses = vec![advertised.to_string()];
+                                match publish_peer_announcement(
+                                    &matrix, &identity, "announce", current_announcement_addresses.clone(),
+                                ).await {
                                     Ok(()) => {
                                         public_address_announced = true;
                                         candidate_address_announced = false;
@@ -979,27 +1038,27 @@ async fn run_node(
                             autonat::NatStatus::Private => {
                                 nat_is_public = false;
                                 if public_address_announced || candidate_address_announced {
-                                    let offline = format!(
-                                        "{FALLBACK_PREFIX}OFFLINE {}\nDirect reachability was lost.",
-                                        swarm.local_peer_id()
-                                    );
-                                    if let Err(error) = matrix.send_dht_announcement(&offline).await {
+                                    current_announcement_addresses.clear();
+                                    if let Err(error) = publish_peer_announcement(
+                                        &matrix, &identity, "withdraw", Vec::new(),
+                                    ).await {
                                         warn!(%error, "could not withdraw a stale direct address");
                                     }
                                     public_address_announced = false;
                                     candidate_address_announced = false;
 
                                     if let Some(relayed) = active_relay_address.as_ref() {
-                                        let announcement = format!(
-                                            "{RELAY_ANNOUNCEMENT_PREFIX}{relayed}\nReachable through a Circuit Relay v2 reservation."
-                                        );
-                                        if let Err(error) = matrix.send_dht_announcement(&announcement).await {
+                                        current_announcement_addresses = vec![relayed.to_string()];
+                                        if let Err(error) = publish_peer_announcement(
+                                            &matrix, &identity, "announce", current_announcement_addresses.clone(),
+                                        ).await {
                                             warn!(%error, "could not publish the relay fallback address");
                                         } else {
                                             announced_any_address = true;
                                             let _ = bootstrap_address_tx.send(Some(relayed.to_string()));
                                         }
                                     } else {
+                                        current_announcement_addresses.clear();
                                         let _ = bootstrap_address_tx.send(None);
                                     }
                                 }
@@ -1018,10 +1077,10 @@ async fn run_node(
                             active_relay_address = Some(relayed.clone());
 
                             if !nat_is_public {
-                                let announcement = format!(
-                                    "{RELAY_ANNOUNCEMENT_PREFIX}{relayed}\nReachable through a Circuit Relay v2 reservation."
-                                );
-                                match matrix.send_dht_announcement(&announcement).await {
+                                current_announcement_addresses = vec![relayed.to_string()];
+                                match publish_peer_announcement(
+                                    &matrix, &identity, "announce", current_announcement_addresses.clone(),
+                                ).await {
                                     Ok(()) => {
                                         announced_any_address = true;
                                         let _ = bootstrap_address_tx.send(Some(relayed.to_string()));
@@ -1284,6 +1343,49 @@ async fn run_node(
     Ok(())
 }
 
+
+async fn load_or_create_identity(data_dir: &Path) -> Result<Keypair> {
+    let path = data_dir.join("libp2p-identity.key");
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => Keypair::from_protobuf_encoding(&bytes)
+            .context("saved libp2p identity is invalid; preserve this file to retain the peer ID"),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let identity = Keypair::generate_ed25519();
+            let encoded = identity.to_protobuf_encoding()
+                .context("could not encode new libp2p identity")?;
+            let temporary = path.with_extension(format!("key.{}.tmp", uuid::Uuid::new_v4()));
+            tokio::fs::write(&temporary, encoded).await
+                .context("could not persist new libp2p identity")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Err(error) = std::fs::set_permissions(
+                    &temporary,
+                    std::fs::Permissions::from_mode(0o600),
+                ) {
+                    let _ = tokio::fs::remove_file(&temporary).await;
+                    return Err(error).context("could not restrict libp2p identity file permissions");
+                }
+            }
+            tokio::fs::rename(&temporary, &path).await
+                .context("could not atomically install libp2p identity")?;
+            info!(peer_id = %identity.public().to_peer_id(), "created persistent libp2p identity");
+            Ok(identity)
+        }
+        Err(error) => Err(error).context("could not read persistent libp2p identity"),
+    }
+}
+
+async fn publish_peer_announcement(
+    matrix: &MatrixController,
+    identity: &Keypair,
+    kind: &str,
+    addresses: Vec<String>,
+) -> Result<()> {
+    let message = discovery::create_announcement(identity, &matrix.user_id(), kind, addresses)?;
+    matrix.send_dht_announcement(&message).await
+}
+
 fn promote_to_server(swarm: &mut libp2p::Swarm<Behaviour>) {
     // A node can serve Kademlia through a relay reservation even if it is not
     // directly reachable. Publish an address only after AutoNAT or relay accepts it.
@@ -1481,8 +1583,28 @@ fn provider_key(digest: &str) -> kad::RecordKey {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_completed_transfer_ids, save_completed_transfer_ids};
+    use super::{load_completed_transfer_ids, load_or_create_identity, save_completed_transfer_ids};
     use std::collections::HashSet;
+
+
+    #[tokio::test]
+    async fn libp2p_identity_is_persistent_across_worker_restarts() {
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-peer-identity-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.expect("create temp directory");
+
+        let first = load_or_create_identity(&directory)
+            .await
+            .expect("create persistent identity");
+        let second = load_or_create_identity(&directory)
+            .await
+            .expect("reload persistent identity");
+        assert_eq!(first.public().to_peer_id(), second.public().to_peer_id());
+
+        tokio::fs::remove_dir_all(directory)
+            .await
+            .expect("remove temp directory");
+    }
 
     #[tokio::test]
     async fn completed_transfer_journal_round_trips() {

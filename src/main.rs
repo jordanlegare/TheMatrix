@@ -3,6 +3,7 @@
 mod app;
 mod crypto;
 mod dht;
+mod discovery;
 mod matrix;
 mod transfer;
 
