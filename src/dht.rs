@@ -1558,8 +1558,28 @@ fn provider_key(digest: &str) -> kad::RecordKey {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_completed_transfer_ids, save_completed_transfer_ids};
+    use super::{load_completed_transfer_ids, load_or_create_identity, save_completed_transfer_ids};
     use std::collections::HashSet;
+
+
+    #[tokio::test]
+    async fn libp2p_identity_is_persistent_across_worker_restarts() {
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-peer-identity-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.expect("create temp directory");
+
+        let first = load_or_create_identity(&directory)
+            .await
+            .expect("create persistent identity");
+        let second = load_or_create_identity(&directory)
+            .await
+            .expect("reload persistent identity");
+        assert_eq!(first.public().to_peer_id(), second.public().to_peer_id());
+
+        tokio::fs::remove_dir_all(directory)
+            .await
+            .expect("remove temp directory");
+    }
 
     #[tokio::test]
     async fn completed_transfer_journal_round_trips() {
