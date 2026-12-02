@@ -21,7 +21,7 @@ use tracing::{info, warn};
 use crate::{
     crypto::{
         GCM_TAG_LEN, TransferKey, aad_for, aad_for_file, decrypt_chunk, decrypt_file_in_place,
-        decode_key, encrypt_chunk, encrypt_file_in_place, generate_file_nonce,
+        decode_key, encrypt_file_in_place, generate_file_nonce,
         generate_transfer_material, nonce_for, validate_size,
     },
     dht::DhtHandle,
