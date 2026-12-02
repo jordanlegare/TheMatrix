@@ -210,7 +210,7 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
         bail!("DHT listen port must be between 1 and 65535");
     }
 
-    let (tx, rx) = mpsc::channel::<Command>(64);
+    let (tx, rx) = mpsc::channel::<Command>(2048);
     let (errors_tx, errors_rx) = watch::channel::<Option<String>>(None);
     let (bootstrap_tx, bootstrap_rx) = watch::channel::<Option<String>>(None);
     let (network_tx, network_rx) = watch::channel(false);
@@ -803,7 +803,7 @@ async fn run_node(
             _ = reconnect_timer.tick() => {
                 for address in peer_directory.retry_candidates(unix_time()) {
                     let Ok((_, peer_id)) = split_peer_address(&address) else { continue; };
-                    if peer_id == *swarm.local_peer_id() || swarm.is_connected(&peer_id) { continue; }
+                    if peer_id == *swarm.local_peer_id() || swarm.is_connected(&peer_id) || bootstrap_ids.contains(&peer_id) { continue; }
                     match address.parse::<Multiaddr>().map_err(anyhow::Error::from).and_then(|addr| swarm.dial(addr).map_err(anyhow::Error::from)) {
                         Ok(_) => { if !bootstrap_ids.contains(&peer_id) { bootstrap_ids.push(peer_id); } }
                         Err(error) => { peer_directory.mark_failed(&peer_id.to_string()); tracing::debug!(%error, "cached peer retry failed"); }
@@ -1021,6 +1021,7 @@ async fn run_node(
                     libp2p::swarm::SwarmEvent::ConnectionClosed { peer_id, .. } => {
                         let still_connected = swarm.is_connected(&peer_id);
                         if !still_connected {
+                            bootstrap_ids.retain(|known| *known != peer_id);
                             connected_peer_ids.remove(&peer_id.to_string());
                             peer_directory.mark_failed(&peer_id.to_string());
                             if let Err(error) = peer_directory.save().await { warn!(%error, "could not persist peer failure"); }
