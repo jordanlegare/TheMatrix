@@ -20,39 +20,74 @@ use tracing::{info, warn};
 
 use crate::{
     crypto::{
-        TransferKey, aad_for, decrypt_chunk, decode_key, encrypt_chunk,
+        GCM_TAG_LEN, TransferKey, aad_for, aad_for_file, decrypt_chunk, decrypt_file_in_place,
+        decode_key, encrypt_chunk, encrypt_file_in_place, generate_file_nonce,
         generate_transfer_material, nonce_for, validate_size,
     },
     dht::DhtHandle,
 };
 
-pub const PACKET_PREFIX: &str = "THEMATRIX/1 ";
+pub const PACKET_PREFIX: &str = "THEMATRIX/2 ";
+pub const LEGACY_PACKET_PREFIX: &str = "THEMATRIX/1 ";
 pub const CHUNK_SIZE: usize = 24 * 1024;
 pub const MAX_FILE_SIZE: usize = 512 * 1024 * 1024;
-const MAX_CHUNKS: usize = MAX_FILE_SIZE.div_ceil(CHUNK_SIZE);
+pub const MAX_ENCRYPTED_FILE_SIZE: usize = MAX_FILE_SIZE + GCM_TAG_LEN;
+const MAX_CHUNKS: usize = MAX_ENCRYPTED_FILE_SIZE.div_ceil(CHUNK_SIZE);
+const LEGACY_MAX_CHUNKS: usize = MAX_FILE_SIZE.div_ceil(CHUNK_SIZE);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileOffer {
     pub transfer_id: String,
     pub filename: String,
+    /// Original plaintext size.
     pub total_bytes: u64,
+    /// Whole-file AES-GCM ciphertext size, including its single 16-byte tag.
+    pub encrypted_bytes: u64,
     pub total_chunks: u32,
     pub sha256: String,
     pub key_b64: String,
-    pub nonce_prefix_b64: String,
+    pub nonce_b64: String,
     pub capability_b64: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EncryptedChunk {
     pub index: u32,
+    /// The same file nonce is repeated in each P2P response chunk to bind it
+    /// to the manifest. It is not a per-chunk nonce.
     pub nonce_b64: String,
+    /// A raw slice of the already-encrypted file, base64 encoded for JSON.
     pub ciphertext_b64: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WirePacket {
+    Manifest {
+        transfer_id: String,
+        filename: String,
+        total_bytes: u64,
+        encrypted_bytes: u64,
+        total_chunks: u32,
+        sha256: String,
+        key_b64: String,
+        nonce_b64: String,
+        #[serde(default)]
+        p2p: bool,
+        #[serde(default)]
+        capability_b64: Option<String>,
+    },
+    Chunk {
+        transfer_id: String,
+        index: u32,
+        ciphertext_b64: String,
+    },
+}
+
+/// Protocol-v1 packets remain receive-only for existing Matrix room messages.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LegacyWirePacket {
     Manifest {
         transfer_id: String,
         filename: String,
@@ -74,13 +109,21 @@ pub enum WirePacket {
     },
 }
 
+#[derive(Clone, Copy)]
+enum IncomingCipher {
+    WholeFile { nonce: [u8; 12] },
+    LegacyChunked { nonce_prefix: [u8; 4] },
+}
+
 struct IncomingTransfer {
+    transfer_id: String,
     filename: String,
     total_bytes: u64,
+    encrypted_bytes: u64,
     total_chunks: usize,
     expected_sha256: String,
     key: TransferKey,
-    nonce_prefix: [u8; 4],
+    cipher: IncomingCipher,
     chunks: Vec<Option<Vec<u8>>>,
 }
 
@@ -157,107 +200,221 @@ impl PacketReceiver {
     }
 
     async fn accept_body(&self, body: &str) -> Result<()> {
-        let Some(json) = body.strip_prefix(PACKET_PREFIX) else {
-            return Ok(());
-        };
         if body.len() > 64 * 1024 {
             bail!("TheMatrix packet exceeds the 64 KiB message limit");
         }
-        let packet: WirePacket = serde_json::from_str(json).context("invalid TheMatrix packet JSON")?;
-        match packet {
-            WirePacket::Manifest {
-                transfer_id,
-                filename,
-                total_bytes,
-                total_chunks,
-                sha256,
-                key_b64,
-                nonce_prefix_b64,
-                p2p,
-                ..
-            } => {
-                // P2P manifests are handled by the Kademlia/libp2p worker. Do not
-                // create a Matrix chunk receiver for a transfer whose data plane
-                // is a direct libp2p connection.
-                if p2p {
-                    return Ok(());
+
+        if let Some(json) = body.strip_prefix(PACKET_PREFIX) {
+            let packet: WirePacket = serde_json::from_str(json)
+                .context("invalid TheMatrix v2 packet JSON")?;
+            match packet {
+                WirePacket::Manifest {
+                    transfer_id,
+                    filename,
+                    total_bytes,
+                    encrypted_bytes,
+                    total_chunks,
+                    sha256,
+                    key_b64,
+                    nonce_b64,
+                    p2p,
+                    ..
+                } => {
+                    if p2p {
+                        // P2P manifests are handled by the Kademlia/libp2p worker.
+                        return Ok(());
+                    }
+                    validate_v2_manifest(total_bytes, encrypted_bytes, total_chunks)?;
+                    let nonce_bytes = STANDARD.decode(nonce_b64)?;
+                    let nonce: [u8; 12] = nonce_bytes
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("file nonce must be exactly 12 bytes"))?;
+                    let incoming = IncomingTransfer {
+                        transfer_id: transfer_id.clone(),
+                        filename,
+                        total_bytes,
+                        encrypted_bytes,
+                        total_chunks: total_chunks as usize,
+                        expected_sha256: sha256,
+                        key: decode_key(&key_b64)?,
+                        cipher: IncomingCipher::WholeFile { nonce },
+                        chunks: vec![None; total_chunks as usize],
+                    };
+                    self.transfers.lock().await.insert(transfer_id, incoming);
                 }
-                let total_chunks = total_chunks as usize;
-                if total_chunks == 0 || total_chunks > MAX_CHUNKS {
-                    bail!("invalid chunk count in transfer manifest");
+                WirePacket::Chunk {
+                    transfer_id,
+                    index,
+                    ciphertext_b64,
+                } => {
+                    let chunk = STANDARD.decode(ciphertext_b64)?;
+                    let complete = {
+                        let mut transfers = self.transfers.lock().await;
+                        let Some(state) = transfers.get_mut(&transfer_id) else {
+                            return Ok(());
+                        };
+                        let index = index as usize;
+                        if index >= state.total_chunks {
+                            bail!("chunk index is outside the manifest range");
+                        }
+                        if !matches!(state.cipher, IncomingCipher::WholeFile { .. }) {
+                            bail!("protocol-v2 chunk cannot be applied to a legacy transfer");
+                        }
+                        let expected_len = expected_chunk_len(state.encrypted_bytes, index)?;
+                        if chunk.len() != expected_len {
+                            bail!("ciphertext chunk has an unexpected length");
+                        }
+                        if state.chunks[index].is_none() {
+                            state.chunks[index] = Some(chunk);
+                        }
+                        if state.chunks.iter().all(Option::is_some) {
+                            transfers.remove(&transfer_id)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(state) = complete {
+                        self.finish_transfer(state).await?;
+                    }
                 }
-                if total_bytes > MAX_FILE_SIZE as u64 {
-                    bail!("incoming transfer exceeds the local size limit");
-                }
-                let prefix_bytes = STANDARD.decode(nonce_prefix_b64)?;
-                let nonce_prefix: [u8; 4] = prefix_bytes
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("nonce prefix must be exactly 4 bytes"))?;
-                let incoming = IncomingTransfer {
+            }
+            return Ok(());
+        }
+
+        if let Some(json) = body.strip_prefix(LEGACY_PACKET_PREFIX) {
+            let packet: LegacyWirePacket = serde_json::from_str(json)
+                .context("invalid legacy TheMatrix packet JSON")?;
+            match packet {
+                LegacyWirePacket::Manifest {
+                    transfer_id,
                     filename,
                     total_bytes,
                     total_chunks,
-                    expected_sha256: sha256,
-                    key: decode_key(&key_b64)?,
-                    nonce_prefix,
-                    chunks: vec![None; total_chunks],
-                };
-                self.transfers.lock().await.insert(transfer_id, incoming);
-            }
-            WirePacket::Chunk {
-                transfer_id,
-                index,
-                nonce_b64,
-                ciphertext_b64,
-            } => {
-                let complete = {
-                    let mut transfers = self.transfers.lock().await;
-                    let Some(state) = transfers.get_mut(&transfer_id) else {
+                    sha256,
+                    key_b64,
+                    nonce_prefix_b64,
+                    p2p,
+                    ..
+                } => {
+                    if p2p {
+                        // Legacy P2P used a separate wire protocol and per-chunk
+                        // encryption. New clients do not mix those packets with v2.
                         return Ok(());
+                    }
+                    let total_chunks = total_chunks as usize;
+                    let expected_chunks = (total_bytes as usize).max(1).div_ceil(CHUNK_SIZE);
+                    if total_chunks == 0 || total_chunks > LEGACY_MAX_CHUNKS
+                        || total_chunks != expected_chunks
+                    {
+                        bail!("invalid legacy chunk count in transfer manifest");
+                    }
+                    if total_bytes > MAX_FILE_SIZE as u64 {
+                        bail!("incoming transfer exceeds the local size limit");
+                    }
+                    let prefix_bytes = STANDARD.decode(nonce_prefix_b64)?;
+                    let nonce_prefix: [u8; 4] = prefix_bytes
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("legacy nonce prefix must be exactly 4 bytes"))?;
+                    let incoming = IncomingTransfer {
+                        transfer_id: transfer_id.clone(),
+                        filename,
+                        total_bytes,
+                        encrypted_bytes: total_bytes,
+                        total_chunks,
+                        expected_sha256: sha256,
+                        key: decode_key(&key_b64)?,
+                        cipher: IncomingCipher::LegacyChunked { nonce_prefix },
+                        chunks: vec![None; total_chunks],
                     };
-                    let index_usize = index as usize;
-                    if index_usize >= state.total_chunks {
-                        bail!("chunk index is outside the manifest range");
-                    }
-                    if state.chunks[index_usize].is_none() {
-                        let nonce_bytes = STANDARD.decode(nonce_b64)?;
-                        let nonce: [u8; 12] = nonce_bytes
-                            .try_into()
-                            .map_err(|_| anyhow::anyhow!("chunk nonce must be exactly 12 bytes"))?;
-                        if nonce != nonce_for(state.nonce_prefix, index as u64) {
-                            bail!("chunk nonce does not match the transfer manifest sequence");
+                    self.transfers.lock().await.insert(transfer_id, incoming);
+                }
+                LegacyWirePacket::Chunk {
+                    transfer_id,
+                    index,
+                    nonce_b64,
+                    ciphertext_b64,
+                } => {
+                    let complete = {
+                        let mut transfers = self.transfers.lock().await;
+                        let Some(state) = transfers.get_mut(&transfer_id) else {
+                            return Ok(());
+                        };
+                        let IncomingCipher::LegacyChunked { nonce_prefix } = state.cipher else {
+                            bail!("legacy chunk cannot be applied to a protocol-v2 transfer");
+                        };
+                        let index_usize = index as usize;
+                        if index_usize >= state.total_chunks {
+                            bail!("legacy chunk index is outside the manifest range");
                         }
-                        let ciphertext = STANDARD.decode(ciphertext_b64)?;
-                        let aad = aad_for(&transfer_id, index as u64, state.total_chunks as u32);
-                        let plaintext = decrypt_chunk(&state.key, &nonce, &aad, &ciphertext)?;
-                        state.chunks[index_usize] = Some(plaintext);
+                        if state.chunks[index_usize].is_none() {
+                            let nonce_bytes = STANDARD.decode(nonce_b64)?;
+                            let nonce: [u8; 12] = nonce_bytes
+                                .try_into()
+                                .map_err(|_| anyhow::anyhow!("legacy chunk nonce must be exactly 12 bytes"))?;
+                            if nonce != nonce_for(nonce_prefix, index as u64) {
+                                bail!("legacy chunk nonce does not match the transfer manifest sequence");
+                            }
+                            let ciphertext = STANDARD.decode(ciphertext_b64)?;
+                            let aad = aad_for(&transfer_id, index as u64, state.total_chunks as u32);
+                            let plaintext = decrypt_chunk(&state.key, &nonce, &aad, &ciphertext)?;
+                            state.chunks[index_usize] = Some(plaintext);
+                        }
+                        if state.chunks.iter().all(Option::is_some) {
+                            transfers.remove(&transfer_id)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(state) = complete {
+                        self.finish_transfer(state).await?;
                     }
-                    if state.chunks.iter().all(Option::is_some) {
-                        transfers.remove(&transfer_id)
-                    } else {
-                        None
-                    }
-                };
-                if let Some(state) = complete {
-                    self.finish_transfer(state).await?;
                 }
             }
+            return Ok(());
         }
+
         Ok(())
     }
 
     async fn finish_transfer(&self, state: IncomingTransfer) -> Result<()> {
-        let chunks = state
+        let mut bytes = state
             .chunks
             .into_iter()
             .map(|chunk| chunk.context("missing chunk in completed transfer"))
-            .collect::<Result<Vec<_>>>()?;
-        save_verified_file(
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+
+        match state.cipher {
+            IncomingCipher::WholeFile { nonce } => {
+                if bytes.len() as u64 != state.encrypted_bytes {
+                    bail!("reassembled ciphertext length does not match the manifest");
+                }
+                let aad = aad_for_file(
+                    &state.transfer_id,
+                    state.total_bytes,
+                    state.encrypted_bytes,
+                    state.total_chunks as u32,
+                    &state.expected_sha256,
+                );
+                decrypt_file_in_place(&state.key, &nonce, &aad, &mut bytes)?;
+            }
+            IncomingCipher::LegacyChunked { .. } => {
+                // Protocol-v1 chunks were already authenticated and decrypted
+                // independently before they were stored above.
+            }
+        }
+
+        if bytes.len() as u64 != state.total_bytes {
+            bail!("received file length does not match the manifest");
+        }
+        save_verified_bytes(
             &self.downloads_dir,
             &state.filename,
             state.total_bytes,
             &state.expected_sha256,
-            chunks,
+            bytes,
         )
         .await?;
         Ok(())
@@ -272,20 +429,22 @@ pub fn parse_p2p_offer(body: &str) -> Option<FileOffer> {
             transfer_id,
             filename,
             total_bytes,
+            encrypted_bytes,
             total_chunks,
             sha256,
             key_b64,
-            nonce_prefix_b64,
+            nonce_b64,
             p2p: true,
             capability_b64: Some(capability_b64),
         } => FileOffer {
             transfer_id,
             filename,
             total_bytes,
+            encrypted_bytes,
             total_chunks,
             sha256,
             key_b64,
-            nonce_prefix_b64,
+            nonce_b64,
             capability_b64,
         },
         _ => return None,
@@ -294,21 +453,67 @@ pub fn parse_p2p_offer(body: &str) -> Option<FileOffer> {
     Some(offer)
 }
 
+pub fn file_manifest(body: &str) -> Option<(String, u64)> {
+    if let Some(json) = body.strip_prefix(PACKET_PREFIX) {
+        if let WirePacket::Manifest { filename, total_bytes, .. } =
+            serde_json::from_str::<WirePacket>(json).ok()?
+        {
+            return Some((filename, total_bytes));
+        }
+    }
+    if let Some(json) = body.strip_prefix(LEGACY_PACKET_PREFIX) {
+        if let LegacyWirePacket::Manifest { filename, total_bytes, .. } =
+            serde_json::from_str::<LegacyWirePacket>(json).ok()?
+        {
+            return Some((filename, total_bytes));
+        }
+    }
+    None
+}
+
+pub fn validate_v2_manifest(total_bytes: u64, encrypted_bytes: u64, total_chunks: u32) -> Result<()> {
+    if total_bytes > MAX_FILE_SIZE as u64 {
+        bail!("incoming transfer exceeds the local size limit");
+    }
+    let expected_encrypted = total_bytes
+        .checked_add(GCM_TAG_LEN as u64)
+        .context("encrypted file size overflow")?;
+    if encrypted_bytes != expected_encrypted {
+        bail!("encrypted file length does not match the plaintext length and GCM tag");
+    }
+    let expected_chunks = encrypted_bytes.div_ceil(CHUNK_SIZE as u64);
+    if total_chunks == 0
+        || total_chunks as usize > MAX_CHUNKS
+        || total_chunks as u64 != expected_chunks
+    {
+        bail!("invalid ciphertext chunk count in transfer manifest");
+    }
+    Ok(())
+}
+
+fn expected_chunk_len(encrypted_bytes: u64, index: usize) -> Result<usize> {
+    let offset = (index as u64)
+        .checked_mul(CHUNK_SIZE as u64)
+        .context("ciphertext chunk offset overflow")?;
+    let remaining = encrypted_bytes
+        .checked_sub(offset)
+        .context("ciphertext chunk index is outside the manifest range")?;
+    Ok(remaining.min(CHUNK_SIZE as u64) as usize)
+}
+
 pub fn validate_file_offer(offer: &FileOffer) -> Result<()> {
-    validate_size(usize::try_from(offer.total_bytes).context("file size does not fit this platform")?, MAX_FILE_SIZE)?;
+    validate_size(
+        usize::try_from(offer.total_bytes).context("file size does not fit this platform")?,
+        MAX_FILE_SIZE,
+    )?;
     if offer.sha256.len() != 64 || !offer.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         bail!("file offer contains an invalid SHA-256 digest");
     }
-    let expected_chunks = offer.total_bytes.max(1).div_ceil(CHUNK_SIZE as u64) as u32;
-    if offer.total_chunks == 0 || offer.total_chunks as usize > MAX_CHUNKS
-        || offer.total_chunks != expected_chunks
-    {
-        bail!("file offer contains an invalid chunk count");
-    }
+    validate_v2_manifest(offer.total_bytes, offer.encrypted_bytes, offer.total_chunks)?;
     let _ = decode_key(&offer.key_b64)?;
-    let nonce_prefix = STANDARD.decode(&offer.nonce_prefix_b64)?;
-    if nonce_prefix.len() != 4 {
-        bail!("nonce prefix must be exactly 4 bytes");
+    let nonce = STANDARD.decode(&offer.nonce_b64)?;
+    if nonce.len() != 12 {
+        bail!("file nonce must be exactly 12 bytes");
     }
     let capability = STANDARD.decode(&offer.capability_b64)?;
     if capability.len() != 32 {
@@ -317,46 +522,44 @@ pub fn validate_file_offer(offer: &FileOffer) -> Result<()> {
     Ok(())
 }
 
-pub fn encrypt_offer_chunk(offer: &FileOffer, index: u32, plaintext: &[u8]) -> Result<EncryptedChunk> {
+/// Build a transport chunk from bytes that have already passed through the
+/// single whole-file AES-GCM operation.
+pub fn encrypted_offer_chunk(
+    offer: &FileOffer,
+    index: u32,
+    ciphertext_slice: &[u8],
+) -> Result<EncryptedChunk> {
     validate_file_offer(offer)?;
-    if index >= offer.total_chunks {
-        bail!("requested chunk index is outside the file manifest");
+    let expected = expected_chunk_len(offer.encrypted_bytes, index as usize)?;
+    if ciphertext_slice.len() != expected {
+        bail!("provider read an incomplete ciphertext slice");
     }
-    let key = decode_key(&offer.key_b64)?;
-    let prefix_bytes = STANDARD.decode(&offer.nonce_prefix_b64)?;
-    let prefix: [u8; 4] = prefix_bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("nonce prefix must be exactly 4 bytes"))?;
-    let nonce = nonce_for(prefix, index as u64);
-    let aad = aad_for(&offer.transfer_id, index as u64, offer.total_chunks);
-    let ciphertext = encrypt_chunk(&key, &nonce, &aad, plaintext)?;
     Ok(EncryptedChunk {
         index,
-        nonce_b64: STANDARD.encode(nonce),
-        ciphertext_b64: STANDARD.encode(ciphertext),
+        nonce_b64: offer.nonce_b64.clone(),
+        ciphertext_b64: STANDARD.encode(ciphertext_slice),
     })
 }
 
-pub fn decrypt_offer_chunk(offer: &FileOffer, chunk: &EncryptedChunk) -> Result<Vec<u8>> {
+/// Validate a P2P response chunk and return its ciphertext bytes without
+/// decrypting it. Authentication is performed once after the complete file
+/// ciphertext has been reassembled.
+pub fn validate_offer_chunk(offer: &FileOffer, chunk: &EncryptedChunk) -> Result<Vec<u8>> {
     validate_file_offer(offer)?;
     if chunk.index >= offer.total_chunks {
         bail!("provider returned a chunk index outside the file manifest");
     }
-    let key = decode_key(&offer.key_b64)?;
-    let prefix_bytes = STANDARD.decode(&offer.nonce_prefix_b64)?;
-    let prefix: [u8; 4] = prefix_bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("nonce prefix must be exactly 4 bytes"))?;
-    let nonce_bytes = STANDARD.decode(&chunk.nonce_b64)?;
-    let nonce: [u8; 12] = nonce_bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("provider returned an invalid chunk nonce"))?;
-    if nonce != nonce_for(prefix, chunk.index as u64) {
-        bail!("provider returned a chunk with an unexpected nonce");
+    let nonce = STANDARD.decode(&chunk.nonce_b64)?;
+    let expected_nonce = STANDARD.decode(&offer.nonce_b64)?;
+    if nonce != expected_nonce {
+        bail!("provider returned a chunk bound to a different file nonce");
     }
     let ciphertext = STANDARD.decode(&chunk.ciphertext_b64)?;
-    let aad = aad_for(&offer.transfer_id, chunk.index as u64, offer.total_chunks);
-    decrypt_chunk(&key, &nonce, &aad, &ciphertext)
+    let expected = expected_chunk_len(offer.encrypted_bytes, chunk.index as usize)?;
+    if ciphertext.len() != expected {
+        bail!("provider returned a ciphertext chunk with an invalid length");
+    }
+    Ok(ciphertext)
 }
 
 pub async fn send_file_p2p(
@@ -366,7 +569,7 @@ pub async fn send_file_p2p(
     data_dir: &Path,
     dht: &DhtHandle,
 ) -> Result<String> {
-    let bytes = tokio::fs::read(file_path)
+    let mut bytes = tokio::fs::read(file_path)
         .await
         .with_context(|| format!("could not read {}", file_path.display()))?;
     validate_size(bytes.len(), MAX_FILE_SIZE)?;
@@ -380,9 +583,25 @@ pub async fn send_file_p2p(
         .and_then(OsStr::to_str)
         .unwrap_or("shared-file.bin")
         .to_owned();
+    let total_bytes = bytes.len() as u64;
     let digest = hex::encode(Sha256::digest(&bytes));
     let transfer_id = uuid::Uuid::new_v4().to_string();
-    let (key, nonce_prefix) = generate_transfer_material()?;
+    let (key, _) = generate_transfer_material()?;
+    let nonce = generate_file_nonce()?;
+    let encrypted_bytes = total_bytes + GCM_TAG_LEN as u64;
+    let total_chunks = encrypted_bytes.div_ceil(CHUNK_SIZE as u64) as u32;
+    let aad = aad_for_file(
+        &transfer_id,
+        total_bytes,
+        encrypted_bytes,
+        total_chunks,
+        &digest,
+    );
+    encrypt_file_in_place(&key, &nonce, &aad, &mut bytes)?;
+    if bytes.len() as u64 != encrypted_bytes {
+        bail!("AES-256-GCM produced an unexpected ciphertext length");
+    }
+
     let mut capability = [0_u8; 32];
     rand::rngs::OsRng
         .try_fill_bytes(&mut capability)
@@ -391,20 +610,22 @@ pub async fn send_file_p2p(
     let offer = FileOffer {
         transfer_id: transfer_id.clone(),
         filename,
-        total_bytes: bytes.len() as u64,
-        total_chunks: bytes.len().max(1).div_ceil(CHUNK_SIZE) as u32,
+        total_bytes,
+        encrypted_bytes,
+        total_chunks,
         sha256: digest.clone(),
         key_b64: STANDARD.encode(key.0),
-        nonce_prefix_b64: STANDARD.encode(nonce_prefix),
+        nonce_b64: STANDARD.encode(nonce),
         capability_b64: STANDARD.encode(capability),
     };
     validate_file_offer(&offer)?;
 
-    // Keep an immutable snapshot so the provider serves exactly the bytes whose
-    // digest was announced, even if the original file changes or is removed.
+    // Cache the exact ciphertext stream whose plaintext digest was announced.
+    // Providers only read/slice this immutable ciphertext; they never encrypt
+    // 24 KiB pieces independently.
     let shared_dir = data_dir.join("shared-files");
     tokio::fs::create_dir_all(&shared_dir).await?;
-    let cache_path = shared_dir.join(format!("{}-{}.bin", offer.sha256, offer.transfer_id));
+    let cache_path = shared_dir.join(format!("{}-{}.enc", offer.sha256, offer.transfer_id));
     tokio::fs::write(&cache_path, &bytes).await?;
     set_private_file_permissions(&cache_path)?;
 
@@ -414,29 +635,68 @@ pub async fn send_file_p2p(
         transfer_id: offer.transfer_id.clone(),
         filename: offer.filename.clone(),
         total_bytes: offer.total_bytes,
+        encrypted_bytes: offer.encrypted_bytes,
         total_chunks: offer.total_chunks,
         sha256: offer.sha256.clone(),
         key_b64: offer.key_b64.clone(),
-        nonce_prefix_b64: offer.nonce_prefix_b64.clone(),
+        nonce_b64: offer.nonce_b64.clone(),
         p2p: true,
         capability_b64: Some(offer.capability_b64.clone()),
     };
     send_packet(&room, &manifest).await?;
-    info!(digest = %digest, "published P2P file manifest to the encrypted Matrix room");
+    info!(digest = %digest, encrypted_bytes, "published whole-file encrypted P2P manifest to the Matrix room");
     Ok(digest)
 }
 
-pub async fn save_verified_file(
+pub async fn save_verified_offer(
+    downloads_dir: &Path,
+    offer: &FileOffer,
+    chunks: Vec<Vec<u8>>,
+) -> Result<PathBuf> {
+    validate_file_offer(offer)?;
+    let mut encrypted = Vec::with_capacity(
+        usize::try_from(offer.encrypted_bytes).context("encrypted size does not fit this platform")?,
+    );
+    for chunk in chunks {
+        encrypted.extend_from_slice(&chunk);
+    }
+    if encrypted.len() as u64 != offer.encrypted_bytes {
+        bail!("reassembled P2P ciphertext length does not match the manifest");
+    }
+
+    let key = decode_key(&offer.key_b64)?;
+    let nonce_bytes = STANDARD.decode(&offer.nonce_b64)?;
+    let nonce: [u8; 12] = nonce_bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("file nonce must be exactly 12 bytes"))?;
+    let aad = aad_for_file(
+        &offer.transfer_id,
+        offer.total_bytes,
+        offer.encrypted_bytes,
+        offer.total_chunks,
+        &offer.sha256,
+    );
+    decrypt_file_in_place(&key, &nonce, &aad, &mut encrypted)?;
+    if encrypted.len() as u64 != offer.total_bytes {
+        bail!("decrypted P2P file length does not match the manifest");
+    }
+    save_verified_bytes(
+        downloads_dir,
+        &offer.filename,
+        offer.total_bytes,
+        &offer.sha256,
+        encrypted,
+    )
+    .await
+}
+
+async fn save_verified_bytes(
     downloads_dir: &Path,
     filename: &str,
     total_bytes: u64,
     expected_sha256: &str,
-    chunks: Vec<Vec<u8>>,
+    bytes: Vec<u8>,
 ) -> Result<PathBuf> {
-    let mut bytes = Vec::with_capacity(total_bytes as usize);
-    for chunk in chunks {
-        bytes.extend_from_slice(&chunk);
-    }
     if bytes.len() as u64 != total_bytes {
         bail!("received file length does not match the manifest");
     }
@@ -464,14 +724,30 @@ pub async fn save_verified_file(
             None => format!("{stem}-{suffix}"),
         };
         output = downloads_dir.join(renamed);
+        if tokio::fs::try_exists(&output).await.unwrap_or(false) {
+            let unique = uuid::Uuid::new_v4().to_string();
+            let renamed = match extension {
+                Some(ext) => format!("{stem}-{suffix}-{unique}.{ext}"),
+                None => format!("{stem}-{suffix}-{unique}"),
+            };
+            output = downloads_dir.join(renamed);
+        }
     }
-    tokio::fs::write(&output, bytes).await?;
-    info!(path = %output.display(), "received and verified file transfer");
+
+    // Write a unique temporary file and rename only after full authentication,
+    // plaintext-length validation, and SHA-256 verification have succeeded.
+    let temporary = downloads_dir.join(format!(".thematrix-{}.part", uuid::Uuid::new_v4()));
+    tokio::fs::write(&temporary, &bytes).await?;
+    if let Err(error) = tokio::fs::rename(&temporary, &output).await {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(error).context("could not move verified transfer into the Downloads directory");
+    }
+    info!(path = %output.display(), "received, authenticated, and saved file transfer");
     Ok(output)
 }
 
 pub async fn send_file(client: &Client, room_id: &matrix_sdk::ruma::RoomId, file_path: &Path) -> Result<String> {
-    let bytes = tokio::fs::read(file_path)
+    let mut bytes = tokio::fs::read(file_path)
         .await
         .with_context(|| format!("could not read {}", file_path.display()))?;
     validate_size(bytes.len(), MAX_FILE_SIZE)?;
@@ -485,54 +761,81 @@ pub async fn send_file(client: &Client, room_id: &matrix_sdk::ruma::RoomId, file
         .and_then(OsStr::to_str)
         .unwrap_or("shared-file.bin")
         .to_owned();
+    let total_bytes = bytes.len() as u64;
     let digest = hex::encode(Sha256::digest(&bytes));
     let transfer_id = uuid::Uuid::new_v4().to_string();
-    let (key, nonce_prefix) = generate_transfer_material()?;
-    let total_chunks = bytes.len().max(1).div_ceil(CHUNK_SIZE) as u32;
+    let (key, _) = generate_transfer_material()?;
+    let nonce = generate_file_nonce()?;
+    let encrypted_bytes = total_bytes + GCM_TAG_LEN as u64;
+    let total_chunks = encrypted_bytes.div_ceil(CHUNK_SIZE as u64) as u32;
+    let aad = aad_for_file(
+        &transfer_id,
+        total_bytes,
+        encrypted_bytes,
+        total_chunks,
+        &digest,
+    );
+    encrypt_file_in_place(&key, &nonce, &aad, &mut bytes)?;
+    if bytes.len() as u64 != encrypted_bytes {
+        bail!("AES-256-GCM produced an unexpected ciphertext length");
+    }
 
     let manifest = WirePacket::Manifest {
         transfer_id: transfer_id.clone(),
         filename,
-        total_bytes: bytes.len() as u64,
+        total_bytes,
+        encrypted_bytes,
         total_chunks,
         sha256: digest.clone(),
         key_b64: STANDARD.encode(key.0),
-        nonce_prefix_b64: STANDARD.encode(nonce_prefix),
+        nonce_b64: STANDARD.encode(nonce),
         p2p: false,
         capability_b64: None,
     };
     send_packet(&room, &manifest).await?;
 
-    if bytes.is_empty() {
-        let nonce = nonce_for(nonce_prefix, 0);
-        let aad = aad_for(&transfer_id, 0, total_chunks);
-        let ciphertext = encrypt_chunk(&key, &nonce, &aad, &[])?;
-        send_packet(
-            &room,
-            &WirePacket::Chunk {
-                transfer_id,
-                index: 0,
-                nonce_b64: STANDARD.encode(nonce),
-                ciphertext_b64: STANDARD.encode(ciphertext),
-            },
-        )
-        .await?;
-        return Ok(digest);
-    }
-
-    for (index, plaintext) in bytes.chunks(CHUNK_SIZE).enumerate() {
-        let nonce = nonce_for(nonce_prefix, index as u64);
-        let aad = aad_for(&transfer_id, index as u64, total_chunks);
-        let ciphertext = encrypt_chunk(&key, &nonce, &aad, plaintext)?;
+    // The complete file was encrypted above. These are only transport slices.
+    for (index, ciphertext_slice) in bytes.chunks(CHUNK_SIZE).enumerate() {
         let packet = WirePacket::Chunk {
             transfer_id: transfer_id.clone(),
             index: index as u32,
-            nonce_b64: STANDARD.encode(nonce),
-            ciphertext_b64: STANDARD.encode(ciphertext),
+            ciphertext_b64: STANDARD.encode(ciphertext_slice),
         };
         send_packet(&room, &packet).await?;
     }
     Ok(digest)
+}
+
+
+
+fn validate_v2_manifest(total_bytes: u64, encrypted_bytes: u64, total_chunks: u32) -> Result<()> {
+    if total_bytes > MAX_FILE_SIZE as u64 {
+        bail!("incoming transfer exceeds the local size limit");
+    }
+    let expected_encrypted = total_bytes
+        .checked_add(GCM_TAG_LEN as u64)
+        .context("encrypted file size overflow")?;
+    if encrypted_bytes != expected_encrypted {
+        bail!("encrypted file length does not match the plaintext length and GCM tag");
+    }
+    let expected_chunks = encrypted_bytes.div_ceil(CHUNK_SIZE as u64);
+    if total_chunks == 0
+        || total_chunks as usize > MAX_CHUNKS
+        || total_chunks as u64 != expected_chunks
+    {
+        bail!("invalid ciphertext chunk count in transfer manifest");
+    }
+    Ok(())
+}
+
+fn expected_chunk_len(encrypted_bytes: u64, index: usize) -> Result<usize> {
+    let offset = (index as u64)
+        .checked_mul(CHUNK_SIZE as u64)
+        .context("ciphertext chunk offset overflow")?;
+    let remaining = encrypted_bytes
+        .checked_sub(offset)
+        .context("ciphertext chunk index is outside the manifest range")?;
+    Ok(remaining.min(CHUNK_SIZE as u64) as usize)
 }
 
 async fn send_packet(room: &matrix_sdk::room::Room, packet: &WirePacket) -> Result<()> {
