@@ -1051,30 +1051,20 @@ fn chat_view(state: &App) -> Element<'_, Message> {
         } else {
             "P2P unknown"
         };
-        let initials = member_initials(&member.display_name, &member.user_id);
         list.push(
             container(
-                row![
-                    container(text(initials).size(14))
-                        .width(Length::Fixed(38.0))
-                        .height(Length::Fixed(38.0))
-                        .center_x(Length::Fill)
-                        .center_y(Length::Fill)
-                        .style(container::rounded_box),
-                    column![
-                        row![
-                            text(&member.display_name).size(14),
-                            space().width(Length::Fill),
-                            text(membership).size(10),
-                        ],
-                        text(&member.user_id).size(11),
-                        text(format!("{presence} · {p2p_status}")).size(11),
-                        text(trust).size(10),
-                    ]
-                    .spacing(3)
-                    .width(Length::Fill),
+                column![
+                    row![
+                        text(&member.display_name).size(14),
+                        space().width(Length::Fill),
+                        text(membership).size(10),
+                    ],
+                    text(&member.user_id).size(11),
+                    text(format!("{presence} · {p2p_status}")).size(11),
+                    text(trust).size(10),
                 ]
-                .spacing(8),
+                .spacing(3)
+                .width(Length::Fill),
             )
             .padding(8)
             .width(Length::Fill)
@@ -1431,26 +1421,6 @@ fn member_presence_rank(presence: MemberPresence) -> u8 {
         MemberPresence::Unavailable => 1,
         MemberPresence::Offline => 2,
         MemberPresence::Unknown => 3,
-    }
-}
-
-fn member_initials(display_name: &str, user_id: &str) -> String {
-    let display_name = display_name.trim();
-    let source = if display_name.is_empty() {
-        user_id.trim_start_matches('@')
-    } else {
-        display_name
-    };
-    let initials = source
-        .split_whitespace()
-        .take(2)
-        .filter_map(|part| part.chars().next())
-        .collect::<String>()
-        .to_uppercase();
-    if initials.is_empty() {
-        "?".to_owned()
-    } else {
-        initials
     }
 }
 
