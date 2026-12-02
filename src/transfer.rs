@@ -53,10 +53,8 @@ pub struct FileOffer {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EncryptedChunk {
     pub index: u32,
-    /// The same file nonce is repeated in each P2P response chunk to bind it
-    /// to the manifest. It is not a per-chunk nonce.
-    pub nonce_b64: String,
     /// A raw slice of the already-encrypted file, base64 encoded for JSON.
+    /// The file nonce and single GCM tag are carried only by the manifest.
     pub ciphertext_b64: String,
 }
 
@@ -527,14 +525,15 @@ pub fn encrypted_offer_chunk(
     index: u32,
     ciphertext_slice: &[u8],
 ) -> Result<EncryptedChunk> {
-    validate_file_offer(offer)?;
+    if index >= offer.total_chunks {
+        bail!("requested ciphertext chunk is outside the file manifest");
+    }
     let expected = expected_chunk_len(offer.encrypted_bytes, index as usize)?;
     if ciphertext_slice.len() != expected {
         bail!("provider read an incomplete ciphertext slice");
     }
     Ok(EncryptedChunk {
         index,
-        nonce_b64: offer.nonce_b64.clone(),
         ciphertext_b64: STANDARD.encode(ciphertext_slice),
     })
 }
@@ -543,14 +542,8 @@ pub fn encrypted_offer_chunk(
 /// decrypting it. Authentication is performed once after the complete file
 /// ciphertext has been reassembled.
 pub fn validate_offer_chunk(offer: &FileOffer, chunk: &EncryptedChunk) -> Result<Vec<u8>> {
-    validate_file_offer(offer)?;
     if chunk.index >= offer.total_chunks {
         bail!("provider returned a chunk index outside the file manifest");
-    }
-    let nonce = STANDARD.decode(&chunk.nonce_b64)?;
-    let expected_nonce = STANDARD.decode(&offer.nonce_b64)?;
-    if nonce != expected_nonce {
-        bail!("provider returned a chunk bound to a different file nonce");
     }
     let ciphertext = STANDARD.decode(&chunk.ciphertext_b64)?;
     let expected = expected_chunk_len(offer.encrypted_bytes, chunk.index as usize)?;
