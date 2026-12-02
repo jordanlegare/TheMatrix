@@ -1023,7 +1023,7 @@ mod tests {
     fn relay_announcement_withdrawal_uses_peer_id() {
         let body = "THEMATRIX_DHT_RELAY/1 OFFLINE 12D3KooWExamplePeerId\nnode stopped";
         assert_eq!(
-            parse_dht_room_event(body),
+            parse_dht_room_event(body, LEGACY_SENDER),
             Some(("12D3KooWExamplePeerId".to_owned(), None))
         );
     }
@@ -1033,7 +1033,7 @@ mod tests {
         let address = "/ip4/203.0.113.30/tcp/4001/p2p/12D3KooWCandidatePeer";
         let body = format!("THEMATRIX_DHT_CANDIDATE/1 {address}\ncandidate only");
         assert_eq!(
-            parse_dht_room_event(&body),
+            parse_dht_room_event(&body, LEGACY_SENDER),
             Some(("12D3KooWCandidatePeer".to_owned(), Some(address.to_owned())))
         );
     }
