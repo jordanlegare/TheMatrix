@@ -550,10 +550,8 @@ async fn discover_upnp_port_mappings(
 ) -> Option<UpnpPortMappings> {
     use igd_next::{SearchOptions, aio::tokio::search_gateway};
 
-    let search = SearchOptions {
-        timeout: Some(UPNP_DISCOVERY_TIMEOUT),
-        ..Default::default()
-    };
+    let mut search = SearchOptions::default();
+    search.timeout = Some(UPNP_DISCOVERY_TIMEOUT);
     let gateway = match tokio::time::timeout(
         UPNP_DISCOVERY_TIMEOUT + Duration::from_secs(1),
         search_gateway(search),
