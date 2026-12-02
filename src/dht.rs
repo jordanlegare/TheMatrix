@@ -223,7 +223,11 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
     let command_tx = tx.clone();
     tokio::spawn(async move {
         while let Some(address) = announcement_rx.recv().await {
-            if command_tx.send(Command::AddBootstrap(address)).await.is_err() {
+            if let Some(peer_id) = address.strip_prefix("OFFLINE ") {
+                if command_tx.send(Command::RemoveBootstrap(peer_id.to_owned())).await.is_err() {
+                    break;
+                }
+            } else if command_tx.send(Command::AddBootstrap(address)).await.is_err() {
                 break;
             }
         }
