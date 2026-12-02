@@ -1,264 +1,216 @@
 # TheMatrix
 
-TheMatrix is an experimental Rust desktop application for distributing files through encrypted Matrix rooms. The desktop UI is built with Iced. Matrix login, sync, and room encryption use the Matrix Rust SDK. The application adds per-chunk AES-256-GCM encryption and an optional libp2p Kademlia discovery overlay.
+TheMatrix is an experimental Rust desktop application for sharing files through end-to-end encrypted Matrix rooms. Its Iced desktop UI uses the Matrix Rust SDK for login, room membership, chat, synchronization, and room encryption. A libp2p overlay provides peer discovery and an optional peer-to-peer file-data path.
 
-> **Status: alpha prototype, not a security-audited release.** The current implementation is useful as a codebase and protocol prototype. It has not yet had multi-device interoperability testing or an independent security review. Do not rely on it for high-value or highly sensitive data.
+> **Project status: alpha prototype.** The application and its network protocol are still evolving. The repository has unit tests, but there is no automated multi-device interoperability suite or independent security audit. Do not rely on it for high-value or highly sensitive data.
 
-## Features
+## What is implemented
 
-- Matrix username/password login with local Matrix SDK session and SQLite crypto-store persistence.
-- Create an encrypted Matrix room or join an existing room and enable end-to-end encryption.
-- Live room window with joined/invited member list, recent room history, and Matrix-synced chat.
-- Separate sign-in, room selection, and dedicated chat windows; operation failures appear in an alert window instead of a routine status log.
-- Newly joined room members are added automatically to the local sender allow-list; pending invitees are not trusted until they join.
-- Explicit invitation confirmation for users who are not yet in the room; already-invited and already-joined users are detected without sending duplicate invitations.
-- Incoming Matrix invitations are recognized from stripped membership events, automatically accepted with bounded retry/backoff, and opened in the chat once the invited room is fully synced; failed joins are surfaced to the user.
-- Invitations do not automatically share pre-invitation encrypted history, so sending an invite does not depend on this device being verified; future room messages remain end-to-end encrypted.
-- Confirmation modal before a file is sent.
-- Files split into 24 KiB chunks and encrypted individually using AES-256-GCM.
-- Opt-in automatic downloads controlled by an **Auto-download files shared in this room** checkbox (off by default).
-- Receiver-side chunk authentication, sequence/nonce validation, final SHA-256 verification, and safe basename-only output naming.
-- Asynchronous file operations, Matrix sync, and DHT worker using Tokio tasks.
-- Automatic libp2p Kademlia startup after joining an encrypted Matrix room.
-- Automatic NAT reachability detection with libp2p AutoNAT; public-IP lookup alone is never treated as proof of reachability.
-- Circuit Relay v2 reservations through reachable room peers, with relay multiaddresses distributed through the encrypted room.
-- DCUtR hole punching upgrades relayed connections to direct TCP/QUIC connections whenever the NAT mappings allow it.
-- New clients replay room history to discover current direct and relayed peers without manual configuration.
-- Direct or relayed libp2p request-response file delivery; encrypted Matrix file transfer remains the fallback.
-- A selectable bootstrap-address field in the chat window for diagnostics and manual copying.
+- Matrix username/password login, local session restoration, and the Matrix SDK SQLite crypto store.
+- Creation of a private encrypted Matrix room or joining an existing room by ID or alias.
+- Text chat, a room member list, and a recent-message timeline.
+- Local sender authorization, a confirmation step before sending an invitation, and a confirmation step before sharing a file.
+- Automatic acceptance of incoming Matrix room invitations. The client retries a failed join up to eight times with increasing delays, then switches the active chat to the newly joined room.
+- Per-file AES-256-GCM encryption, 24 KiB chunks, and receiver-side integrity checks.
+- An opt-in automatic-download setting. It is off on a fresh installation and the preference is saved locally.
+- Automatic startup of the libp2p discovery worker after a room is selected.
+- Kademlia provider discovery, TCP and QUIC transports, AutoNAT reachability checks, Circuit Relay v2, and DCUtR hole punching.
+- A selectable Matrix room ID field and a selectable field showing the current libp2p bootstrap address.
 
-## Architecture
+The application presents one active Matrix room at a time. A restored Matrix session does not restore the selected room; select or join a room after signing in. Previous room memberships remain joined when the active room changes.
 
-~~~text
-                         Iced desktop UI
-                               |
-                    Tokio asynchronous tasks
-                               |
-              +----------------+----------------+
-              |                                 |
-        Matrix Rust SDK                    libp2p Kademlia
-              |                                 |
-      Encrypted Matrix room             Provider discovery
-              |                         (file digest -> peer IDs)
-       THEMATRIX/1 packets                       |
-              |                          Matrix room carries
-       AES-256-GCM chunks                 bootstrap announcements
-              |
-      Verify / reassemble / save
-~~~
+## How file sharing works
 
-**Matrix is the message transport.** The Matrix SDK encrypts room events using Matrix end-to-end encryption. The application does not implement Matrix's encryption protocol itself.
+Matrix is used for room communication, transfer offers, and peer-address announcements. File bytes use one of two paths, selected when the sender shares the file.
 
-**AES-256-GCM is the file-packet encryption layer.** Each file chunk is encrypted separately with an authenticated 256-bit key. The key and nonce prefix are included in the manifest, which is sent inside the encrypted Matrix room. Therefore, eligible members and devices in that room can decrypt the file; the AES layer is not intended to hide a file from its intended Matrix-room recipients.
+### Matrix file transfer
 
-**Kademlia is the provider-discovery overlay.** It maps a SHA-256 identifier to provider peer IDs and provider multiaddresses. When Kademlia is running, TheMatrix opens capability-checked libp2p request-response streams to those providers and downloads encrypted chunks directly. Matrix remains the encrypted control plane: it distributes the manifest, AES key, nonce prefix, and a random per-transfer capability. If Kademlia is not running, sharing uses the existing Matrix chunk-message transport.
+When the sender's DHT worker is unavailable or has no connected libp2p peer at the time of sharing, the sender posts the encrypted manifest and encrypted chunks as Matrix room messages. The receiving client processes those packets only when automatic downloads are enabled and the sender is in that installation's local sender allow-list.
 
-## Requirements
+### Peer-to-peer file transfer
 
-- Rust toolchain 1.96 or newer, including Cargo.
-- A Matrix account on a homeserver that supports end-to-end encrypted rooms.
-- A desktop environment supported by Iced and the native file picker.
-- At least one peer in a Matrix room must be publicly reachable to provide a Circuit Relay v2 path. A router/firewall port-forward or public IPv6 address may be required for that relay peer. Clients behind NAT do not need inbound port forwarding.
+When the sender's DHT worker has a libp2p peer connection at the time of sharing, the sender:
 
-## Build and run
+1. Reads and validates the source file, computes its SHA-256 digest, and writes an immutable copy into the local **shared-files** directory.
+2. Advertises the digest as a Kademlia provider and posts a transfer manifest to the encrypted Matrix room.
+3. Includes the transfer ID, filename, byte and chunk counts, digest, AES key, nonce prefix, and a random transfer capability in that manifest.
 
-The release profile is intentionally configured for moderate memory use. Matrix SDK cryptography is a large dependency; enabling thin LTO with a single code-generation unit can make `matrix-sdk-crypto` compilation exceed the RAM available on desktop systems. The project therefore uses optimization level 1, 16 code-generation units, and disables LTO.
+A receiving client processes the P2P offer only when automatic downloads are enabled and the Matrix sender is authorized locally. It looks up the digest in Kademlia, then requests encrypted chunks from a provider over an authenticated, encrypted libp2p connection. TCP connections use Noise; QUIC uses its transport security. The receiver authenticates each AES-GCM chunk, reassembles the file, checks its length and SHA-256 digest, and writes the verified result to the operating-system Downloads directory under **TheMatrix**.
 
-For a first build, prefer the development profile:
+**Important routing limitation:** the choice is made when the sender shares the file. If a P2P offer is sent, TheMatrix does not automatically retransmit the file through Matrix when provider discovery or P2P delivery later fails. Provider discovery is retried when no provider is found, and the worker can try another discovered provider, but there is no P2P-to-Matrix fallback for that offer. The Matrix chunk path is used when the sender has no connected libp2p peer at share time or the DHT worker could not start.
 
-~~~bash
-cargo check
-cargo run
-~~~
+P2P offers are not stored in a durable transfer queue and are not replayed from room history. A receiver should be online, joined to the room, authorized for the sender, and have automatic downloads enabled when the offer arrives.
 
-To build the release binary with reduced parallel build pressure:
+### File format and limits
 
-~~~bash
-CARGO_BUILD_JOBS=1 cargo build --release
-~~~
+- Maximum file size: **512 MiB**.
+- Chunk size: **24 KiB**.
+- Each chunk is encrypted separately with AES-256-GCM.
+- The 12-byte nonce is the random 4-byte transfer prefix followed by the 8-byte big-endian chunk index.
+- Authenticated additional data binds the protocol version, transfer ID, chunk index, and expected chunk count.
+- The receiver verifies the expected nonce and authenticates each chunk, then checks the complete file's byte count and SHA-256 digest before saving it.
+- If the destination filename already exists, the receiver appends the first 12 characters of the file digest rather than overwriting the existing file.
 
-If a release build is still killed by the operating system, use `cargo build` / `cargo run` without `--release`, close other memory-intensive applications, or add swap before retrying. A `SIGKILL` while rustc is compiling a dependency usually indicates a system resource limit; it is not by itself evidence of a Rust source error.
+The sender reads the complete source file into memory before sending. A P2P provider then serves from the disk snapshot created during preparation; the receiver buffers downloaded chunks in memory until verification. P2P transfers are requested in small sequential batches; transfers cannot currently resume after an interruption.
 
+## Matrix rooms, members, and invitations
 
-~~~bash
-git clone https://github.com/jordanlegare/TheMatrix.git
-cd TheMatrix
+The sign-in window defaults to **https://matrix.org**, but the homeserver URL can be changed. After signing in, create an encrypted room or enter a room ID or alias to join an existing room. The chat window shows the active room ID, active and invited members, chat messages, and file-share summaries. It loads the latest 50 room messages initially and retains up to 500 timeline entries in the running UI.
 
-cargo fmt --all
-cargo check --all-targets
-cargo test --all-targets
-cargo run --release
-~~~
+The room-access controls have two actions:
 
-The repository includes a GitHub Actions workflow that runs formatting, compilation, tests, and Clippy on pushes to main and pull requests.
+- **Allow as sender (local)** adds a Matrix user ID to this installation's local sender allow-list. It does not invite the user to the room.
+- **Allow + invite** asks for confirmation, sends an invitation when the account is neither already invited nor already joined, and adds the user to the local allow-list.
 
-## Matrix SDK diagnostics
+The local allow-list is not synchronized between installations. Joined room members are automatically added to each connected TheMatrix client's allow-list; invitees are not trusted by this mechanism until they join. Incoming invitations addressed to the signed-in account are automatically accepted by the application, with up to eight join attempts. A successful automatic join switches the active chat to that room. Pre-invitation encrypted history is not shared automatically; future room messages remain end-to-end encrypted.
 
-The default console filter omits two noisy low-level Matrix SDK targets:
+The **Automatically download verified files** checkbox is off for a new installation and its setting persists in **auto-download.json**. When enabled, packets from locally authorized senders are processed automatically; there is no per-file receive approval dialog. Disabling it stops local file-packet processing and clears incomplete Matrix transfers, but it does not prevent the Matrix SDK from synchronizing encrypted room events to the device.
 
-- `matrix_sdk::http_client` logs HTTP failures before higher-level SDK methods can classify recoverable responses. For example, the SDK's account-data fetch helper treats a 404 for an absent account-data event as `None` ([SDK implementation](https://github.com/matrix-org/matrix-rust-sdk/blob/matrix-sdk-0.20.0/crates/matrix-sdk/src/account.rs)).
-- `matrix_sdk::latest_events::room_latest_events` can report a room as unknown when its weak room reference is no longer available; that update is abandoned by the SDK ([SDK implementation](https://github.com/matrix-org/matrix-rust-sdk/blob/matrix-sdk-0.20.0/crates/matrix-sdk/src/latest_events/room_latest_events.rs)).
+## NAT traversal and libp2p discovery
 
-This filter does not disable Matrix synchronization or suppress TheMatrix's own operation failures. Failed user actions continue to produce alert windows, and a stopped Matrix sync loop is still reported by TheMatrix.
+The libp2p worker starts automatically after the application creates or joins a room. It uses a room-scoped discovery overlay: Matrix room messages introduce peers and addresses, and Kademlia discovers file providers among the connected peers. The repository does not configure a separate, global public Kademlia bootstrap service.
 
-To inspect the SDK's low-level diagnostics while troubleshooting, explicitly set `RUST_LOG`, for example:
+Kademlia starts in client mode. It promotes to server mode after connecting to a peer announced in the room, after AutoNAT confirms public reachability, after a relay reservation is accepted, or after a five-minute fallback timer when no bootstrap peer connects. The mode change alone does not make a node reachable: provider records are published only when the node has a verified public address or an accepted relay route.
 
-~~~bash
-RUST_LOG=debug cargo run
-~~~
+### Listener and firewall ports
 
-Setting `RUST_LOG` opts out of the quiet defaults and enables the requested tracing directives.
+The current application starts the worker on **port 4001** and binds IPv4 listeners:
 
-## First-time Matrix setup
+| Transport | Listener | Purpose |
+|---|---|---|
+| TCP | **TCP 4001** | libp2p TCP connections |
+| QUIC | **UDP 4001** | libp2p QUIC connections |
 
-1. Launch TheMatrix. The sign-in window opens first.
-2. Enter the homeserver URL, Matrix username or user ID, and password. The default homeserver URL is https://matrix.org.
-3. Select **Sign in to Matrix**. After a successful login, the sign-in window closes and the room-selection window opens.
-4. In the room-selection window, create a new encrypted room or enter an existing room ID or alias and select **Join room and enable E2EE**.
-5. After the room is joined and its initial timeline loads, the room-selection window closes and a dedicated chat window opens.
-6. Use the chat window for room conversation, member review and invitations, file sharing, and automatic downloads. Kademlia starts in the background after the room loads. The automatic-download checkbox is in the chat window and is off by default.
-7. Routine operation messages are kept out of the interface. If an operation fails, TheMatrix opens an alert window with the error details.
+The port is currently selected by the application as a fixed default; there is no port setting in the desktop UI. The relay uses these same listeners and does not require a separate relay port.
 
-The Matrix password field is cleared after a successful login. The SDK session is saved locally and restored at the next launch. When restoring an existing session, the application still requires you to select the room by creating or joining it in the current session.
+To make a node directly reachable or allow it to act as a public relay, permit and, when behind a router, forward **both TCP 4001 and UDP 4001** to that machine. Clients using another room member's relay do not need their own inbound port forwarding. The current listeners bind IPv4 only; an IPv6-only host is not currently a supported direct listener or relay endpoint.
 
-### Authorization model
+### Reachability and relay behavior
 
-The local allow-list is stored in the application's data directory and is not synchronized between clients. Newly joined users are automatically added to it by each connected TheMatrix client; invitees remain untrusted until their membership changes to joined. This makes room membership the effective application-level approval step.
+The NAT strategy uses several libp2p behaviours:
 
-Before a send or DHT bootstrap announcement, the sender checks that every joined member is in the local allow-list. A receiver processes file-packet events only when automatic downloads are enabled and the sending Matrix user is allow-listed on that receiver.
+1. **Initial candidate:** the worker queries the IPv4 endpoint at api4.ipify.org and publishes the resulting address as an unverified dial candidate. Other room members can try it, but this lookup is not proof that the address is reachable.
+2. **Identify and AutoNAT:** Identify supplies observed-address information. The worker asks AutoNAT to probe candidate addresses. Only an AutoNAT result of public reachability is announced as a verified direct address. A private result withdraws the direct announcement and allows an accepted relay address to be advertised instead.
+3. **Circuit Relay v2:** each node includes relay client and relay server behaviours. A node that is reachable on its listener can accept relay reservations; a private node can request a reservation through a directly reachable room peer. Once a reservation is accepted, the client publishes its relayed multiaddress to the encrypted room.
+4. **DCUtR:** after peers connect through a relay, libp2p attempts a coordinated hole punch to establish a direct connection. If that attempt fails, the relay connection remains the fallback path for that peer connection.
 
-This is not a strong per-user security boundary. Every joined room member is automatically trusted as a file sender, and every joined user's eligible devices may receive encrypted room events. Keep room membership restricted to people you intend to trust with file contents and manifest keys. The download checkbox controls local file processing; it does not prevent Matrix from syncing encrypted room events to joined devices.
-
-## Sending and receiving files
-
-1. Ensure all intended participants have joined the same encrypted Matrix room.
-2. Start Kademlia on the sender and receiving clients. On receiving installations, enable **Automatically download verified files**.
-3. Choose **Browse…** or enter a local file path, select **Share file…**, and confirm.
-4. With Kademlia running, the sender caches an immutable copy under its application data directory, advertises the SHA-256 digest, and posts the encrypted manifest and transfer capability to Matrix.
-5. Receiving clients that are online, joined to the room, allow the sender, and have automatic downloads enabled query Kademlia for providers. They request chunks directly from a provider over the encrypted libp2p Noise transport.
-6. Each response contains AES-256-GCM-encrypted chunks. The receiver authenticates every chunk, reassembles the file, checks its byte count and SHA-256 digest, then saves it beneath **Downloads/TheMatrix**.
-
-When Kademlia is not running on the sender, the existing Matrix chunk-message transfer remains available. P2P recipients must have Kademlia running when the offer arrives; this prototype does not yet persist and retry offers across application restarts.
-
-The current maximum file size is **512 MiB**. The sender reads the complete source file into memory. The receiver also retains the chunks in memory until the file is complete. Transfers are sequential and cannot currently resume after an interruption.
-
-Incoming transfers are saved automatically after verification; there is no receive-side consent modal in this prototype. Review room membership and sender authorization before using it.
-
-If a file with the same output name already exists, the receiver appends a digest fragment to the new filename instead of overwriting the existing file.
-
-## NAT traversal and DHT discovery
-
-Kademlia starts automatically after a client joins or creates an encrypted Matrix room. The transport listens on TCP and QUIC using the configured DHT port (default **4001**).
-
-The NAT strategy combines three libp2p mechanisms:
-
-1. **AutoNAT** probes candidate addresses through connected peers. A public address is announced only after remote peers can dial it successfully; a third-party public-IP lookup is never treated as proof of reachability.
-2. **Circuit Relay v2** provides a fallback path. A publicly reachable TheMatrix peer runs a bounded relay service. Clients discover those peers through the encrypted Matrix room and request relay reservations. Accepted reservations create relayed multiaddresses that are announced to other room members.
-3. **DCUtR** attempts a coordinated hole punch after peers establish a relayed connection. When NAT mappings and firewalls permit it, libp2p upgrades the connection to a direct path. If hole punching fails, the relayed path remains usable.
-
-**Identify** exchanges observed addresses and protocol support. Those observations become AutoNAT candidates rather than unverified addresses to publish. A public-IP lookup is also posted as a versioned *candidate* announcement so a first peer can be dialed; this hint is not proof of reachability. AutoNAT-verified direct announcements supersede the candidate.
-
-A direct bootstrap address has the form:
+A direct address may use either TCP or QUIC. Example IPv4 multiaddresses:
 
 ~~~text
-/ip4/<public-ip>/tcp/4001/p2p/<libp2p-peer-id>
+/ip4/<public-ip>/tcp/4001/p2p/<peer-id>
+/ip4/<public-ip>/udp/4001/quic-v1/p2p/<peer-id>
 ~~~
 
-A relayed peer address has the form:
+A relayed address has this general form:
 
 ~~~text
 /ip4/<relay-ip>/tcp/4001/p2p/<relay-peer-id>/p2p-circuit/p2p/<client-peer-id>
 ~~~
 
-New clients discover peers in two ways:
+At least one online peer with a reachable IPv4 listener is needed to provide a relay path for other peers that cannot connect directly. If no reachable relay peer is available, direct connections may still work where the network permits them; otherwise the sender may use the Matrix file-transfer path if it has no libp2p peer connection when the file is shared.
 
-1. The live Matrix sync handler processes direct and relay announcements from approved room members.
-2. When Kademlia starts, the client paginates backwards through existing Matrix room history. The newest direct announcement, relay announcement, or `OFFLINE` marker for each peer ID wins.
+### Relay limits and exposure
 
-At least one peer must be publicly reachable to bootstrap a room with no existing reachable peer. That peer can be a TheMatrix installation with a public IPv6 address or a configured inbound TCP/QUIC path. Once a reachable peer advertises itself, private clients can reserve relay capacity without configuring port forwarding on their own routers.
+The built-in relay service has these configured limits:
 
-### Relay resource and trust model
+- 32 reservations per relay node, with at most one reservation per remote peer.
+- 8 concurrent circuits per relay node, with at most two circuits per remote peer.
+- A maximum circuit duration of one hour.
+- A maximum of 1 GiB transferred over an individual circuit.
 
-A publicly reachable TheMatrix client also exposes a Circuit Relay v2 service. The service has bounded reservations, concurrent circuits, per-peer limits, and a hard per-circuit byte ceiling. Circuit Relay v2 itself does not authenticate Matrix room membership: **other libp2p peers that can reach the relay can request and consume its limited relay capacity**. Run a public relay only on a machine/network whose operator accepts that bandwidth and exposure. Matrix authorization controls which peers receive TheMatrix DHT and file-transfer announcements; it is not a relay-server access-control list.
+Circuit Relay v2 does **not** enforce Matrix room membership. Any libp2p peer that can reach a public relay listener may request and consume its limited relay capacity. Matrix authorization controls which peers receive TheMatrix's room announcements and file offers; it is not an access-control list for the relay service. Operators should account for this public exposure and bandwidth use before exposing a node.
 
-### Matrix fallback
+### Peer announcements and history replay
 
-Matrix remains the encrypted control plane and the reliable file-transfer fallback. The client uses direct libp2p file transfer when a direct peer connection exists, uses Circuit Relay v2 when a direct connection is not possible, and retains the existing encrypted Matrix manifest-and-chunk transport when no libp2p provider connection can be established.
+Candidate, verified direct, and relay multiaddresses are announced as versioned messages in the encrypted Matrix room. On startup, a client scans up to 25 pages of 100 prior room events (up to 2,500 events) from locally authorized senders. For each peer ID, the newest recognized candidate, direct, relay, or **OFFLINE** announcement within that scan determines the address used by that client. Live room sync also processes new address announcements.
 
-When a client exits, it publishes an `OFFLINE` marker if it previously announced a direct or relayed address, sends a human-readable shutdown notice to the room, and asks the Matrix homeserver to remove its membership. This prevents future clients from treating an old address announcement as current.
+On orderly shutdown, the client attempts to post an **OFFLINE** marker for a previously announced peer and sends a room shutdown notice before leaving the active Matrix room. The marker is used by later history replays; it is not a guarantee that every already-running peer immediately drops a cached address.
 
-The Kademlia provider key remains:
+The bootstrap-address field in the chat window displays the latest address reported by the local worker. It is a selectable text field for copying or pasting the multiaddress.
 
-~~~text
-thematrix:file:<lowercase SHA-256 hex digest>
+## Build and run
+
+### Requirements
+
+- Rust toolchain **1.96 or newer**, including Cargo.
+- A Matrix account on a homeserver that supports end-to-end encrypted rooms.
+- A desktop environment supported by Iced and the native file picker.
+- For direct connectivity or relay service, IPv4 inbound reachability on TCP 4001 and/or UDP 4001. Clients using another peer's relay do not need inbound forwarding.
+
+### Development build
+
+~~~bash
+git clone https://github.com/jordanlegare/TheMatrix.git
+cd TheMatrix
+
+cargo check
+cargo run
 ~~~
 
-Provider lookup is automatic: incoming P2P manifests trigger discovery. If NAT traversal cannot establish a direct or relayed provider connection, encrypted Matrix file transfer remains available.
+Run the test and lint checks used by the repository's CI:
 
-## Cryptographic packet format
+~~~bash
+cargo fmt --all
+cargo check --all-targets
+cargo test --all-targets
+cargo clippy --all-targets -- -D warnings
+~~~
 
-Room message bodies use a versioned prefix followed by JSON:
+### Release build
 
-- THEMATRIX/1 — a transfer manifest or encrypted file chunk.
-- THEMATRIX_DHT_CANDIDATE/1 — an unverified dial candidate used to bootstrap a room with no known peers.
-- THEMATRIX_DHT_BOOTSTRAP/1 — an AutoNAT-verified direct address or peer withdrawal marker.
-- THEMATRIX_DHT_RELAY/1 — a Circuit Relay v2 multiaddress announcement or peer withdrawal marker.
+Matrix SDK cryptography is a large dependency. The release profile uses optimization level 1, 16 code-generation units, and disables LTO to reduce peak compiler memory use.
 
-A manifest includes a transfer ID, filename, byte count, chunk count, SHA-256 digest, a randomly generated 32-byte AES key, and a 4-byte nonce prefix. Each chunk carries its transfer ID, sequence index, nonce, and base64-encoded AES-GCM ciphertext and authentication tag.
+~~~bash
+CARGO_BUILD_JOBS=1 cargo build --release
+cargo run --release
+~~~
 
-The 12-byte AES-GCM nonce is formed from the 4-byte random transfer prefix followed by the 8-byte big-endian chunk index. Associated authenticated data binds the protocol version, transfer ID, chunk index, and expected chunk count. A chunk is accepted only if its nonce matches the manifest's prefix and expected sequence. The receiver then validates the aggregate byte count and SHA-256 digest before writing the file.
+If a release build is terminated while compiling a dependency, try the development build, reduce other memory use, or add swap before retrying.
 
-The transfer key is transmitted in the manifest, inside the encrypted Matrix room. This design relies on Matrix room/device encryption and the participant authorization process. It does not provide cryptographic per-recipient isolation within a room.
+### Logging
+
+The default console filter suppresses two noisy low-level Matrix SDK targets: **matrix_sdk::http_client** and **matrix_sdk::latest_events::room_latest_events**. To include those diagnostics while troubleshooting:
+
+~~~bash
+RUST_LOG=debug cargo run
+~~~
 
 ## Local application data
 
-The application uses the operating-system data directory selected by the Rust dirs library. Common locations are:
+The application stores its data under the operating-system local application-data directory selected by the Rust dirs crate. Common locations include:
 
-- Linux: ~/.local/share/thematrix
-- macOS: ~/Library/Application Support/thematrix
-- Windows: the current user's local application data directory
+- Linux: **~/.local/share/thematrix**
+- macOS: **~/Library/Application Support/thematrix**
+- Windows: the current user's local application-data directory
 
-Files include:
+The directory can contain:
 
-- **matrix-store/** — Matrix SDK SQLite store, including cryptographic state.
-- **matrix-session.json** — serialized Matrix login/session credentials.
-- **authorized-users.json** — Matrix user IDs trusted by this installation.
-- **auto-download.json** — whether automatic file downloads are enabled.
+- **matrix-store/** — Matrix SDK SQLite store and cryptographic state.
+- **matrix-session.json** — saved Matrix session credentials.
+- **authorized-users.json** — this installation's local sender allow-list.
+- **auto-download.json** — persisted automatic-download preference.
+- **shared-files/** — immutable P2P provider snapshots created when files are shared through libp2p.
 
-On Unix, the app attempts to set matrix-session.json and authorized-users.json to mode 0600. This does not replace full-disk encryption, OS account protection, or secure backups. The SQLite store also contains sensitive state; protect the entire application data directory. Never commit or share session files, database files, access tokens, or private logs.
+Verified downloads are saved to the operating-system Downloads directory under **TheMatrix**. If the platform does not provide a Downloads directory, the application uses a Downloads directory under its application-data directory.
 
-To log in with a different Matrix account, close the app and remove matrix-session.json from the data directory. Do not delete the SQLite store unless you understand the effect on Matrix device and encryption state.
+On Unix, the application attempts to set mode 0600 on session, allow-list, automatic-download, and cached P2P file data. This does not replace OS account protection, full-disk encryption, or secure backups. Protect the entire application-data directory; it contains sensitive Matrix session and cryptographic state.
 
-## Security notes and limitations
+## Security model and current limitations
 
-- Matrix E2EE protects room events from the homeserver, but not from room members or their eligible devices.
-- Joined users are automatically added to the local sender allow-list. This is convenient, but it means membership is the trust decision; newcomers are not prompted for per-user approval.
-- The local allow-list checks Matrix user IDs; there is no in-app device cross-signing or SAS verification ceremony yet.
-- An authorized Matrix user may have multiple devices that can read the room and its transfer key.
-- DHT provider metadata is not proof that a peer is online, trustworthy, or still has the file.
-- The DHT provider store is in-memory, and the libp2p identity is generated at each worker start. Cached shared-file snapshots remain on disk, but a restart changes the peer ID and requires a new bootstrap announcement and provider publication.
-- Public relay peers consume bandwidth and are not authenticated against Matrix room membership. The built-in relay service has conservative resource caps, but operators must still account for public relay traffic.
-- If a room has no publicly reachable peer, peers behind restrictive NATs cannot create a relay path from nothing; Matrix file-transfer fallback remains available.
-- No streaming-to-disk transfer pipeline, resumable transfer state, concurrency limits, transfer progress, or cancellation has been implemented.
-- When auto-download is enabled, a receiver automatically writes a successfully verified file; there is no per-transfer receive approval dialog. Disable the checkbox to ignore incoming TheMatrix file packets.
-- The protocol and application have not been independently security-audited.
-
-Do not expose a public DHT listener unless you understand the network and firewall implications.
-
-## Development and planned work
-
-Useful next steps include:
-
-- Integration tests with a real Matrix homeserver and several independent clients.
-- Matrix device verification and optional per-recipient key envelopes.
-- Persisted libp2p identity and stable peer IDs.
-- Disk-streamed chunk processing, bounded concurrent transfers, retries, cancellation, and safe resume.
-- Receive-side approval, transfer history, and progress reporting.
-- Persistent libp2p identities and durable provider metadata.
-- A managed relay/bootstrap deployment option with explicit operator controls and usage monitoring.
-- Resumable P2P transfers, parallel provider selection, and transfer cancellation/progress controls.
-- Hardening around Matrix membership changes, event-size limits, malformed input, rate limits, and local secret storage.
+- Matrix end-to-end encryption protects room events from the homeserver, not from room members or their eligible devices.
+- The AES key and nonce prefix are included in the manifest inside the encrypted room. Every eligible room device that can read the manifest can obtain the transfer key; there is no per-recipient key envelope or per-device file-key isolation.
+- Joined room members are automatically added to each installation's sender allow-list. Membership is therefore the main application-level trust decision; incoming invitations are also automatically accepted by the client.
+- The allow-list and automatic-download preference are local to each installation and are not shared between clients.
+- Automatic downloads have no per-transfer receive confirmation. The checkbox controls local processing, not whether encrypted room events synchronize to the device.
+- The public-IP candidate lookup contacts api4.ipify.org. The returned address is also announced to the encrypted room as an unverified candidate.
+- The libp2p identity is generated when the DHT worker starts and is not persisted. A worker restart therefore changes the peer ID.
+- Kademlia provider records are held in an in-memory store and are not durable across worker restarts.
+- P2P offers are not persisted as a durable queue or replayed from room history. A P2P offer that cannot be completed does not automatically switch to Matrix chunk delivery.
+- There is no streaming-to-disk transfer pipeline. The sender reads the complete source file into memory during preparation, and the receiver buffers the full transfer in memory until verification. Transfers cannot be resumed and have no cancellation control or byte-level progress bar.
+- The listeners are IPv4-only and the desktop application currently uses fixed port 4001; there is no IPv6 listener or port configuration UI.
+- The relay service is not restricted to Matrix room members. Its limits reduce resource exposure but do not make it a private relay.
+- The project has not had independent security review or automated multi-device NAT-traversal interoperability testing.
 
 ## License
 
-No license has been selected for this repository. Unless a license is added, ordinary copyright restrictions apply; do not assume that the code is available under an open-source license.
+The repository is licensed under [The Unlicense](LICENSE).
