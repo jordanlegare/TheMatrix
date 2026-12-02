@@ -357,6 +357,8 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 return Task::none();
             };
             state.room_members.clear();
+            state.peer_ids_by_user.clear();
+            state.connected_peer_ids.clear();
             state.room_timeline.clear();
             state.busy = true;
             state.room_transition_pending = true;
@@ -393,6 +395,8 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             };
             let room_id = state.room_id.clone();
             state.room_members.clear();
+            state.peer_ids_by_user.clear();
+            state.connected_peer_ids.clear();
             state.room_timeline.clear();
             state.busy = true;
             state.room_transition_pending = true;
@@ -542,6 +546,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                         }
                     }
                     RoomUpdate::InvitationJoined { room_id, selected: true } => {
+                        state.peer_ids_by_user.clear();
                         state.room_id = room_id.clone();
                         state.room_id_copy_field = room_id;
                         state.set_status("Automatically accepted the invitation and switched to the new encrypted room.".to_owned());
