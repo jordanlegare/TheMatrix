@@ -692,7 +692,6 @@ pub fn validate_file_offer(offer: &FileOffer) -> Result<()> {
     if offer.sha256.len() != 64 || !offer.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         bail!("file offer contains an invalid SHA-256 digest");
     }
-    validate_v2_manifest(offer.total_bytes, offer.encrypted_bytes, offer.total_chunks)?;
     let _ = decode_key(&offer.key_b64)?;
     let nonce = STANDARD.decode(&offer.nonce_b64)?;
     if nonce.len() != 12 {
