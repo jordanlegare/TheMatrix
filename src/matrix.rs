@@ -689,7 +689,7 @@ impl MatrixController {
                     if let Some((peer_id, address)) = parse_dht_room_event(body, &user_id) {
                         let _ = room_updates.send(RoomUpdate::PeerAnnouncement {
                             user_id: user_id.clone(),
-                            peer_id,
+                            peer_id: peer_id.clone(),
                             online: address.is_some(),
                         });
                         if let Some(address) = address {
