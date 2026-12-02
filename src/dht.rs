@@ -782,10 +782,15 @@ async fn run_node(
     loop {
         tokio::select! {
             _ = announcement_timer.tick(), if !current_announcement_addresses.is_empty() => {
-                if let Err(error) = publish_peer_announcement(
+                match publish_peer_announcement(
                     &matrix, &identity, "announce", current_announcement_addresses.clone(),
                 ).await {
-                    warn!(%error, "could not refresh the signed Matrix peer announcement");
+                    Ok(()) => {
+                        announced_any_address = true;
+                        public_address_announced = nat_is_public;
+                        candidate_address_announced = !nat_is_public && active_relay_address.is_none();
+                    }
+                    Err(error) => warn!(%error, "could not refresh the signed Matrix peer announcement"),
                 }
             }
             _ = upnp_timer.tick() => {
