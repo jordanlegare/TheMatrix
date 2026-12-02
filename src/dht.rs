@@ -155,7 +155,7 @@ enum Command {
     DownloadOffer { offer: FileOffer, attempt: u8 },
     AddBootstrap(String),
     RemoveBootstrap(String),
-    SetPeerBlocked { peer_id: String, blocked: bool },
+    SetPeerBlocked { peer_id: String, blocked: bool, completed: oneshot::Sender<Result<()>> },
     Shutdown { completed: oneshot::Sender<()> },
 }
 
@@ -199,8 +199,10 @@ impl DhtHandle {
     }
 
     pub async fn set_peer_blocked(&self, peer_id: String, blocked: bool) -> Result<()> {
-        self.commands.send(Command::SetPeerBlocked { peer_id, blocked }).await
-            .context("DHT worker is not running while changing peer trust")
+        let (completed, result) = oneshot::channel();
+        self.commands.send(Command::SetPeerBlocked { peer_id, blocked, completed }).await
+            .context("DHT worker is not running while changing peer trust")?;
+        result.await.context("DHT worker stopped before applying peer trust")?
     }
 
     pub async fn shutdown(&self) -> Result<()> {
@@ -1008,32 +1010,46 @@ async fn run_node(
                             Err(error) => warn!(%error, "ignored invalid DHT bootstrap announcement"),
                         }
                     }
-                    Command::SetPeerBlocked { peer_id, blocked } => {
-                        match peer_id.parse::<libp2p::PeerId>() {
-                            Ok(peer_id) if peer_id != *swarm.local_peer_id() => {
-                                if blocked {
-                                    peer_directory.remember_block(&peer_id.to_string());
-                                    bootstrap_ids.retain(|known| *known != peer_id);
-                                    if let Some(addresses) = bootstrap_addresses.remove(&peer_id) {
-                                        for address in addresses {
-                                            swarm.behaviour_mut().kademlia.remove_address(&peer_id, &address);
-                                        }
-                                    }
-                                    relay_addresses.remove(&peer_id);
-                                    relay_reservations.remove(&peer_id);
-                                    peer_connection_details.remove(&peer_id.to_string());
-                                    let _ = peer_connection_details_tx.send(peer_connection_details.clone());
-                                    let _ = swarm.disconnect_peer_id(peer_id);
-                                } else {
-                                    peer_directory.set_trust(&peer_id.to_string(), crate::peer_manager::TrustLevel::Trusted);
-                                }
-                                peer_directory.save().await.context("could not persist peer trust decision")?;
-                                let _ = blocked_peer_ids_tx.send(peer_directory.blocked_peer_ids());
-                                info!(%peer_id, blocked, "updated local peer trust");
+                    Command::SetPeerBlocked { peer_id, blocked, completed } => {
+                        let result: Result<()> = async {
+                            let peer_id = peer_id.parse::<libp2p::PeerId>()
+                                .context("invalid Peer ID in local trust command")?;
+                            if peer_id == *swarm.local_peer_id() {
+                                anyhow::bail!("refusing to block the local Peer ID");
                             }
-                            Ok(_) => warn!("refusing to block the local peer identity"),
-                            Err(error) => warn!(%error, %peer_id, "ignored invalid peer trust command"),
+                            if blocked {
+                                if !peer_directory.remember_block(&peer_id.to_string()) {
+                                    anyhow::bail!("peer trust directory is full; remove old blocks before adding another");
+                                }
+                                bootstrap_ids.retain(|known| *known != peer_id);
+                                if let Some(addresses) = bootstrap_addresses.remove(&peer_id) {
+                                    for address in addresses {
+                                        swarm.behaviour_mut().kademlia.remove_address(&peer_id, &address);
+                                    }
+                                }
+                                relay_addresses.remove(&peer_id);
+                                relay_reservations.remove(&peer_id);
+                                peer_connection_details.remove(&peer_id.to_string());
+                                let _ = peer_connection_details_tx.send(peer_connection_details.clone());
+                                let _ = swarm.disconnect_peer_id(peer_id.clone());
+                            } else if !peer_directory.set_trust(
+                                &peer_id.to_string(),
+                                crate::peer_manager::TrustLevel::Trusted,
+                            ) {
+                                anyhow::bail!("peer trust record was not found");
+                            }
+                            let blocked_snapshot = peer_directory.blocked_peer_ids();
+                            let save_result = peer_directory.save().await
+                                .context("could not persist peer trust decision");
+                            let _ = blocked_peer_ids_tx.send(blocked_snapshot);
+                            save_result?;
+                            info!(%peer_id, blocked, "updated local peer trust");
+                            Ok(())
+                        }.await;
+                        if let Err(error) = &result {
+                            warn!(%error, "could not apply local peer trust decision");
                         }
+                        let _ = completed.send(result);
                     }
                     Command::RemoveBootstrap(peer_id) => {
                         match peer_id.parse::<libp2p::PeerId>() {
