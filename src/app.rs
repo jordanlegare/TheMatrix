@@ -1,14 +1,13 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    path::Path,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use iced::{
-    Element, Length, Subscription, Task, window,
+    Element, Event, Length, Subscription, Task, event, window,
     widget::{
-        button, checkbox, column, container, opaque, row, scrollable, space, stack, text,
-        text_input,
+        button, checkbox, column, container, opaque, popover, progress_bar, row, scrollable,
+        space, stack, text, text_input,
     },
 };
 use tokio::sync::{broadcast, watch};
@@ -19,6 +18,7 @@ use crate::{
         InviteStatus, MatrixController, MemberPresence, RoomMemberInfo, RoomSnapshot,
         RoomTimelineContent, RoomTimelineEntry, RoomUpdate,
     },
+    transfer::{TransferDirection, TransferPhase, TransferProgress},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +59,9 @@ pub enum Message {
         close_after: Option<window::Id>,
     },
     WindowClosed(window::Id),
+    FileHovered(window::Id, PathBuf),
+    FileDropped(window::Id, PathBuf),
+    FilesHoveredLeft(window::Id),
     CloseAlert,
     OpenLog,
     ToggleFilePopup,
@@ -123,6 +126,10 @@ pub struct App {
     dht_errors: Option<watch::Receiver<Option<String>>>,
     bootstrap_address_updates: Option<watch::Receiver<Option<String>>>,
     dht_download_updates: Option<broadcast::Receiver<String>>,
+    matrix_transfer_updates: Option<broadcast::Receiver<TransferProgress>>,
+    dht_transfer_updates: Option<broadcast::Receiver<TransferProgress>>,
+    transfer_queue: Vec<TransferProgress>,
+    drag_drop_hovered: bool,
     dht_error_reported: bool,
     auto_download: bool,
     modal: Modal,
@@ -164,6 +171,10 @@ impl Default for App {
             dht_errors: None,
             bootstrap_address_updates: None,
             dht_download_updates: None,
+            matrix_transfer_updates: None,
+            dht_transfer_updates: None,
+            transfer_queue: Vec::new(),
+            drag_drop_hovered: false,
             dht_error_reported: false,
             auto_download: false,
             modal: Modal::None,
@@ -184,7 +195,10 @@ impl Default for App {
 }
 
 pub fn subscription(state: &App) -> Subscription<Message> {
-    let mut subscriptions = vec![window::close_events().map(Message::WindowClosed)];
+    let mut subscriptions = vec![
+        window::close_events().map(Message::WindowClosed),
+        event::listen_with(file_drop_event),
+    ];
     if state.matrix.is_some() {
         // Drain the Matrix update channel so the active chat window repaints.
         subscriptions.push(
@@ -206,6 +220,15 @@ impl App {
         let message = message.into();
         self._status = message.clone();
         self.event_log.push(message);
+    }
+}
+
+fn file_drop_event(event: Event, _status: event::Status, id: window::Id) -> Option<Message> {
+    match event {
+        Event::Window(window::Event::FileHovered(path)) => Some(Message::FileHovered(id, path)),
+        Event::Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(id, path)),
+        Event::Window(window::Event::FilesHoveredLeft) => Some(Message::FilesHoveredLeft(id)),
+        _ => None,
     }
 }
 
@@ -267,6 +290,27 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
             } else {
                 Task::none()
             }
+        }
+        Message::FileHovered(id, _path) => {
+            if state.chat_window == Some(id) {
+                state.drag_drop_hovered = true;
+            }
+            Task::none()
+        }
+        Message::FileDropped(id, path) => {
+            if state.chat_window == Some(id) {
+                state.drag_drop_hovered = false;
+                state.file_path = path.display().to_string();
+                state.composer_popup = ComposerPopup::File;
+                state.set_status(format!("Added {} from drag and drop.", path.display()));
+            }
+            Task::none()
+        }
+        Message::FilesHoveredLeft(id) => {
+            if state.chat_window == Some(id) {
+                state.drag_drop_hovered = false;
+            }
+            Task::none()
         }
         Message::ShutdownFinished(result) => {
             if let Err(error) = result {
@@ -345,6 +389,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                     ));
                     state.auto_download = controller.auto_download_enabled();
                     state.room_events = Some(controller.subscribe_room_updates());
+                    state.matrix_transfer_updates = Some(controller.subscribe_transfer_updates());
                     state.matrix = Some(controller);
                     return open_window(WindowKind::RoomPicker, state.login_window);
                 }
@@ -489,6 +534,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                     state.dht_errors = Some(handle.subscribe_errors());
                     state.bootstrap_address_updates = Some(handle.subscribe_bootstrap_address());
                     state.dht_download_updates = Some(handle.subscribe_download_updates());
+                    state.dht_transfer_updates = Some(handle.subscribe_transfer_updates());
                     if let Some(address) = state.bootstrap_address_updates.as_ref()
                         .and_then(|receiver| receiver.borrow().clone())
                     {
@@ -595,6 +641,22 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             for update in download_updates {
                 state.set_status(update);
             }
+
+            let mut transfer_updates = Vec::new();
+            for receiver in [
+                state.matrix_transfer_updates.as_mut(),
+                state.dht_transfer_updates.as_mut(),
+            ].into_iter().flatten() {
+                loop {
+                    match receiver.try_recv() {
+                        Ok(update) => transfer_updates.push(update),
+                        Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::TryRecvError::Empty)
+                        | Err(broadcast::error::TryRecvError::Closed) => break,
+                    }
+                }
+            }
+            upsert_transfer_progress(state, transfer_updates);
 
             let dht_error = state
                 .dht_errors
@@ -736,6 +798,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         Message::PickFile => {
             if let Some(file) = rfd::FileDialog::new().pick_file() {
                 state.file_path = file.display().to_string();
+                state.composer_popup = ComposerPopup::File;
             }
         }
         Message::ShareClicked => state.modal = Modal::ConfirmShare,
@@ -765,7 +828,15 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             state.composer_popup = ComposerPopup::None;
             match result {
                 Ok(message) => state.set_status(message),
-                Err(error) => return show_alert(state, "File transfer failed", &error),
+                Err(error) => {
+                    if let Some(progress) = state.transfer_queue.iter_mut().rev().find(|progress| {
+                        progress.direction == TransferDirection::Outgoing
+                            && !matches!(progress.phase, TransferPhase::Offered | TransferPhase::Complete | TransferPhase::Failed)
+                    }) {
+                        progress.phase = TransferPhase::Failed;
+                    }
+                    return show_alert(state, "File transfer failed", &error);
+                }
             }
         }
         Message::CloseModal => state.modal = Modal::None,
@@ -773,6 +844,9 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         Message::Ui(_, _)
         | Message::WindowOpened { .. }
         | Message::WindowClosed(_)
+        | Message::FileHovered(_, _)
+        | Message::FileDropped(_, _)
+        | Message::FilesHoveredLeft(_)
         | Message::ShutdownFinished(_) => {}
         Message::CloseAlert => {
             if let Some(alert_window) = state.alert_window {
@@ -1039,63 +1113,57 @@ fn chat_view(state: &App) -> Element<'_, Message> {
         },
     );
 
-    let composer_popup: Option<Element<'_, Message>> = match state.composer_popup {
-        ComposerPopup::None => None,
-        ComposerPopup::File => Some(
-            container(
-                column![
-                    row![
-                        text("Share a file").size(17),
-                        space().width(Length::Fill),
-                        button("×").on_press(Message::CloseComposerPopup),
-                    ],
-                    row![
-                        text_input("File path", &state.file_path)
-                            .on_input(Message::FilePathChanged)
-                            .width(Length::Fill),
-                        button("Browse…").on_press(Message::PickFile),
-                    ]
-                    .spacing(8),
-                    button("Share file…").on_press_maybe(
-                        (!state.busy && !state.file_path.trim().is_empty())
-                            .then_some(Message::ShareClicked)
-                    ),
-                ]
-                .spacing(9),
-            )
-            .padding(12)
-            .width(Length::Fill)
-            .style(container::rounded_box)
-            .into(),
-        ),
-        ComposerPopup::Invite => Some(
-            container(
-                column![
-                    row![
-                        text("Invite a room member").size(17),
-                        space().width(Length::Fill),
-                        button("×").on_press(Message::CloseComposerPopup),
-                    ],
-                    text_input("Matrix user ID to invite", &state.user_id)
-                        .on_input(Message::UserIdChanged),
-                    row![
-                        button("Allow as sender")
-                            .on_press_maybe((!state.busy && !state.user_id.trim().is_empty())
-                                .then_some(Message::AuthorizeOnly)),
-                        button("Invite…")
-                            .on_press_maybe((!state.busy && !state.user_id.trim().is_empty())
-                                .then_some(Message::InviteClicked)),
-                    ]
-                    .spacing(8),
-                ]
-                .spacing(9),
-            )
-            .padding(12)
-            .width(Length::Fill)
-            .style(container::rounded_box)
-            .into(),
-        ),
-    };
+    let file_popup: Element<'_, Message> = container(
+        column![
+            row![
+                text("Share a file").size(17),
+                space().width(Length::Fill),
+                button("×").on_press(Message::CloseComposerPopup),
+            ],
+            row![
+                text_input("File path", &state.file_path)
+                    .on_input(Message::FilePathChanged)
+                    .width(Length::Fill),
+                button("Browse…").on_press(Message::PickFile),
+            ]
+            .spacing(8),
+            button("Share file…").on_press_maybe(
+                (!state.busy && !state.file_path.trim().is_empty())
+                    .then_some(Message::ShareClicked)
+            ),
+        ]
+        .spacing(9),
+    )
+    .padding(12)
+    .width(Length::Fixed(360.0))
+    .style(container::rounded_box)
+    .into();
+
+    let invite_popup: Element<'_, Message> = container(
+        column![
+            row![
+                text("Invite a room member").size(17),
+                space().width(Length::Fill),
+                button("×").on_press(Message::CloseComposerPopup),
+            ],
+            text_input("Matrix user ID to invite", &state.user_id)
+                .on_input(Message::UserIdChanged),
+            row![
+                button("Allow as sender")
+                    .on_press_maybe((!state.busy && !state.user_id.trim().is_empty())
+                        .then_some(Message::AuthorizeOnly)),
+                button("Invite…")
+                    .on_press_maybe((!state.busy && !state.user_id.trim().is_empty())
+                        .then_some(Message::InviteClicked)),
+            ]
+            .spacing(8),
+        ]
+        .spacing(9),
+    )
+    .padding(12)
+    .width(Length::Fixed(380.0))
+    .style(container::rounded_box)
+    .into();
 
     // Search and sort controls remain fixed while the room's full member list scrolls.
     let sidebar = column![
@@ -1125,25 +1193,108 @@ fn chat_view(state: &App) -> Element<'_, Message> {
     .spacing(8)
     .height(Length::Fill);
 
+    let file_button = popover(
+        button("📎").on_press(Message::ToggleFilePopup),
+        (state.composer_popup == ComposerPopup::File).then_some(file_popup),
+    )
+    .position(iced::widget::popover::Position::Top)
+    .on_close(Message::CloseComposerPopup);
+
+    let invite_button = popover(
+        button("✉").on_press(Message::ToggleInvitePopup),
+        (state.composer_popup == ComposerPopup::Invite).then_some(invite_popup),
+    )
+    .position(iced::widget::popover::Position::Top)
+    .on_close(Message::CloseComposerPopup);
+
     let composer_bar = row![
         text_input("Write a message to this room…", &state.chat_draft)
             .on_input(Message::ChatDraftChanged)
             .on_submit(Message::SendChat)
             .width(Length::Fill),
-        button("📎").on_press(Message::ToggleFilePopup),
-        button("✉").on_press(Message::ToggleInvitePopup),
+        file_button,
+        invite_button,
         button("Send")
             .on_press_maybe((!state.busy && !state.chat_draft.trim().is_empty()).then_some(Message::SendChat)),
         button("!").on_press(Message::OpenLog),
     ]
     .spacing(8);
 
-    let composer = if let Some(popup) = composer_popup {
-        column![popup, composer_bar]
+    let active_transfers = state.transfer_queue.iter().filter(|item| {
+        !matches!(item.phase, TransferPhase::Offered | TransferPhase::Complete | TransferPhase::Failed)
+    }).count();
+    let transfer_rows = state.transfer_queue.iter().rev().take(8).fold(
+        column![text(format!("Transfers · {active_transfers} active")).size(13)],
+        |list, item| {
+            let direction = match item.direction {
+                TransferDirection::Incoming => "Receiving",
+                TransferDirection::Outgoing => "Sharing",
+            };
+            let is_offer = item.direction == TransferDirection::Outgoing
+                && item.phase == TransferPhase::Offered;
+            let phase = match item.phase {
+                TransferPhase::Preparing => "Preparing",
+                TransferPhase::Discovering => "Finding peers",
+                TransferPhase::Transferring => "Transferring",
+                TransferPhase::Offered => "Offer published",
+                TransferPhase::Complete => "Complete",
+                TransferPhase::Failed => "Failed",
+            };
+            let ratio = if item.total_bytes == 0 {
+                if item.phase == TransferPhase::Complete { 1.0 } else { 0.0 }
+            } else {
+                (item.completed_bytes as f64 / item.total_bytes as f64).clamp(0.0, 1.0) as f32
+            };
+            let progress: Element<'_, Message> = if is_offer {
+                text("Recipient download progress is not available for P2P offers")
+                    .size(10)
+                    .into()
+            } else {
+                progress_bar(0.0..=1.0, ratio).width(Length::Fill).into()
+            };
+            let amount = if is_offer {
+                "Encrypted offer published to the room".to_owned()
+            } else {
+                format!(
+                    "{} / {} · {:.0}%",
+                    format_bytes(item.completed_bytes.min(item.total_bytes)),
+                    format_bytes(item.total_bytes),
+                    ratio * 100.0
+                )
+            };
+            list.push(
+                column![
+                    row![
+                        text(format!("{direction} · {}", item.filename)).size(12),
+                        space().width(Length::Fill),
+                        text(phase).size(11),
+                    ],
+                    progress,
+                    text(amount).size(10),
+                ]
+                .spacing(3)
+            )
+        },
+    );
+    let transfer_panel: Element<'_, Message> = if state.transfer_queue.is_empty() {
+        space().into()
     } else {
-        column![composer_bar]
-    }
-    .spacing(8);
+        container(scrollable(transfer_rows).height(Length::Fixed(116.0)))
+            .padding(8)
+            .width(Length::Fill)
+            .style(container::rounded_box)
+            .into()
+    };
+    let drag_hint: Element<'_, Message> = if state.drag_drop_hovered {
+        container(text("Drop a file to attach it to this room"))
+            .padding(10)
+            .width(Length::Fill)
+            .style(container::rounded_box)
+            .into()
+    } else {
+        space().into()
+    };
+    let composer = column![drag_hint, transfer_panel, composer_bar].spacing(8);
 
     let conversation = column![
         scrollable(timeline).height(Length::Fill),
@@ -1245,6 +1396,40 @@ fn chat_view(state: &App) -> Element<'_, Message> {
 }
 
 
+
+fn upsert_transfer_progress(state: &mut App, updates: Vec<TransferProgress>) {
+    for update in updates {
+        if let Some(existing) = state
+            .transfer_queue
+            .iter_mut()
+            .find(|entry| entry.transfer_id == update.transfer_id)
+        {
+            *existing = update;
+        } else {
+            state.transfer_queue.push(update);
+        }
+    }
+    // Keep the visible queue useful without letting it grow like the activity log.
+    if state.transfer_queue.len() > 60 {
+        let remove = state.transfer_queue.len() - 60;
+        state.transfer_queue.drain(0..remove);
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
 
 fn member_presence_rank(presence: MemberPresence) -> u8 {
     match presence {
