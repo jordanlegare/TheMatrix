@@ -988,6 +988,7 @@ async fn run_node(
                             autonat::NatStatus::Private => {
                                 nat_is_public = false;
                                 if public_address_announced || candidate_address_announced {
+                                    current_announcement_addresses.clear();
                                     if let Err(error) = publish_peer_announcement(
                                         &matrix, &identity, "withdraw", Vec::new(),
                                     ).await {
@@ -1007,6 +1008,7 @@ async fn run_node(
                                             let _ = bootstrap_address_tx.send(Some(relayed.to_string()));
                                         }
                                     } else {
+                                        current_announcement_addresses.clear();
                                         let _ = bootstrap_address_tx.send(None);
                                     }
                                 }
