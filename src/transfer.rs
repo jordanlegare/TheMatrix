@@ -808,36 +808,6 @@ pub async fn send_file(client: &Client, room_id: &matrix_sdk::ruma::RoomId, file
 
 
 
-fn validate_v2_manifest(total_bytes: u64, encrypted_bytes: u64, total_chunks: u32) -> Result<()> {
-    if total_bytes > MAX_FILE_SIZE as u64 {
-        bail!("incoming transfer exceeds the local size limit");
-    }
-    let expected_encrypted = total_bytes
-        .checked_add(GCM_TAG_LEN as u64)
-        .context("encrypted file size overflow")?;
-    if encrypted_bytes != expected_encrypted {
-        bail!("encrypted file length does not match the plaintext length and GCM tag");
-    }
-    let expected_chunks = encrypted_bytes.div_ceil(CHUNK_SIZE as u64);
-    if total_chunks == 0
-        || total_chunks as usize > MAX_CHUNKS
-        || total_chunks as u64 != expected_chunks
-    {
-        bail!("invalid ciphertext chunk count in transfer manifest");
-    }
-    Ok(())
-}
-
-fn expected_chunk_len(encrypted_bytes: u64, index: usize) -> Result<usize> {
-    let offset = (index as u64)
-        .checked_mul(CHUNK_SIZE as u64)
-        .context("ciphertext chunk offset overflow")?;
-    let remaining = encrypted_bytes
-        .checked_sub(offset)
-        .context("ciphertext chunk index is outside the manifest range")?;
-    Ok(remaining.min(CHUNK_SIZE as u64) as usize)
-}
-
 async fn send_packet(room: &matrix_sdk::room::Room, packet: &WirePacket) -> Result<()> {
     let json = serde_json::to_string(packet)?;
     let body = format!("{PACKET_PREFIX}{json}");
