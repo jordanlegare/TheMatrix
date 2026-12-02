@@ -352,7 +352,9 @@ impl PacketReceiver {
                         if index_usize >= state.total_chunks {
                             bail!("legacy chunk index is outside the manifest range");
                         }
-                        if state.chunks[index_usize].is_none() {
+                        if state.received_chunks[index_usize] {
+                            None
+                        } else {
                             let nonce_bytes = STANDARD.decode(nonce_b64)?;
                             let nonce: [u8; 12] = nonce_bytes
                                 .try_into()
@@ -375,10 +377,6 @@ impl PacketReceiver {
                             } else {
                                 None
                             }
-                        } else if state.received_count == state.total_chunks {
-                            transfers.remove(&transfer_id)
-                        } else {
-                            None
                         }
                     };
                     if let Some(state) = complete {
@@ -484,7 +482,6 @@ pub fn file_manifest(body: &str) -> Option<(String, u64)> {
     None
 }
 
-pub 
 fn store_transport_chunk(
     state: &mut IncomingTransfer,
     index: usize,
