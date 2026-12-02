@@ -694,6 +694,8 @@ impl MatrixController {
                         });
                         if let Some(address) = address {
                             let _ = sender.send(address).await;
+                        } else {
+                            let _ = sender.send(format!("OFFLINE {peer_id}")).await;
                         }
                     } else if self_user_id.as_deref() != Some(user_id.as_str())
                         && packet_receiver.auto_download_enabled()
