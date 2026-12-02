@@ -757,7 +757,7 @@ impl MatrixController {
                             continue;
                         }
                         let body = original.content.body();
-                        if let Some((peer_id, address)) = parse_dht_room_event(body, LEGACY_SENDER) {
+                        if let Some((peer_id, address)) = parse_dht_room_event(body, &user_id) {
                             if seen_peers.insert(peer_id.clone()) {
                                 let online = address.is_some();
                                 let _ = replay_updates.send(RoomUpdate::PeerAnnouncement {
