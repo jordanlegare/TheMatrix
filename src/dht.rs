@@ -38,7 +38,7 @@ const RELAY_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_RELAY/1 ";
 const MAX_LOOKUP_RETRIES: u8 = 20;
 const MAX_BATCH_CHUNKS: u32 = 4;
 const FALLBACK_PREFIX: &str = "THEMATRIX_DHT_BOOTSTRAP/1 ";
-const FILE_TRANSFER_PROTOCOL: &str = "/thematrix/file-transfer/1";
+const FILE_TRANSFER_PROTOCOL: &str = "/thematrix/file-transfer/2";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct FileRequest {
@@ -129,6 +129,7 @@ pub struct DhtHandle {
     errors: watch::Receiver<Option<String>>,
     bootstrap_address: watch::Receiver<Option<String>>,
     network_available: watch::Receiver<bool>,
+    connected_peer_ids: watch::Receiver<HashSet<String>>,
     download_updates: broadcast::Sender<String>,
 }
 
@@ -163,6 +164,11 @@ impl DhtHandle {
         *self.network_available.borrow()
     }
 
+    /// Peer IDs with an active libp2p connection, independent of Matrix presence.
+    pub fn connected_peer_ids(&self) -> HashSet<String> {
+        self.connected_peer_ids.borrow().clone()
+    }
+
     pub async fn shutdown(&self) -> Result<()> {
         let (completed_tx, completed_rx) = oneshot::channel();
         self.commands
@@ -193,6 +199,7 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
     let (errors_tx, errors_rx) = watch::channel::<Option<String>>(None);
     let (bootstrap_tx, bootstrap_rx) = watch::channel::<Option<String>>(None);
     let (network_tx, network_rx) = watch::channel(false);
+    let (peer_ids_tx, peer_ids_rx) = watch::channel(HashSet::<String>::new());
     let (download_updates, _) = broadcast::channel::<String>(128);
     let (announcement_tx, mut announcement_rx) = mpsc::channel::<String>(64);
     let (offer_tx, mut offer_rx) = mpsc::channel::<FileOffer>(64);
@@ -232,6 +239,7 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
                 command_sender: worker_command_sender,
                 bootstrap_address_tx: bootstrap_tx,
                 network_available_tx: network_tx,
+                connected_peer_ids_tx: peer_ids_tx,
                 download_updates: worker_updates.clone(),
             },
         )
@@ -249,6 +257,7 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
         errors: errors_rx,
         bootstrap_address: bootstrap_rx,
         network_available: network_rx,
+        connected_peer_ids: peer_ids_rx,
         download_updates,
     })
 }
@@ -312,6 +321,7 @@ struct WorkerChannels {
     command_sender: mpsc::Sender<Command>,
     bootstrap_address_tx: watch::Sender<Option<String>>,
     network_available_tx: watch::Sender<bool>,
+    connected_peer_ids_tx: watch::Sender<HashSet<String>>,
     download_updates: broadcast::Sender<String>,
 }
 
@@ -325,6 +335,7 @@ async fn run_node(
         command_sender,
         bootstrap_address_tx,
         network_available_tx,
+        connected_peer_ids_tx,
         download_updates,
     } = channels;
 
@@ -442,6 +453,8 @@ async fn run_node(
         }
     }
 
+    let mut connected_peer_ids = HashSet::<String>::new();
+
     loop {
         tokio::select! {
             _ = &mut fallback_timer, if !connected_to_bootstrap && !fallback_attempted && !server_mode => {
@@ -542,6 +555,8 @@ async fn run_node(
                             }
                         }
                         let _ = network_available_tx.send(false);
+                        connected_peer_ids.clear();
+                        let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
                         let _ = bootstrap_address_tx.send(None);
                         let _ = completed.send(());
                         break;
@@ -552,6 +567,8 @@ async fn run_node(
                 match event {
                     libp2p::swarm::SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
                         let _ = network_available_tx.send(true);
+                        connected_peer_ids.insert(peer_id.to_string());
+                        let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
                         if bootstrap_ids.contains(&peer_id) {
                             connected_to_bootstrap = true;
                             if !server_mode {
@@ -562,7 +579,12 @@ async fn run_node(
                             info!(%peer_id, relayed = endpoint.is_relayed(), "connected to a Matrix-discovered bootstrap peer");
                         }
                     }
-                    libp2p::swarm::SwarmEvent::ConnectionClosed { .. } => {
+                    libp2p::swarm::SwarmEvent::ConnectionClosed { peer_id, .. } => {
+                        let still_connected = swarm.is_connected(&peer_id);
+                        if !still_connected {
+                            connected_peer_ids.remove(&peer_id.to_string());
+                            let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
+                        }
                         let _ = network_available_tx.send(swarm.connected_peers().next().is_some());
                     }
                     libp2p::swarm::SwarmEvent::NewListenAddr { address, .. } => {
@@ -760,9 +782,9 @@ async fn run_node(
                                                     batch_ok = false;
                                                     break;
                                                 }
-                                                match transfer::decrypt_offer_chunk(&state.offer, chunk) {
-                                                    Ok(plaintext) => {
-                                                        state.chunks[chunk.index as usize] = Some(plaintext);
+                                                match transfer::validate_offer_chunk(&state.offer, chunk) {
+                                                    Ok(ciphertext) => {
+                                                        state.chunks[chunk.index as usize] = Some(ciphertext);
                                                     }
                                                     Err(error) => {
                                                         warn!(%error, "provider returned an invalid encrypted chunk");
@@ -780,11 +802,9 @@ async fn run_node(
                                                     if complete {
                                                         let finished = downloads.remove(&pending.transfer_id).expect("download state exists");
                                                         let chunks = finished.chunks.into_iter().map(|chunk| chunk.expect("complete download chunk")).collect();
-                                                        let result = transfer::save_verified_file(
+                                                        let result = transfer::save_verified_offer(
                                                             &downloads_dir,
-                                                            &finished.offer.filename,
-                                                            finished.offer.total_bytes,
-                                                            &finished.offer.sha256,
+                                                            &finished.offer,
                                                             chunks,
                                                         ).await;
                                                         match result {
@@ -947,17 +967,17 @@ async fn serve_file_request(
     let mut chunks = Vec::with_capacity(request.chunk_count as usize);
     for index in request.first_chunk..request.first_chunk + request.chunk_count {
         let offset = index as u64 * transfer::CHUNK_SIZE as u64;
-        let length = shared.offer.total_bytes.saturating_sub(offset)
+        let length = shared.offer.encrypted_bytes.saturating_sub(offset)
             .min(transfer::CHUNK_SIZE as u64) as usize;
-        let mut plaintext = vec![0; length];
+        let mut ciphertext = vec![0; length];
         if file.seek(std::io::SeekFrom::Start(offset)).await.is_err()
-            || file.read_exact(&mut plaintext).await.is_err()
+            || file.read_exact(&mut ciphertext).await.is_err()
         {
-            return fail("provider could not read the requested file chunk".to_owned());
+            return fail("provider could not read the requested encrypted file chunk".to_owned());
         }
-        match transfer::encrypt_offer_chunk(&shared.offer, index, &plaintext) {
+        match transfer::encrypted_offer_chunk(&shared.offer, index, &ciphertext) {
             Ok(chunk) => chunks.push(chunk),
-            Err(error) => return fail(format!("provider could not encrypt the requested chunk: {error:#}")),
+            Err(error) => return fail(format!("provider could not prepare the ciphertext chunk: {error:#}")),
         }
     }
     FileResponse {
@@ -970,6 +990,6 @@ async fn serve_file_request(
 }
 
 fn provider_key(digest: &str) -> kad::RecordKey {
-    let key = format!("thematrix:file:{digest}");
+    let key = format!("thematrix:file:v2:{digest}");
     kad::RecordKey::new(&key)
 }
