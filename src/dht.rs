@@ -86,6 +86,7 @@ struct FileResponse {
     error: Option<String>,
 }
 
+#[allow(unreachable_code)]
 #[derive(NetworkBehaviour)]
 #[behaviour(to_swarm = "BehaviourEvent")]
 struct Behaviour {
@@ -108,6 +109,7 @@ enum BehaviourEvent {
     Identify(Box<identify::Event>),
     RelayClient(relay::client::Event),
     RelayServer(relay::Event),
+    #[allow(dead_code)]
     PeerAdmission(std::convert::Infallible),
 }
 
