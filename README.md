@@ -2,7 +2,7 @@
 
 TheMatrix is an experimental Rust desktop application for sharing files through end-to-end encrypted Matrix rooms. Its Iced desktop UI uses the Matrix Rust SDK for login, room membership, chat, synchronization, and room encryption. A libp2p overlay provides peer discovery and an optional peer-to-peer file-data path.
 
-> **Project status: alpha prototype.** The application and its network protocol are still evolving. The repository now includes separate-process QUIC, relayed file-transfer, Kademlia provider-restart, IPv6, and Docker NAT/relay integration tests (including direct DCUtR upgrade and restrictive-NAT relay fallback), alongside unit and three-swarm transfer tests. These tests are not a substitute for broad deployment testing or an independent security audit. Do not rely on it for high-value or highly sensitive data.
+> **Project status: alpha prototype.** The application and its network protocol are still evolving. Automated coverage includes separate-process IPv4/IPv6 QUIC connectivity, protocol-level multi-chunk authenticated request/response, relay-circuit request/response, Kademlia provider restoration after process restart, and Docker NAT/relay scenarios (including a cone-NAT DCUtR upgrade and restrictive-NAT relay fallback). Separate-process tests use a dedicated protocol probe; they do **not** yet exercise the complete production P2P v3 file-offer, provider scheduling, and disk-resume pipeline across processes. Production transfer logic also has unit and in-process multi-swarm coverage. These tests are not a substitute for broad deployment testing or an independent security audit. Do not rely on it for high-value or highly sensitive data.
 
 ## What is implemented
 
@@ -11,7 +11,7 @@ TheMatrix is an experimental Rust desktop application for sharing files through 
 - Text chat, a room member list, and a recent-message timeline.
 - Local sender authorization, a confirmation step before sending an invitation, and a confirmation step before sharing a file.
 - Automatic acceptance of incoming Matrix room invitations. The client retries a failed join up to eight times with increasing delays, then switches the active chat to the newly joined room.
-- Per-file AES-256-GCM encryption in one authenticated operation, followed by 24 KiB transport chunks and receiver-side integrity checks.
+- Matrix message transfers use whole-file AES-256-GCM followed by 24 KiB transport packetization; new P2P v3 transfers use independently authenticated 24 KiB AES-256-GCM chunks with disk-backed resume.
 - An opt-in automatic-download setting. It is off on a fresh installation and the preference is saved locally.
 - Automatic startup of the libp2p discovery worker after a room is selected.
 - Kademlia provider discovery, TCP and QUIC transports, AutoNAT reachability checks, Circuit Relay v2, and DCUtR hole punching.
@@ -28,7 +28,7 @@ Matrix is used for room communication, transfer offers, and peer-address announc
 
 ### Matrix file transfer
 
-When the sender's DHT worker is unavailable or has no connected libp2p peer at the time of sharing, the sender posts an encrypted manifest and ciphertext slices as Matrix room messages. The complete file is encrypted once with AES-256-GCM before it is split into 24 KiB transport packets; those packets are not independently encrypted. The receiving client reassembles the ciphertext, authenticates and decrypts the complete file once, verifies the plaintext length and SHA-256 digest, and only then writes it to Downloads. The receiving client processes those packets only when automatic downloads are enabled and the sender is in that installation's local sender allow-list. New sends use protocol v2. Matrix protocol-v1 transfers that were already in progress remain supported by the legacy receive path.
+When the sender's DHT worker is unavailable or has no connected libp2p peer at the time of sharing, the sender posts an encrypted manifest and ciphertext slices as Matrix room messages. The sender currently reads the complete file into memory and encrypts it once with AES-256-GCM before splitting the ciphertext into 24 KiB transport packets; those packets are not independently encrypted. The receiving client buffers and reassembles the complete ciphertext, authenticates and decrypts the complete file once, verifies the plaintext length and SHA-256 digest, and only then writes it to Downloads. The receiving client processes those packets only when automatic downloads are enabled and the sender is in that installation's local sender allow-list. New sends use protocol v2. Matrix protocol-v1 transfers that were already in progress remain supported by the legacy receive path.
 
 ### Peer-to-peer file transfer
 
@@ -51,7 +51,7 @@ P2P offers are replayed from the encrypted Matrix room history when a client sta
 
 ### File format and limits
 
-- Matrix message transfers remain capped at **512 MiB** and use v2 whole-file AES-256-GCM. They retain the Matrix message packetization and current memory-buffered receive path.
+- Matrix message transfers remain capped at **512 MiB** and use v2 whole-file AES-256-GCM. Both sender and receiver currently buffer the complete file/ciphertext in memory; the 24 KiB packetization is transport framing, not independently authenticated encryption.
 - New P2P transfers use v3 with **24 KiB plaintext chunks**, each independently authenticated by AES-256-GCM and carrying its own 16-byte tag.
 - The per-file AES key is generated randomly. A random four-byte nonce prefix is combined with the 64-bit chunk index to produce each 12-byte GCM nonce; the index is also bound into the chunk's associated data.
 - P2P manifests use a bounded chunk count of 4,194,304 (roughly 96 GiB at 24 KiB per chunk). This keeps the in-memory resume bitmap bounded to a few MiB while exceeding the old single-invocation GCM size limit. Available disk space and filesystem limits also apply.
@@ -163,7 +163,7 @@ The bootstrap-address field in the chat window displays the latest address repor
 - A Matrix account on a homeserver that supports end-to-end encrypted rooms.
 - A desktop environment supported by Iced and the native file picker.
 - For offline P2P recovery, cached application data containing the libp2p identity, peer directory, and retained provider snapshots.
-- For direct connectivity or relay service, IPv4 inbound reachability on TCP 4001 and/or UDP 4001. Clients using another peer's relay do not need inbound forwarding.
+- For direct IPv4 connectivity or IPv4 relay serving, permit inbound TCP 4001 and/or UDP 4001, depending on the transport. UPnP is attempted where a compatible gateway is available; otherwise configure forwarding manually. Direct IPv6 connectivity requires a usable public IPv6 address and matching host/network firewall rules. Clients using another peer's relay do not need their own inbound forwarding.
 
 ### Development build
 
@@ -175,7 +175,7 @@ cargo check
 cargo run
 ~~~
 
-Run the test and lint checks used by the repository's CI:
+Run the local Rust checks:
 
 ~~~bash
 cargo fmt --all
@@ -183,6 +183,24 @@ cargo check --all-targets
 cargo test --all-targets
 cargo clippy --all-targets -- -D warnings
 ~~~
+
+`cargo test --all-targets` is a useful local sweep, but it is not the exact GitHub Actions sequence. CI runs binary unit tests and then builds and executes the separate-process integration suite with Docker. To reproduce that network coverage on Linux, install Docker and `jq`, then run the following from the repository root:
+
+~~~bash
+cargo test --bins
+
+test_binary="$(cargo test --test p2p_process --no-run --message-format=json | jq -r 'select(.reason == \"compiler-artifact\" and .target.name == \"p2p_process\" and .executable != null) | .executable' | tail -n 1)"
+test -n "$test_binary"
+mkdir -p target/p2p-process
+install -m 0755 "$test_binary" target/p2p-process/p2p_process
+docker build -f tests/Dockerfile.p2p-process -t thematrix-p2p-process:ci target/p2p-process
+docker build -f tests/nat-router/Dockerfile -t thematrix-nat-router:ci tests/nat-router
+THEMATRIX_P2P_TEST_DOCKER_IMAGE=thematrix-p2p-process:ci \\
+THEMATRIX_NAT_ROUTER_IMAGE=thematrix-nat-router:ci \\
+timeout --signal=TERM --kill-after=30s 12m cargo test --test p2p_process -- --test-threads=1 --nocapture
+~~~
+
+The workflow also runs `cargo fmt --all`, `cargo check --all-targets`, and `cargo clippy --all-targets -- -D warnings`. See [`.github/workflows/ci.yml`](.github/workflows/ci.yml) for the authoritative CI commands and timeouts.
 
 ### Release build
 
@@ -242,9 +260,8 @@ On Unix, the application attempts to set mode 0600 on session, allow-list, autom
 - P2P offers are replayed from the most recent 2,500 Matrix room-history events. Completed transfer IDs are recorded locally. V3 partial chunks survive restarts through the disk-backed resume bitmap; old v2 P2P downloads still restart from the beginning if interrupted. Offers older than the history replay window cannot be rediscovered.
 - New P2P shares use streaming protocol v3 and do not use the old whole-file 512 MiB or single-invocation AES-GCM limits. They are bounded by the 32-bit chunk-count representation, disk capacity, and filesystem limits. Legacy v2 P2P offers still use whole-file AES-GCM and full-file buffering.
 - P2P downloads can request batches from up to four providers concurrently and retain authenticated chunks when one provider fails. If discovery or all providers fail, the receiver requests Matrix fallback. The sender must still have the encrypted provider snapshot available; it verifies and reconstructs the file before sending a Matrix v2 transfer under the original transfer ID. Matrix fallback is limited to 512 MiB; larger files remain P2P-only. Transport cancellation and remote recipient progress for outgoing offers are not implemented.
-- Relay serving is opt-in. When enabled, it is not restricted to Matrix room members; capacity, duration, per-circuit byte limits and per-peer request-rate limits reduce resource exposure but are not access control.
+- Relay serving is opt-in. By default, relay resource limits (capacity, duration, byte budgets, and per-peer request-rate limits) do not authenticate room membership. Setting **THEMATRIX_RELAY_REQUIRE_ROOM_MEMBERS=true** enables a node-wide libp2p connection allow-list based on authenticated, authorized Matrix peer announcements and explicit local bootstrap entries. This gate applies to all inbound and outbound P2P connections on that node, not only relay reservations; it is not a per-reservation Matrix authorization callback.
 - IPv4 TCP/QUIC and best-effort IPv6 TCP/QUIC listeners use the configured port (default 4001). Set **THEMATRIX_LISTEN_PORT** to change it and **THEMATRIX_ENABLE_IPV6=false** to disable IPv6. On startup, the client attempts UPnP IGD port mappings for both IPv4 protocols when a compatible router is discoverable. Application-created mappings use a one-hour lease, are refreshed every 30 minutes, and are removed on clean shutdown. Existing router rules are left unchanged. UPnP is best-effort: disabled or unsupported routers, host firewalls, double NAT/CGNAT, and ISP filtering can still prevent inbound connections; relay and Matrix connectivity remain available as fallbacks.
-- The relay service is not restricted to Matrix room members. Its limits reduce resource exposure but do not make it a private relay.
 - Drag-and-drop file selection uses native window file-drop events. Iced does not expose those events on Wayland, so use **Browse…** on Wayland desktops.
 - The project has not had an independent security review. Automated NAT tests cover specific Docker-based policies and do not cover the full range of consumer routers, symmetric NAT, CGNAT, ISP filtering, or IPv6 firewall configurations.
 
