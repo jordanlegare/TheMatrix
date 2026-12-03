@@ -108,6 +108,15 @@ fn emit(event: Value) {
     let _ = std::io::stdout().flush();
 }
 
+fn with_peer_component(address: &str, peer_id: libp2p::PeerId) -> String {
+    let mut multiaddr = address.parse::<Multiaddr>()
+        .expect("libp2p listen event must contain a valid multiaddress");
+    if !matches!(multiaddr.iter().last(), Some(Protocol::P2p(_))) {
+        multiaddr.push(Protocol::P2p(peer_id));
+    }
+    multiaddr.to_string()
+}
+
 /// This ignored test is the executable entry point for the child peers.
 /// The parent tests launch this test binary multiple times, so each swarm has
 /// an independent process, Tokio runtime, identity, sockets, and behaviour.
@@ -215,8 +224,8 @@ async fn run_peer_process() -> Result<()> {
                                     "role":role,
                                     "peer_id":peer_id.to_string(),
                                     "pid":std::process::id(),
-                                    "tcp_address":tcp,
-                                    "quic_address":quic
+                                    "tcp_address":with_peer_component(tcp, peer_id),
+                                    "quic_address":with_peer_component(quic, peer_id)
                                 }));
                                 ready_emitted = true;
                             }
@@ -287,11 +296,8 @@ async fn independent_processes_establish_a_direct_quic_connection() -> Result<()
     let dialer_ready = dialer.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
 
     assert_ne!(listener_ready["pid"], dialer_ready["pid"], "peers must run as separate OS processes");
-    let quic_address = format!(
-        "{}/p2p/{}",
-        listener_ready["quic_address"].as_str().context("listener QUIC address missing")?,
-        listener_ready["peer_id"].as_str().context("listener Peer ID missing")?
-    );
+    let quic_address = listener_ready["quic_address"]
+        .as_str().context("listener QUIC address missing")?.to_owned();
     dialer.send(json!({"command":"dial","address":quic_address})).await?;
 
     let connection = dialer.wait_for(Duration::from_secs(20), |event| {
