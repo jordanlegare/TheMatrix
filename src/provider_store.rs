@@ -251,7 +251,7 @@ mod tests {
 
         let mut restored = ProviderCatalog::load(&dir).await.expect("reload catalog");
         assert!(restored.restore().await.is_empty());
-        assert!(restored.iter().next().is_none());
+        assert!(restored.entries.is_empty());
 
         tokio::fs::remove_dir_all(dir).await.expect("remove test directory");
     }
