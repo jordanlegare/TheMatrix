@@ -410,8 +410,11 @@ async fn run_peer_process() -> Result<()> {
                             sha256: request.sha256.clone(),
                             transfer_id: request.transfer_id.clone(),
                             first_chunk: request.first_chunk,
-                            chunks: Vec::new(),
-                            error: Some("process protocol probe response".to_owned()),
+                            chunks: vec![ProbeChunk {
+                                index: request.first_chunk,
+                                ciphertext_b64: "cHJvYmUtY2lwaGVydGV4dA==".to_owned(),
+                            }],
+                            error: None,
                         };
                         let _ = swarm.behaviour_mut().file_transfer.send_response(channel, response);
                         emit(json!({
@@ -431,7 +434,9 @@ async fn run_peer_process() -> Result<()> {
                             "type":"file_response_received",
                             "peer_id":peer.to_string(),
                             "transfer_id":response.transfer_id,
-                            "error":response.error
+                            "error":response.error,
+                            "chunk_count":response.chunks.len(),
+                            "ciphertext_b64":response.chunks.first().map(|chunk| chunk.ciphertext_b64.clone())
                         }));
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(
@@ -749,7 +754,9 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
         event["type"] == "file_response_received"
             && event["transfer_id"] == "quic-protocol-probe"
     }).await?;
-    assert_eq!(response["error"], "process protocol probe response");
+    assert!(response["error"].is_null());
+    assert_eq!(response["chunk_count"], 1);
+    assert_eq!(response["ciphertext_b64"], "cHJvYmUtY2lwaGVydGV4dA==");
     Ok(())
 }
 
@@ -781,7 +788,9 @@ async fn independent_processes_establish_a_direct_quic_connection() -> Result<()
         event["type"] == "file_response_received"
             && event["transfer_id"] == "quic-protocol-probe"
     }).await?;
-    assert_eq!(response["error"], "process protocol probe response");
+    assert!(response["error"].is_null());
+    assert_eq!(response["chunk_count"], 1);
+    assert_eq!(response["ciphertext_b64"], "cHJvYmUtY2lwaGVydGV4dA==");
     Ok(())
 }
 
