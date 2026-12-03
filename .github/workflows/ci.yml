@@ -18,7 +18,9 @@ jobs:
         run: cargo fmt --all
       - name: Compile
         run: cargo check --all-targets
-      - name: Tests
-        run: cargo test --all-targets
+      - name: Unit tests
+        run: cargo test --bins
+      - name: Multi-process network integration
+        run: cargo test --test p2p_process -- --test-threads=1
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings

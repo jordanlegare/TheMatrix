@@ -1,0 +1,366 @@
+use std::{
+    process::Stdio,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail};
+use futures::StreamExt;
+use libp2p::{
+    Multiaddr, SwarmBuilder, autonat, dcutr, identify, identity::Keypair, noise, relay, tcp, yamux,
+    multiaddr::Protocol,
+    swarm::NetworkBehaviour,
+};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
+    process::{Child, ChildStdin, ChildStdout, Command},
+    sync::mpsc,
+    time::timeout,
+};
+
+const EVENT_PREFIX: &str = "THEMATRIX_P2P_TEST_EVENT ";
+
+#[derive(NetworkBehaviour)]
+struct ProcessBehaviour {
+    autonat: autonat::Behaviour,
+    dcutr: dcutr::Behaviour,
+    identify: identify::Behaviour,
+    relay_client: relay::client::Behaviour,
+    relay_server: relay::Behaviour,
+}
+
+struct PeerProcess {
+    child: Child,
+    stdin: ChildStdin,
+    output: Lines<BufReader<ChildStdout>>,
+}
+
+impl PeerProcess {
+    async fn spawn(role: &str, reserve_at: Option<&str>) -> Result<Self> {
+        let executable = std::env::current_exe().context("locate integration-test executable")?;
+        let mut command = Command::new(executable);
+        command
+            .args(["--exact", "peer_child_process", "--ignored", "--nocapture"])
+            .env("THEMATRIX_P2P_TEST_ROLE", role)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        if let Some(address) = reserve_at {
+            command.env("THEMATRIX_P2P_TEST_RESERVE_AT", address);
+        }
+
+        let mut child = command.spawn().context("spawn independent libp2p peer process")?;
+        let stdin = child.stdin.take().context("open child stdin")?;
+        let stdout = child.stdout.take().context("open child stdout")?;
+        Ok(Self {
+            child,
+            stdin,
+            output: BufReader::new(stdout).lines(),
+        })
+    }
+
+    async fn send(&mut self, message: Value) -> Result<()> {
+        let mut encoded = serde_json::to_vec(&message)?;
+        encoded.push(b'\n');
+        self.stdin.write_all(&encoded).await.context("send command to peer process")?;
+        self.stdin.flush().await.context("flush peer-process command")
+    }
+
+    async fn next_event(&mut self) -> Result<Value> {
+        loop {
+            let Some(line) = self.output.next_line().await.context("read child process output")? else {
+                bail!("peer process exited before emitting the expected event");
+            };
+            let Some(payload) = line.strip_prefix(EVENT_PREFIX) else {
+                continue;
+            };
+            return serde_json::from_str(payload).context("parse peer-process event");
+        }
+    }
+
+    async fn wait_for<F>(&mut self, limit: Duration, mut predicate: F) -> Result<Value>
+    where
+        F: FnMut(&Value) -> bool,
+    {
+        timeout(limit, async {
+            loop {
+                let event = self.next_event().await?;
+                if predicate(&event) {
+                    return Ok(event);
+                }
+            }
+        })
+        .await
+        .context("timed out waiting for peer-process event")?
+    }
+}
+
+impl Drop for PeerProcess {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+    }
+}
+
+fn emit(event: Value) {
+    println!("{EVENT_PREFIX}{event}");
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+}
+
+/// This ignored test is the executable entry point for the child peers.
+/// The parent tests launch this test binary multiple times, so each swarm has
+/// an independent process, Tokio runtime, identity, sockets, and behaviour.
+#[tokio::test]
+#[ignore]
+async fn peer_child_process() {
+    if std::env::var_os("THEMATRIX_P2P_TEST_ROLE").is_none() {
+        return;
+    }
+
+    if let Err(error) = run_peer_process().await {
+        emit(json!({"type":"fatal","error":format!("{error:#}")}));
+        panic!("peer process failed: {error:#}");
+    }
+}
+
+async fn run_peer_process() -> Result<()> {
+    let role = std::env::var("THEMATRIX_P2P_TEST_ROLE")?;
+    let identity = Keypair::generate_ed25519();
+    let peer_id = identity.public().to_peer_id();
+    let relay_enabled = role == "relay";
+    let mut swarm = SwarmBuilder::with_existing_identity(identity.clone())
+        .with_tokio()
+        .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default)?
+        .with_quic()
+        .with_relay_client(noise::Config::new, yamux::Config::default)?
+        .with_behaviour(|key, relay_client| {
+            let id = key.public().to_peer_id();
+            let relay_config = relay::Config {
+                max_reservations: if relay_enabled { 8 } else { 0 },
+                max_reservations_per_peer: if relay_enabled { 2 } else { 0 },
+                max_circuits: if relay_enabled { 8 } else { 0 },
+                max_circuits_per_peer: if relay_enabled { 2 } else { 0 },
+                ..Default::default()
+            };
+            ProcessBehaviour {
+                autonat: autonat::Behaviour::new(id, autonat::Config::default()),
+                dcutr: dcutr::Behaviour::new(id),
+                identify: identify::Behaviour::new(identify::Config::new(
+                    "/thematrix/integration-test/1.0.0".to_owned(),
+                    key.public(),
+                )),
+                relay_client,
+                relay_server: relay::Behaviour::new(id, relay_config),
+            }
+        })?
+        .build();
+
+    swarm.listen_on("/ip4/127.0.0.1/tcp/0".parse()?)?;
+    swarm.listen_on("/ip4/127.0.0.1/udp/0/quic-v1".parse()?)?;
+
+    if let Ok(relay_address) = std::env::var("THEMATRIX_P2P_TEST_RESERVE_AT") {
+        let mut reservation_address = relay_address.parse::<Multiaddr>()?;
+        reservation_address.push(Protocol::P2pCircuit);
+        swarm.listen_on(reservation_address)
+            .context("request Circuit Relay v2 reservation")?;
+    }
+
+    let (command_tx, mut command_rx) = mpsc::unbounded_channel::<Value>();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(tokio::io::stdin()).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            match serde_json::from_str::<Value>(&line) {
+                Ok(command) if command_tx.send(command).is_ok() => {}
+                _ => break,
+            }
+        }
+    });
+
+    let mut tcp_address: Option<String> = None;
+    let mut quic_address: Option<String> = None;
+    let mut ready_emitted = false;
+
+    loop {
+        tokio::select! {
+            command = command_rx.recv() => {
+                let Some(command) = command else { continue; };
+                match command["command"].as_str().unwrap_or_default() {
+                    "dial" => {
+                        let address = command["address"].as_str()
+                            .context("dial command has no multiaddress")?
+                            .parse::<Multiaddr>()
+                            .context("dial command contains an invalid multiaddress")?;
+                        swarm.dial(address).context("dial peer from child process")?;
+                    }
+                    "stop" => return Ok(()),
+                    other => bail!("unknown child-process command: {other}"),
+                }
+            }
+            event = swarm.select_next_some() => {
+                match event {
+                    libp2p::swarm::SwarmEvent::NewListenAddr { address, .. } => {
+                        let text = address.to_string();
+                        if !text.contains("/p2p-circuit") {
+                            if text.contains("/tcp/") {
+                                tcp_address = Some(text);
+                            } else if text.contains("/quic-v1") {
+                                quic_address = Some(text);
+                            }
+                        }
+                        if !ready_emitted {
+                            if let (Some(tcp), Some(quic)) = (&tcp_address, &quic_address) {
+                                emit(json!({
+                                    "type":"ready",
+                                    "role":role,
+                                    "peer_id":peer_id.to_string(),
+                                    "pid":std::process::id(),
+                                    "tcp_address":tcp,
+                                    "quic_address":quic
+                                }));
+                                ready_emitted = true;
+                            }
+                        }
+                    }
+                    libp2p::swarm::SwarmEvent::ConnectionEstablished {
+                        peer_id: remote,
+                        endpoint,
+                        ..
+                    } => {
+                        emit(json!({
+                            "type":"connection_established",
+                            "peer_id":remote.to_string(),
+                            "endpoint":format!("{endpoint:?}")
+                        }));
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(
+                        ProcessBehaviourEvent::RelayClient(
+                            relay::client::Event::ReservationReqAccepted { relay_peer_id, .. }
+                        )
+                    ) => {
+                        emit(json!({
+                            "type":"reservation_accepted",
+                            "relay_peer_id":relay_peer_id.to_string()
+                        }));
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(
+                        ProcessBehaviourEvent::Dcutr(event)
+                    ) => {
+                        emit(json!({
+                            "type":"dcutr_result",
+                            "peer_id":event.remote_peer_id.to_string(),
+                            "success":event.result.is_ok(),
+                            "result":format!("{:?}",event.result)
+                        }));
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(
+                        ProcessBehaviourEvent::Identify(identify::Event::Received { peer_id: remote, info, .. })
+                    ) => {
+                        emit(json!({
+                            "type":"identify_received",
+                            "peer_id":remote.to_string(),
+                            "observed_address":info.observed_addr.to_string(),
+                            "listen_addresses":info.listen_addrs.iter().map(ToString::to_string).collect::<Vec<_>>()
+                        }));
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(
+                        ProcessBehaviourEvent::Autonat(autonat::Event::StatusChanged { old, new })
+                    ) => {
+                        emit(json!({
+                            "type":"autonat_status",
+                            "old":format!("{old:?}"),
+                            "new":format!("{new:?}")
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn independent_processes_establish_a_direct_quic_connection() -> Result<()> {
+    let mut listener = PeerProcess::spawn("peer", None).await?;
+    let mut dialer = PeerProcess::spawn("peer", None).await?;
+    let listener_ready = listener.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+    let dialer_ready = dialer.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+
+    assert_ne!(listener_ready["pid"], dialer_ready["pid"], "peers must run as separate OS processes");
+    let quic_address = format!(
+        "{}/p2p/{}",
+        listener_ready["quic_address"].as_str().context("listener QUIC address missing")?,
+        listener_ready["peer_id"].as_str().context("listener Peer ID missing")?
+    );
+    dialer.send(json!({"command":"dial","address":quic_address})).await?;
+
+    let connection = dialer.wait_for(Duration::from_secs(20), |event| {
+        event["type"] == "connection_established"
+            && event["peer_id"] == listener_ready["peer_id"]
+            && event["endpoint"].as_str().is_some_and(|endpoint| endpoint.contains("quic-v1"))
+    }).await?;
+
+    assert!(connection["endpoint"].as_str().unwrap_or_default().contains("quic-v1"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn separate_processes_reserve_relay_and_run_dcutr_over_a_circuit() -> Result<()> {
+    let mut relay_peer = PeerProcess::spawn("relay", None).await?;
+    let relay_ready = relay_peer.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+    let relay_address = relay_ready["tcp_address"].as_str().context("relay TCP address missing")?;
+
+    let mut private_peer = PeerProcess::spawn("peer", Some(relay_address)).await?;
+    let private_ready = private_peer.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+    let reservation = private_peer.wait_for(Duration::from_secs(20), |event| {
+        event["type"] == "reservation_accepted"
+    }).await?;
+    assert_eq!(reservation["relay_peer_id"], relay_ready["peer_id"]);
+
+    let mut remote_peer = PeerProcess::spawn("peer", None).await?;
+    let remote_ready = remote_peer.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+    assert_ne!(private_ready["pid"], remote_ready["pid"]);
+    assert_ne!(private_ready["pid"], relay_ready["pid"]);
+    assert_ne!(remote_ready["pid"], relay_ready["pid"]);
+
+    let circuit_address = format!(
+        "{}/p2p-circuit/p2p/{}",
+        relay_address,
+        private_ready["peer_id"].as_str().context("private Peer ID missing")?
+    );
+    remote_peer.send(json!({"command":"dial","address":circuit_address})).await?;
+
+    let circuit_connection = remote_peer.wait_for(Duration::from_secs(20), |event| {
+        event["type"] == "connection_established"
+            && event["peer_id"] == private_ready["peer_id"]
+            && event["endpoint"].as_str().is_some_and(|endpoint| endpoint.contains("p2p-circuit"))
+    }).await?;
+    assert!(circuit_connection["endpoint"].as_str().unwrap_or_default().contains("p2p-circuit"));
+
+    // The relay circuit triggers the same DCUtR behaviour used by the app.
+    // In this loopback topology it verifies the hole-punch negotiation path;
+    // it does not claim to emulate every consumer-router/NAT filtering policy.
+    let dcutr_observed = timeout(Duration::from_secs(20), async {
+        loop {
+            tokio::select! {
+                event = private_peer.next_event() => {
+                    let event = event?;
+                    if event["type"] == "dcutr_result"
+                        && event["peer_id"] == remote_ready["peer_id"] {
+                        return Ok::<bool, anyhow::Error>(true);
+                    }
+                }
+                event = remote_peer.next_event() => {
+                    let event = event?;
+                    if event["type"] == "dcutr_result"
+                        && event["peer_id"] == private_ready["peer_id"] {
+                        return Ok::<bool, anyhow::Error>(true);
+                    }
+                }
+            }
+        }
+    }).await.context("timed out waiting for DCUtR hole-punch result")??;
+    assert!(dcutr_observed);
+
+    Ok(())
+}
