@@ -365,6 +365,7 @@ struct DownloadState {
     next_chunk: u32,
     ciphertext: Option<Vec<u8>>,
     received_chunks: Vec<bool>,
+    in_flight_chunks: HashSet<u32>,
     resume_files: Option<ResumeFiles>,
 }
 
@@ -1365,6 +1366,7 @@ async fn run_node(
                                     next_chunk,
                                     ciphertext: None,
                                     received_chunks,
+                                    in_flight_chunks: HashSet::new(),
                                     resume_files,
                                 });
                             }
