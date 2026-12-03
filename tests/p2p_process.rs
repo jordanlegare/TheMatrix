@@ -317,8 +317,8 @@ impl PeerProcess {
 impl Drop for PeerProcess {
     fn drop(&mut self) {
         if let Some(name) = &self.container_name {
-            let _ = std::process::Command::new("docker")
-                .args(["rm", "-f", name])
+            let _ = std::process::Command::new("timeout")
+                .args(["10s", "docker", "rm", "-f", name])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
@@ -829,7 +829,9 @@ fn candidate_tcp_ports(
 }
 
 fn docker_ok(args: &[String]) -> Result<String> {
-    let output = std::process::Command::new("docker")
+    let output = std::process::Command::new("timeout")
+        .arg("30s")
+        .arg("docker")
         .args(args)
         .output()
         .context("run Docker network integration command")?;
@@ -996,8 +998,8 @@ impl DockerNatTopology {
         for router in &self.routers {
             let mut ready = false;
             for _ in 0..100 {
-                let status = std::process::Command::new("docker")
-                    .args(["exec", router, "test", "-f", "/tmp/thematrix-nat-ready"])
+                let status = std::process::Command::new("timeout")
+                    .args(["5s", "docker", "exec", router, "test", "-f", "/tmp/thematrix-nat-ready"])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status()
@@ -1019,15 +1021,15 @@ impl DockerNatTopology {
 impl Drop for DockerNatTopology {
     fn drop(&mut self) {
         for router in &self.routers {
-            let _ = std::process::Command::new("docker")
-                .args(["rm", "-f", router])
+            let _ = std::process::Command::new("timeout")
+                .args(["10s", "docker", "rm", "-f", router])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
         }
         for network in &self.networks {
-            let _ = std::process::Command::new("docker")
-                .args(["network", "rm", network])
+            let _ = std::process::Command::new("timeout")
+                .args(["10s", "docker", "network", "rm", network])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
