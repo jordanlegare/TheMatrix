@@ -258,8 +258,12 @@ impl PeerProcess {
     async fn send(&mut self, message: Value) -> Result<()> {
         let mut encoded = serde_json::to_vec(&message)?;
         encoded.push(b'\n');
-        self.stdin.write_all(&encoded).await.context("send command to peer process")?;
-        self.stdin.flush().await.context("flush peer-process command")
+        timeout(Duration::from_secs(5), async {
+            self.stdin.write_all(&encoded).await.context("send command to peer process")?;
+            self.stdin.flush().await.context("flush peer-process command")
+        })
+        .await
+        .context("timed out writing command to peer process")?
     }
 
     async fn next_event(&mut self) -> Result<Value> {
@@ -1481,7 +1485,9 @@ async fn persistent_provider_is_reannounced_after_process_restart() -> Result<()
     assert_eq!(first_announce["key"], provider_key);
 
     provider.send(json!({"command":"stop"})).await?;
-    let exit = provider.child.wait().await?;
+    let exit = timeout(Duration::from_secs(5), provider.child.wait())
+        .await
+        .context("provider child did not exit after the stop command")??;
     assert!(exit.success(), "provider child process exited unsuccessfully: {exit}");
     drop(provider);
 
