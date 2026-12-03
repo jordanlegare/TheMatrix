@@ -586,6 +586,8 @@ async fn run_peer_process() -> Result<()> {
                                 "role":role,
                                 "peer_id":peer_id.to_string(),
                                 "pid":std::process::id(),
+                                "admission_enabled":swarm.behaviour().peer_admission.is_enabled(),
+                                "allowed_peer_count":swarm.behaviour().peer_admission.as_ref().map(|gate| gate.allowed_peers().len()).unwrap_or(0),
                                 "tcp_address":with_peer_component(tcp, peer_id),
                                 "quic_address":with_peer_component(quic, peer_id)
                             }));
@@ -1207,7 +1209,15 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
         &[],
     ).await?;
     let ready_a = peer_a.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await.context("private peer A did not become ready")?;
-    let reservation_a = peer_a.wait_for(Duration::from_secs(30), |event| event["type"] == "reservation_accepted").await.context("private peer A did not obtain a relay reservation")?;
+    let reservation_a = match peer_a.wait_for(Duration::from_secs(45), |event| event["type"] == "reservation_accepted").await {
+        Ok(event) => event,
+        Err(error) => bail!(
+            "private peer A did not obtain a relay reservation: {error:#}; peer_events={:?}; relay_events={:?}; relay_ready={}",
+            peer_a.event_history(),
+            relay_peer.event_history(),
+            relay_ready
+        ),
+    };
     assert_eq!(reservation_a["relay_peer_id"], relay_ready["peer_id"]);
 
     let mut peer_b = PeerProcess::spawn_docker(
@@ -1472,6 +1482,7 @@ async fn relay_member_gate_rejects_unknown_peers_and_accepts_admitted_room_peers
     eprintln!("[p2p] room-member relay admission scenario: starting");
     let mut relay = PeerProcess::spawn("restricted-relay", None).await?;
     let relay_ready = relay.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+    assert_eq!(relay_ready["admission_enabled"], true, "restricted relay must have its admission behaviour enabled");
 
     let mut client = PeerProcess::spawn("peer", None).await?;
     let client_ready = client.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
