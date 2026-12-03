@@ -1237,6 +1237,66 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn persistent_provider_is_reannounced_after_process_restart() -> Result<()> {
+    let data_dir = std::env::temp_dir().join(format!("thematrix-provider-restart-{}", uuid::Uuid::new_v4()));
+    tokio::fs::create_dir_all(&data_dir).await?;
+    let identity_path = data_dir.join("provider-identity.key");
+    let identity = Keypair::generate_ed25519();
+    tokio::fs::write(&identity_path, identity.to_protobuf_encoding()?).await?;
+    let identity_path = identity_path.to_string_lossy().into_owned();
+    let provider_key = hex::encode(Sha256::digest(b"restored-provider-record-v3"));
+
+    let mut provider = PeerProcess::spawn_with_provider_state(
+        "peer",
+        None,
+        Some(&identity_path),
+        Some(&provider_key),
+    ).await?;
+    let first_ready = provider.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+    let first_announce = provider.wait_for(Duration::from_secs(15), |event| event["type"] == "provider_announce_started").await?;
+    assert_eq!(first_announce["key"], provider_key);
+
+    provider.send(json!({"command":"stop"})).await?;
+    let exit = provider.child.wait().await?;
+    assert!(exit.success(), "provider child process exited unsuccessfully: {exit}");
+    drop(provider);
+
+    let mut restarted = PeerProcess::spawn_with_provider_state(
+        "peer",
+        None,
+        Some(&identity_path),
+        Some(&provider_key),
+    ).await?;
+    let restarted_ready = restarted.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+    assert_eq!(restarted_ready["peer_id"], first_ready["peer_id"], "persisted identity must retain its Peer ID");
+    let reannounce = restarted.wait_for(Duration::from_secs(15), |event| event["type"] == "provider_announce_started").await?;
+    assert_eq!(reannounce["key"], provider_key);
+
+    let mut consumer = PeerProcess::spawn("peer", None).await?;
+    consumer.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+    consumer.send(json!({
+        "command":"find_provider",
+        "address":restarted_ready["tcp_address"],
+        "key":provider_key
+    })).await?;
+    let found = consumer.wait_for(Duration::from_secs(30), |event| {
+        event["type"] == "providers_found"
+            && event["key"] == provider_key
+            && event["providers"].as_array().is_some_and(|providers| {
+                providers.iter().any(|provider| provider == &restarted_ready["peer_id"])
+            })
+    }).await?;
+    assert!(found["providers"].as_array().is_some_and(|providers| {
+        providers.iter().any(|provider| provider == &restarted_ready["peer_id"])
+    }));
+
+    restarted.send(json!({"command":"stop"})).await?;
+    consumer.send(json!({"command":"stop"})).await?;
+    let _ = tokio::fs::remove_dir_all(data_dir).await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn independent_processes_establish_a_direct_quic_connection() -> Result<()> {
     let mut listener = PeerProcess::spawn("peer", None).await?;
     let mut dialer = PeerProcess::spawn("peer", None).await?;
