@@ -1058,7 +1058,7 @@ async fn run_node(
                         // received transfer directly on replay without requiring a
                         // fresh provider response.
                         if offer.protocol_version == 3 {
-                            match resume_store::prepare(&downloads_dir, offer).await {
+                            match resume_store::prepare(&downloads_dir, &offer).await {
                                 Ok(mut files) if files.received_chunks.iter().all(|received| *received) => {
                                     match resume_store::finalize(&downloads_dir, &offer, &mut files).await {
                                         Ok(path) => {
