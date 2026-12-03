@@ -210,7 +210,7 @@ mod tests {
             protocol_version: 2,
             transfer_id: "provider-test-transfer".to_owned(),
             filename: "test.bin".to_owned(),
-            total_bytes: bytes.len() as u64,
+            total_bytes: bytes.len().saturating_sub(16) as u64,
             encrypted_bytes: bytes.len() as u64,
             total_chunks: 1,
             sha256: digest,
