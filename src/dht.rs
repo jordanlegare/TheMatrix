@@ -1509,7 +1509,7 @@ async fn run_node(
                                             }
                                             Err(error) => {
                                                 warn!(%error, provider = %pending.provider, "provider response failed validation or disk write");
-                                                retry_provider(&mut swarm, &mut downloads, &mut pending_requests, &pending.transfer_id, &download_updates, &transfer_updates);
+                                                retry_provider(&mut swarm, &mut downloads, &mut pending_requests, &pending.transfer_id, pending.provider, &download_updates, &transfer_updates);
                                             }
                                         }
                                     } else {
@@ -1531,6 +1531,7 @@ async fn run_node(
                                 &mut downloads,
                                 &mut pending_requests,
                                 &pending.transfer_id,
+                                pending.provider,
                                 &download_updates,
                                 &transfer_updates,
                             );
@@ -1737,6 +1738,7 @@ async fn accept_download_batch(
                 state.received_chunks[index] = true;
             }
         }
+        state.in_flight_chunks.remove(&chunk.index);
     }
     if let Some(resume) = state.resume_files.as_mut() {
         resume_store::save_progress(&state.offer, resume).await?;
