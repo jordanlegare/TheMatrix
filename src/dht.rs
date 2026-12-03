@@ -1,3 +1,5 @@
+#![allow(unreachable_code)]
+
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -16,7 +18,7 @@ use libp2p::{
     kad::{self, store::{MemoryStore, RecordStore}},
     multiaddr::Protocol,
     noise, relay, request_response, tcp, yamux,
-    swarm::NetworkBehaviour,
+    swarm::{NetworkBehaviour, behaviour::toggle::Toggle},
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -35,6 +37,20 @@ use crate::{
 };
 
 pub const DEFAULT_LISTEN_PORT: u16 = 4001;
+
+/// Resolve the configured TCP/UDP listener port once at startup.
+pub fn configured_listen_port() -> u16 {
+    match std::env::var("THEMATRIX_LISTEN_PORT") {
+        Ok(value) => match value.parse::<u16>() {
+            Ok(port) if port != 0 => port,
+            _ => {
+                warn!(value, "invalid THEMATRIX_LISTEN_PORT; using the default");
+                DEFAULT_LISTEN_PORT
+            }
+        },
+        Err(_) => DEFAULT_LISTEN_PORT,
+    }
+}
 const FALLBACK_AFTER: Duration = Duration::from_secs(5 * 60);
 const LOOKUP_RETRY_DELAY: Duration = Duration::from_secs(15);
 const EXTERNAL_IP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(8);
@@ -72,6 +88,7 @@ struct FileResponse {
     error: Option<String>,
 }
 
+#[allow(unreachable_code)]
 #[derive(NetworkBehaviour)]
 #[behaviour(to_swarm = "BehaviourEvent")]
 struct Behaviour {
@@ -82,6 +99,7 @@ struct Behaviour {
     identify: identify::Behaviour,
     relay_client: relay::client::Behaviour,
     relay_server: relay::Behaviour,
+    peer_admission: Toggle<libp2p::allow_block_list::Behaviour<libp2p::allow_block_list::AllowedPeers>>,
 }
 
 #[derive(Debug)]
@@ -93,6 +111,8 @@ enum BehaviourEvent {
     Identify(Box<identify::Event>),
     RelayClient(relay::client::Event),
     RelayServer(relay::Event),
+    #[allow(dead_code)]
+    PeerAdmission(std::convert::Infallible),
 }
 
 impl From<kad::Event> for BehaviourEvent {
@@ -137,6 +157,12 @@ impl From<relay::Event> for BehaviourEvent {
     }
 }
 
+impl From<std::convert::Infallible> for BehaviourEvent {
+    fn from(event: std::convert::Infallible) -> Self {
+        match event {}
+    }
+}
+
 #[derive(Clone)]
 pub struct DhtHandle {
     commands: mpsc::Sender<Command>,
@@ -165,6 +191,10 @@ enum Command {
     SetPeerBlocked { peer_id: String, blocked: bool, completed: oneshot::Sender<Result<()>> },
     RequestMatrixFallback { transfer_id: String },
     FallbackRequested { transfer_id: String, sender: String },
+    AttachMatrix {
+        matrix: MatrixController,
+        completed: oneshot::Sender<Result<()>>,
+    },
     Shutdown { completed: oneshot::Sender<()> },
 }
 
@@ -214,6 +244,13 @@ impl DhtHandle {
         result.await.context("DHT worker stopped before applying peer trust")?
     }
 
+    pub async fn attach_matrix(&self, matrix: MatrixController) -> Result<()> {
+        let (completed, result) = oneshot::channel();
+        self.commands.send(Command::AttachMatrix { matrix, completed }).await
+            .context("DHT worker is not running while attaching Matrix")?;
+        result.await.context("DHT worker stopped before attaching Matrix")?
+    }
+
     pub async fn shutdown(&self) -> Result<()> {
         let (completed_tx, completed_rx) = oneshot::channel();
         self.commands
@@ -238,9 +275,33 @@ impl DhtHandle {
 }
 
 pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHandle> {
+    let data_dir = matrix.data_dir();
+    let downloads_dir = matrix.downloads_dir();
+    start_worker(listen_port, Some(matrix), data_dir, downloads_dir, false).await
+}
+
+/// Start the cached P2P node without logging in to Matrix. This mode restores
+/// the persistent identity, peer directory, and encrypted provider snapshots;
+/// it does not publish room announcements or perform Matrix fallback.
+pub async fn start_offline(listen_port: u16, data_dir: PathBuf) -> Result<DhtHandle> {
+    let downloads_dir = dirs::download_dir()
+        .unwrap_or_else(|| data_dir.join("Downloads"))
+        .join("TheMatrix");
+    start_worker(listen_port, None, data_dir, downloads_dir, false).await
+}
+
+async fn start_worker(
+    listen_port: u16,
+    matrix: Option<MatrixController>,
+    data_dir: PathBuf,
+    downloads_dir: PathBuf,
+    offline_auto_download: bool,
+) -> Result<DhtHandle> {
     if listen_port == 0 {
         bail!("DHT listen port must be between 1 and 65535");
     }
+    tokio::fs::create_dir_all(&data_dir).await
+        .context("could not create P2P application data directory")?;
 
     let (tx, rx) = mpsc::channel::<Command>(64);
     let (errors_tx, errors_rx) = watch::channel::<Option<String>>(None);
@@ -251,45 +312,10 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
     let (peer_connection_details_tx, peer_connection_details_rx) = watch::channel(HashMap::<String, (bool, u64)>::new());
     let (download_updates, _) = broadcast::channel::<String>(128);
     let (transfer_updates, _) = broadcast::channel::<transfer::TransferProgress>(128);
-    let (announcement_tx, mut announcement_rx) = mpsc::channel::<String>(64);
-    let (offer_tx, mut offer_rx) = mpsc::channel::<FileOffer>(64);
-    let (fallback_tx, mut fallback_rx) = mpsc::channel::<(String, String)>(32);
-    matrix.subscribe_dht_announcements(announcement_tx, offer_tx, fallback_tx);
 
-    let command_tx = tx.clone();
-    tokio::spawn(async move {
-        while let Some(address) = announcement_rx.recv().await {
-            if let Some(peer_id) = address.strip_prefix("OFFLINE ") {
-                if command_tx.send(Command::RemoveBootstrap(peer_id.to_owned())).await.is_err() {
-                    break;
-                }
-            } else if command_tx.send(Command::AddBootstrap(address)).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    let offer_commands = tx.clone();
-    tokio::spawn(async move {
-        while let Some(offer) = offer_rx.recv().await {
-            if offer_commands
-                .send(Command::DownloadOffer { offer, attempt: 0 })
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
-
-    let fallback_commands = tx.clone();
-    tokio::spawn(async move {
-        while let Some((transfer_id, sender)) = fallback_rx.recv().await {
-            if fallback_commands.send(Command::FallbackRequested { transfer_id, sender }).await.is_err() {
-                break;
-            }
-        }
-    });
+    if let Some(controller) = matrix.as_ref() {
+        spawn_matrix_bridges(controller.clone(), tx.clone());
+    }
 
     let worker_errors = errors_tx.clone();
     let worker_updates = download_updates.clone();
@@ -299,6 +325,9 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
         if let Err(error) = run_node(
             listen_port,
             matrix,
+            data_dir,
+            downloads_dir,
+            offline_auto_download,
             rx,
             WorkerChannels {
                 command_sender: worker_command_sender,
@@ -331,6 +360,38 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
         download_updates,
         transfer_updates,
     })
+}
+
+fn spawn_matrix_bridges(controller: MatrixController, command_sender: mpsc::Sender<Command>) {
+    let (announcement_tx, mut announcement_rx) = mpsc::channel::<String>(64);
+    let (offer_tx, mut offer_rx) = mpsc::channel::<FileOffer>(64);
+    let (fallback_tx, mut fallback_rx) = mpsc::channel::<(String, String)>(32);
+    controller.subscribe_dht_announcements(announcement_tx, offer_tx, fallback_tx);
+
+    let commands = command_sender.clone();
+    tokio::spawn(async move {
+        while let Some(address) = announcement_rx.recv().await {
+            let command = if let Some(peer_id) = address.strip_prefix("OFFLINE ") {
+                Command::RemoveBootstrap(peer_id.to_owned())
+            } else {
+                Command::AddBootstrap(address)
+            };
+            if commands.send(command).await.is_err() { break; }
+        }
+    });
+
+    let commands = command_sender.clone();
+    tokio::spawn(async move {
+        while let Some(offer) = offer_rx.recv().await {
+            if commands.send(Command::DownloadOffer { offer, attempt: 0 }).await.is_err() { break; }
+        }
+    });
+
+    tokio::spawn(async move {
+        while let Some((transfer_id, sender)) = fallback_rx.recv().await {
+            if command_sender.send(Command::FallbackRequested { transfer_id, sender }).await.is_err() { break; }
+        }
+    });
 }
 
 async fn discover_external_address(listen_port: u16) -> Result<Multiaddr> {
@@ -683,6 +744,24 @@ struct WorkerChannels {
 }
 
 
+/// When enabled, only peers admitted through verified Matrix room discovery or
+/// explicit operator bootstrap entries may connect to this relay node. The gate
+/// applies to all libp2p connections because Relay v2 has no per-reservation
+/// Matrix-membership callback.
+fn relay_room_admission_required() -> bool {
+    fn enabled(name: &str) -> bool {
+        std::env::var(name)
+            .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false)
+    }
+    let relay_enabled = enabled("THEMATRIX_RELAY_SERVER");
+    let require_members = enabled("THEMATRIX_RELAY_REQUIRE_ROOM_MEMBERS");
+    if require_members && !relay_enabled {
+        warn!("THEMATRIX_RELAY_REQUIRE_ROOM_MEMBERS is set but relay serving is disabled; connection admission gate remains off");
+    }
+    relay_enabled && require_members
+}
+
 /// Relay service is opt-in because Circuit Relay v2 does not enforce Matrix
 /// room membership. Operators can tune capacity and the per-circuit byte budget
 /// without changing the relay-client behavior used by ordinary peers.
@@ -707,6 +786,8 @@ fn relay_server_config() -> relay::Config {
     let max_circuits_per_peer = env_value("THEMATRIX_RELAY_MAX_CIRCUITS_PER_PEER", 2_usize);
     let max_circuit_seconds = env_value("THEMATRIX_RELAY_MAX_CIRCUIT_SECONDS", 3600_u64);
     let max_circuit_bytes = env_value("THEMATRIX_RELAY_MAX_CIRCUIT_BYTES", 64_u64 * 1024 * 1024 * 1024);
+    let reservations_per_minute = env_value("THEMATRIX_RELAY_RESERVATIONS_PER_MINUTE", 4_u32).max(1);
+    let circuits_per_minute = env_value("THEMATRIX_RELAY_CIRCUITS_PER_MINUTE", 12_u32).max(1);
 
     info!(
         enabled,
@@ -714,10 +795,12 @@ fn relay_server_config() -> relay::Config {
         max_circuits,
         max_circuit_seconds,
         max_circuit_bytes,
-        "configured Circuit Relay v2 server resource policy"
+        reservations_per_minute,
+        circuits_per_minute,
+        "configured Circuit Relay v2 resource and abuse-rate policy"
     );
 
-    relay::Config {
+    let config = relay::Config {
         max_reservations: if enabled { max_reservations } else { 0 },
         max_reservations_per_peer: if enabled { max_reservations_per_peer } else { 0 },
         max_circuits: if enabled { max_circuits } else { 0 },
@@ -725,12 +808,28 @@ fn relay_server_config() -> relay::Config {
         max_circuit_duration: Duration::from_secs(max_circuit_seconds.max(1)),
         max_circuit_bytes,
         ..Default::default()
+    };
+    if enabled {
+        config
+            .reservation_rate_per_peer(
+                std::num::NonZeroU32::new(reservations_per_minute).expect("clamped to non-zero"),
+                Duration::from_secs(60),
+            )
+            .circuit_src_per_peer(
+                std::num::NonZeroU32::new(circuits_per_minute).expect("clamped to non-zero"),
+                Duration::from_secs(60),
+            )
+    } else {
+        config
     }
 }
 
 async fn run_node(
     listen_port: u16,
-    matrix: MatrixController,
+    mut matrix: Option<MatrixController>,
+    data_dir: PathBuf,
+    downloads_dir: PathBuf,
+    offline_auto_download: bool,
     mut commands: mpsc::Receiver<Command>,
     channels: WorkerChannels,
 ) -> Result<()> {
@@ -747,14 +846,29 @@ async fn run_node(
 
     // Reuse a stable libp2p identity so Matrix announcements remain bound to
     // the same peer across application restarts.
-    let identity = load_or_create_identity(&matrix.data_dir()).await?;
-    let mut peer_directory = PeerDirectory::load(&matrix.data_dir()).await
+    let identity = load_or_create_identity(&data_dir).await?;
+    let mut peer_directory = PeerDirectory::load(&data_dir).await
         .context("could not load peer discovery cache")?;
-    let mut provider_catalog = ProviderCatalog::load(&matrix.data_dir()).await
+    let mut provider_catalog = ProviderCatalog::load(&data_dir).await
         .context("could not load persistent P2P provider catalog")?;
     let restored_providers = provider_catalog.restore().await;
     info!(count = restored_providers.len(), "restored persistent encrypted P2P provider snapshots");
     let _ = blocked_peer_ids_tx.send(peer_directory.blocked_peer_ids());
+    let relay_member_gate = relay_room_admission_required();
+    let initial_allowed_peers: Vec<libp2p::PeerId> = if relay_member_gate {
+        peer_directory.records()
+            .filter(|record| record.trust != crate::peer_manager::TrustLevel::Blocked)
+            .filter(|record| !record.addresses.is_empty())
+            .filter_map(|record| record.peer_id.parse().ok())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    info!(
+        relay_member_gate,
+        initial_allowed_peers = initial_allowed_peers.len(),
+        "configured relay connection admission"
+    );
     let cached_addresses: Vec<String> = peer_directory.records()
         .flat_map(|record| record.addresses.iter().cloned()).collect();
     // Queue cached peers asynchronously: filling the command channel before
@@ -816,23 +930,46 @@ async fn run_node(
                 )),
                 relay_client,
                 relay_server: relay::Behaviour::new(peer_id, relay_config),
+                peer_admission: {
+                    let mut admission = libp2p::allow_block_list::Behaviour::<libp2p::allow_block_list::AllowedPeers>::default();
+                    for peer in &initial_allowed_peers {
+                        admission.allow_peer(*peer);
+                    }
+                    Toggle::from(relay_member_gate.then_some(admission))
+                },
             }
         })?
         .build();
 
     swarm.behaviour_mut().kademlia.set_mode(Some(kad::Mode::Client));
-    let listen_address: Multiaddr = format!("/ip4/0.0.0.0/tcp/{listen_port}")
-        .parse()
-        .context("could not construct the DHT TCP listen address")?;
-    swarm.listen_on(listen_address).context("could not bind the DHT TCP listener")?;
+    let listen_addresses = [
+        format!("/ip4/0.0.0.0/tcp/{listen_port}"),
+        format!("/ip4/0.0.0.0/udp/{listen_port}/quic-v1"),
+    ];
+    for address in listen_addresses {
+        let multiaddr: Multiaddr = address.parse()
+            .context("could not construct an IPv4 DHT listen address")?;
+        swarm.listen_on(multiaddr)
+            .context("could not bind a required IPv4 DHT listener")?;
+    }
 
-    let quic_listen_address: Multiaddr =
-        format!("/ip4/0.0.0.0/udp/{listen_port}/quic-v1")
-            .parse()
-            .context("could not construct the DHT QUIC listen address")?;
-    swarm
-        .listen_on(quic_listen_address)
-        .context("could not bind the DHT QUIC listener")?;
+    let enable_ipv6 = std::env::var("THEMATRIX_ENABLE_IPV6")
+        .map(|value| !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+        .unwrap_or(true);
+    if enable_ipv6 {
+        for address in [
+            format!("/ip6/::/tcp/{listen_port}"),
+            format!("/ip6/::/udp/{listen_port}/quic-v1"),
+        ] {
+            match address.parse::<Multiaddr>() {
+                Ok(multiaddr) => match swarm.listen_on(multiaddr) {
+                    Ok(_) => info!(%address, "enabled IPv6 DHT listener"),
+                    Err(error) => warn!(%address, %error, "IPv6 listener unavailable; IPv4 and relay paths remain active"),
+                },
+                Err(error) => warn!(%address, %error, "could not parse optional IPv6 listener"),
+            }
+        }
+    }
 
     let mut bootstrap_ids = Vec::new();
     let mut bootstrap_addresses: HashMap<libp2p::PeerId, Vec<Multiaddr>> = HashMap::new();
@@ -856,6 +993,9 @@ async fn run_node(
         .iter()
         .map(|(offer, _)| (offer.sha256.clone(), offer.protocol_version))
         .collect();
+    let mut pending_provider_queries: HashMap<kad::QueryId, (String, u8)> = HashMap::new();
+    let mut provider_retry_timer = tokio::time::interval(Duration::from_secs(30));
+    provider_retry_timer.tick().await;
     let mut provided_files: HashMap<String, SharedFile> = restored_providers
         .into_iter()
         .map(|(offer, path)| (
@@ -867,8 +1007,7 @@ async fn run_node(
     let mut downloads: HashMap<String, DownloadState> = HashMap::new();
     let mut pending_requests: HashMap<request_response::OutboundRequestId, PendingFileRequest> =
         HashMap::new();
-    let downloads_dir = matrix.downloads_dir();
-    let completed_transfer_ids_path = matrix.data_dir().join("completed-p2p-transfers.json");
+    let completed_transfer_ids_path = data_dir.join("completed-p2p-transfers.json");
     let mut completed_transfer_ids = match load_completed_transfer_ids(&completed_transfer_ids_path).await {
         Ok(ids) => ids,
         Err(error) => {
@@ -887,15 +1026,15 @@ async fn run_node(
         let mut advertised = candidate;
         advertised.push(Protocol::P2p(*swarm.local_peer_id()));
         current_announcement_addresses = vec![advertised.to_string()];
-        if let Err(error) = publish_peer_announcement(
-            &matrix, &identity, "announce", current_announcement_addresses.clone(),
+        let _ = bootstrap_address_tx.send(Some(advertised.to_string()));
+        if let Err(error) = publish_peer_announcement_if_online(
+            matrix.as_ref(), &identity, "announce", current_announcement_addresses.clone(),
         ).await {
             warn!(%error, "could not publish the candidate peer address");
         } else {
-            announced_any_address = true;
-            candidate_address_announced = true;
-            let _ = bootstrap_address_tx.send(Some(advertised.to_string()));
-            info!(%advertised, "published a signed, unverified peer candidate");
+            announced_any_address = matrix.is_some();
+            candidate_address_announced = matrix.is_some();
+            info!(%advertised, offline = matrix.is_none(), "prepared an unverified peer candidate");
         }
     }
 
@@ -921,6 +1060,13 @@ async fn run_node(
                     warn!(%error, "could not save expired peer cache");
                 }
             }
+            _ = provider_retry_timer.tick(), if server_mode && !pending_providers.is_empty() => {
+                publish_pending_providers(
+                    &mut swarm,
+                    &mut pending_providers,
+                    &mut pending_provider_queries,
+                );
+            }
             _ = reconnect_timer.tick() => {
                 for address in peer_directory.retry_candidates(unix_time()) {
                     let Ok((_, peer_id)) = split_peer_address(&address) else { continue; };
@@ -935,9 +1081,9 @@ async fn run_node(
                 }
                 if let Err(error) = peer_directory.save().await { warn!(%error, "could not save peer retry state"); }
             }
-            _ = announcement_timer.tick(), if !current_announcement_addresses.is_empty() => {
-                match publish_peer_announcement(
-                    &matrix, &identity, "announce", current_announcement_addresses.clone(),
+            _ = announcement_timer.tick(), if matrix.is_some() && !current_announcement_addresses.is_empty() => {
+                match publish_peer_announcement_if_online(
+                    matrix.as_ref(), &identity, "announce", current_announcement_addresses.clone(),
                 ).await {
                     Ok(()) => {
                         announced_any_address = true;
@@ -963,8 +1109,13 @@ async fn run_node(
             }
             _ = &mut fallback_timer, if !connected_to_bootstrap && !fallback_attempted && !server_mode => {
                 promote_to_server(&mut swarm);
-                fallback_attempted = true;
                 server_mode = true;
+                publish_pending_providers(
+                    &mut swarm,
+                    &mut pending_providers,
+                    &mut pending_provider_queries,
+                );
+                fallback_attempted = true;
             }
             command = commands.recv() => {
                 let Some(command) = command else { break; };
@@ -979,8 +1130,14 @@ async fn run_node(
                             provided_files.insert(transfer_id, SharedFile { offer, path });
                             if server_mode && (nat_is_public || active_relay_address.is_some()) {
                                 match swarm.behaviour_mut().kademlia.start_providing(provider_key(&digest, protocol_version)) {
-                                    Ok(query) => info!(?query, %digest, protocol_version, "announced P2P file provider in Kademlia"),
-                                    Err(error) => warn!(%error, %digest, protocol_version, "could not announce P2P file provider; durable snapshot will be retried after restart"),
+                                    Ok(query) => {
+                                        pending_provider_queries.insert(query, (digest.clone(), protocol_version));
+                                        info!(?query, %digest, protocol_version, "announced P2P file provider in Kademlia");
+                                    }
+                                    Err(error) => {
+                                        pending_providers.push((digest.clone(), protocol_version));
+                                        warn!(%error, %digest, protocol_version, "provider announcement queued for retry");
+                                    }
                                 }
                             } else if !pending_providers.contains(&(digest.clone(), protocol_version)) {
                                 pending_providers.push((digest.clone(), protocol_version));
@@ -994,10 +1151,16 @@ async fn run_node(
                         let _ = completed.send(result);
                     }
                     Command::RequestMatrixFallback { transfer_id } => {
-                        if completed_transfer_ids.contains(&transfer_id) || !matrix.auto_download_enabled() {
+                        if completed_transfer_ids.contains(&transfer_id)
+                            || !matrix.as_ref().map(|controller| controller.auto_download_enabled()).unwrap_or(offline_auto_download)
+                        {
                             continue;
                         }
-                        match matrix.request_matrix_fallback(&transfer_id).await {
+                        let Some(matrix_controller) = matrix.as_ref() else {
+                            let _ = download_updates.send(format!("P2P transfer {transfer_id} failed; Matrix fallback is unavailable in offline mode."));
+                            continue;
+                        };
+                        match matrix_controller.request_matrix_fallback(&transfer_id).await {
                             Ok(()) => {
                                 // Treat this offer as handed off so room-history replay
                                 // does not restart the failed P2P attempt after a reboot.
@@ -1024,10 +1187,10 @@ async fn run_node(
                             fallback_served_ids.insert(transfer_id.clone());
                             let offer = shared.offer.clone();
                             let path = shared.path.clone();
-                            let matrix = matrix.clone();
-                            let updates = download_updates.clone();
-                            tokio::spawn(async move {
-                                match matrix.send_p2p_matrix_fallback(&offer, &path).await {
+                            if let Some(matrix_controller) = matrix.clone() {
+                                let updates = download_updates.clone();
+                                tokio::spawn(async move {
+                                    match matrix_controller.send_p2p_matrix_fallback(&offer, &path).await {
                                     Ok(()) => info!(%transfer_id, %sender, "fulfilled P2P fallback request through encrypted Matrix transfer"),
                                     Err(error) => {
                                         let _ = updates.send(format!(
@@ -1036,8 +1199,11 @@ async fn run_node(
                                         ));
                                         warn!(%error, %transfer_id, %sender, "could not fulfill P2P fallback request");
                                     }
-                                }
-                            });
+                                    }
+                                });
+                            } else {
+                                let _ = download_updates.send(format!("Cannot fulfill Matrix fallback for {transfer_id} while running offline."));
+                            }
                         } else {
                             let _ = download_updates.send(format!(
                                 "Cannot fulfill Matrix fallback for {transfer_id} requested by {sender}: the encrypted provider snapshot is not available on this device."
@@ -1046,7 +1212,7 @@ async fn run_node(
                         }
                     }
                     Command::DownloadOffer { offer, attempt } => {
-                        if !matrix.auto_download_enabled() {
+                        if !matrix.as_ref().map(|controller| controller.auto_download_enabled()).unwrap_or(offline_auto_download) {
                             continue;
                         }
                         if completed_transfer_ids.contains(&offer.transfer_id) {
@@ -1113,6 +1279,9 @@ async fn run_node(
                                     || peer_directory.is_blocked(&peer_id.to_string())
                                 {
                                     continue;
+                                }
+                                if let Some(admission) = swarm.behaviour_mut().peer_admission.as_mut() {
+                                    admission.allow_peer(peer_id);
                                 }
 
                                 if peer_directory.remember(&address, discovery::ANNOUNCEMENT_TTL_SECS)
@@ -1204,6 +1373,9 @@ async fn run_node(
                                     anyhow::bail!("peer trust directory is full; remove old blocks before adding another");
                                 }
                                 bootstrap_ids.retain(|known| *known != peer_id);
+                                if let Some(admission) = swarm.behaviour_mut().peer_admission.as_mut() {
+                                    admission.disallow_peer(peer_id);
+                                }
                                 if let Some(addresses) = bootstrap_addresses.remove(&peer_id) {
                                     for address in addresses {
                                         swarm.behaviour_mut().kademlia.remove_address(&peer_id, &address);
@@ -1236,6 +1408,9 @@ async fn run_node(
                     Command::RemoveBootstrap(peer_id) => {
                         match peer_id.parse::<libp2p::PeerId>() {
                             Ok(peer_id) => {
+                                if let Some(admission) = swarm.behaviour_mut().peer_admission.as_mut() {
+                                    admission.disallow_peer(peer_id);
+                                }
                                 peer_directory.withdraw(&peer_id.to_string());
                                 if let Err(error) = peer_directory.save().await { warn!(%error, "could not persist peer withdrawal"); }
                                 bootstrap_ids.retain(|known| *known != peer_id);
@@ -1253,10 +1428,46 @@ async fn run_node(
                             Err(error) => warn!(%error, peer_id, "ignored invalid Matrix peer withdrawal"),
                         }
                     }
+                    Command::AttachMatrix { matrix: controller, completed } => {
+                        let result: Result<()> = async {
+                            if matrix.is_some() {
+                                bail!("Matrix is already attached to this P2P worker");
+                            }
+                            let addresses = current_announcement_addresses.clone();
+                            if !addresses.is_empty() {
+                                // Publish first so a failed Matrix operation leaves
+                                // this worker fully offline and safe to retry.
+                                publish_peer_announcement(
+                                    &controller,
+                                    &identity,
+                                    "announce",
+                                    addresses.clone(),
+                                ).await?;
+                                announced_any_address = true;
+                                candidate_address_announced = !nat_is_public && active_relay_address.is_none();
+                                public_address_announced = nat_is_public;
+                                let _ = bootstrap_address_tx.send(addresses.first().cloned());
+                            }
+                            spawn_matrix_bridges(controller.clone(), command_sender.clone());
+                            matrix = Some(controller);
+                            if server_mode {
+                                publish_pending_providers(
+                                    &mut swarm,
+                                    &mut pending_providers,
+                                    &mut pending_provider_queries,
+                                );
+                            }
+                            Ok(())
+                        }.await;
+                        if let Err(error) = &result {
+                            warn!(%error, "could not attach Matrix discovery to the running P2P worker");
+                        }
+                        let _ = completed.send(result);
+                    }
                     Command::Shutdown { completed } => {
                         if announced_any_address
-                            && let Err(error) = publish_peer_announcement(
-                                &matrix, &identity, "withdraw", Vec::new(),
+                            && let Err(error) = publish_peer_announcement_if_online(
+                                matrix.as_ref(), &identity, "withdraw", Vec::new(),
                             ).await
                         {
                             warn!(%error, "could not publish signed peer withdrawal");
@@ -1290,6 +1501,11 @@ async fn run_node(
                                 promote_to_server(&mut swarm);
                                 server_mode = true;
                             }
+                            publish_pending_providers(
+                                &mut swarm,
+                                &mut pending_providers,
+                                &mut pending_provider_queries,
+                            );
                             let _ = swarm.behaviour_mut().kademlia.bootstrap();
                             info!(%peer_id, relayed = endpoint.is_relayed(), "connected to a Matrix-discovered bootstrap peer");
                         }
@@ -1349,8 +1565,8 @@ async fn run_node(
                                     advertised.push(Protocol::P2p(*swarm.local_peer_id()));
                                 }
                                 current_announcement_addresses = vec![advertised.to_string()];
-                                match publish_peer_announcement(
-                                    &matrix, &identity, "announce", current_announcement_addresses.clone(),
+                                match publish_peer_announcement_if_online(
+                                    matrix.as_ref(), &identity, "announce", current_announcement_addresses.clone(),
                                 ).await {
                                     Ok(()) => {
                                         public_address_announced = true;
@@ -1361,14 +1577,18 @@ async fn run_node(
                                     }
                                     Err(error) => warn!(%error, "could not publish AutoNAT-verified direct address"),
                                 }
-                                publish_pending_providers(&mut swarm, &mut pending_providers);
+                                publish_pending_providers(
+                                    &mut swarm,
+                                    &mut pending_providers,
+                                    &mut pending_provider_queries,
+                                );
                             }
                             autonat::NatStatus::Private => {
                                 nat_is_public = false;
                                 if public_address_announced || candidate_address_announced {
                                     current_announcement_addresses.clear();
-                                    if let Err(error) = publish_peer_announcement(
-                                        &matrix, &identity, "withdraw", Vec::new(),
+                                    if let Err(error) = publish_peer_announcement_if_online(
+                                        matrix.as_ref(), &identity, "withdraw", Vec::new(),
                                     ).await {
                                         warn!(%error, "could not withdraw a stale direct address");
                                     }
@@ -1377,8 +1597,8 @@ async fn run_node(
 
                                     if let Some(relayed) = active_relay_address.as_ref() {
                                         current_announcement_addresses = vec![relayed.to_string()];
-                                        if let Err(error) = publish_peer_announcement(
-                                            &matrix, &identity, "announce", current_announcement_addresses.clone(),
+                                        if let Err(error) = publish_peer_announcement_if_online(
+                                            matrix.as_ref(), &identity, "announce", current_announcement_addresses.clone(),
                                         ).await {
                                             warn!(%error, "could not publish the relay fallback address");
                                         } else {
@@ -1406,8 +1626,8 @@ async fn run_node(
 
                             if !nat_is_public {
                                 current_announcement_addresses = vec![relayed.to_string()];
-                                match publish_peer_announcement(
-                                    &matrix, &identity, "announce", current_announcement_addresses.clone(),
+                                match publish_peer_announcement_if_online(
+                                    matrix.as_ref(), &identity, "announce", current_announcement_addresses.clone(),
                                 ).await {
                                     Ok(()) => {
                                         announced_any_address = true;
@@ -1421,7 +1641,11 @@ async fn run_node(
                                 promote_to_server(&mut swarm);
                                 server_mode = true;
                             }
-                            publish_pending_providers(&mut swarm, &mut pending_providers);
+                            publish_pending_providers(
+                                &mut swarm,
+                                &mut pending_providers,
+                                &mut pending_provider_queries,
+                            );
                         }
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Dcutr(event)) => {
@@ -1438,6 +1662,27 @@ async fn run_node(
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Autonat(event)) => {
                         tracing::debug!(?event, "AutoNAT event");
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Kademlia(kad::Event::OutboundQueryProgressed {
+                        id,
+                        result: kad::QueryResult::StartProviding(Ok(_)),
+                        ..
+                    })) => {
+                        if let Some((digest, protocol_version)) = pending_provider_queries.remove(&id) {
+                            info!(%digest, protocol_version, "Kademlia provider announcement completed");
+                        }
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Kademlia(kad::Event::OutboundQueryProgressed {
+                        id,
+                        result: kad::QueryResult::StartProviding(Err(error)),
+                        ..
+                    })) => {
+                        if let Some(provider) = pending_provider_queries.remove(&id) {
+                            if !pending_providers.contains(&provider) {
+                                pending_providers.push(provider.clone());
+                            }
+                            warn!(%error, digest = %provider.0, protocol_version = provider.1, "Kademlia provider publication failed; retry queued");
+                        }
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Kademlia(kad::Event::OutboundQueryProgressed {
                         id,
@@ -1704,6 +1949,18 @@ async fn load_or_create_identity(data_dir: &Path) -> Result<Keypair> {
     }
 }
 
+async fn publish_peer_announcement_if_online(
+    matrix: Option<&MatrixController>,
+    identity: &Keypair,
+    kind: &str,
+    addresses: Vec<String>,
+) -> Result<()> {
+    match matrix {
+        Some(matrix) => publish_peer_announcement(matrix, identity, kind, addresses).await,
+        None => Ok(()),
+    }
+}
+
 async fn publish_peer_announcement(
     matrix: &MatrixController,
     identity: &Keypair,
@@ -1723,11 +1980,19 @@ fn promote_to_server(swarm: &mut libp2p::Swarm<Behaviour>) {
 fn publish_pending_providers(
     swarm: &mut libp2p::Swarm<Behaviour>,
     pending_providers: &mut Vec<(String, u8)>,
+    pending_queries: &mut HashMap<kad::QueryId, (String, u8)>,
 ) {
-    for (digest, protocol_version) in pending_providers.drain(..) {
+    let queued = std::mem::take(pending_providers);
+    for (digest, protocol_version) in queued {
         match swarm.behaviour_mut().kademlia.start_providing(provider_key(&digest, protocol_version)) {
-            Ok(query) => info!(?query, %digest, protocol_version, "announced queued file provider in Kademlia"),
-            Err(error) => warn!(%error, protocol_version, "could not announce queued file provider in Kademlia"),
+            Ok(query) => {
+                pending_queries.insert(query, (digest.clone(), protocol_version));
+                info!(?query, %digest, protocol_version, "announced queued file provider in Kademlia");
+            }
+            Err(error) => {
+                pending_providers.push((digest.clone(), protocol_version));
+                warn!(%error, %digest, protocol_version, "could not announce queued file provider; retained for retry");
+            }
         }
     }
 }

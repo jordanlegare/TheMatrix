@@ -17,7 +17,7 @@ The cache is bounded to 2,000 peer records and 16 addresses per peer. Address re
 
 The DHT worker restores unexpired addresses when it starts. While the worker remains running, loss of Matrix sync does not stop the libp2p swarm: existing connections and cached peer retries continue independently. When Matrix sync resumes, signed announcements refresh addresses and signed withdrawals remove unblocked peers. A blocked peer's policy record is retained across withdrawals and restarts.
 
-**Startup limitation:** Matrix login and room selection are still required before the DHT worker starts. The cache does not currently provide a fully Matrix-independent cold start. If Matrix is unavailable before room selection, use a future offline/bootstrap-only startup workflow; that is not part of this change.
+**Offline startup:** the sign-in window now offers **Start offline P2P**. It starts the persistent libp2p identity, restores the cached peer directory and provider snapshots, and reconnects to cached peers without Matrix credentials or a selected room. The Network window can be used to add a copied bootstrap multiaddress. Offline startup cannot discover new room members, receive new Matrix file offers, or use Matrix fallback. After signing in and selecting a room, the running swarm attaches the room event handlers, replays authorized discovery history, and publishes its current address without requiring a P2P restart. Matrix remains the rendezvous/control plane; offline mode is a cache-recovery path, not a replacement public bootstrap service.
 
 ## Reconnection and multi-peer bootstrap
 
@@ -73,9 +73,9 @@ Matrix v2 remains capped at 512 MiB. The receiver does not request Matrix fallba
 
 ## Relay service resource policy
 
-Relay-client behavior is always available. Acting as a Circuit Relay v2 server is disabled by default because the protocol does not authenticate relayed peers against Matrix room membership. Set `THEMATRIX_RELAY_SERVER=true` to enable relay serving.
+Relay-client behavior is always available. Acting as a Circuit Relay v2 server is disabled by default. Set `THEMATRIX_RELAY_SERVER=true` to enable relay serving. Set `THEMATRIX_RELAY_REQUIRE_ROOM_MEMBERS=true` to require a peer to have been admitted by an authenticated, authorized Matrix room announcement or explicit local bootstrap action before its P2P connection is accepted. Because libp2p Relay v2 has no Matrix-specific per-reservation authorization callback, this uses an allow-list connection behaviour and therefore restricts all P2P connections to the node, not just relay circuits. Cached, unexpired room peers are restored into the allow-list at startup; signed withdrawals and local blocks remove peers.
 
-Default relay-server settings are 32 reservations total, one reservation per peer, eight concurrent circuits total, two circuits per peer, a one-hour maximum circuit duration, and a 64 GiB per-circuit byte budget. The following environment variables configure those limits:
+Default relay-server settings are 32 reservations total, one reservation per peer, eight concurrent circuits total, two circuits per peer, a one-hour maximum circuit duration, and a 64 GiB per-circuit byte budget. Reservation creation is rate-limited to four per peer per minute and circuit-source requests to twelve per peer per minute by default. The following environment variables configure those limits:
 
 - `THEMATRIX_RELAY_MAX_RESERVATIONS`
 - `THEMATRIX_RELAY_MAX_RESERVATIONS_PER_PEER`
@@ -83,8 +83,11 @@ Default relay-server settings are 32 reservations total, one reservation per pee
 - `THEMATRIX_RELAY_MAX_CIRCUITS_PER_PEER`
 - `THEMATRIX_RELAY_MAX_CIRCUIT_SECONDS`
 - `THEMATRIX_RELAY_MAX_CIRCUIT_BYTES` (zero disables the byte counter)
+- `THEMATRIX_RELAY_RESERVATIONS_PER_MINUTE` (default 4)
+- `THEMATRIX_RELAY_CIRCUITS_PER_MINUTE` (default 12)
+- `THEMATRIX_RELAY_REQUIRE_ROOM_MEMBERS` (default false; requires `THEMATRIX_RELAY_SERVER=true`)
 
-The byte budget applies per circuit, not to aggregate interface traffic. It is resource management, not peer authentication or a global bandwidth quota.
+The byte budget applies per circuit, not to aggregate interface traffic. Per-peer rate and capacity limits are resource controls. The optional room-member connection allow-list is the authorization boundary; it is intentionally coarse-grained and gates every P2P connection on that relay node.
 
 ## Process-level transport integration tests
 
@@ -93,19 +96,22 @@ The `tests/p2p_process.rs` integration suite starts its helper peers as separate
 The suite currently verifies:
 
 - **Direct QUIC:** one process dials another process using its UDP `/quic-v1` listener and verifies the established connection used the QUIC multiaddress.
+- **IPv6 QUIC:** independent processes bind `::1` and establish a direct QUIC session over IPv6.
+- **Multi-chunk authenticated request/response:** the QUIC process test exchanges three AES-256-GCM chunks using the v3 nonce and associated-data layout, decrypts them in the receiving process, checks the complete plaintext SHA-256, and verifies that modified ciphertext is rejected. The process fixture validates the v3 wire/crypto contract but does not invoke the desktop application's production file-offer and disk-resume orchestration end to end.
+- **Provider restart:** a separate provider process is stopped and restarted with the same persisted test identity; a new process discovers the re-announced Kademlia provider record.
 - **Relay reservations:** a separate relay-server process accepts a Circuit Relay v2 reservation from a private peer process.
 - **Relayed connectivity:** a third process dials the reserved peer through the relay address and verifies the established connection is relayed.
-- **DCUtR negotiation:** both endpoint processes run the same DCUtR and Identify behaviours as the application and report the hole-punch result for the relay-established connection.
+- **Relayed data path:** a third process dials the reserved peer through the relay and completes a file-transfer request/response over the circuit. This loopback test does not require an AutoNAT server to be discoverable; DCUtR direct-upgrade is exercised separately in the dual-LAN cone-NAT scenario.
 
 A second CI scenario builds Linux router and peer images and creates three isolated Docker bridge networks: a shared WAN plus two separate private LANs. Each private LAN has its own router container with IP forwarding, stateful forwarding rules, and outbound masquerading. Two peer containers use their respective router as the default gateway, reserve through a third relay-server process on the WAN, and are initially connected through the relay circuit. A separate WAN-side checker and an unconnected direct-probe process verify that each private peer advertises its private-LAN listener address and that a fresh WAN dial to that private address fails. The probe process installs explicit routes for each private subnet through the corresponding router's WAN interface, so the checks traverse the NAT routers rather than Docker host routes. After that isolation assertion, the fixture installs narrow TCP DNAT pinholes for the WAN ports observed on each peer's outbound connections, forwarding only those candidate ports to the corresponding private TCP listener. This models endpoint-independent cone-NAT mapping/filtering for the DCUtR exercise; it is not a claim that plain Linux MASQUERADE alone implements a full-cone NAT. The test verifies relay reservations and relayed connectivity, then checks that DCUtR upgrades the connection to a direct transport and that a /thematrix/file-transfer/3 request/response succeeds over the upgraded path. AutoNAT behaviours are enabled and exercised, but AutoNAT v1's inferred status is not treated as the authoritative NAT-isolation assertion.
 
-This is an actual multi-network router/firewall topology inside the CI runner, not just loopback, with explicit test-fixture pinholes for a cone-NAT policy. It does not claim to model endpoint-dependent/symmetric NAT, carrier-grade NAT, IPv6 firewall behavior, consumer-router quirks, or ISP-level filtering. Those cases still require external-network or additional NAT-matrix coverage.
+This is an actual multi-network router/firewall topology inside the CI runner, not just loopback, with explicit test-fixture pinholes for a cone-NAT policy. A second NAT test deliberately omits inbound mappings and verifies that direct upgrade is not assumed to succeed and the existing relay path still carries a request/response. This exercises restrictive filtering, not a standards-complete symmetric-NAT emulator. The suite still does not model real carrier-grade NAT, every endpoint-dependent/symmetric mapping algorithm, IPv6 firewall policy, consumer-router quirks, or ISP-level filtering; those require external-network or additional topology coverage.
 
 The existing three-swarm TCP test still exercises the application's authenticated chunk request/response handling and multi-provider reconstruction in one process. The new process tests intentionally focus on transport interoperability rather than duplicating the file-transfer fixture.
 
 ## Remaining transport verification
 
-The current automated transport suite covers independent OS processes, QUIC request/response negotiation, Circuit Relay v2 reservation and relayed dialing, WAN-side private-address reachability rejection, a dual-LAN stateful-NAT DCUtR upgrade, and the existing three-swarm authenticated TCP chunk-transfer test. Kademlia provider-record propagation after process restart, QUIC file transfer across separate networks, and additional symmetric-NAT/CGNAT/consumer-router combinations remain release verification items. The manual topology verification matrix below remains required before release.
+The current automated transport suite covers independent OS processes, IPv4 and IPv6 QUIC connectivity, multi-chunk QUIC request/response, Circuit Relay v2 reservation and relayed dialing, provider re-announcement with a stable identity after process restart, WAN-side private-address reachability rejection, a cone-NAT DCUtR upgrade, restrictive-NAT relay fallback, and the existing three-swarm authenticated TCP chunk-transfer test. A full production v3 encrypted file transfer across separate OS processes and QUIC remains release verification, as do true symmetric-NAT/CGNAT/consumer-router combinations. The manual topology verification matrix below remains required before release.
 
 ## Automated tests and multi-node verification
 

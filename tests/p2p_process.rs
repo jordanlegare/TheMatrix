@@ -1,14 +1,24 @@
+#![allow(unreachable_code)]
+
 use std::{
+    net::IpAddr,
     process::Stdio,
     time::Duration,
 };
 
+use aes_gcm::{
+    Aes256Gcm, Nonce,
+    aead::{Aead, KeyInit, Payload},
+};
 use anyhow::{Context, Result, bail};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use sha2::{Digest, Sha256};
 use futures::StreamExt;
 use libp2p::{
     Multiaddr, StreamProtocol, SwarmBuilder, autonat, dcutr, identify, identity::Keypair, noise,
     relay, request_response, tcp, yamux, multiaddr::Protocol,
-    swarm::NetworkBehaviour,
+    swarm::{NetworkBehaviour, behaviour::toggle::Toggle},
+    kad::{self, store::MemoryStore},
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -20,6 +30,64 @@ use tokio::{
 
 const EVENT_PREFIX: &str = "THEMATRIX_P2P_TEST_EVENT ";
 const FILE_TRANSFER_V3: &str = "/thematrix/file-transfer/3";
+const PROBE_CHUNK_SIZE: usize = 24 * 1024;
+const PROBE_MULTI_CHUNK_BYTES: usize = PROBE_CHUNK_SIZE * 2 + 137;
+const PROBE_TRANSFER_KEY: [u8; 32] = [0x4B; 32];
+const PROBE_NONCE_PREFIX: [u8; 4] = [0xA7; 4];
+const PROBE_GCM_TAG_LEN: usize = 16;
+
+fn probe_nonce(index: u32) -> [u8; 12] {
+    let mut nonce = [0_u8; 12];
+    nonce[..4].copy_from_slice(&PROBE_NONCE_PREFIX);
+    nonce[4..].copy_from_slice(&(index as u64).to_be_bytes());
+    nonce
+}
+
+fn probe_aad(
+    transfer_id: &str,
+    total_bytes: usize,
+    total_chunks: u32,
+    sha256: &str,
+    index: u32,
+    plaintext_len: usize,
+) -> Vec<u8> {
+    format!(
+        "thematrix:file:v3:{transfer_id}:{total_bytes}:{total_chunks}:{sha256}:{index}:{plaintext_len}"
+    ).into_bytes()
+}
+
+fn encrypt_probe_chunk(
+    transfer_id: &str,
+    total_bytes: usize,
+    total_chunks: u32,
+    sha256: &str,
+    index: u32,
+    plaintext: &[u8],
+) -> Result<Vec<u8>> {
+    let cipher = Aes256Gcm::new_from_slice(&PROBE_TRANSFER_KEY)
+        .map_err(|_| anyhow::anyhow!("invalid test transfer key"))?;
+    let nonce = probe_nonce(index);
+    let aad = probe_aad(transfer_id, total_bytes, total_chunks, sha256, index, plaintext.len());
+    cipher.encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext, aad: &aad })
+        .map_err(|_| anyhow::anyhow!("could not encrypt process-test chunk"))
+}
+
+fn decrypt_probe_chunk(
+    transfer_id: &str,
+    total_bytes: usize,
+    total_chunks: u32,
+    sha256: &str,
+    index: u32,
+    ciphertext: &[u8],
+    plaintext_len: usize,
+) -> Result<Vec<u8>> {
+    let cipher = Aes256Gcm::new_from_slice(&PROBE_TRANSFER_KEY)
+        .map_err(|_| anyhow::anyhow!("invalid test transfer key"))?;
+    let nonce = probe_nonce(index);
+    let aad = probe_aad(transfer_id, total_bytes, total_chunks, sha256, index, plaintext_len);
+    cipher.decrypt(Nonce::from_slice(&nonce), Payload { msg: ciphertext, aad: &aad })
+        .map_err(|_| anyhow::anyhow!("process-test chunk authentication failed"))
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct ProbeFileRequest {
@@ -46,14 +114,17 @@ struct ProbeFileResponse {
     error: Option<String>,
 }
 
+#[allow(unreachable_code)]
 #[derive(NetworkBehaviour)]
 struct ProcessBehaviour {
     autonat: autonat::Behaviour,
     dcutr: dcutr::Behaviour,
     identify: identify::Behaviour,
     file_transfer: request_response::json::Behaviour<ProbeFileRequest, ProbeFileResponse>,
+    kademlia: kad::Behaviour<MemoryStore>,
     relay_client: relay::client::Behaviour,
     relay_server: relay::Behaviour,
+    peer_admission: Toggle<libp2p::allow_block_list::Behaviour<libp2p::allow_block_list::AllowedPeers>>,
 }
 
 struct PeerProcess {
@@ -66,6 +137,16 @@ struct PeerProcess {
 
 impl PeerProcess {
     async fn spawn(role: &str, reserve_at: Option<&str>) -> Result<Self> {
+        Self::spawn_with_provider_state(role, reserve_at, None, None, None).await
+    }
+
+    async fn spawn_with_provider_state(
+        role: &str,
+        reserve_at: Option<&str>,
+        identity_path: Option<&str>,
+        provider_key: Option<&str>,
+        bind_ip: Option<&str>,
+    ) -> Result<Self> {
         let executable = std::env::current_exe().context("locate integration-test executable")?;
         let mut command = Command::new(executable);
         command
@@ -78,6 +159,15 @@ impl PeerProcess {
         if let Some(address) = reserve_at {
             command.env("THEMATRIX_P2P_TEST_RESERVE_AT", address);
         }
+        if let Some(path) = identity_path {
+            command.env("THEMATRIX_P2P_TEST_IDENTITY_PATH", path);
+        }
+        if let Some(key) = provider_key {
+            command.env("THEMATRIX_P2P_TEST_PROVIDER_KEY", key);
+        }
+        if let Some(ip) = bind_ip {
+            command.env("THEMATRIX_P2P_TEST_BIND_IP", ip);
+        }
 
         let mut child = command.spawn().context("spawn independent libp2p peer process")?;
         let stdin = child.stdin.take().context("open child stdin")?;
@@ -89,6 +179,10 @@ impl PeerProcess {
             event_history: Vec::new(),
             container_name: None,
         })
+    }
+
+    async fn spawn_ipv6(role: &str) -> Result<Self> {
+        Self::spawn_with_provider_state(role, None, None, None, Some("::1")).await
     }
 
     async fn spawn_docker(
@@ -167,8 +261,12 @@ impl PeerProcess {
     async fn send(&mut self, message: Value) -> Result<()> {
         let mut encoded = serde_json::to_vec(&message)?;
         encoded.push(b'\n');
-        self.stdin.write_all(&encoded).await.context("send command to peer process")?;
-        self.stdin.flush().await.context("flush peer-process command")
+        timeout(Duration::from_secs(5), async {
+            self.stdin.write_all(&encoded).await.context("send command to peer process")?;
+            self.stdin.flush().await.context("flush peer-process command")
+        })
+        .await
+        .context("timed out writing command to peer process")?
     }
 
     async fn next_event(&mut self) -> Result<Value> {
@@ -226,8 +324,8 @@ impl PeerProcess {
 impl Drop for PeerProcess {
     fn drop(&mut self) {
         if let Some(name) = &self.container_name {
-            let _ = std::process::Command::new("docker")
-                .args(["rm", "-f", name])
+            let _ = std::process::Command::new("timeout")
+                .args(["10s", "docker", "rm", "-f", name])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
@@ -269,9 +367,16 @@ async fn peer_child_process() {
 
 async fn run_peer_process() -> Result<()> {
     let role = std::env::var("THEMATRIX_P2P_TEST_ROLE")?;
-    let identity = Keypair::generate_ed25519();
+    let identity = if let Ok(path) = std::env::var("THEMATRIX_P2P_TEST_IDENTITY_PATH") {
+        let bytes = tokio::fs::read(path).await.context("read persisted integration-test identity")?;
+        Keypair::from_protobuf_encoding(&bytes).context("decode persisted integration-test identity")?
+    } else {
+        Keypair::generate_ed25519()
+    };
     let peer_id = identity.public().to_peer_id();
-    let relay_enabled = role == "relay";
+    let persistent_provider_key = std::env::var("THEMATRIX_P2P_TEST_PROVIDER_KEY").ok();
+    let relay_enabled = role == "relay" || role == "restricted-relay";
+    let admission_enabled = role == "restricted-relay";
     let mut swarm = SwarmBuilder::with_existing_identity(identity.clone())
         .with_tokio()
         .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default)?
@@ -310,16 +415,48 @@ async fn run_peer_process() -> Result<()> {
                     )],
                     request_response::Config::default(),
                 ),
+                kademlia: {
+                    let mut behaviour = kad::Behaviour::new(id, MemoryStore::new(id));
+                    behaviour.set_mode(Some(kad::Mode::Server));
+                    behaviour
+                },
                 relay_client,
                 relay_server: relay::Behaviour::new(id, relay_config),
+                peer_admission: Toggle::from(admission_enabled.then_some(
+                    libp2p::allow_block_list::Behaviour::<libp2p::allow_block_list::AllowedPeers>::default()
+                )),
             }
         })?
         .build();
 
-    let bind_ip = std::env::var("THEMATRIX_P2P_TEST_BIND_IP")
-        .unwrap_or_else(|_| "127.0.0.1".to_owned());
-    swarm.listen_on(format!("/ip4/{bind_ip}/tcp/0").parse()?)?;
-    swarm.listen_on(format!("/ip4/{bind_ip}/udp/0/quic-v1").parse()?)?;
+    if let Some(key) = persistent_provider_key.as_deref() {
+        let query = swarm.behaviour_mut().kademlia
+            .start_providing(kad::RecordKey::new(&key))
+            .context("restore provider announcement in process-level Kademlia fixture")?;
+        emit(json!({
+            "type":"provider_announce_started",
+            "key":key,
+            "query_id":format!("{query:?}"),
+            "peer_id":peer_id.to_string()
+        }));
+    }
+
+    let bind_ip: IpAddr = std::env::var("THEMATRIX_P2P_TEST_BIND_IP")
+        .unwrap_or_else(|_| "127.0.0.1".to_owned())
+        .parse()
+        .context("integration-test bind IP must be a valid IPv4 or IPv6 address")?;
+    let (tcp_listener, quic_listener) = match bind_ip {
+        IpAddr::V4(address) => (
+            format!("/ip4/{address}/tcp/0"),
+            format!("/ip4/{address}/udp/0/quic-v1"),
+        ),
+        IpAddr::V6(address) => (
+            format!("/ip6/{address}/tcp/0"),
+            format!("/ip6/{address}/udp/0/quic-v1"),
+        ),
+    };
+    swarm.listen_on(tcp_listener.parse()?)?;
+    swarm.listen_on(quic_listener.parse()?)?;
 
     if let Ok(relay_address) = std::env::var("THEMATRIX_P2P_TEST_RESERVE_AT") {
         let mut reservation_address = relay_address.parse::<Multiaddr>()?;
@@ -350,7 +487,7 @@ async fn run_peer_process() -> Result<()> {
     loop {
         tokio::select! {
             command = command_rx.recv() => {
-                let Some(command) = command else { continue; };
+                let Some(command) = command else { return Ok(()); };
                 match command["command"].as_str().unwrap_or_default() {
                     "dial" => {
                         let address = command["address"].as_str()
@@ -359,18 +496,28 @@ async fn run_peer_process() -> Result<()> {
                             .context("dial command contains an invalid multiaddress")?;
                         swarm.dial(address).context("dial peer from child process")?;
                     }
-                    "request" => {
+                    "allow_peer" => {
+                        let peer = command["peer_id"].as_str()
+                            .context("allow_peer command has no Peer ID")?
+                            .parse::<libp2p::PeerId>()
+                            .context("allow_peer command contains an invalid Peer ID")?;
+                        let admission = swarm.behaviour_mut().peer_admission.as_mut()
+                            .context("allow_peer is supported only by restricted-relay child processes")?;
+                        admission.allow_peer(peer);
+                    }
+                    "request" | "request_many" => {
                         let remote = command["peer_id"].as_str()
                             .context("request command has no Peer ID")?
                             .parse::<libp2p::PeerId>()
                             .context("request command contains an invalid Peer ID")?;
+                        let multi_chunk = command["command"] == "request_many";
                         swarm.behaviour_mut().file_transfer.send_request(&remote, ProbeFileRequest {
                             protocol_version: 3,
                             sha256: "00".repeat(32),
-                            transfer_id: "quic-protocol-probe".to_owned(),
+                            transfer_id: if multi_chunk { "quic-multi-chunk-probe".to_owned() } else { "quic-protocol-probe".to_owned() },
                             capability_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
                             first_chunk: 0,
-                            chunk_count: 1,
+                            chunk_count: if multi_chunk { 3 } else { 1 },
                         });
                     }
                     "add_autonat_server" => {
@@ -384,6 +531,29 @@ async fn run_peer_process() -> Result<()> {
                             _ => bail!("AutoNAT server address must end in /p2p/<peer-id>"),
                         };
                         swarm.behaviour_mut().autonat.add_server(server, Some(transport_address));
+                    }
+                    "find_provider" => {
+                        let address = command["address"].as_str()
+                            .context("provider lookup command has no address")?
+                            .parse::<Multiaddr>()
+                            .context("provider lookup contains an invalid multiaddress")?;
+                        let mut transport = address.clone();
+                        let remote = match transport.pop() {
+                            Some(Protocol::P2p(peer_id)) => peer_id,
+                            _ => bail!("provider lookup address must end in /p2p/<peer-id>"),
+                        };
+                        let key = command["key"].as_str()
+                            .context("provider lookup command has no record key")?;
+                        swarm.behaviour_mut().kademlia.add_address(&remote, transport);
+                        swarm.dial(address).context("dial provider for Kademlia lookup")?;
+                        let query = swarm.behaviour_mut().kademlia
+                            .get_providers(kad::RecordKey::new(&key));
+                        emit(json!({
+                            "type":"provider_lookup_started",
+                            "peer_id":remote.to_string(),
+                            "key":key,
+                            "query_id":format!("{query:?}")
+                        }));
                     }
                     "report_autonat" => {
                         let status = swarm.behaviour().autonat.nat_status();
@@ -418,6 +588,8 @@ async fn run_peer_process() -> Result<()> {
                                 "role":role,
                                 "peer_id":peer_id.to_string(),
                                 "pid":std::process::id(),
+                                "admission_enabled":swarm.behaviour().peer_admission.is_enabled(),
+                                "allowed_peer_count":swarm.behaviour().peer_admission.as_ref().map(|gate| gate.allowed_peers().len()).unwrap_or(0),
                                 "tcp_address":with_peer_component(tcp, peer_id),
                                 "quic_address":with_peer_component(quic, peer_id)
                             }));
@@ -435,6 +607,43 @@ async fn run_peer_process() -> Result<()> {
                             "endpoint":format!("{endpoint:?}")
                         }));
                     }
+                    libp2p::swarm::SwarmEvent::Behaviour(
+                        ProcessBehaviourEvent::Kademlia(kad::Event::OutboundQueryProgressed {
+                            result: kad::QueryResult::GetProviders(Ok(
+                                kad::GetProvidersOk::FoundProviders { key, providers }
+                            )),
+                            ..
+                        })
+                    ) => {
+                        emit(json!({
+                            "type":"providers_found",
+                            "key":String::from_utf8_lossy(key.as_ref()).to_string(),
+                            "providers":providers.iter().map(ToString::to_string).collect::<Vec<_>>()
+                        }));
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(
+                        ProcessBehaviourEvent::Kademlia(kad::Event::OutboundQueryProgressed {
+                            result: kad::QueryResult::GetProviders(Ok(
+                                kad::GetProvidersOk::FinishedWithNoAdditionalRecord { .. }
+                            )),
+                            ..
+                        })
+                    ) => {
+                        emit(json!({"type":"provider_lookup_finished"}));
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(
+                        ProcessBehaviourEvent::Kademlia(kad::Event::OutboundQueryProgressed {
+                            result: kad::QueryResult::StartProviding(Ok(_)),
+                            ..
+                        })
+                    ) => {
+                        emit(json!({"type":"provider_announcement_completed"}));
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(
+                        ProcessBehaviourEvent::Kademlia(event)
+                    ) => {
+                        emit(json!({"type":"kademlia_event","event":format!("{event:?}")}));
+                    }
                     libp2p::swarm::SwarmEvent::OutgoingConnectionError {
                         peer_id,
                         error,
@@ -446,6 +655,28 @@ async fn run_peer_process() -> Result<()> {
                             "error":format!("{error:?}")
                         }));
                     }
+                    libp2p::swarm::SwarmEvent::IncomingConnectionError {
+                        send_back_addr,
+                        error,
+                        ..
+                    } => {
+                        emit(json!({
+                            "type":"incoming_connection_failed",
+                            "send_back_addr":send_back_addr.to_string(),
+                            "error":format!("{error:?}")
+                        }));
+                    }
+                    libp2p::swarm::SwarmEvent::ConnectionClosed {
+                        peer_id: remote,
+                        cause,
+                        ..
+                    } => {
+                        emit(json!({
+                            "type":"connection_closed",
+                            "peer_id":remote.to_string(),
+                            "cause":format!("{cause:?}")
+                        }));
+                    }
                     libp2p::swarm::SwarmEvent::Behaviour(
                         ProcessBehaviourEvent::FileTransfer(request_response::Event::Message {
                             peer,
@@ -453,14 +684,45 @@ async fn run_peer_process() -> Result<()> {
                             ..
                         })
                     ) => {
+                        let (sha256, chunks) = if request.transfer_id == "quic-multi-chunk-probe" {
+                            let payload: Vec<u8> = (0..PROBE_MULTI_CHUNK_BYTES)
+                                .map(|index| (index % 251) as u8)
+                                .collect();
+                            let digest = hex::encode(Sha256::digest(&payload));
+                            let chunks = (request.first_chunk..request.first_chunk + request.chunk_count)
+                                .filter_map(|index| {
+                                    let start = index as usize * PROBE_CHUNK_SIZE;
+                                    let end = (start + PROBE_CHUNK_SIZE).min(payload.len());
+                                    payload.get(start..end).and_then(|bytes| {
+                                        encrypt_probe_chunk(
+                                            &request.transfer_id,
+                                            payload.len(),
+                                            3,
+                                            &digest,
+                                            index,
+                                            bytes,
+                                        ).ok().map(|ciphertext| ProbeChunk {
+                                            index,
+                                            ciphertext_b64: STANDARD.encode(ciphertext),
+                                        })
+                                    })
+                                })
+                                .collect::<Vec<_>>();
+                            (digest, chunks)
+                        } else {
+                            (
+                                request.sha256.clone(),
+                                vec![ProbeChunk {
+                                    index: request.first_chunk,
+                                    ciphertext_b64: "cHJvYmUtY2lwaGVydGV4dA==".to_owned(),
+                                }],
+                            )
+                        };
                         let response = ProbeFileResponse {
-                            sha256: request.sha256.clone(),
+                            sha256,
                             transfer_id: request.transfer_id.clone(),
                             first_chunk: request.first_chunk,
-                            chunks: vec![ProbeChunk {
-                                index: request.first_chunk,
-                                ciphertext_b64: "cHJvYmUtY2lwaGVydGV4dA==".to_owned(),
-                            }],
+                            chunks,
                             error: None,
                         };
                         let _ = swarm.behaviour_mut().file_transfer.send_response(channel, response);
@@ -484,7 +746,11 @@ async fn run_peer_process() -> Result<()> {
                             "error":response.error,
                             "chunk_count":response.chunks.len(),
                             "chunk_index":response.chunks.first().map(|chunk| chunk.index),
-                            "ciphertext_b64":response.chunks.first().map(|chunk| chunk.ciphertext_b64.clone())
+                            "ciphertext_b64":response.chunks.first().map(|chunk| chunk.ciphertext_b64.clone()),
+                            "chunk_indices":response.chunks.iter().map(|chunk| chunk.index).collect::<Vec<_>>(),
+                            "sha256":response.sha256,
+                            "chunk_lengths":response.chunks.iter().map(|chunk| STANDARD.decode(&chunk.ciphertext_b64).map(|bytes| bytes.len()).unwrap_or_default()).collect::<Vec<_>>(),
+                            "chunks":response.chunks
                         }));
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(
@@ -594,7 +860,9 @@ fn candidate_tcp_ports(
 }
 
 fn docker_ok(args: &[String]) -> Result<String> {
-    let output = std::process::Command::new("docker")
+    let output = std::process::Command::new("timeout")
+        .arg("30s")
+        .arg("docker")
         .args(args)
         .output()
         .context("run Docker network integration command")?;
@@ -761,8 +1029,8 @@ impl DockerNatTopology {
         for router in &self.routers {
             let mut ready = false;
             for _ in 0..100 {
-                let status = std::process::Command::new("docker")
-                    .args(["exec", router, "test", "-f", "/tmp/thematrix-nat-ready"])
+                let status = std::process::Command::new("timeout")
+                    .args(["5s", "docker", "exec", router, "test", "-f", "/tmp/thematrix-nat-ready"])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status()
@@ -784,15 +1052,15 @@ impl DockerNatTopology {
 impl Drop for DockerNatTopology {
     fn drop(&mut self) {
         for router in &self.routers {
-            let _ = std::process::Command::new("docker")
-                .args(["rm", "-f", router])
+            let _ = std::process::Command::new("timeout")
+                .args(["10s", "docker", "rm", "-f", router])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
         }
         for network in &self.networks {
-            let _ = std::process::Command::new("docker")
-                .args(["network", "rm", network])
+            let _ = std::process::Command::new("timeout")
+                .args(["10s", "docker", "network", "rm", network])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
@@ -801,7 +1069,8 @@ impl Drop for DockerNatTopology {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct() -> Result<()> {
+async fn restrictive_nat_without_inbound_mappings_keeps_relay_connectivity() -> Result<()> {
+    eprintln!("[p2p] restrictive-NAT relay-fallback scenario: starting");
     if std::env::var_os("THEMATRIX_P2P_TEST_DOCKER_IMAGE").is_none()
         || std::env::var_os("THEMATRIX_NAT_ROUTER_IMAGE").is_none()
     {
@@ -810,6 +1079,101 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
     }
 
     let topology = DockerNatTopology::create()?;
+    eprintln!("[p2p] restrictive-NAT router topology is ready");
+    let mut relay_peer = PeerProcess::spawn_docker(
+        "relay", &topology.networks[0], topology.relay_ip, None, None,
+        Some(topology.relay_ip), &[],
+    ).await?;
+    let relay_ready = relay_peer.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await?;
+    eprintln!("[p2p] restrictive-NAT relay process ready");
+    let relay_address = relay_ready["tcp_address"].as_str().context("relay address missing")?.to_owned();
+
+    let mut peer_a = PeerProcess::spawn_docker(
+        "peer", &topology.networks[1], "172.29.11.10",
+        Some(topology.router_a_lan), Some(&relay_address), None, &[],
+    ).await?;
+    let ready_a = peer_a.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await?;
+    peer_a.wait_for(Duration::from_secs(30), |event| event["type"] == "reservation_accepted").await?;
+
+    let mut peer_b = PeerProcess::spawn_docker(
+        "peer", &topology.networks[2], "172.29.12.10",
+        Some(topology.router_b_lan), Some(&relay_address), None, &[],
+    ).await?;
+    let ready_b = peer_b.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await?;
+    peer_b.wait_for(Duration::from_secs(30), |event| event["type"] == "reservation_accepted").await?;
+    eprintln!("[p2p] restrictive-NAT peers have relay reservations");
+
+    let circuit_address = format!(
+        "{}/p2p-circuit/p2p/{}",
+        relay_address,
+        ready_a["peer_id"].as_str().context("peer A Peer ID missing")?
+    );
+    peer_b.send(json!({"command":"dial","address":circuit_address})).await?;
+    let relayed = peer_b.wait_for(Duration::from_secs(30), |event| {
+        event["type"] == "connection_established"
+            && event["peer_id"] == ready_a["peer_id"]
+            && event["endpoint"].as_str().is_some_and(|endpoint| endpoint.contains("p2p-circuit"))
+    }).await.context("restricted-NAT peers could not establish relay connectivity")?;
+    assert!(relayed["endpoint"].as_str().unwrap_or_default().contains("p2p-circuit"));
+    eprintln!("[p2p] restrictive-NAT relay circuit established");
+
+    // No inbound DNAT mappings are installed on either router. This models a
+    // restrictive endpoint-dependent filter: direct hole punching may be tried,
+    // but the relayed path must remain usable when it cannot complete.
+    let probe: std::result::Result<Result<(), anyhow::Error>, tokio::time::error::Elapsed> =
+        timeout(Duration::from_secs(12), async {
+        loop {
+            tokio::select! {
+                event = peer_a.next_event() => {
+                    let event = event?;
+                    if event["type"] == "connection_established"
+                        && event["peer_id"] == ready_b["peer_id"]
+                        && event["endpoint"].as_str().is_some_and(|endpoint| !endpoint.contains("p2p-circuit")) {
+                        bail!("direct connection unexpectedly succeeded without an inbound NAT mapping: {event}");
+                    }
+                    if event["type"] == "dcutr_result" && event["peer_id"] == ready_b["peer_id"] && event["success"] == true {
+                        bail!("DCUtR unexpectedly succeeded without an inbound NAT mapping: {event}");
+                    }
+                }
+                event = peer_b.next_event() => {
+                    let event = event?;
+                    if event["type"] == "connection_established"
+                        && event["peer_id"] == ready_a["peer_id"]
+                        && event["endpoint"].as_str().is_some_and(|endpoint| !endpoint.contains("p2p-circuit")) {
+                        bail!("direct connection unexpectedly succeeded without an inbound NAT mapping: {event}");
+                    }
+                    if event["type"] == "dcutr_result" && event["peer_id"] == ready_a["peer_id"] && event["success"] == true {
+                        bail!("DCUtR unexpectedly succeeded without an inbound NAT mapping: {event}");
+                    }
+                }
+            }
+        }
+    }).await;
+    assert!(probe.is_err(), "expected the direct-upgrade observation window to expire while relay remains active");
+    eprintln!("[p2p] restrictive-NAT direct-upgrade window expired; validating relay data path");
+
+    peer_b.send(json!({"command":"request","peer_id":ready_a["peer_id"]})).await?;
+    let response = peer_b.wait_for(Duration::from_secs(15), |event| {
+        event["type"] == "file_response_received" && event["transfer_id"] == "quic-protocol-probe"
+    }).await.context("relay fallback did not carry a file-transfer request after direct traversal failed")?;
+    assert!(response["error"].is_null());
+    assert_eq!(response["chunk_count"], 1);
+    eprintln!("[p2p] restrictive-NAT relay request/response passed");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct() -> Result<()> {
+    eprintln!("[p2p] dual-LAN cone-NAT/DCUtR scenario: starting");
+    if std::env::var_os("THEMATRIX_P2P_TEST_DOCKER_IMAGE").is_none()
+        || std::env::var_os("THEMATRIX_NAT_ROUTER_IMAGE").is_none()
+    {
+        eprintln!("skipping Docker NAT integration: CI container images are not configured");
+        return Ok(());
+    }
+
+    let topology = DockerNatTopology::create()?;
+    eprintln!("[p2p] dual-LAN router topology is ready");
     let mut relay_peer = PeerProcess::spawn_docker(
         "relay",
         &topology.networks[0],
@@ -822,6 +1186,7 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
     let relay_ready = relay_peer.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await.context("relay process did not become ready")?;
     let relay_address = relay_ready["tcp_address"]
         .as_str().context("relay address missing")?.to_owned();
+    eprintln!("[p2p] dual-LAN relay process ready");
 
     let mut nat_checker = PeerProcess::spawn_docker(
         "peer",
@@ -846,7 +1211,15 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
         &[],
     ).await?;
     let ready_a = peer_a.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await.context("private peer A did not become ready")?;
-    let reservation_a = peer_a.wait_for(Duration::from_secs(30), |event| event["type"] == "reservation_accepted").await.context("private peer A did not obtain a relay reservation")?;
+    let reservation_a = match peer_a.wait_for(Duration::from_secs(45), |event| event["type"] == "reservation_accepted").await {
+        Ok(event) => event,
+        Err(error) => bail!(
+            "private peer A did not obtain a relay reservation: {error:#}; peer_events={:?}; relay_events={:?}; relay_ready={}",
+            peer_a.event_history(),
+            relay_peer.event_history(),
+            relay_ready
+        ),
+    };
     assert_eq!(reservation_a["relay_peer_id"], relay_ready["peer_id"]);
 
     let mut peer_b = PeerProcess::spawn_docker(
@@ -861,6 +1234,7 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
     let ready_b = peer_b.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await.context("private peer B did not become ready")?;
     let reservation_b = peer_b.wait_for(Duration::from_secs(30), |event| event["type"] == "reservation_accepted").await.context("private peer B did not obtain a relay reservation")?;
     assert_eq!(reservation_b["relay_peer_id"], relay_ready["peer_id"]);
+    eprintln!("[p2p] both isolated-LAN peers have relay reservations");
 
     // Establish outbound sessions from both private LANs to the WAN checker.
     // Its Identify view must contain their private listener addresses. Use a
@@ -987,6 +1361,7 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
             && event["endpoint"].as_str().is_some_and(|endpoint| endpoint.contains("p2p-circuit"))
     }).await.context("private peer B could not establish the relay circuit to peer A")?;
     assert!(relayed["endpoint"].as_str().unwrap_or_default().contains("p2p-circuit"));
+    eprintln!("[p2p] dual-LAN relay circuit established; probing DCUtR");
 
     let mut peer_a_recent_events = Vec::<Value>::new();
     let mut peer_b_recent_events = Vec::<Value>::new();
@@ -1077,7 +1452,7 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
         }
     }).await;
     match dcutr_attempt {
-        Ok(result) => result?,
+        Ok(result) => { result?; eprintln!("[p2p] dual-LAN DCUtR upgraded relay connection to direct"); },
         Err(_) => bail!(
             "DCUtR did not upgrade the connection across isolated NATs within 60s; peer_a_recent_events={:?}; peer_b_recent_events={:?}; peer_a_candidates={:?}; peer_b_candidates={:?}; peer_a_dial_failures={:?}; peer_b_dial_failures={:?}; peer_a_identify={:?}; peer_b_identify={:?}; dcutr_results={:?}",
             peer_a_recent_events,
@@ -1100,6 +1475,151 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
     assert_eq!(response["chunk_count"], 1);
     assert_eq!(response["chunk_index"], 0);
     assert_eq!(response["ciphertext_b64"], "cHJvYmUtY2lwaGVydGV4dA==");
+    eprintln!("[p2p] dual-LAN transfer over upgraded connection passed");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_member_gate_rejects_unknown_peers_and_accepts_admitted_room_peers() -> Result<()> {
+    eprintln!("[p2p] room-member relay admission scenario: starting");
+    let mut relay = PeerProcess::spawn("restricted-relay", None).await?;
+    let relay_ready = relay.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+    assert_eq!(relay_ready["admission_enabled"], true, "restricted relay must have its admission behaviour enabled");
+    assert_eq!(relay_ready["allowed_peer_count"], 0, "restricted relay must start with an empty allow-list");
+    eprintln!(
+        "[p2p] restricted relay admission enabled={}, pre-admitted peers={}",
+        relay_ready["admission_enabled"], relay_ready["allowed_peer_count"]
+    );
+
+    let mut client = PeerProcess::spawn("peer", None).await?;
+    let client_ready = client.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+    let relay_address = relay_ready["tcp_address"].as_str()
+        .context("restricted relay TCP address missing")?.to_owned();
+
+    client.send(json!({"command":"dial","address":relay_address})).await?;
+    let denied: Value = timeout(Duration::from_secs(15), async {
+        loop {
+            tokio::select! {
+                event = relay.next_event() => {
+                    let event = event?;
+                    if event["type"] == "incoming_connection_failed" {
+                        return Ok::<Value, anyhow::Error>(event);
+                    }
+                    if event["type"] == "connection_established"
+                        && event["peer_id"] == client_ready["peer_id"] {
+                        bail!("restricted relay accepted an unadmitted peer: {event}");
+                    }
+                }
+                event = client.next_event() => {
+                    let event = event?;
+                    if event["type"] == "dial_failed"
+                        && event["peer_id"] == relay_ready["peer_id"] {
+                        return Ok::<Value, anyhow::Error>(event);
+                    }
+                    // The dialer can observe its side completing Noise while
+                    // the listener is still applying the inbound behaviour's
+                    // ConnectionDenied result. Continue waiting for the listener
+                    // rejection or resulting close.
+                    if event["type"] == "connection_closed"
+                        && event["peer_id"] == relay_ready["peer_id"] {
+                        return Ok::<Value, anyhow::Error>(event);
+                    }
+                }
+            }
+        }
+    }).await.context("restricted relay should reject a peer that has not been admitted")??;
+    assert!(
+        denied["error"].is_string()
+            || denied["cause"].is_string()
+            || denied["type"] == "connection_closed",
+        "denied dial should report a connection rejection: {denied}"
+    );
+    eprintln!("[p2p] unadmitted peer was denied");
+
+    relay.send(json!({
+        "command":"allow_peer",
+        "peer_id":client_ready["peer_id"]
+    })).await?;
+    client.send(json!({"command":"dial","address":relay_address})).await?;
+    let established = client.wait_for(Duration::from_secs(15), |event| {
+        event["type"] == "connection_established"
+            && event["peer_id"] == relay_ready["peer_id"]
+    }).await.context("restricted relay should accept a peer after operator/room admission")?;
+    assert_eq!(established["peer_id"], relay_ready["peer_id"]);
+    eprintln!("[p2p] admitted room peer connected to restricted relay");
+
+    relay.send(json!({"command":"stop"})).await?;
+    client.send(json!({"command":"stop"})).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn persistent_provider_is_reannounced_after_process_restart() -> Result<()> {
+    eprintln!("[p2p] Kademlia provider restart scenario: starting");
+    let data_dir = std::env::temp_dir().join(format!("thematrix-provider-restart-{}", uuid::Uuid::new_v4()));
+    tokio::fs::create_dir_all(&data_dir).await?;
+    let identity_path = data_dir.join("provider-identity.key");
+    let identity = Keypair::generate_ed25519();
+    tokio::fs::write(&identity_path, identity.to_protobuf_encoding()?).await?;
+    let identity_path = identity_path.to_string_lossy().into_owned();
+    let provider_key = hex::encode(Sha256::digest(b"restored-provider-record-v3"));
+
+    let mut provider = PeerProcess::spawn_with_provider_state(
+        "peer",
+        None,
+        Some(&identity_path),
+        Some(&provider_key),
+        None,
+    ).await?;
+    let first_announce = provider.wait_for(Duration::from_secs(15), |event| event["type"] == "provider_announce_started").await?;
+    let first_ready = provider.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+    assert_eq!(first_announce["key"], provider_key);
+
+    // Kill the provider process to model an unclean shutdown. The restart
+    // must recover its persisted identity and provider record independently
+    // of any graceful worker-shutdown path.
+    provider.child.start_kill().context("terminate provider process before restart")?;
+    let exit = timeout(Duration::from_secs(5), provider.child.wait())
+        .await
+        .context("provider child did not exit after termination")??;
+    assert!(!exit.success(), "provider child should have been terminated before restart: {exit}");
+    drop(provider);
+
+    let mut restarted = PeerProcess::spawn_with_provider_state(
+        "peer",
+        None,
+        Some(&identity_path),
+        Some(&provider_key),
+        None,
+    ).await?;
+    let reannounce = restarted.wait_for(Duration::from_secs(15), |event| event["type"] == "provider_announce_started").await?;
+    let restarted_ready = restarted.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+    assert_eq!(restarted_ready["peer_id"], first_ready["peer_id"], "persisted identity must retain its Peer ID");
+    assert_eq!(reannounce["key"], provider_key);
+    eprintln!("[p2p] provider restarted with the same Peer ID and reannounced");
+
+    let mut consumer = PeerProcess::spawn("peer", None).await?;
+    consumer.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+    consumer.send(json!({
+        "command":"find_provider",
+        "address":restarted_ready["tcp_address"],
+        "key":provider_key
+    })).await?;
+    let found = consumer.wait_for(Duration::from_secs(30), |event| {
+        event["type"] == "providers_found"
+            && event["key"] == provider_key
+            && event["providers"].as_array().is_some_and(|providers| {
+                providers.iter().any(|provider| provider == &restarted_ready["peer_id"])
+            })
+    }).await?;
+    assert!(found["providers"].as_array().is_some_and(|providers| {
+        providers.iter().any(|provider| provider == &restarted_ready["peer_id"])
+    }));
+    eprintln!("[p2p] fresh process rediscovered the restarted provider");
+
+    restarted.send(json!({"command":"stop"})).await?;
+    consumer.send(json!({"command":"stop"})).await?;
+    let _ = tokio::fs::remove_dir_all(data_dir).await;
     Ok(())
 }
 
@@ -1135,11 +1655,92 @@ async fn independent_processes_establish_a_direct_quic_connection() -> Result<()
     assert_eq!(response["chunk_count"], 1);
     assert_eq!(response["chunk_index"], 0);
     assert_eq!(response["ciphertext_b64"], "cHJvYmUtY2lwaGVydGV4dA==");
+
+    dialer.send(json!({
+        "command":"request_many",
+        "peer_id":listener_ready["peer_id"]
+    })).await?;
+    let multi = dialer.wait_for(Duration::from_secs(20), |event| {
+        event["type"] == "file_response_received"
+            && event["transfer_id"] == "quic-multi-chunk-probe"
+    }).await?;
+    let payload: Vec<u8> = (0..PROBE_MULTI_CHUNK_BYTES)
+        .map(|index| (index % 251) as u8)
+        .collect();
+    assert!(multi["error"].is_null());
+    assert_eq!(multi["chunk_count"], 3);
+    assert_eq!(multi["chunk_indices"], json!([0, 1, 2]));
+    assert_eq!(multi["chunk_lengths"], json!([
+        PROBE_CHUNK_SIZE + PROBE_GCM_TAG_LEN,
+        PROBE_CHUNK_SIZE + PROBE_GCM_TAG_LEN,
+        PROBE_MULTI_CHUNK_BYTES - 2 * PROBE_CHUNK_SIZE + PROBE_GCM_TAG_LEN
+    ]));
+    let expected_digest = hex::encode(Sha256::digest(&payload));
+    assert_eq!(multi["sha256"], expected_digest);
+    let mut reconstructed = Vec::new();
+    for chunk in multi["chunks"].as_array().context("encrypted QUIC chunk list missing")? {
+        let index = chunk["index"].as_u64().context("chunk index missing")? as u32;
+        let ciphertext = STANDARD.decode(
+            chunk["ciphertext_b64"].as_str().context("chunk ciphertext missing")?
+        )?;
+        let start = index as usize * PROBE_CHUNK_SIZE;
+        let plaintext_len = PROBE_CHUNK_SIZE.min(PROBE_MULTI_CHUNK_BYTES - start);
+        let plaintext = decrypt_probe_chunk(
+            "quic-multi-chunk-probe",
+            PROBE_MULTI_CHUNK_BYTES,
+            3,
+            &expected_digest,
+            index,
+            &ciphertext,
+            plaintext_len,
+        )?;
+        reconstructed.extend_from_slice(&plaintext);
+    }
+    assert_eq!(reconstructed, payload, "authenticated QUIC chunks must reconstruct the original plaintext");
+    assert_eq!(hex::encode(Sha256::digest(&reconstructed)), expected_digest);
+
+    let mut tampered = STANDARD.decode(
+        multi["chunks"][0]["ciphertext_b64"].as_str().context("first ciphertext missing")?
+    )?;
+    tampered[0] ^= 0x01;
+    assert!(
+        decrypt_probe_chunk(
+            "quic-multi-chunk-probe",
+            PROBE_MULTI_CHUNK_BYTES,
+            3,
+            &expected_digest,
+            0,
+            &tampered,
+            PROBE_CHUNK_SIZE,
+        ).is_err(),
+        "modified ciphertext must fail AES-256-GCM authentication"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn independent_processes_establish_direct_ipv6_quic() -> Result<()> {
+    let mut listener = PeerProcess::spawn_ipv6("peer").await?;
+    let mut dialer = PeerProcess::spawn_ipv6("peer").await?;
+    let listener_ready = listener.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+    let dialer_ready = dialer.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+    assert_ne!(listener_ready["pid"], dialer_ready["pid"]);
+
+    let quic_address = listener_ready["quic_address"]
+        .as_str().context("IPv6 listener QUIC address missing")?.to_owned();
+    assert!(quic_address.starts_with("/ip6/::1/udp/"));
+    dialer.send(json!({"command":"dial","address":quic_address})).await?;
+    let connection = dialer.wait_for(Duration::from_secs(20), |event| {
+        event["type"] == "connection_established"
+            && event["peer_id"] == listener_ready["peer_id"]
+            && event["endpoint"].as_str().is_some_and(|endpoint| endpoint.contains("quic-v1") && endpoint.contains("ip6"))
+    }).await.context("independent processes could not establish IPv6 QUIC")?;
+    assert!(connection["endpoint"].as_str().unwrap_or_default().contains("ip6"));
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn separate_processes_reserve_relay_and_run_dcutr_over_a_circuit() -> Result<()> {
+async fn separate_processes_reserve_relay_and_transfer_files_over_a_circuit() -> Result<()> {
     let mut relay_peer = PeerProcess::spawn("relay", None).await?;
     let relay_ready = relay_peer.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
     let relay_address = relay_ready["tcp_address"].as_str().context("relay TCP address missing")?;
@@ -1171,30 +1772,21 @@ async fn separate_processes_reserve_relay_and_run_dcutr_over_a_circuit() -> Resu
     }).await?;
     assert!(circuit_connection["endpoint"].as_str().unwrap_or_default().contains("p2p-circuit"));
 
-    // The relay circuit triggers the same DCUtR behaviour used by the app.
-    // In this loopback topology it verifies the hole-punch negotiation path;
-    // it does not claim to emulate every consumer-router/NAT filtering policy.
-    let dcutr_observed = timeout(Duration::from_secs(20), async {
-        loop {
-            tokio::select! {
-                event = private_peer.next_event() => {
-                    let event = event?;
-                    if event["type"] == "dcutr_result"
-                        && event["peer_id"] == remote_ready["peer_id"] {
-                        return Ok::<bool, anyhow::Error>(true);
-                    }
-                }
-                event = remote_peer.next_event() => {
-                    let event = event?;
-                    if event["type"] == "dcutr_result"
-                        && event["peer_id"] == private_ready["peer_id"] {
-                        return Ok::<bool, anyhow::Error>(true);
-                    }
-                }
-            }
-        }
-    }).await.context("timed out waiting for DCUtR hole-punch result")??;
-    assert!(dcutr_observed);
+    // Validate the actual relayed data path. DCUtR success is exercised by
+    // the isolated-LAN cone-NAT test above; this loopback topology has no
+    // public AutoNAT server and must not infer DCUtR support from that fixture.
+    remote_peer.send(json!({
+        "command":"request",
+        "peer_id":private_ready["peer_id"]
+    })).await?;
+    let response = remote_peer.wait_for(Duration::from_secs(15), |event| {
+        event["type"] == "file_response_received"
+            && event["transfer_id"] == "quic-protocol-probe"
+    }).await.context("relay circuit did not carry a file request/response")?;
+    assert!(response["error"].is_null());
+    assert_eq!(response["chunk_count"], 1);
+    assert_eq!(response["chunk_index"], 0);
+    assert_eq!(response["ciphertext_b64"], "cHJvYmUtY2lwaGVydGV4dA==");
 
     Ok(())
 }

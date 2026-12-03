@@ -593,6 +593,13 @@ impl MatrixController {
         dht::start(listen_port, self.clone()).await
     }
 
+    /// Attach an authenticated room session to a previously offline P2P worker.
+    pub async fn attach_dht(&self, handle: &DhtHandle) -> Result<()> {
+        let room_id = self.current_room_id()?;
+        self.ensure_all_members_authorized(&room_id).await?;
+        handle.attach_matrix(self.clone()).await
+    }
+
     pub async fn send_dht_announcement(&self, message: &str) -> Result<()> {
         let room_id = self.current_room_id()?;
         self.ensure_all_members_authorized(&room_id).await?;

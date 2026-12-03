@@ -2,7 +2,7 @@
 
 TheMatrix is an experimental Rust desktop application for sharing files through end-to-end encrypted Matrix rooms. Its Iced desktop UI uses the Matrix Rust SDK for login, room membership, chat, synchronization, and room encryption. A libp2p overlay provides peer discovery and an optional peer-to-peer file-data path.
 
-> **Project status: alpha prototype.** The application and its network protocol are still evolving. The repository has unit tests and a three-swarm localhost TCP transfer test, but there is no separate-process NAT/relay interoperability suite or independent security audit. Do not rely on it for high-value or highly sensitive data.
+> **Project status: alpha prototype.** The application and its network protocol are still evolving. The repository now includes separate-process QUIC, relayed file-transfer, Kademlia provider-restart, IPv6, and Docker NAT/relay integration tests (including direct DCUtR upgrade and restrictive-NAT relay fallback), alongside unit and three-swarm transfer tests. These tests are not a substitute for broad deployment testing or an independent security audit. Do not rely on it for high-value or highly sensitive data.
 
 ## What is implemented
 
@@ -67,6 +67,8 @@ The P2P v3 sender hashes the source in one pass and encrypts it in a second pass
 
 The sign-in window defaults to **https://matrix.org**, but the homeserver URL can be changed. After signing in, create an encrypted room or enter a room ID or alias to join an existing room. The chat window shows the active room ID, active and invited members, chat messages, and file-share summaries. The searchable, sortable client panel distinguishes Matrix membership (joined/invited), Matrix presence (online/unavailable/offline/unknown), local sender authorization, and libp2p peer connectivity. Matrix presence is shown as unknown until the server supplies presence data; it is not inferred from room membership. The P2P indicator is based on a peer address announced by that Matrix user and an active libp2p connection to that peer. The timeline loads the latest 50 room messages initially and retains up to 500 entries in the running UI.
 
+The sign-in window also provides **Start offline P2P**. This starts the saved libp2p identity, restores cached peer addresses and verified provider snapshots, and attempts to reconnect without Matrix login. Use the Network window to add a known bootstrap multiaddress. Offline mode cannot discover new room members or use Matrix chat, new file offers, or Matrix fallback. Signing in and selecting an encrypted room attaches Matrix discovery and fallback to the existing P2P swarm without restarting it.
+
 The room-access controls have two actions:
 
 - **Allow as sender (local)** adds a Matrix user ID to this installation's local sender allow-list. It does not invite the user to the room.
@@ -84,16 +86,18 @@ Kademlia starts in client mode. It promotes to server mode after connecting to a
 
 ### Listener and firewall ports
 
-The current application starts the worker on **port 4001** and binds IPv4 listeners:
+The application starts the worker on **port 4001** by default. Configure the TCP/UDP port with `THEMATRIX_LISTEN_PORT`. IPv4 listeners are required; IPv6 TCP and QUIC listeners are enabled by default where the host supports IPv6. Set `THEMATRIX_ENABLE_IPV6=false` to disable them:
 
-| Transport | Listener | Purpose |
+| Address family | Transport | Default listener |
 |---|---|---|
-| TCP | **TCP 4001** | libp2p TCP connections |
-| QUIC | **UDP 4001** | libp2p QUIC connections |
+| IPv4 | TCP | **TCP 4001** |
+| IPv4 | QUIC | **UDP 4001** |
+| IPv6 | TCP | **TCP 4001** |
+| IPv6 | QUIC | **UDP 4001** |
 
-The port is currently selected by the application as a fixed default; there is no port setting in the desktop UI. The relay uses these same listeners and does not require a separate relay port.
+The same port number is used for TCP and UDP. There is no listener-port field in the desktop UI. IPv6 is best-effort and does not prevent the application from starting on IPv4 if IPv6 is unavailable. The relay uses these same listeners and does not require a separate relay port.
 
-To make a node directly reachable or allow it to act as a public relay, permit and, when behind a router, forward **both TCP 4001 and UDP 4001** to that machine. Clients using another room member's relay do not need their own inbound port forwarding. The current listeners bind IPv4 only; an IPv6-only host is not currently a supported direct listener or relay endpoint.
+To make a node directly reachable or allow it to act as a public relay, permit and, when behind a router, forward both TCP and UDP on the configured port to that machine. Clients using another room member's relay do not need their own inbound port forwarding. IPv6 reachability also depends on the host and network firewall permitting the relevant inbound TCP/UDP traffic.
 
 ### Reachability and relay behavior
 
@@ -137,8 +141,11 @@ Enable public relay serving explicitly with **THEMATRIX_RELAY_SERVER=true**. Cap
 - **THEMATRIX_RELAY_MAX_CIRCUITS_PER_PEER** (default 2)
 - **THEMATRIX_RELAY_MAX_CIRCUIT_SECONDS** (default 3600)
 - **THEMATRIX_RELAY_MAX_CIRCUIT_BYTES** (default 68719476736; zero means unlimited)
+- **THEMATRIX_RELAY_RESERVATIONS_PER_MINUTE** (default 4 per peer)
+- **THEMATRIX_RELAY_CIRCUITS_PER_MINUTE** (default 12 per peer)
+- **THEMATRIX_RELAY_REQUIRE_ROOM_MEMBERS=true** to require a verified room announcement or an explicit operator-added bootstrap entry before accepting a libp2p connection to this relay node
 
-Circuit Relay v2 still does **not** enforce Matrix room membership. Any libp2p peer that can reach an enabled public relay listener may request and consume the configured relay capacity. The byte budget is per circuit, not a global interface bandwidth cap. It reduces individual-circuit exposure but does not constitute authentication or per-user rate limiting.
+The rate limiters are keyed by remote libp2p Peer ID. Relay v2 does not expose a per-reservation Matrix-membership hook, so the optional room-member mode uses libp2p's connection admission behaviour. It restricts **all inbound and outbound P2P connections on that node**, not only relay reservations. Admitted peers come from authenticated, authorized room announcements, the persistent peer cache, or a multiaddress explicitly entered by the local operator. Withdrawn and locally blocked peers are removed from the allow-list. Keep relay serving disabled unless you intend to operate a relay for a known group. The byte budget is per circuit, not a global interface bandwidth cap.
 
 ### Peer announcements and history replay
 
@@ -155,6 +162,7 @@ The bootstrap-address field in the chat window displays the latest address repor
 - Rust toolchain **1.96 or newer**, including Cargo.
 - A Matrix account on a homeserver that supports end-to-end encrypted rooms.
 - A desktop environment supported by Iced and the native file picker.
+- For offline P2P recovery, cached application data containing the libp2p identity, peer directory, and retained provider snapshots.
 - For direct connectivity or relay service, IPv4 inbound reachability on TCP 4001 and/or UDP 4001. Clients using another peer's relay do not need inbound forwarding.
 
 ### Development build
@@ -234,11 +242,11 @@ On Unix, the application attempts to set mode 0600 on session, allow-list, autom
 - P2P offers are replayed from the most recent 2,500 Matrix room-history events. Completed transfer IDs are recorded locally. V3 partial chunks survive restarts through the disk-backed resume bitmap; old v2 P2P downloads still restart from the beginning if interrupted. Offers older than the history replay window cannot be rediscovered.
 - New P2P shares use streaming protocol v3 and do not use the old whole-file 512 MiB or single-invocation AES-GCM limits. They are bounded by the 32-bit chunk-count representation, disk capacity, and filesystem limits. Legacy v2 P2P offers still use whole-file AES-GCM and full-file buffering.
 - P2P downloads can request batches from up to four providers concurrently and retain authenticated chunks when one provider fails. If discovery or all providers fail, the receiver requests Matrix fallback. The sender must still have the encrypted provider snapshot available; it verifies and reconstructs the file before sending a Matrix v2 transfer under the original transfer ID. Matrix fallback is limited to 512 MiB; larger files remain P2P-only. Transport cancellation and remote recipient progress for outgoing offers are not implemented.
-- Relay serving is opt-in. When enabled, it is not restricted to Matrix room members; configured circuit limits and the per-circuit byte budget reduce resource exposure but are not access control.
-- The listeners are IPv4-only and use TCP and UDP port 4001; there is no IPv6 listener or port configuration UI. On startup, the client attempts UPnP IGD port mappings for both protocols when a compatible router is discoverable. Application-created mappings use a one-hour lease, are refreshed every 30 minutes, and are removed on clean shutdown. Existing router rules are left unchanged. UPnP is best-effort: disabled or unsupported routers, host firewalls, double NAT/CGNAT, and ISP filtering can still prevent inbound connections; relay and Matrix connectivity remain available as fallbacks.
+- Relay serving is opt-in. When enabled, it is not restricted to Matrix room members; capacity, duration, per-circuit byte limits and per-peer request-rate limits reduce resource exposure but are not access control.
+- IPv4 TCP/QUIC and best-effort IPv6 TCP/QUIC listeners use the configured port (default 4001). Set **THEMATRIX_LISTEN_PORT** to change it and **THEMATRIX_ENABLE_IPV6=false** to disable IPv6. On startup, the client attempts UPnP IGD port mappings for both IPv4 protocols when a compatible router is discoverable. Application-created mappings use a one-hour lease, are refreshed every 30 minutes, and are removed on clean shutdown. Existing router rules are left unchanged. UPnP is best-effort: disabled or unsupported routers, host firewalls, double NAT/CGNAT, and ISP filtering can still prevent inbound connections; relay and Matrix connectivity remain available as fallbacks.
 - The relay service is not restricted to Matrix room members. Its limits reduce resource exposure but do not make it a private relay.
 - Drag-and-drop file selection uses native window file-drop events. Iced does not expose those events on Wayland, so use **Browse…** on Wayland desktops.
-- The project has not had independent security review or automated multi-device NAT-traversal interoperability testing.
+- The project has not had an independent security review. Automated NAT tests cover specific Docker-based policies and do not cover the full range of consumer routers, symmetric NAT, CGNAT, ISP filtering, or IPv6 firewall configurations.
 
 ## License
 

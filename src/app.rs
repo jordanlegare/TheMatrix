@@ -89,6 +89,8 @@ pub enum Message {
     BootstrapAddressCopyFieldChanged(String),
     ChatDraftChanged(String),
     Connect,
+    StartOfflineP2p,
+    DhtAttached(Result<(), String>),
     Connected(Result<MatrixController, String>),
     CreateRoom,
     RoomCreated(Result<String, String>),
@@ -159,6 +161,8 @@ pub struct App {
     alert_window: Option<window::Id>,
     network_window: Option<window::Id>,
     dht_starting: bool,
+    dht_offline: bool,
+    dht_attaching: bool,
     room_transition_pending: bool,
     shutting_down: bool,
 }
@@ -210,6 +214,8 @@ impl Default for App {
             alert_window: None,
             network_window: None,
             dht_starting: false,
+            dht_offline: false,
+            dht_attaching: false,
             room_transition_pending: false,
             shutting_down: false,
         }
@@ -221,8 +227,8 @@ pub fn subscription(state: &App) -> Subscription<Message> {
         window::close_events().map(Message::WindowClosed),
         event::listen_with(file_drop_event),
     ];
-    if state.matrix.is_some() {
-        // Drain the Matrix update channel so the active chat window repaints.
+    if state.matrix.is_some() || state.dht.is_some() {
+        // Drain Matrix and P2P update channels so the active windows repaint.
         subscriptions.push(
             iced::time::every(std::time::Duration::from_millis(200))
                 .map(|_| Message::PollRoomUpdates),
@@ -448,6 +454,23 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         Message::FilePathChanged(value) => state.file_path = value,
         Message::BootstrapAddressCopyFieldChanged(value) => state.bootstrap_address_copy_field = value,
         Message::ChatDraftChanged(value) => state.chat_draft = value,
+        Message::StartOfflineP2p => {
+            if state.dht.is_some() || state.dht_starting {
+                return Task::none();
+            }
+            state.dht_starting = true;
+            state.dht_offline = true;
+            state.set_status("Starting cached P2P networking without Matrix…".to_owned());
+            let data_dir = app_data_dir();
+            return Task::perform(
+                async move {
+                    crate::dht::start_offline(crate::dht::configured_listen_port(), data_dir)
+                        .await
+                        .map_err(|error| format!("{error:#}"))
+                },
+                Message::DhtStarted,
+            );
+        }
         Message::Connect => {
             state.busy = true;
             state.set_status("Connecting to Matrix…".to_owned());
@@ -578,15 +601,28 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                         state.room_picker_window.or(state.login_window),
                     ));
                 }
+                if state.dht.is_some() && state.dht_offline && !state.dht_attaching
+                    && let (Some(controller), Some(handle)) = (state.matrix.clone(), state.dht.clone())
+                {
+                    state.dht_attaching = true;
+                    tasks.push(Task::perform(
+                        async move {
+                            controller.attach_dht(&handle).await
+                                .map_err(|error| format!("{error:#}"))
+                        },
+                        Message::DhtAttached,
+                    ));
+                }
                 if state.dht.is_none() && !state.dht_starting
                     && let Some(controller) = state.matrix.clone()
                 {
+                    state.dht_offline = false;
                     state.dht_starting = true;
                     state.set_status("Starting automatic Kademlia discovery; encrypted Matrix file transfer remains available.".to_owned());
                     tasks.push(Task::perform(
                         async move {
                             controller
-                                .start_dht(crate::dht::DEFAULT_LISTEN_PORT)
+                                .start_dht(crate::dht::configured_listen_port())
                                 .await
                                 .map_err(|error| format!("{error:#}"))
                         },
@@ -633,15 +669,45 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                     }
                     state.dht_error_reported = false;
                     state.dht = Some(handle);
-                    state.set_status("Kademlia discovery is running. Direct P2P is used when a peer is reachable; encrypted Matrix remains the fallback.".to_owned());
+                    if state.dht_offline
+                        && state.matrix.as_ref().is_some_and(|controller| controller.active_room_id().is_some())
+                        && let (Some(controller), Some(handle)) = (state.matrix.clone(), state.dht.clone())
+                    {
+                        state.dht_attaching = true;
+                        return Task::perform(
+                            async move {
+                                controller.attach_dht(&handle).await
+                                    .map_err(|error| format!("{error:#}"))
+                            },
+                            Message::DhtAttached,
+                        );
+                    }
+                    state.set_status(if state.dht_offline {
+                        "Offline P2P is running from cached peers and provider snapshots. Select a Matrix room to attach live discovery and enable Matrix fallback."
+                    } else {
+                        "Kademlia discovery is running. Direct P2P is used when a peer is reachable; encrypted Matrix remains the fallback."
+                    }.to_owned());
                 }
                 Err(error) => {
+                    state.dht_offline = false;
                     state.set_status(format!(
                         "Kademlia is unavailable; encrypted Matrix file transfer remains active. {error}"
                     ));
                 }
             }
         },
+        Message::DhtAttached(result) => {
+            state.dht_attaching = false;
+            match result {
+                Ok(()) => {
+                    state.dht_offline = false;
+                    state.set_status("Matrix discovery attached to the running P2P swarm. Cached providers and peers remain active.".to_owned());
+                }
+                Err(error) => {
+                    state.set_status(format!("P2P remains in offline mode; Matrix could not attach: {error}"));
+                }
+            }
+        }
         Message::PollRoomUpdates => {
             let mut updates = Vec::new();
             if let Some(receiver) = state.room_events.as_mut() {
@@ -1047,6 +1113,13 @@ fn login_view(state: &App) -> Element<'_, Message> {
                 .on_press_maybe((!state.busy).then_some(Message::Connect)),
             text("Your Matrix session is saved locally after a successful login.")
                 .size(13),
+            button(if state.dht_starting { "Starting offline P2P…" } else if state.dht.is_some() { "Offline P2P is running" } else { "Start offline P2P" })
+                .on_press_maybe((!state.busy && !state.dht_starting && state.dht.is_none()).then_some(Message::StartOfflineP2p)),
+            text("Offline mode starts the saved P2P identity and cached peers without Matrix. Room discovery, chat, and Matrix fallback become available after sign-in.")
+                .size(12),
+            button("Network")
+                .on_press_maybe(state.dht.is_some().then_some(Message::OpenNetwork)),
+            text(&state._status).size(12),
         ]
         .spacing(16)
         .padding(28)
