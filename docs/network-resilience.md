@@ -88,7 +88,7 @@ The byte budget applies per circuit, not to aggregate interface traffic. It is r
 
 ## Remaining transport verification
 
-The current tests cover provider-catalog persistence and tamper detection, v3 chunk authentication including empty files and tampering, disk resume and final digest verification, and verification of P2P snapshot reconstruction for Matrix fallback. They do not yet establish a complete three-process TCP/QUIC topology or exercise real NAT mappings, Circuit Relay reservations, or DCUtR. The manual three-node verification matrix below remains required before release.
+The automated tests cover provider-catalog persistence and tamper detection, v3 chunk authentication including empty files and tampering, disk resume and final digest verification, P2P snapshot reconstruction for Matrix fallback, and a three-swarm localhost TCP test that downloads different authenticated chunks from two providers concurrently. The three swarms run as test instances in one process; they do not establish separate-process interoperability, Kademlia provider-record propagation, QUIC, real NAT mappings, Circuit Relay reservations, or DCUtR. The manual topology verification matrix below remains required before release.
 
 ## Automated tests and multi-node verification
 
