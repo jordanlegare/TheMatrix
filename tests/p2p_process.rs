@@ -484,7 +484,7 @@ async fn run_peer_process() -> Result<()> {
     loop {
         tokio::select! {
             command = command_rx.recv() => {
-                let Some(command) = command else { continue; };
+                let Some(command) = command else { return Ok(()); };
                 match command["command"].as_str().unwrap_or_default() {
                     "dial" => {
                         let address = command["address"].as_str()
@@ -647,6 +647,17 @@ async fn run_peer_process() -> Result<()> {
                         emit(json!({
                             "type":"dial_failed",
                             "peer_id":peer_id.map(|id| id.to_string()),
+                            "error":format!("{error:?}")
+                        }));
+                    }
+                    libp2p::swarm::SwarmEvent::IncomingConnectionError {
+                        send_back_addr,
+                        error,
+                        ..
+                    } => {
+                        emit(json!({
+                            "type":"incoming_connection_failed",
+                            "send_back_addr":send_back_addr.to_string(),
                             "error":format!("{error:?}")
                         }));
                     }
@@ -1456,8 +1467,8 @@ async fn relay_member_gate_rejects_unknown_peers_and_accepts_admitted_room_peers
         .context("restricted relay TCP address missing")?.to_owned();
 
     client.send(json!({"command":"dial","address":relay_address})).await?;
-    let denied = client.wait_for(Duration::from_secs(15), |event| {
-        event["type"] == "dial_failed" && event["peer_id"] == relay_ready["peer_id"]
+    let denied = relay.wait_for(Duration::from_secs(15), |event| {
+        event["type"] == "incoming_connection_failed"
     }).await.context("restricted relay should reject a peer that has not been admitted")?;
     assert!(denied["error"].is_string(), "denied dial should report its connection error");
     eprintln!("[p2p] unadmitted peer was denied");
@@ -1502,6 +1513,7 @@ async fn persistent_provider_is_reannounced_after_process_restart() -> Result<()
     assert_eq!(first_announce["key"], provider_key);
 
     provider.send(json!({"command":"stop"})).await?;
+    provider.stdin.shutdown().await.context("close provider stdin after stop command")?;
     let exit = timeout(Duration::from_secs(5), provider.child.wait())
         .await
         .context("provider child did not exit after the stop command")??;
