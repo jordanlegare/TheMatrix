@@ -969,19 +969,21 @@ async fn run_node(
                 match command {
                     Command::ProvideFile { offer, path } => {
                         let digest = offer.sha256.clone();
+                        let protocol_version = offer.protocol_version;
+                        let transfer_id = offer.transfer_id.clone();
                         if let Err(error) = provider_catalog.register(offer.clone(), &path).await {
                             warn!(%error, transfer_id = %offer.transfer_id, "could not persist P2P provider snapshot; it will not be advertised");
                             continue;
                         }
-                        provided_files.insert(offer.transfer_id.clone(), SharedFile { offer, path });
+                        provided_files.insert(transfer_id, SharedFile { offer, path });
                         if server_mode && (nat_is_public || active_relay_address.is_some()) {
-                            match swarm.behaviour_mut().kademlia.start_providing(provider_key(&digest, offer.protocol_version)) {
-                                Ok(query) => info!(?query, %digest, "announced P2P file provider in Kademlia"),
-                                Err(error) => warn!(%error, %digest, "could not announce P2P file provider"),
+                            match swarm.behaviour_mut().kademlia.start_providing(provider_key(&digest, protocol_version)) {
+                                Ok(query) => info!(?query, %digest, protocol_version, "announced P2P file provider in Kademlia"),
+                                Err(error) => warn!(%error, %digest, protocol_version, "could not announce P2P file provider"),
                             }
-                        } else if !pending_providers.contains(&(digest.clone(), offer.protocol_version)) {
-                            pending_providers.push((digest.clone(), offer.protocol_version));
-                            info!(%digest, "queued file provider until this node becomes a Kademlia server");
+                        } else if !pending_providers.contains(&(digest.clone(), protocol_version)) {
+                            pending_providers.push((digest.clone(), protocol_version));
+                            info!(%digest, protocol_version, "queued file provider until this node becomes a Kademlia server");
                         }
                     }
                     Command::RequestMatrixFallback { transfer_id } => {
