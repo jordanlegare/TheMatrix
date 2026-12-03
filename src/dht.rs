@@ -1030,6 +1030,9 @@ async fn run_node(
                                 }
                             });
                         } else {
+                            let _ = download_updates.send(format!(
+                                "Cannot fulfill Matrix fallback for {transfer_id} requested by {sender}: the encrypted provider snapshot is not available on this device."
+                            ));
                             warn!(%transfer_id, %sender, "received Matrix fallback request but the encrypted P2P snapshot is not available locally");
                         }
                     }
@@ -2044,6 +2047,7 @@ fn provider_key(digest: &str, protocol_version: u8) -> kad::RecordKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
     use std::collections::{HashMap, HashSet};
     use std::time::Duration;
 
