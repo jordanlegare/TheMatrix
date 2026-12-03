@@ -1820,50 +1820,81 @@ async fn accept_download_batch(
     if chunks.len() != pending.chunk_count as usize {
         bail!("provider returned an incomplete chunk batch");
     }
+
+    let mut newly_received = Vec::<usize>::new();
+    let mut processing_error = None;
+
     for (offset, chunk) in chunks.iter().enumerate() {
-        let expected_index = pending.first_chunk + offset as u32;
-        if chunk.index != expected_index {
-            bail!("provider returned chunks out of order");
+        let result: Result<()> = async {
+            let expected_index = pending.first_chunk + offset as u32;
+            if chunk.index != expected_index {
+                bail!("provider returned chunks out of order");
+            }
+            let index = chunk.index as usize;
+            let ciphertext = transfer::validate_offer_chunk(&state.offer, chunk)?;
+
+            if state.offer.protocol_version == 3 {
+                let plaintext = transfer::decrypt_p2p_chunk(&state.offer, chunk.index, &ciphertext)?;
+                let plaintext_offset = (chunk.index as u64)
+                    .checked_mul(transfer::CHUNK_SIZE as u64)
+                    .context("plaintext chunk offset overflow")?;
+                let resume = state.resume_files.as_mut()
+                    .context("streaming transfer has no disk-backed resume state")?;
+                resume_store::write_chunk(&resume.partial_path, plaintext_offset, &plaintext).await?;
+                if !state.received_chunks[index] {
+                    state.received_chunks[index] = true;
+                    resume.received_chunks[index] = true;
+                    newly_received.push(index);
+                }
+            } else {
+                if state.ciphertext.is_none() {
+                    let capacity = usize::try_from(state.offer.encrypted_bytes)
+                        .context("encrypted P2P file size does not fit this platform")?;
+                    state.ciphertext = Some(vec![0_u8; capacity]);
+                }
+                if !state.received_chunks[index] {
+                    let buffer_offset = index.checked_mul(transfer::CHUNK_SIZE)
+                        .context("ciphertext chunk offset overflow")?;
+                    let end = buffer_offset.checked_add(ciphertext.len())
+                        .context("ciphertext chunk end overflow")?;
+                    let destination = state.ciphertext.as_mut()
+                        .and_then(|buffer| buffer.get_mut(buffer_offset..end))
+                        .context("provider chunk exceeds the v2 ciphertext buffer")?;
+                    destination.copy_from_slice(&ciphertext);
+                    state.received_chunks[index] = true;
+                    newly_received.push(index);
+                }
+            }
+            state.in_flight_chunks.remove(&chunk.index);
+            Ok(())
+        }.await;
+
+        if let Err(error) = result {
+            processing_error = Some(error);
+            break;
         }
-        let index = chunk.index as usize;
-        let ciphertext = transfer::validate_offer_chunk(&state.offer, chunk)?;
-        if state.offer.protocol_version == 3 {
-            let plaintext = transfer::decrypt_p2p_chunk(&state.offer, chunk.index, &ciphertext)?;
-            let resume = state.resume_files.as_mut()
-                .context("streaming transfer has no disk-backed resume state")?;
-            let plaintext_offset = (chunk.index as u64)
-                .checked_mul(transfer::CHUNK_SIZE as u64)
-                .context("plaintext chunk offset overflow")?;
-            resume_store::write_chunk(&resume.partial_path, plaintext_offset, &plaintext).await?;
-            if !state.received_chunks[index] {
-                state.received_chunks[index] = true;
-                resume.received_chunks[index] = true;
-            }
-        } else {
-            if state.ciphertext.is_none() {
-                let capacity = usize::try_from(state.offer.encrypted_bytes)
-                    .context("encrypted P2P file size does not fit this platform")?;
-                state.ciphertext = Some(vec![0_u8; capacity]);
-            }
-            if !state.received_chunks[index] {
-                let buffer_offset = index.checked_mul(transfer::CHUNK_SIZE)
-                    .context("ciphertext chunk offset overflow")?;
-                let end = buffer_offset.checked_add(ciphertext.len())
-                    .context("ciphertext chunk end overflow")?;
-                let destination = state.ciphertext.as_mut()
-                    .and_then(|buffer| buffer.get_mut(buffer_offset..end))
-                    .context("provider chunk exceeds the v2 ciphertext buffer")?;
-                destination.copy_from_slice(&ciphertext);
-                state.received_chunks[index] = true;
-            }
+    }
+
+    if let Some(resume) = state.resume_files.as_mut()
+        && let Err(error) = resume_store::save_progress(&state.offer, resume).await
+    {
+        // Do not claim a chunk is resumably complete unless the updated bitmap
+        // was durably committed. Its bytes can safely be requested again.
+        for index in newly_received {
+            state.received_chunks[index] = false;
+            resume.received_chunks[index] = false;
         }
-        state.in_flight_chunks.remove(&chunk.index);
+        state.next_chunk = state.received_chunks.iter().position(|received| !received)
+            .unwrap_or(state.offer.total_chunks as usize) as u32;
+        return Err(error);
     }
-    if let Some(resume) = state.resume_files.as_mut() {
-        resume_store::save_progress(&state.offer, resume).await?;
-    }
+
     state.next_chunk = state.received_chunks.iter().position(|received| !received)
         .unwrap_or(state.offer.total_chunks as usize) as u32;
+
+    if let Some(error) = processing_error {
+        return Err(error);
+    }
     Ok(state.received_chunks.iter().all(|received| *received))
 }
 
