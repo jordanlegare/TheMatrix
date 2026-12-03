@@ -89,6 +89,7 @@ pub enum Message {
     BootstrapAddressCopyFieldChanged(String),
     ChatDraftChanged(String),
     Connect,
+    StartOfflineP2p,
     Connected(Result<MatrixController, String>),
     CreateRoom,
     RoomCreated(Result<String, String>),
@@ -221,8 +222,8 @@ pub fn subscription(state: &App) -> Subscription<Message> {
         window::close_events().map(Message::WindowClosed),
         event::listen_with(file_drop_event),
     ];
-    if state.matrix.is_some() {
-        // Drain the Matrix update channel so the active chat window repaints.
+    if state.matrix.is_some() || state.dht.is_some() {
+        // Drain Matrix and P2P update channels so the active windows repaint.
         subscriptions.push(
             iced::time::every(std::time::Duration::from_millis(200))
                 .map(|_| Message::PollRoomUpdates),
@@ -448,6 +449,22 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         Message::FilePathChanged(value) => state.file_path = value,
         Message::BootstrapAddressCopyFieldChanged(value) => state.bootstrap_address_copy_field = value,
         Message::ChatDraftChanged(value) => state.chat_draft = value,
+        Message::StartOfflineP2p => {
+            if state.dht.is_some() || state.dht_starting {
+                return Task::none();
+            }
+            state.dht_starting = true;
+            state.set_status("Starting cached P2P networking without Matrix…".to_owned());
+            let data_dir = app_data_dir();
+            return Task::perform(
+                async move {
+                    crate::dht::start_offline(crate::dht::configured_listen_port(), data_dir)
+                        .await
+                        .map_err(|error| format!("{error:#}"))
+                },
+                Message::DhtStarted,
+            );
+        }
         Message::Connect => {
             state.busy = true;
             state.set_status("Connecting to Matrix…".to_owned());
@@ -586,7 +603,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                     tasks.push(Task::perform(
                         async move {
                             controller
-                                .start_dht(crate::dht::DEFAULT_LISTEN_PORT)
+                                .start_dht(crate::dht::configured_listen_port())
                                 .await
                                 .map_err(|error| format!("{error:#}"))
                         },
@@ -633,7 +650,11 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                     }
                     state.dht_error_reported = false;
                     state.dht = Some(handle);
-                    state.set_status("Kademlia discovery is running. Direct P2P is used when a peer is reachable; encrypted Matrix remains the fallback.".to_owned());
+                    state.set_status(if state.matrix.is_some() {
+                        "Kademlia discovery is running. Direct P2P is used when a peer is reachable; encrypted Matrix remains the fallback."
+                    } else {
+                        "Offline P2P is running from cached peers and provider snapshots. Sign in to Matrix to refresh discovery and enable Matrix fallback."
+                    }.to_owned());
                 }
                 Err(error) => {
                     state.set_status(format!(
@@ -1047,6 +1068,11 @@ fn login_view(state: &App) -> Element<'_, Message> {
                 .on_press_maybe((!state.busy).then_some(Message::Connect)),
             text("Your Matrix session is saved locally after a successful login.")
                 .size(13),
+            button(if state.dht_starting { "Starting offline P2P…" } else if state.dht.is_some() { "Offline P2P is running" } else { "Start offline P2P" })
+                .on_press_maybe((!state.busy && !state.dht_starting && state.dht.is_none()).then_some(Message::StartOfflineP2p)),
+            text("Offline mode starts the saved P2P identity and cached peers without Matrix. Room discovery, chat, and Matrix fallback become available after sign-in.")
+                .size(12),
+            text(&state._status).size(12),
         ]
         .spacing(16)
         .padding(28)
