@@ -112,6 +112,7 @@ struct ProbeFileResponse {
     error: Option<String>,
 }
 
+#[allow(unreachable_code)]
 #[derive(NetworkBehaviour)]
 struct ProcessBehaviour {
     autonat: autonat::Behaviour,
