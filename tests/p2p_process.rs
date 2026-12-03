@@ -125,7 +125,7 @@ impl PeerProcess {
             command.arg("-e").arg(format!("THEMATRIX_P2P_TEST_GATEWAY={gateway}"));
         }
         let route_setup = if default_gateway.is_some() {
-            "ip route del default 2>/dev/null || true; ip route add default via \\$THEMATRIX_P2P_TEST_GATEWAY; exec /usr/local/bin/p2p_process --exact peer_child_process --ignored --nocapture"
+            "ip route del default 2>/dev/null || true; ip route add default via $THEMATRIX_P2P_TEST_GATEWAY; exec /usr/local/bin/p2p_process --exact peer_child_process --ignored --nocapture"
         } else {
             "exec /usr/local/bin/p2p_process --exact peer_child_process --ignored --nocapture"
         };
@@ -472,6 +472,257 @@ async fn run_peer_process() -> Result<()> {
             }
         }
     }
+}
+
+fn docker_ok(args: &[String]) -> Result<String> {
+    let output = std::process::Command::new("docker")
+        .args(args)
+        .output()
+        .context("run Docker network integration command")?;
+    if !output.status.success() {
+        bail!(
+            "docker {:?} failed: {}{}",
+            args,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+struct DockerNatTopology {
+    networks: [String; 3],
+    routers: [String; 2],
+    relay_ip: &'static str,
+    checker_ip: &'static str,
+    router_a_wan: &'static str,
+    router_a_lan: &'static str,
+    router_b_wan: &'static str,
+    router_b_lan: &'static str,
+}
+
+impl DockerNatTopology {
+    fn create() -> Result<Self> {
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let topology = Self {
+            networks: [
+                format!("thematrix-wan-{suffix}"),
+                format!("thematrix-lan-a-{suffix}"),
+                format!("thematrix-lan-b-{suffix}"),
+            ],
+            routers: [
+                format!("thematrix-router-a-{suffix}"),
+                format!("thematrix-router-b-{suffix}"),
+            ],
+            relay_ip: "172.29.10.10",
+            checker_ip: "172.29.10.11",
+            router_a_wan: "172.29.10.2",
+            router_a_lan: "172.29.11.1",
+            router_b_wan: "172.29.10.3",
+            router_b_lan: "172.29.12.1",
+        };
+        topology.setup()?;
+        Ok(topology)
+    }
+
+    fn setup(&self) -> Result<()> {
+        let subnets = ["172.29.10.0/24", "172.29.11.0/24", "172.29.12.0/24"];
+        for (network, subnet) in self.networks.iter().zip(subnets) {
+            docker_ok(&[
+                "network".to_owned(),
+                "create".to_owned(),
+                "--driver".to_owned(),
+                "bridge".to_owned(),
+                "--subnet".to_owned(),
+                subnet.to_owned(),
+                network.clone(),
+            ])?;
+        }
+
+        let router_image = std::env::var("THEMATRIX_NAT_ROUTER_IMAGE")
+            .context("Docker NAT-router image is not configured")?;
+        for router in &self.routers {
+            docker_ok(&[
+                "run".to_owned(),
+                "-d".to_owned(),
+                "--name".to_owned(),
+                router.clone(),
+                "--network".to_owned(),
+                "none".to_owned(),
+                "--cap-add".to_owned(),
+                "NET_ADMIN".to_owned(),
+                "--sysctl".to_owned(),
+                "net.ipv4.ip_forward=1".to_owned(),
+                router_image.clone(),
+            ])?;
+        }
+
+        for (router, wan_ip, lan_network, lan_ip) in [
+            (&self.routers[0], self.router_a_wan, &self.networks[1], self.router_a_lan),
+            (&self.routers[1], self.router_b_wan, &self.networks[2], self.router_b_lan),
+        ] {
+            docker_ok(&[
+                "network".to_owned(), "connect".to_owned(),
+                "--ip".to_owned(), wan_ip.to_owned(),
+                self.networks[0].clone(), router.clone(),
+            ])?;
+            docker_ok(&[
+                "network".to_owned(), "connect".to_owned(),
+                "--ip".to_owned(), lan_ip.to_owned(),
+                lan_network.clone(), router.clone(),
+            ])?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DockerNatTopology {
+    fn drop(&mut self) {
+        for router in &self.routers {
+            let _ = std::process::Command::new("docker")
+                .args(["rm", "-f", router])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        for network in &self.networks {
+            let _ = std::process::Command::new("docker")
+                .args(["network", "rm", network])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct() -> Result<()> {
+    if std::env::var_os("THEMATRIX_P2P_TEST_DOCKER_IMAGE").is_none()
+        || std::env::var_os("THEMATRIX_NAT_ROUTER_IMAGE").is_none()
+    {
+        eprintln!("skipping Docker NAT integration: CI container images are not configured");
+        return Ok(());
+    }
+
+    let topology = DockerNatTopology::create()?;
+    let mut relay_peer = PeerProcess::spawn_docker(
+        "relay",
+        &topology.networks[0],
+        topology.relay_ip,
+        None,
+        None,
+        Some(topology.relay_ip),
+    ).await?;
+    let relay_ready = relay_peer.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await?;
+    let relay_address = relay_ready["tcp_address"]
+        .as_str().context("relay address missing")?.to_owned();
+
+    let mut nat_checker = PeerProcess::spawn_docker(
+        "peer",
+        &topology.networks[0],
+        topology.checker_ip,
+        None,
+        None,
+        Some(topology.checker_ip),
+    ).await?;
+    let checker_ready = nat_checker.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await?;
+    let checker_address = checker_ready["tcp_address"]
+        .as_str().context("AutoNAT checker address missing")?.to_owned();
+
+    let mut peer_a = PeerProcess::spawn_docker(
+        "peer",
+        &topology.networks[1],
+        "172.29.11.10",
+        Some(topology.router_a_lan),
+        Some(&relay_address),
+        None,
+    ).await?;
+    let ready_a = peer_a.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await?;
+    let reservation_a = peer_a.wait_for(Duration::from_secs(30), |event| event["type"] == "reservation_accepted").await?;
+    assert_eq!(reservation_a["relay_peer_id"], relay_ready["peer_id"]);
+
+    let mut peer_b = PeerProcess::spawn_docker(
+        "peer",
+        &topology.networks[2],
+        "172.29.12.10",
+        Some(topology.router_b_lan),
+        Some(&relay_address),
+        None,
+    ).await?;
+    let ready_b = peer_b.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await?;
+    let reservation_b = peer_b.wait_for(Duration::from_secs(30), |event| event["type"] == "reservation_accepted").await?;
+    assert_eq!(reservation_b["relay_peer_id"], relay_ready["peer_id"]);
+
+    peer_a.send(json!({"command":"add_autonat_server","address":checker_address})).await?;
+    peer_b.send(json!({"command":"add_autonat_server","address":checker_address})).await?;
+    let nat_a = peer_a.wait_for(Duration::from_secs(45), |event| {
+        event["type"] == "autonat_status" && event["new"] == "Private"
+    }).await?;
+    let nat_b = peer_b.wait_for(Duration::from_secs(45), |event| {
+        event["type"] == "autonat_status" && event["new"] == "Private"
+    }).await?;
+    assert_eq!(nat_a["new"], "Private");
+    assert_eq!(nat_b["new"], "Private");
+
+    let circuit_address = format!(
+        "{}/p2p-circuit/p2p/{}",
+        relay_address,
+        ready_a["peer_id"].as_str().context("NAT peer A Peer ID missing")?
+    );
+    peer_b.send(json!({"command":"dial","address":circuit_address})).await?;
+    let relayed = peer_b.wait_for(Duration::from_secs(30), |event| {
+        event["type"] == "connection_established"
+            && event["peer_id"] == ready_a["peer_id"]
+            && event["endpoint"].as_str().is_some_and(|endpoint| endpoint.contains("p2p-circuit"))
+    }).await?;
+    assert!(relayed["endpoint"].as_str().unwrap_or_default().contains("p2p-circuit"));
+
+    let dcutr_and_direct = timeout(Duration::from_secs(60), async {
+        let mut dcutr_succeeded = false;
+        let mut direct_connection = false;
+        loop {
+            tokio::select! {
+                event = peer_a.next_event() => {
+                    let event = event?;
+                    if event["type"] == "dcutr_result"
+                        && event["peer_id"] == ready_b["peer_id"]
+                        && event["success"] == true {
+                        dcutr_succeeded = true;
+                    }
+                    if event["type"] == "connection_established"
+                        && event["peer_id"] == ready_b["peer_id"]
+                        && event["endpoint"].as_str().is_some_and(|endpoint| !endpoint.contains("p2p-circuit")) {
+                        direct_connection = true;
+                    }
+                }
+                event = peer_b.next_event() => {
+                    let event = event?;
+                    if event["type"] == "dcutr_result"
+                        && event["peer_id"] == ready_a["peer_id"]
+                        && event["success"] == true {
+                        dcutr_succeeded = true;
+                    }
+                    if event["type"] == "connection_established"
+                        && event["peer_id"] == ready_a["peer_id"]
+                        && event["endpoint"].as_str().is_some_and(|endpoint| !endpoint.contains("p2p-circuit")) {
+                        direct_connection = true;
+                    }
+                }
+            }
+            if dcutr_succeeded && direct_connection {
+                return Ok::<(), anyhow::Error>(());
+            }
+        }
+    }).await.context("DCUtR did not upgrade the connection across isolated NATs")??;
+
+    let _ = dcutr_and_direct;
+    peer_b.send(json!({"command":"request","peer_id":ready_a["peer_id"]})).await?;
+    let response = peer_b.wait_for(Duration::from_secs(20), |event| {
+        event["type"] == "file_response_received"
+            && event["transfer_id"] == "quic-protocol-probe"
+    }).await?;
+    assert_eq!(response["error"], "process protocol probe response");
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
