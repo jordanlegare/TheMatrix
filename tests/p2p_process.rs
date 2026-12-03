@@ -11,6 +11,7 @@ use libp2p::{
     Multiaddr, StreamProtocol, SwarmBuilder, autonat, dcutr, identify, identity::Keypair, noise,
     relay, request_response, tcp, yamux, multiaddr::Protocol,
     swarm::NetworkBehaviour,
+    kad::{self, store::MemoryStore},
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -56,6 +57,7 @@ struct ProcessBehaviour {
     dcutr: dcutr::Behaviour,
     identify: identify::Behaviour,
     file_transfer: request_response::json::Behaviour<ProbeFileRequest, ProbeFileResponse>,
+    kademlia: kad::Behaviour<MemoryStore>,
     relay_client: relay::client::Behaviour,
     relay_server: relay::Behaviour,
 }
@@ -70,6 +72,15 @@ struct PeerProcess {
 
 impl PeerProcess {
     async fn spawn(role: &str, reserve_at: Option<&str>) -> Result<Self> {
+        Self::spawn_with_provider_state(role, reserve_at, None, None).await
+    }
+
+    async fn spawn_with_provider_state(
+        role: &str,
+        reserve_at: Option<&str>,
+        identity_path: Option<&str>,
+        provider_key: Option<&str>,
+    ) -> Result<Self> {
         let executable = std::env::current_exe().context("locate integration-test executable")?;
         let mut command = Command::new(executable);
         command
@@ -81,6 +92,12 @@ impl PeerProcess {
             .kill_on_drop(true);
         if let Some(address) = reserve_at {
             command.env("THEMATRIX_P2P_TEST_RESERVE_AT", address);
+        }
+        if let Some(path) = identity_path {
+            command.env("THEMATRIX_P2P_TEST_IDENTITY_PATH", path);
+        }
+        if let Some(key) = provider_key {
+            command.env("THEMATRIX_P2P_TEST_PROVIDER_KEY", key);
         }
 
         let mut child = command.spawn().context("spawn independent libp2p peer process")?;
@@ -273,8 +290,14 @@ async fn peer_child_process() {
 
 async fn run_peer_process() -> Result<()> {
     let role = std::env::var("THEMATRIX_P2P_TEST_ROLE")?;
-    let identity = Keypair::generate_ed25519();
+    let identity = if let Ok(path) = std::env::var("THEMATRIX_P2P_TEST_IDENTITY_PATH") {
+        let bytes = tokio::fs::read(path).await.context("read persisted integration-test identity")?;
+        Keypair::from_protobuf_encoding(&bytes).context("decode persisted integration-test identity")?
+    } else {
+        Keypair::generate_ed25519()
+    };
     let peer_id = identity.public().to_peer_id();
+    let persistent_provider_key = std::env::var("THEMATRIX_P2P_TEST_PROVIDER_KEY").ok();
     let relay_enabled = role == "relay";
     let mut swarm = SwarmBuilder::with_existing_identity(identity.clone())
         .with_tokio()
@@ -314,11 +337,28 @@ async fn run_peer_process() -> Result<()> {
                     )],
                     request_response::Config::default(),
                 ),
+                kademlia: {
+                    let mut behaviour = kad::Behaviour::new(id, MemoryStore::new(id));
+                    behaviour.set_mode(Some(kad::Mode::Server));
+                    behaviour
+                },
                 relay_client,
                 relay_server: relay::Behaviour::new(id, relay_config),
             }
         })?
         .build();
+
+    if let Some(key) = persistent_provider_key.as_deref() {
+        let query = swarm.behaviour_mut().kademlia
+            .start_providing(kad::RecordKey::new(key.as_bytes()))
+            .context("restore provider announcement in process-level Kademlia fixture")?;
+        emit(json!({
+            "type":"provider_announce_started",
+            "key":key,
+            "query_id":format!("{query:?}"),
+            "peer_id":peer_id.to_string()
+        }));
+    }
 
     let bind_ip = std::env::var("THEMATRIX_P2P_TEST_BIND_IP")
         .unwrap_or_else(|_| "127.0.0.1".to_owned());
@@ -390,6 +430,29 @@ async fn run_peer_process() -> Result<()> {
                         };
                         swarm.behaviour_mut().autonat.add_server(server, Some(transport_address));
                     }
+                    "find_provider" => {
+                        let address = command["address"].as_str()
+                            .context("provider lookup command has no address")?
+                            .parse::<Multiaddr>()
+                            .context("provider lookup contains an invalid multiaddress")?;
+                        let mut transport = address.clone();
+                        let remote = match transport.pop() {
+                            Some(Protocol::P2p(peer_id)) => peer_id,
+                            _ => bail!("provider lookup address must end in /p2p/<peer-id>"),
+                        };
+                        let key = command["key"].as_str()
+                            .context("provider lookup command has no record key")?;
+                        swarm.behaviour_mut().kademlia.add_address(&remote, transport);
+                        swarm.dial(address).context("dial provider for Kademlia lookup")?;
+                        let query = swarm.behaviour_mut().kademlia
+                            .get_providers(kad::RecordKey::new(key.as_bytes()));
+                        emit(json!({
+                            "type":"provider_lookup_started",
+                            "peer_id":remote.to_string(),
+                            "key":key,
+                            "query_id":format!("{query:?}")
+                        }));
+                    }
                     "report_autonat" => {
                         let status = swarm.behaviour().autonat.nat_status();
                         emit(json!({
@@ -439,6 +502,46 @@ async fn run_peer_process() -> Result<()> {
                             "peer_id":remote.to_string(),
                             "endpoint":format!("{endpoint:?}")
                         }));
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(
+                        ProcessBehaviourEvent::Kademlia(kad::Event::OutboundQueryProgressed {
+                            result: kad::QueryResult::GetProviders(Ok(
+                                kad::GetProvidersOk::FoundProviders { key, providers }
+                            )),
+                            ..
+                        })
+                    ) => {
+                        emit(json!({
+                            "type":"providers_found",
+                            "key":String::from_utf8_lossy(key.as_ref()).to_string(),
+                            "providers":providers.iter().map(ToString::to_string).collect::<Vec<_>>()
+                        }));
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(
+                        ProcessBehaviourEvent::Kademlia(kad::Event::OutboundQueryProgressed {
+                            result: kad::QueryResult::GetProviders(Ok(
+                                kad::GetProvidersOk::FinishedWithNoAdditionalRecord { key, .. }
+                            )),
+                            ..
+                        })
+                    ) => {
+                        emit(json!({
+                            "type":"provider_lookup_finished",
+                            "key":String::from_utf8_lossy(key.as_ref()).to_string()
+                        }));
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(
+                        ProcessBehaviourEvent::Kademlia(kad::Event::OutboundQueryProgressed {
+                            result: kad::QueryResult::StartProviding(Ok(_)),
+                            ..
+                        })
+                    ) => {
+                        emit(json!({"type":"provider_announcement_completed"}));
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(
+                        ProcessBehaviourEvent::Kademlia(event)
+                    ) => {
+                        emit(json!({"type":"kademlia_event","event":format!("{event:?}")}));
                     }
                     libp2p::swarm::SwarmEvent::OutgoingConnectionError {
                         peer_id,
