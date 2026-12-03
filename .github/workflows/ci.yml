@@ -8,6 +8,7 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -32,6 +33,6 @@ jobs:
         env:
           THEMATRIX_P2P_TEST_DOCKER_IMAGE: thematrix-p2p-process:ci
           THEMATRIX_NAT_ROUTER_IMAGE: thematrix-nat-router:ci
-        run: cargo test --test p2p_process -- --test-threads=1
+        run: timeout --signal=TERM --kill-after=30s 12m cargo test --test p2p_process -- --test-threads=1
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
