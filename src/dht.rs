@@ -252,9 +252,33 @@ impl DhtHandle {
 }
 
 pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHandle> {
+    let data_dir = matrix.data_dir();
+    let downloads_dir = matrix.downloads_dir();
+    start_worker(listen_port, Some(matrix), data_dir, downloads_dir, false).await
+}
+
+/// Start the cached P2P node without logging in to Matrix. This mode restores
+/// the persistent identity, peer directory, and encrypted provider snapshots;
+/// it does not publish room announcements or perform Matrix fallback.
+pub async fn start_offline(listen_port: u16, data_dir: PathBuf) -> Result<DhtHandle> {
+    let downloads_dir = dirs::download_dir()
+        .unwrap_or_else(|| data_dir.join("Downloads"))
+        .join("TheMatrix");
+    start_worker(listen_port, None, data_dir, downloads_dir, false).await
+}
+
+async fn start_worker(
+    listen_port: u16,
+    matrix: Option<MatrixController>,
+    data_dir: PathBuf,
+    downloads_dir: PathBuf,
+    offline_auto_download: bool,
+) -> Result<DhtHandle> {
     if listen_port == 0 {
         bail!("DHT listen port must be between 1 and 65535");
     }
+    tokio::fs::create_dir_all(&data_dir).await
+        .context("could not create P2P application data directory")?;
 
     let (tx, rx) = mpsc::channel::<Command>(64);
     let (errors_tx, errors_rx) = watch::channel::<Option<String>>(None);
@@ -265,45 +289,44 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
     let (peer_connection_details_tx, peer_connection_details_rx) = watch::channel(HashMap::<String, (bool, u64)>::new());
     let (download_updates, _) = broadcast::channel::<String>(128);
     let (transfer_updates, _) = broadcast::channel::<transfer::TransferProgress>(128);
-    let (announcement_tx, mut announcement_rx) = mpsc::channel::<String>(64);
-    let (offer_tx, mut offer_rx) = mpsc::channel::<FileOffer>(64);
-    let (fallback_tx, mut fallback_rx) = mpsc::channel::<(String, String)>(32);
-    matrix.subscribe_dht_announcements(announcement_tx, offer_tx, fallback_tx);
 
-    let command_tx = tx.clone();
-    tokio::spawn(async move {
-        while let Some(address) = announcement_rx.recv().await {
-            if let Some(peer_id) = address.strip_prefix("OFFLINE ") {
-                if command_tx.send(Command::RemoveBootstrap(peer_id.to_owned())).await.is_err() {
+    if let Some(controller) = matrix.as_ref() {
+        let (announcement_tx, mut announcement_rx) = mpsc::channel::<String>(64);
+        let (offer_tx, mut offer_rx) = mpsc::channel::<FileOffer>(64);
+        let (fallback_tx, mut fallback_rx) = mpsc::channel::<(String, String)>(32);
+        controller.subscribe_dht_announcements(announcement_tx, offer_tx, fallback_tx);
+
+        let command_tx = tx.clone();
+        tokio::spawn(async move {
+            while let Some(address) = announcement_rx.recv().await {
+                if let Some(peer_id) = address.strip_prefix("OFFLINE ") {
+                    if command_tx.send(Command::RemoveBootstrap(peer_id.to_owned())).await.is_err() {
+                        break;
+                    }
+                } else if command_tx.send(Command::AddBootstrap(address)).await.is_err() {
                     break;
                 }
-            } else if command_tx.send(Command::AddBootstrap(address)).await.is_err() {
-                break;
             }
-        }
-    });
+        });
 
-    let offer_commands = tx.clone();
-    tokio::spawn(async move {
-        while let Some(offer) = offer_rx.recv().await {
-            if offer_commands
-                .send(Command::DownloadOffer { offer, attempt: 0 })
-                .await
-                .is_err()
-            {
-                break;
+        let offer_commands = tx.clone();
+        tokio::spawn(async move {
+            while let Some(offer) = offer_rx.recv().await {
+                if offer_commands.send(Command::DownloadOffer { offer, attempt: 0 }).await.is_err() {
+                    break;
+                }
             }
-        }
-    });
+        });
 
-    let fallback_commands = tx.clone();
-    tokio::spawn(async move {
-        while let Some((transfer_id, sender)) = fallback_rx.recv().await {
-            if fallback_commands.send(Command::FallbackRequested { transfer_id, sender }).await.is_err() {
-                break;
+        let fallback_commands = tx.clone();
+        tokio::spawn(async move {
+            while let Some((transfer_id, sender)) = fallback_rx.recv().await {
+                if fallback_commands.send(Command::FallbackRequested { transfer_id, sender }).await.is_err() {
+                    break;
+                }
             }
-        }
-    });
+        });
+    }
 
     let worker_errors = errors_tx.clone();
     let worker_updates = download_updates.clone();
@@ -313,6 +336,9 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
         if let Err(error) = run_node(
             listen_port,
             matrix,
+            data_dir,
+            downloads_dir,
+            offline_auto_download,
             rx,
             WorkerChannels {
                 command_sender: worker_command_sender,
@@ -761,7 +787,10 @@ fn relay_server_config() -> relay::Config {
 
 async fn run_node(
     listen_port: u16,
-    matrix: MatrixController,
+    matrix: Option<MatrixController>,
+    data_dir: PathBuf,
+    downloads_dir: PathBuf,
+    offline_auto_download: bool,
     mut commands: mpsc::Receiver<Command>,
     channels: WorkerChannels,
 ) -> Result<()> {
@@ -778,10 +807,10 @@ async fn run_node(
 
     // Reuse a stable libp2p identity so Matrix announcements remain bound to
     // the same peer across application restarts.
-    let identity = load_or_create_identity(&matrix.data_dir()).await?;
-    let mut peer_directory = PeerDirectory::load(&matrix.data_dir()).await
+    let identity = load_or_create_identity(&data_dir).await?;
+    let mut peer_directory = PeerDirectory::load(&data_dir).await
         .context("could not load peer discovery cache")?;
-    let mut provider_catalog = ProviderCatalog::load(&matrix.data_dir()).await
+    let mut provider_catalog = ProviderCatalog::load(&data_dir).await
         .context("could not load persistent P2P provider catalog")?;
     let restored_providers = provider_catalog.restore().await;
     info!(count = restored_providers.len(), "restored persistent encrypted P2P provider snapshots");
@@ -917,8 +946,7 @@ async fn run_node(
     let mut downloads: HashMap<String, DownloadState> = HashMap::new();
     let mut pending_requests: HashMap<request_response::OutboundRequestId, PendingFileRequest> =
         HashMap::new();
-    let downloads_dir = matrix.downloads_dir();
-    let completed_transfer_ids_path = matrix.data_dir().join("completed-p2p-transfers.json");
+    let completed_transfer_ids_path = data_dir.join("completed-p2p-transfers.json");
     let mut completed_transfer_ids = match load_completed_transfer_ids(&completed_transfer_ids_path).await {
         Ok(ids) => ids,
         Err(error) => {
@@ -937,15 +965,15 @@ async fn run_node(
         let mut advertised = candidate;
         advertised.push(Protocol::P2p(*swarm.local_peer_id()));
         current_announcement_addresses = vec![advertised.to_string()];
-        if let Err(error) = publish_peer_announcement(
-            &matrix, &identity, "announce", current_announcement_addresses.clone(),
+        let _ = bootstrap_address_tx.send(Some(advertised.to_string()));
+        if let Err(error) = publish_peer_announcement_if_online(
+            matrix.as_ref(), &identity, "announce", current_announcement_addresses.clone(),
         ).await {
             warn!(%error, "could not publish the candidate peer address");
         } else {
-            announced_any_address = true;
-            candidate_address_announced = true;
-            let _ = bootstrap_address_tx.send(Some(advertised.to_string()));
-            info!(%advertised, "published a signed, unverified peer candidate");
+            announced_any_address = matrix.is_some();
+            candidate_address_announced = matrix.is_some();
+            info!(%advertised, offline = matrix.is_none(), "prepared an unverified peer candidate");
         }
     }
 
@@ -992,9 +1020,9 @@ async fn run_node(
                 }
                 if let Err(error) = peer_directory.save().await { warn!(%error, "could not save peer retry state"); }
             }
-            _ = announcement_timer.tick(), if !current_announcement_addresses.is_empty() => {
-                match publish_peer_announcement(
-                    &matrix, &identity, "announce", current_announcement_addresses.clone(),
+            _ = announcement_timer.tick(), if matrix.is_some() && !current_announcement_addresses.is_empty() => {
+                match publish_peer_announcement_if_online(
+                    matrix.as_ref(), &identity, "announce", current_announcement_addresses.clone(),
                 ).await {
                     Ok(()) => {
                         announced_any_address = true;
@@ -1062,10 +1090,16 @@ async fn run_node(
                         let _ = completed.send(result);
                     }
                     Command::RequestMatrixFallback { transfer_id } => {
-                        if completed_transfer_ids.contains(&transfer_id) || !matrix.auto_download_enabled() {
+                        if completed_transfer_ids.contains(&transfer_id)
+                            || !matrix.as_ref().map(|controller| controller.auto_download_enabled()).unwrap_or(offline_auto_download)
+                        {
                             continue;
                         }
-                        match matrix.request_matrix_fallback(&transfer_id).await {
+                        let Some(matrix_controller) = matrix.as_ref() else {
+                            let _ = download_updates.send(format!("P2P transfer {transfer_id} failed; Matrix fallback is unavailable in offline mode."));
+                            continue;
+                        };
+                        match matrix_controller.request_matrix_fallback(&transfer_id).await {
                             Ok(()) => {
                                 // Treat this offer as handed off so room-history replay
                                 // does not restart the failed P2P attempt after a reboot.
@@ -1092,10 +1126,10 @@ async fn run_node(
                             fallback_served_ids.insert(transfer_id.clone());
                             let offer = shared.offer.clone();
                             let path = shared.path.clone();
-                            let matrix = matrix.clone();
-                            let updates = download_updates.clone();
-                            tokio::spawn(async move {
-                                match matrix.send_p2p_matrix_fallback(&offer, &path).await {
+                            if let Some(matrix_controller) = matrix.clone() {
+                                let updates = download_updates.clone();
+                                tokio::spawn(async move {
+                                    match matrix_controller.send_p2p_matrix_fallback(&offer, &path).await {
                                     Ok(()) => info!(%transfer_id, %sender, "fulfilled P2P fallback request through encrypted Matrix transfer"),
                                     Err(error) => {
                                         let _ = updates.send(format!(
@@ -1104,8 +1138,11 @@ async fn run_node(
                                         ));
                                         warn!(%error, %transfer_id, %sender, "could not fulfill P2P fallback request");
                                     }
-                                }
-                            });
+                                    }
+                                });
+                            } else {
+                                let _ = download_updates.send(format!("Cannot fulfill Matrix fallback for {transfer_id} while running offline."));
+                            }
                         } else {
                             let _ = download_updates.send(format!(
                                 "Cannot fulfill Matrix fallback for {transfer_id} requested by {sender}: the encrypted provider snapshot is not available on this device."
@@ -1114,7 +1151,7 @@ async fn run_node(
                         }
                     }
                     Command::DownloadOffer { offer, attempt } => {
-                        if !matrix.auto_download_enabled() {
+                        if !matrix.as_ref().map(|controller| controller.auto_download_enabled()).unwrap_or(offline_auto_download) {
                             continue;
                         }
                         if completed_transfer_ids.contains(&offer.transfer_id) {
@@ -1323,8 +1360,8 @@ async fn run_node(
                     }
                     Command::Shutdown { completed } => {
                         if announced_any_address
-                            && let Err(error) = publish_peer_announcement(
-                                &matrix, &identity, "withdraw", Vec::new(),
+                            && let Err(error) = publish_peer_announcement_if_online(
+                                matrix.as_ref(), &identity, "withdraw", Vec::new(),
                             ).await
                         {
                             warn!(%error, "could not publish signed peer withdrawal");
@@ -1422,8 +1459,8 @@ async fn run_node(
                                     advertised.push(Protocol::P2p(*swarm.local_peer_id()));
                                 }
                                 current_announcement_addresses = vec![advertised.to_string()];
-                                match publish_peer_announcement(
-                                    &matrix, &identity, "announce", current_announcement_addresses.clone(),
+                                match publish_peer_announcement_if_online(
+                                    matrix.as_ref(), &identity, "announce", current_announcement_addresses.clone(),
                                 ).await {
                                     Ok(()) => {
                                         public_address_announced = true;
@@ -1444,8 +1481,8 @@ async fn run_node(
                                 nat_is_public = false;
                                 if public_address_announced || candidate_address_announced {
                                     current_announcement_addresses.clear();
-                                    if let Err(error) = publish_peer_announcement(
-                                        &matrix, &identity, "withdraw", Vec::new(),
+                                    if let Err(error) = publish_peer_announcement_if_online(
+                                        matrix.as_ref(), &identity, "withdraw", Vec::new(),
                                     ).await {
                                         warn!(%error, "could not withdraw a stale direct address");
                                     }
@@ -1454,8 +1491,8 @@ async fn run_node(
 
                                     if let Some(relayed) = active_relay_address.as_ref() {
                                         current_announcement_addresses = vec![relayed.to_string()];
-                                        if let Err(error) = publish_peer_announcement(
-                                            &matrix, &identity, "announce", current_announcement_addresses.clone(),
+                                        if let Err(error) = publish_peer_announcement_if_online(
+                                            matrix.as_ref(), &identity, "announce", current_announcement_addresses.clone(),
                                         ).await {
                                             warn!(%error, "could not publish the relay fallback address");
                                         } else {
@@ -1483,8 +1520,8 @@ async fn run_node(
 
                             if !nat_is_public {
                                 current_announcement_addresses = vec![relayed.to_string()];
-                                match publish_peer_announcement(
-                                    &matrix, &identity, "announce", current_announcement_addresses.clone(),
+                                match publish_peer_announcement_if_online(
+                                    matrix.as_ref(), &identity, "announce", current_announcement_addresses.clone(),
                                 ).await {
                                     Ok(()) => {
                                         announced_any_address = true;
@@ -1803,6 +1840,18 @@ async fn load_or_create_identity(data_dir: &Path) -> Result<Keypair> {
             Ok(identity)
         }
         Err(error) => Err(error).context("could not read persistent libp2p identity"),
+    }
+}
+
+async fn publish_peer_announcement_if_online(
+    matrix: Option<&MatrixController>,
+    identity: &Keypair,
+    kind: &str,
+    addresses: Vec<String>,
+) -> Result<()> {
+    match matrix {
+        Some(matrix) => publish_peer_announcement(matrix, identity, kind, addresses).await,
+        None => Ok(()),
     }
 }
 
