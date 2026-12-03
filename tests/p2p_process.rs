@@ -190,6 +190,16 @@ impl PeerProcess {
         &self.event_history
     }
 
+    async fn drain_events(&mut self, idle: Duration) -> Result<()> {
+        loop {
+            match timeout(idle, self.next_event()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Ok(()),
+            }
+        }
+    }
+
     async fn wait_for<F>(&mut self, limit: Duration, mut predicate: F) -> Result<Value>
     where
         F: FnMut(&Value) -> bool,
@@ -915,6 +925,48 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
         "WAN peer unexpectedly reached peer B's private-LAN listener: {direct_probe_b}"
     );
     assert!(direct_probe_b["error"].is_string());
+
+    // Drain Identify/candidate events emitted while the outbound checker
+    // sessions were being established. Those observations give us the
+    // external TCP ports opened by each cone-NAT mapping.
+    peer_a.drain_events(Duration::from_millis(300)).await?;
+    peer_b.drain_events(Duration::from_millis(300)).await?;
+
+    let ports_a = candidate_tcp_ports(
+        &peer_a,
+        topology.router_a_wan,
+        observed_a["observed_address"].as_str().context("peer A observed address missing")?,
+        private_lan_address_a,
+    );
+    let ports_b = candidate_tcp_ports(
+        &peer_b,
+        topology.router_b_wan,
+        observed_b["observed_address"].as_str().context("peer B observed address missing")?,
+        private_lan_address_b,
+    );
+    let peer_a_listen_port = tcp_port_for_ip(private_lan_address_a, "172.29.11.10")
+        .context("peer A private TCP listener port missing")?;
+    let peer_b_listen_port = tcp_port_for_ip(private_lan_address_b, "172.29.12.10")
+        .context("peer B private TCP listener port missing")?;
+
+    for port in ports_a {
+        topology.open_tcp_mapping(
+            &topology.routers[0],
+            topology.router_a_wan,
+            port,
+            "172.29.11.10",
+            peer_a_listen_port,
+        )?;
+    }
+    for port in ports_b {
+        topology.open_tcp_mapping(
+            &topology.routers[1],
+            topology.router_b_wan,
+            port,
+            "172.29.12.10",
+            peer_b_listen_port,
+        )?;
+    }
 
     let circuit_address = format!(
         "{}/p2p-circuit/p2p/{}",
