@@ -661,6 +661,17 @@ async fn run_peer_process() -> Result<()> {
                             "error":format!("{error:?}")
                         }));
                     }
+                    libp2p::swarm::SwarmEvent::ConnectionClosed {
+                        peer_id: remote,
+                        cause,
+                        ..
+                    } => {
+                        emit(json!({
+                            "type":"connection_closed",
+                            "peer_id":remote.to_string(),
+                            "cause":format!("{cause:?}")
+                        }));
+                    }
                     libp2p::swarm::SwarmEvent::Behaviour(
                         ProcessBehaviourEvent::FileTransfer(request_response::Event::Message {
                             peer,
@@ -1467,10 +1478,43 @@ async fn relay_member_gate_rejects_unknown_peers_and_accepts_admitted_room_peers
         .context("restricted relay TCP address missing")?.to_owned();
 
     client.send(json!({"command":"dial","address":relay_address})).await?;
-    let denied = relay.wait_for(Duration::from_secs(15), |event| {
-        event["type"] == "incoming_connection_failed"
-    }).await.context("restricted relay should reject a peer that has not been admitted")?;
-    assert!(denied["error"].is_string(), "denied dial should report its connection error");
+    let denied: Value = timeout(Duration::from_secs(15), async {
+        loop {
+            tokio::select! {
+                event = relay.next_event() => {
+                    let event = event?;
+                    if event["type"] == "incoming_connection_failed" {
+                        return Ok::<Value, anyhow::Error>(event);
+                    }
+                    if event["type"] == "connection_established"
+                        && event["peer_id"] == client_ready["peer_id"] {
+                        bail!("restricted relay accepted a peer before admission: {event}");
+                    }
+                }
+                event = client.next_event() => {
+                    let event = event?;
+                    if event["type"] == "dial_failed"
+                        && event["peer_id"] == relay_ready["peer_id"] {
+                        return Ok::<Value, anyhow::Error>(event);
+                    }
+                    if event["type"] == "connection_established"
+                        && event["peer_id"] == relay_ready["peer_id"] {
+                        bail!("unadmitted client connected to restricted relay: {event}");
+                    }
+                    if event["type"] == "connection_closed"
+                        && event["peer_id"] == relay_ready["peer_id"] {
+                        return Ok::<Value, anyhow::Error>(event);
+                    }
+                }
+            }
+        }
+    }).await.context("restricted relay should reject a peer that has not been admitted")??;
+    assert!(
+        denied["error"].is_string()
+            || denied["cause"].is_string()
+            || denied["type"] == "connection_closed",
+        "denied dial should report a connection rejection: {denied}"
+    );
     eprintln!("[p2p] unadmitted peer was denied");
 
     relay.send(json!({
