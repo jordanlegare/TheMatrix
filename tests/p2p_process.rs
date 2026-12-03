@@ -548,30 +548,24 @@ impl DockerNatTopology {
 
         let router_image = std::env::var("THEMATRIX_NAT_ROUTER_IMAGE")
             .context("Docker NAT-router image is not configured")?;
-        for router in &self.routers {
+        for (router, wan_ip, lan_network, lan_ip) in [
+            (&self.routers[0], self.router_a_wan, &self.networks[1], self.router_a_lan),
+            (&self.routers[1], self.router_b_wan, &self.networks[2], self.router_b_lan),
+        ] {
             docker_ok(&[
                 "run".to_owned(),
                 "-d".to_owned(),
                 "--name".to_owned(),
                 router.clone(),
                 "--network".to_owned(),
-                "none".to_owned(),
+                self.networks[0].clone(),
+                "--ip".to_owned(),
+                wan_ip.to_owned(),
                 "--cap-add".to_owned(),
                 "NET_ADMIN".to_owned(),
                 "--sysctl".to_owned(),
                 "net.ipv4.ip_forward=1".to_owned(),
                 router_image.clone(),
-            ])?;
-        }
-
-        for (router, wan_ip, lan_network, lan_ip) in [
-            (&self.routers[0], self.router_a_wan, &self.networks[1], self.router_a_lan),
-            (&self.routers[1], self.router_b_wan, &self.networks[2], self.router_b_lan),
-        ] {
-            docker_ok(&[
-                "network".to_owned(), "connect".to_owned(),
-                "--ip".to_owned(), wan_ip.to_owned(),
-                self.networks[0].clone(), router.clone(),
             ])?;
             docker_ok(&[
                 "network".to_owned(), "connect".to_owned(),
