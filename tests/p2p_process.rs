@@ -4,6 +4,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use sha2::{Digest, Sha256};
 use futures::StreamExt;
 use libp2p::{
     Multiaddr, StreamProtocol, SwarmBuilder, autonat, dcutr, identify, identity::Keypair, noise,
@@ -20,6 +22,8 @@ use tokio::{
 
 const EVENT_PREFIX: &str = "THEMATRIX_P2P_TEST_EVENT ";
 const FILE_TRANSFER_V3: &str = "/thematrix/file-transfer/3";
+const PROBE_CHUNK_SIZE: usize = 24 * 1024;
+const PROBE_MULTI_CHUNK_BYTES: usize = PROBE_CHUNK_SIZE * 2 + 137;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct ProbeFileRequest {
@@ -359,18 +363,19 @@ async fn run_peer_process() -> Result<()> {
                             .context("dial command contains an invalid multiaddress")?;
                         swarm.dial(address).context("dial peer from child process")?;
                     }
-                    "request" => {
+                    "request" | "request_many" => {
                         let remote = command["peer_id"].as_str()
                             .context("request command has no Peer ID")?
                             .parse::<libp2p::PeerId>()
                             .context("request command contains an invalid Peer ID")?;
+                        let multi_chunk = command["command"] == "request_many";
                         swarm.behaviour_mut().file_transfer.send_request(&remote, ProbeFileRequest {
                             protocol_version: 3,
-                            sha256: "00".repeat(32),
-                            transfer_id: "quic-protocol-probe".to_owned(),
+                            sha256: if multi_chunk { "00".repeat(32) } else { "00".repeat(32) },
+                            transfer_id: if multi_chunk { "quic-multi-chunk-probe".to_owned() } else { "quic-protocol-probe".to_owned() },
                             capability_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
                             first_chunk: 0,
-                            chunk_count: 1,
+                            chunk_count: if multi_chunk { 3 } else { 1 },
                         });
                     }
                     "add_autonat_server" => {
@@ -453,14 +458,36 @@ async fn run_peer_process() -> Result<()> {
                             ..
                         })
                     ) => {
+                        let (sha256, chunks) = if request.transfer_id == "quic-multi-chunk-probe" {
+                            let payload: Vec<u8> = (0..PROBE_MULTI_CHUNK_BYTES)
+                                .map(|index| (index % 251) as u8)
+                                .collect();
+                            let digest = hex::encode(Sha256::digest(&payload));
+                            let chunks = (request.first_chunk..request.first_chunk + request.chunk_count)
+                                .filter_map(|index| {
+                                    let start = index as usize * PROBE_CHUNK_SIZE;
+                                    let end = (start + PROBE_CHUNK_SIZE).min(payload.len());
+                                    payload.get(start..end).map(|bytes| ProbeChunk {
+                                        index,
+                                        ciphertext_b64: STANDARD.encode(bytes),
+                                    })
+                                })
+                                .collect::<Vec<_>>();
+                            (digest, chunks)
+                        } else {
+                            (
+                                request.sha256.clone(),
+                                vec![ProbeChunk {
+                                    index: request.first_chunk,
+                                    ciphertext_b64: "cHJvYmUtY2lwaGVydGV4dA==".to_owned(),
+                                }],
+                            )
+                        };
                         let response = ProbeFileResponse {
-                            sha256: request.sha256.clone(),
+                            sha256,
                             transfer_id: request.transfer_id.clone(),
                             first_chunk: request.first_chunk,
-                            chunks: vec![ProbeChunk {
-                                index: request.first_chunk,
-                                ciphertext_b64: "cHJvYmUtY2lwaGVydGV4dA==".to_owned(),
-                            }],
+                            chunks,
                             error: None,
                         };
                         let _ = swarm.behaviour_mut().file_transfer.send_response(channel, response);
@@ -484,7 +511,10 @@ async fn run_peer_process() -> Result<()> {
                             "error":response.error,
                             "chunk_count":response.chunks.len(),
                             "chunk_index":response.chunks.first().map(|chunk| chunk.index),
-                            "ciphertext_b64":response.chunks.first().map(|chunk| chunk.ciphertext_b64.clone())
+                            "ciphertext_b64":response.chunks.first().map(|chunk| chunk.ciphertext_b64.clone()),
+                            "chunk_indices":response.chunks.iter().map(|chunk| chunk.index).collect::<Vec<_>>(),
+                            "sha256":response.sha256,
+                            "chunk_lengths":response.chunks.iter().map(|chunk| STANDARD.decode(&chunk.ciphertext_b64).map(|bytes| bytes.len()).unwrap_or_default()).collect::<Vec<_>>()
                         }));
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(
@@ -1135,6 +1165,27 @@ async fn independent_processes_establish_a_direct_quic_connection() -> Result<()
     assert_eq!(response["chunk_count"], 1);
     assert_eq!(response["chunk_index"], 0);
     assert_eq!(response["ciphertext_b64"], "cHJvYmUtY2lwaGVydGV4dA==");
+
+    dialer.send(json!({
+        "command":"request_many",
+        "peer_id":listener_ready["peer_id"]
+    })).await?;
+    let multi = dialer.wait_for(Duration::from_secs(20), |event| {
+        event["type"] == "file_response_received"
+            && event["transfer_id"] == "quic-multi-chunk-probe"
+    }).await?;
+    let payload: Vec<u8> = (0..PROBE_MULTI_CHUNK_BYTES)
+        .map(|index| (index % 251) as u8)
+        .collect();
+    assert!(multi["error"].is_null());
+    assert_eq!(multi["chunk_count"], 3);
+    assert_eq!(multi["chunk_indices"], json!([0, 1, 2]));
+    assert_eq!(multi["chunk_lengths"], json!([
+        PROBE_CHUNK_SIZE,
+        PROBE_CHUNK_SIZE,
+        PROBE_MULTI_CHUNK_BYTES - 2 * PROBE_CHUNK_SIZE
+    ]));
+    assert_eq!(multi["sha256"], hex::encode(Sha256::digest(&payload)));
     Ok(())
 }
 
