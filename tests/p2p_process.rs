@@ -714,29 +714,48 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
     let reservation_b = peer_b.wait_for(Duration::from_secs(30), |event| event["type"] == "reservation_accepted").await.context("private peer B did not obtain a relay reservation")?;
     assert_eq!(reservation_b["relay_peer_id"], relay_ready["peer_id"]);
 
-    // Connect the private peers to a checker on the WAN segment. Its Identify
-    // view must contain only their private-LAN listener addresses, and dialing
-    // that address from the WAN must fail before relay connectivity is tested.
-    peer_a.send(json!({"command":"add_autonat_server","address":checker_address})).await?;
-    peer_b.send(json!({"command":"add_autonat_server","address":checker_address})).await?;
+    // Establish outbound sessions from both private LANs to the WAN checker.
+    // Its Identify view must contain their private listener addresses, and
+    // direct dials from the WAN to either address must fail.
+    peer_a.send(json!({"command":"dial","address":checker_address})).await?;
     let observed_a = nat_checker.wait_for(Duration::from_secs(20), |event| {
         event["type"] == "identify_received" && event["peer_id"] == ready_a["peer_id"]
     }).await.context("WAN checker did not observe private peer A")?;
-    let private_lan_address = observed_a["listen_addresses"].as_array()
+    let private_lan_address_a = observed_a["listen_addresses"].as_array()
         .and_then(|addresses| addresses.iter().filter_map(Value::as_str)
             .find(|address| address.starts_with("/ip4/172.29.11.10/tcp/")))
         .context("peer A did not advertise its private-LAN TCP listener")?;
-    let unreachable_address = with_peer_component(
-        private_lan_address,
+    let unreachable_address_a = with_peer_component(
+        private_lan_address_a,
         ready_a["peer_id"].as_str().context("peer A Peer ID missing")?
             .parse::<libp2p::PeerId>()?,
     );
-    nat_checker.send(json!({"command":"dial","address":unreachable_address})).await?;
-    let rejected_direct_dial = nat_checker.wait_for(Duration::from_secs(10), |event| {
+    nat_checker.send(json!({"command":"dial","address":unreachable_address_a})).await?;
+    let rejected_direct_dial_a = nat_checker.wait_for(Duration::from_secs(10), |event| {
         event["type"] == "dial_failed"
             && event["peer_id"] == ready_a["peer_id"]
-    }).await.context("WAN peer unexpectedly reached private-LAN listener directly")?;
-    assert!(rejected_direct_dial["error"].is_string());
+    }).await.context("WAN peer unexpectedly reached peer A's private-LAN listener")?;
+    assert!(rejected_direct_dial_a["error"].is_string());
+
+    peer_b.send(json!({"command":"dial","address":checker_address})).await?;
+    let observed_b = nat_checker.wait_for(Duration::from_secs(20), |event| {
+        event["type"] == "identify_received" && event["peer_id"] == ready_b["peer_id"]
+    }).await.context("WAN checker did not observe private peer B")?;
+    let private_lan_address_b = observed_b["listen_addresses"].as_array()
+        .and_then(|addresses| addresses.iter().filter_map(Value::as_str)
+            .find(|address| address.starts_with("/ip4/172.29.12.10/tcp/")))
+        .context("peer B did not advertise its private-LAN TCP listener")?;
+    let unreachable_address_b = with_peer_component(
+        private_lan_address_b,
+        ready_b["peer_id"].as_str().context("peer B Peer ID missing")?
+            .parse::<libp2p::PeerId>()?,
+    );
+    nat_checker.send(json!({"command":"dial","address":unreachable_address_b})).await?;
+    let rejected_direct_dial_b = nat_checker.wait_for(Duration::from_secs(10), |event| {
+        event["type"] == "dial_failed"
+            && event["peer_id"] == ready_b["peer_id"]
+    }).await.context("WAN peer unexpectedly reached peer B's private-LAN listener")?;
+    assert!(rejected_direct_dial_b["error"].is_string());
 
     let circuit_address = format!(
         "{}/p2p-circuit/p2p/{}",
