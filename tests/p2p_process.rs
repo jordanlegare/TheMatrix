@@ -1,4 +1,5 @@
 use std::{
+    net::IpAddr,
     process::Stdio,
     time::Duration,
 };
@@ -72,7 +73,7 @@ struct PeerProcess {
 
 impl PeerProcess {
     async fn spawn(role: &str, reserve_at: Option<&str>) -> Result<Self> {
-        Self::spawn_with_provider_state(role, reserve_at, None, None).await
+        Self::spawn_with_provider_state(role, reserve_at, None, None, None).await
     }
 
     async fn spawn_with_provider_state(
@@ -80,6 +81,7 @@ impl PeerProcess {
         reserve_at: Option<&str>,
         identity_path: Option<&str>,
         provider_key: Option<&str>,
+        bind_ip: Option<&str>,
     ) -> Result<Self> {
         let executable = std::env::current_exe().context("locate integration-test executable")?;
         let mut command = Command::new(executable);
@@ -99,6 +101,9 @@ impl PeerProcess {
         if let Some(key) = provider_key {
             command.env("THEMATRIX_P2P_TEST_PROVIDER_KEY", key);
         }
+        if let Some(ip) = bind_ip {
+            command.env("THEMATRIX_P2P_TEST_BIND_IP", ip);
+        }
 
         let mut child = command.spawn().context("spawn independent libp2p peer process")?;
         let stdin = child.stdin.take().context("open child stdin")?;
@@ -110,6 +115,10 @@ impl PeerProcess {
             event_history: Vec::new(),
             container_name: None,
         })
+    }
+
+    async fn spawn_ipv6(role: &str) -> Result<Self> {
+        Self::spawn_with_provider_state(role, None, None, None, Some("::1")).await
     }
 
     async fn spawn_docker(
@@ -360,10 +369,22 @@ async fn run_peer_process() -> Result<()> {
         }));
     }
 
-    let bind_ip = std::env::var("THEMATRIX_P2P_TEST_BIND_IP")
-        .unwrap_or_else(|_| "127.0.0.1".to_owned());
-    swarm.listen_on(format!("/ip4/{bind_ip}/tcp/0").parse()?)?;
-    swarm.listen_on(format!("/ip4/{bind_ip}/udp/0/quic-v1").parse()?)?;
+    let bind_ip: IpAddr = std::env::var("THEMATRIX_P2P_TEST_BIND_IP")
+        .unwrap_or_else(|_| "127.0.0.1".to_owned())
+        .parse()
+        .context("integration-test bind IP must be a valid IPv4 or IPv6 address")?;
+    let (tcp_listener, quic_listener) = match bind_ip {
+        IpAddr::V4(address) => (
+            format!("/ip4/{address}/tcp/0"),
+            format!("/ip4/{address}/udp/0/quic-v1"),
+        ),
+        IpAddr::V6(address) => (
+            format!("/ip6/{address}/tcp/0"),
+            format!("/ip6/{address}/udp/0/quic-v1"),
+        ),
+    };
+    swarm.listen_on(tcp_listener.parse()?)?;
+    swarm.listen_on(quic_listener.parse()?)?;
 
     if let Ok(relay_address) = std::env::var("THEMATRIX_P2P_TEST_RESERVE_AT") {
         let mut reservation_address = relay_address.parse::<Multiaddr>()?;
@@ -1334,6 +1355,7 @@ async fn persistent_provider_is_reannounced_after_process_restart() -> Result<()
         None,
         Some(&identity_path),
         Some(&provider_key),
+        None,
     ).await?;
     let first_ready = provider.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
     let first_announce = provider.wait_for(Duration::from_secs(15), |event| event["type"] == "provider_announce_started").await?;
@@ -1349,6 +1371,7 @@ async fn persistent_provider_is_reannounced_after_process_restart() -> Result<()
         None,
         Some(&identity_path),
         Some(&provider_key),
+        None,
     ).await?;
     let restarted_ready = restarted.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
     assert_eq!(restarted_ready["peer_id"], first_ready["peer_id"], "persisted identity must retain its Peer ID");
@@ -1432,6 +1455,27 @@ async fn independent_processes_establish_a_direct_quic_connection() -> Result<()
         PROBE_MULTI_CHUNK_BYTES - 2 * PROBE_CHUNK_SIZE
     ]));
     assert_eq!(multi["sha256"], hex::encode(Sha256::digest(&payload)));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn independent_processes_establish_direct_ipv6_quic() -> Result<()> {
+    let mut listener = PeerProcess::spawn_ipv6("peer").await?;
+    let mut dialer = PeerProcess::spawn_ipv6("peer").await?;
+    let listener_ready = listener.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+    let dialer_ready = dialer.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+    assert_ne!(listener_ready["pid"], dialer_ready["pid"]);
+
+    let quic_address = listener_ready["quic_address"]
+        .as_str().context("IPv6 listener QUIC address missing")?.to_owned();
+    assert!(quic_address.starts_with("/ip6/::1/udp/"));
+    dialer.send(json!({"command":"dial","address":quic_address})).await?;
+    let connection = dialer.wait_for(Duration::from_secs(20), |event| {
+        event["type"] == "connection_established"
+            && event["peer_id"] == listener_ready["peer_id"]
+            && event["endpoint"].as_str().is_some_and(|endpoint| endpoint.contains("quic-v1") && endpoint.contains("ip6"))
+    }).await.context("independent processes could not establish IPv6 QUIC")?;
+    assert!(connection["endpoint"].as_str().unwrap_or_default().contains("ip6"));
     Ok(())
 }
 
