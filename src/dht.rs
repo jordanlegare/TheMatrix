@@ -1430,9 +1430,9 @@ async fn run_node(
                                 bail!("Matrix is already attached to this P2P worker");
                             }
                             let addresses = current_announcement_addresses.clone();
-                            spawn_matrix_bridges(controller.clone(), command_sender.clone());
-                            matrix = Some(controller.clone());
                             if !addresses.is_empty() {
+                                // Publish first so a failed Matrix operation leaves
+                                // this worker fully offline and safe to retry.
                                 publish_peer_announcement(
                                     &controller,
                                     &identity,
@@ -1444,6 +1444,8 @@ async fn run_node(
                                 public_address_announced = nat_is_public;
                                 let _ = bootstrap_address_tx.send(addresses.first().cloned());
                             }
+                            spawn_matrix_bridges(controller.clone(), command_sender.clone());
+                            matrix = Some(controller);
                             if server_mode {
                                 publish_pending_providers(
                                     &mut swarm,
