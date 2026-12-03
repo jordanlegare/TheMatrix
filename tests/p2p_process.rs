@@ -60,6 +60,7 @@ struct PeerProcess {
     child: Child,
     stdin: ChildStdin,
     output: Lines<BufReader<ChildStdout>>,
+    event_history: Vec<Value>,
     container_name: Option<String>,
 }
 
@@ -85,6 +86,7 @@ impl PeerProcess {
             child,
             stdin,
             output: BufReader::new(stdout).lines(),
+            event_history: Vec::new(),
             container_name: None,
         })
     }
@@ -157,6 +159,7 @@ impl PeerProcess {
             child,
             stdin,
             output: BufReader::new(stdout).lines(),
+            event_history: Vec::new(),
             container_name: Some(name),
         })
     }
@@ -176,8 +179,15 @@ impl PeerProcess {
             let Some(payload) = line.strip_prefix(EVENT_PREFIX) else {
                 continue;
             };
-            return serde_json::from_str(payload).context("parse peer-process event");
+            let event: Value = serde_json::from_str(payload)
+                .context("parse peer-process event")?;
+            self.event_history.push(event.clone());
+            return Ok(event);
         }
+    }
+
+    fn event_history(&self) -> &[Value] {
+        &self.event_history
     }
 
     async fn wait_for<F>(&mut self, limit: Duration, mut predicate: F) -> Result<Value>
@@ -535,6 +545,41 @@ async fn run_peer_process() -> Result<()> {
     }
 }
 
+fn tcp_port_for_ip(address: &str, ip: &str) -> Option<u16> {
+    let prefix = format!("/ip4/{ip}/tcp/");
+    address
+        .strip_prefix(&prefix)?
+        .split('/')
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn candidate_tcp_ports(
+    peer: &PeerProcess,
+    router_wan_ip: &str,
+    observed_address: &str,
+    private_listener: &str,
+) -> Vec<u16> {
+    let mut ports = peer
+        .event_history()
+        .iter()
+        .filter(|event| event["type"] == "external_addr_candidate")
+        .filter_map(|event| event["address"].as_str())
+        .filter_map(|address| tcp_port_for_ip(address, router_wan_ip))
+        .collect::<Vec<_>>();
+    if let Some(port) = tcp_port_for_ip(observed_address, router_wan_ip) {
+        ports.push(port);
+    }
+    if let Some(port) = tcp_port_for_ip(private_listener, &private_listener
+        .split('/').nth(2).unwrap_or_default()) {
+        ports.push(port);
+    }
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
 fn docker_ok(args: &[String]) -> Result<String> {
     let output = std::process::Command::new("docker")
         .args(args)
@@ -586,6 +631,66 @@ impl DockerNatTopology {
         };
         topology.setup()?;
         Ok(topology)
+    }
+
+    fn open_tcp_mapping(
+        &self,
+        router: &str,
+        router_wan_ip: &str,
+        external_port: u16,
+        peer_lan_ip: &str,
+        peer_listen_port: u16,
+    ) -> Result<()> {
+        let port = external_port.to_string();
+        let listen_port = peer_listen_port.to_string();
+        let target = format!("{peer_lan_ip}:{peer_listen_port}");
+        docker_ok(&[
+            "exec".to_owned(),
+            router.to_owned(),
+            "iptables".to_owned(),
+            "-t".to_owned(),
+            "nat".to_owned(),
+            "-I".to_owned(),
+            "PREROUTING".to_owned(),
+            "1".to_owned(),
+            "-i".to_owned(),
+            "eth0".to_owned(),
+            "-d".to_owned(),
+            router_wan_ip.to_owned(),
+            "-p".to_owned(),
+            "tcp".to_owned(),
+            "--dport".to_owned(),
+            port,
+            "-j".to_owned(),
+            "DNAT".to_owned(),
+            "--to-destination".to_owned(),
+            target,
+        ])?;
+        docker_ok(&[
+            "exec".to_owned(),
+            router.to_owned(),
+            "iptables".to_owned(),
+            "-I".to_owned(),
+            "FORWARD".to_owned(),
+            "1".to_owned(),
+            "-i".to_owned(),
+            "eth0".to_owned(),
+            "-o".to_owned(),
+            "eth1".to_owned(),
+            "-p".to_owned(),
+            "tcp".to_owned(),
+            "-d".to_owned(),
+            peer_lan_ip.to_owned(),
+            "--dport".to_owned(),
+            listen_port,
+            "-m".to_owned(),
+            "conntrack".to_owned(),
+            "--ctstate".to_owned(),
+            "NEW".to_owned(),
+            "-j".to_owned(),
+            "ACCEPT".to_owned(),
+        ])?;
+        Ok(())
     }
 
     fn setup(&self) -> Result<()> {
