@@ -15,7 +15,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout, Command},
     sync::mpsc,
-    time::timeout,
+    time::{timeout, timeout_at},
 };
 
 const EVENT_PREFIX: &str = "THEMATRIX_P2P_TEST_EVENT ";
@@ -176,16 +176,22 @@ impl PeerProcess {
     where
         F: FnMut(&Value) -> bool,
     {
-        timeout(limit, async {
-            loop {
-                let event = self.next_event().await?;
-                if predicate(&event) {
-                    return Ok(event);
+        let deadline = tokio::time::Instant::now() + limit;
+        let mut last_event = Value::Null;
+        loop {
+            match timeout_at(deadline, self.next_event()).await {
+                Ok(Ok(event)) => {
+                    if predicate(&event) {
+                        return Ok(event);
+                    }
+                    last_event = event;
                 }
+                Ok(Err(error)) => return Err(error),
+                Err(_) => bail!(
+                    "timed out after {limit:?} waiting for peer-process event; last event: {last_event}"
+                ),
             }
-        })
-        .await
-        .context("timed out waiting for peer-process event")?
+        }
     }
 }
 
@@ -649,7 +655,7 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
         None,
         Some(topology.relay_ip),
     ).await?;
-    let relay_ready = relay_peer.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await?;
+    let relay_ready = relay_peer.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await.context("relay process did not become ready")?;
     let relay_address = relay_ready["tcp_address"]
         .as_str().context("relay address missing")?.to_owned();
 
@@ -661,7 +667,7 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
         None,
         Some(topology.checker_ip),
     ).await?;
-    let checker_ready = nat_checker.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await?;
+    let checker_ready = nat_checker.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await.context("AutoNAT checker process did not become ready")?;
     let checker_address = checker_ready["tcp_address"]
         .as_str().context("AutoNAT checker address missing")?.to_owned();
 
@@ -673,8 +679,8 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
         Some(&relay_address),
         None,
     ).await?;
-    let ready_a = peer_a.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await?;
-    let reservation_a = peer_a.wait_for(Duration::from_secs(30), |event| event["type"] == "reservation_accepted").await?;
+    let ready_a = peer_a.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await.context("private peer A did not become ready")?;
+    let reservation_a = peer_a.wait_for(Duration::from_secs(30), |event| event["type"] == "reservation_accepted").await.context("private peer A did not obtain a relay reservation")?;
     assert_eq!(reservation_a["relay_peer_id"], relay_ready["peer_id"]);
 
     let mut peer_b = PeerProcess::spawn_docker(
@@ -685,8 +691,8 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
         Some(&relay_address),
         None,
     ).await?;
-    let ready_b = peer_b.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await?;
-    let reservation_b = peer_b.wait_for(Duration::from_secs(30), |event| event["type"] == "reservation_accepted").await?;
+    let ready_b = peer_b.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await.context("private peer B did not become ready")?;
+    let reservation_b = peer_b.wait_for(Duration::from_secs(30), |event| event["type"] == "reservation_accepted").await.context("private peer B did not obtain a relay reservation")?;
     assert_eq!(reservation_b["relay_peer_id"], relay_ready["peer_id"]);
 
     peer_a.send(json!({"command":"add_autonat_server","address":checker_address})).await?;
@@ -695,10 +701,10 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
     peer_b.send(json!({"command":"report_autonat"})).await?;
     let nat_a = peer_a.wait_for(Duration::from_secs(45), |event| {
         event["type"] == "autonat_status" && event["new"] == "Private"
-    }).await?;
+    }).await.context("private peer A was not classified as private by AutoNAT")?;
     let nat_b = peer_b.wait_for(Duration::from_secs(45), |event| {
         event["type"] == "autonat_status" && event["new"] == "Private"
-    }).await?;
+    }).await.context("private peer B was not classified as private by AutoNAT")?;
     assert_eq!(nat_a["new"], "Private");
     assert_eq!(nat_b["new"], "Private");
 
@@ -712,7 +718,7 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
         event["type"] == "connection_established"
             && event["peer_id"] == ready_a["peer_id"]
             && event["endpoint"].as_str().is_some_and(|endpoint| endpoint.contains("p2p-circuit"))
-    }).await?;
+    }).await.context("private peer B could not establish the relay circuit to peer A")?;
     assert!(relayed["endpoint"].as_str().unwrap_or_default().contains("p2p-circuit"));
 
     timeout(Duration::from_secs(60), async {
