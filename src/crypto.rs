@@ -42,7 +42,6 @@ pub fn nonce_for(prefix: [u8; NONCE_PREFIX_LEN], index: u64) -> [u8; NONCE_LEN] 
 
 // Legacy per-packet AEAD helpers remain available for receiving protocol v1
 // transfers. New transfers use one AEAD operation over the complete file.
-#[cfg(test)]
 pub fn encrypt_chunk(
     key: &TransferKey,
     nonce: &[u8; NONCE_LEN],
