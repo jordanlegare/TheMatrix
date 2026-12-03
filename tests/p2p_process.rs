@@ -111,6 +111,8 @@ impl PeerProcess {
             .arg(network)
             .arg("--ip")
             .arg(container_ip)
+            .arg("--cap-add")
+            .arg("NET_ADMIN")
             .arg("-e")
             .arg(format!("THEMATRIX_P2P_TEST_ROLE={role}"))
             .arg("-e")
@@ -125,7 +127,7 @@ impl PeerProcess {
             command.arg("-e").arg(format!("THEMATRIX_P2P_TEST_GATEWAY={gateway}"));
         }
         let route_setup = if default_gateway.is_some() {
-            "ip route del default 2>/dev/null || true; ip route add default via $THEMATRIX_P2P_TEST_GATEWAY; exec /usr/local/bin/p2p_process --exact peer_child_process --ignored --nocapture"
+            "set -e; ip route del default 2>/dev/null || true; ip route add default via $THEMATRIX_P2P_TEST_GATEWAY; exec /usr/local/bin/p2p_process --exact peer_child_process --ignored --nocapture"
         } else {
             "exec /usr/local/bin/p2p_process --exact peer_child_process --ignored --nocapture"
         };
