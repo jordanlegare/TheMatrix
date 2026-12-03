@@ -1618,8 +1618,25 @@ fn start_next_batch(
     if state.providers.is_empty() || state.provider_index >= state.providers.len() {
         return;
     }
+    while state.next_chunk < state.offer.total_chunks
+        && state.received_chunks.get(state.next_chunk as usize).copied().unwrap_or(false)
+    {
+        state.next_chunk += 1;
+    }
+    if state.next_chunk >= state.offer.total_chunks {
+        return;
+    }
     let first_chunk = state.next_chunk;
-    let chunk_count = MAX_BATCH_CHUNKS.min(state.offer.total_chunks - first_chunk);
+    let mut chunk_count = 0_u32;
+    while chunk_count < MAX_BATCH_CHUNKS
+        && first_chunk + chunk_count < state.offer.total_chunks
+        && !state.received_chunks[(first_chunk + chunk_count) as usize]
+    {
+        chunk_count += 1;
+    }
+    if chunk_count == 0 {
+        return;
+    }
     let request = FileRequest {
         protocol_version: state.offer.protocol_version,
         sha256: state.offer.sha256.clone(),
@@ -1637,6 +1654,69 @@ fn start_next_batch(
         first_chunk,
         chunk_count,
     });
+    state.next_chunk = first_chunk + chunk_count;
+}
+
+
+fn completed_plaintext_bytes(offer: &FileOffer, received: &[bool]) -> u64 {
+    received.iter().enumerate().filter(|(_, done)| **done).fold(0_u64, |total, (index, _)| {
+        let offset = (index as u64).saturating_mul(transfer::CHUNK_SIZE as u64);
+        total.saturating_add(offer.total_bytes.saturating_sub(offset).min(transfer::CHUNK_SIZE as u64))
+    })
+}
+
+async fn accept_download_batch(
+    state: &mut DownloadState,
+    pending: &PendingFileRequest,
+    chunks: &[EncryptedChunk],
+) -> Result<bool> {
+    if chunks.len() != pending.chunk_count as usize {
+        bail!("provider returned an incomplete chunk batch");
+    }
+    for (offset, chunk) in chunks.iter().enumerate() {
+        let expected_index = pending.first_chunk + offset as u32;
+        if chunk.index != expected_index {
+            bail!("provider returned chunks out of order");
+        }
+        let index = chunk.index as usize;
+        let ciphertext = transfer::validate_offer_chunk(&state.offer, chunk)?;
+        if state.offer.protocol_version == 3 {
+            let plaintext = transfer::decrypt_p2p_chunk(&state.offer, chunk.index, &ciphertext)?;
+            let resume = state.resume_files.as_mut()
+                .context("streaming transfer has no disk-backed resume state")?;
+            let plaintext_offset = (chunk.index as u64)
+                .checked_mul(transfer::CHUNK_SIZE as u64)
+                .context("plaintext chunk offset overflow")?;
+            resume_store::write_chunk(&resume.partial_path, plaintext_offset, &plaintext).await?;
+            if !state.received_chunks[index] {
+                state.received_chunks[index] = true;
+                resume.received_chunks[index] = true;
+            }
+        } else {
+            if state.ciphertext.is_none() {
+                let capacity = usize::try_from(state.offer.encrypted_bytes)
+                    .context("encrypted P2P file size does not fit this platform")?;
+                state.ciphertext = Some(vec![0_u8; capacity]);
+            }
+            if !state.received_chunks[index] {
+                let buffer_offset = index.checked_mul(transfer::CHUNK_SIZE)
+                    .context("ciphertext chunk offset overflow")?;
+                let end = buffer_offset.checked_add(ciphertext.len())
+                    .context("ciphertext chunk end overflow")?;
+                let destination = state.ciphertext.as_mut()
+                    .and_then(|buffer| buffer.get_mut(buffer_offset..end))
+                    .context("provider chunk exceeds the v2 ciphertext buffer")?;
+                destination.copy_from_slice(&ciphertext);
+                state.received_chunks[index] = true;
+            }
+        }
+    }
+    if let Some(resume) = state.resume_files.as_mut() {
+        resume_store::save_progress(&state.offer, resume).await?;
+    }
+    state.next_chunk = state.received_chunks.iter().position(|received| !received)
+        .unwrap_or(state.offer.total_chunks as usize) as u32;
+    Ok(state.received_chunks.iter().all(|received| *received))
 }
 
 fn retry_provider(
@@ -1649,8 +1729,8 @@ fn retry_provider(
 ) {
     if let Some(state) = downloads.get_mut(transfer_id) {
         state.provider_index += 1;
-        state.next_chunk = 0;
-        state.ciphertext = None;
+        state.next_chunk = state.received_chunks.iter().position(|received| !received)
+            .unwrap_or(state.offer.total_chunks as usize) as u32;
         pending.retain(|_, request| request.transfer_id != transfer_id);
         if state.provider_index < state.providers.len() {
             let _ = updates.send(format!("Retrying {} from another provider…", state.offer.filename));
