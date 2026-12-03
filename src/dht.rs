@@ -1611,7 +1611,7 @@ async fn run_node(
                                             }
                                         }
                                     } else {
-                                        retry_provider(&mut swarm, &mut downloads, &mut pending_requests, &pending.transfer_id, pending.provider, pending.first_chunk, pending.chunk_count, &download_updates, &transfer_updates);
+                                        retry_provider(&mut swarm, &mut downloads, &mut pending_requests, &pending.transfer_id, pending.provider, pending.first_chunk, pending.chunk_count, &download_updates, &transfer_updates, &command_sender);
                                     }
                                 }
                             }
