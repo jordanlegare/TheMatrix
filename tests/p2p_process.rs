@@ -1,3 +1,5 @@
+#![allow(unreachable_code)]
+
 use std::{
     net::IpAddr,
     process::Stdio,
@@ -511,7 +513,7 @@ async fn run_peer_process() -> Result<()> {
                         let multi_chunk = command["command"] == "request_many";
                         swarm.behaviour_mut().file_transfer.send_request(&remote, ProbeFileRequest {
                             protocol_version: 3,
-                            sha256: if multi_chunk { "00".repeat(32) } else { "00".repeat(32) },
+                            sha256: "00".repeat(32),
                             transfer_id: if multi_chunk { "quic-multi-chunk-probe".to_owned() } else { "quic-protocol-probe".to_owned() },
                             capability_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
                             first_chunk: 0,
@@ -1516,13 +1518,8 @@ async fn relay_member_gate_rejects_unknown_peers_and_accepts_admitted_room_peers
                     }
                     // The dialer can observe its side completing Noise while
                     // the listener is still applying the inbound behaviour's
-                    // ConnectionDenied result. Do not treat that early event
-                    // as acceptance; require an explicit listener rejection
-                    // or the resulting connection close.
-                    if event["type"] == "connection_established"
-                        && event["peer_id"] == relay_ready["peer_id"] {
-
-                    }
+                    // ConnectionDenied result. Continue waiting for the listener
+                    // rejection or resulting close.
                     if event["type"] == "connection_closed"
                         && event["peer_id"] == relay_ready["peer_id"] {
                         return Ok::<Value, anyhow::Error>(event);
