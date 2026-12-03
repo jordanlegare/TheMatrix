@@ -1118,6 +1118,8 @@ fn login_view(state: &App) -> Element<'_, Message> {
                 .on_press_maybe((!state.busy && !state.dht_starting && state.dht.is_none()).then_some(Message::StartOfflineP2p)),
             text("Offline mode starts the saved P2P identity and cached peers without Matrix. Room discovery, chat, and Matrix fallback become available after sign-in.")
                 .size(12),
+            button("Network")
+                .on_press_maybe(state.dht.is_some().then_some(Message::OpenNetwork)),
             text(&state._status).size(12),
         ]
         .spacing(16)
