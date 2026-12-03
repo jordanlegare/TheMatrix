@@ -701,10 +701,10 @@ fn relay_server_config() -> relay::Config {
     }
 
     let enabled = env_value("THEMATRIX_RELAY_SERVER", false);
-    let max_reservations = env_value("THEMATRIX_RELAY_MAX_RESERVATIONS", 32_u32);
-    let max_reservations_per_peer = env_value("THEMATRIX_RELAY_MAX_RESERVATIONS_PER_PEER", 1_u32);
-    let max_circuits = env_value("THEMATRIX_RELAY_MAX_CIRCUITS", 8_u32);
-    let max_circuits_per_peer = env_value("THEMATRIX_RELAY_MAX_CIRCUITS_PER_PEER", 2_u32);
+    let max_reservations = env_value("THEMATRIX_RELAY_MAX_RESERVATIONS", 32_usize);
+    let max_reservations_per_peer = env_value("THEMATRIX_RELAY_MAX_RESERVATIONS_PER_PEER", 1_usize);
+    let max_circuits = env_value("THEMATRIX_RELAY_MAX_CIRCUITS", 8_usize);
+    let max_circuits_per_peer = env_value("THEMATRIX_RELAY_MAX_CIRCUITS_PER_PEER", 2_usize);
     let max_circuit_seconds = env_value("THEMATRIX_RELAY_MAX_CIRCUIT_SECONDS", 3600_u64);
     let max_circuit_bytes = env_value("THEMATRIX_RELAY_MAX_CIRCUIT_BYTES", 64_u64 * 1024 * 1024 * 1024);
 
@@ -2103,10 +2103,10 @@ mod tests {
 
         let plaintext = vec![0x5a_u8; transfer::CHUNK_SIZE + 7];
         let digest = hex::encode(sha2::Sha256::digest(&plaintext));
-        let (key, nonce_prefix) = transfer::generate_transfer_material().expect("generate key");
+        let (key, nonce_prefix) = crate::crypto::generate_transfer_material().expect("generate key");
         let transfer_id = uuid::Uuid::new_v4().to_string();
         let total_chunks = 2;
-        let encrypted_bytes = plaintext.len() as u64 + (2 * transfer::GCM_TAG_LEN) as u64;
+        let encrypted_bytes = plaintext.len() as u64 + (2 * crate::crypto::GCM_TAG_LEN) as u64;
         let offer = FileOffer {
             protocol_version: 3,
             transfer_id: transfer_id.clone(),
