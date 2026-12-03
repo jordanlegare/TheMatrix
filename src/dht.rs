@@ -1607,7 +1607,7 @@ async fn run_node(
                                             }
                                             Err(error) => {
                                                 warn!(%error, provider = %pending.provider, "provider response failed validation or disk write");
-                                                retry_provider(&mut swarm, &mut downloads, &mut pending_requests, &pending.transfer_id, pending.provider, pending.first_chunk, pending.chunk_count, &download_updates, &transfer_updates);
+                                                retry_provider(&mut swarm, &mut downloads, &mut pending_requests, &pending.transfer_id, pending.provider, pending.first_chunk, pending.chunk_count, &download_updates, &transfer_updates, &command_sender);
                                             }
                                         }
                                     } else {
@@ -1634,6 +1634,7 @@ async fn run_node(
                                 pending.chunk_count,
                                 &download_updates,
                                 &transfer_updates,
+                                &command_sender,
                             );
                         }
                     }
@@ -1859,6 +1860,7 @@ fn retry_provider(
     failed_chunk_count: u32,
     updates: &broadcast::Sender<String>,
     transfer_updates: &broadcast::Sender<transfer::TransferProgress>,
+    command_sender: &mpsc::Sender<Command>,
 ) {
     if let Some(state) = downloads.get_mut(transfer_id) {
         for index in failed_first_chunk..failed_first_chunk.saturating_add(failed_chunk_count) {
@@ -1897,8 +1899,18 @@ fn retry_provider(
                     total_bytes: state.offer.total_bytes,
                 };
                 let name = state.offer.filename.clone();
+                let fallback_allowed = state.offer.total_bytes <= transfer::MATRIX_MAX_FILE_SIZE as u64;
                 downloads.remove(transfer_id);
                 let _ = updates.send(format!("All providers failed for {name}; verified partial chunks remain resumable."));
+                if fallback_allowed {
+                    let sender = command_sender.clone();
+                    let transfer_id = transfer_id.to_owned();
+                    tokio::spawn(async move {
+                        let _ = sender.send(Command::RequestMatrixFallback { transfer_id }).await;
+                    });
+                } else {
+                    let _ = updates.send(format!("Matrix fallback is unavailable for {name} because it exceeds the 512 MiB limit."));
+                }
                 let _ = transfer_updates.send(failed);
             }
         }
