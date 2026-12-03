@@ -1058,7 +1058,7 @@ async fn run_node(
                         // received transfer directly on replay without requiring a
                         // fresh provider response.
                         if offer.protocol_version == 3 {
-                            match resume_store::prepare(&downloads_dir, &offer).await {
+                            match resume_store::prepare(&downloads_dir, offer).await {
                                 Ok(mut files) if files.received_chunks.iter().all(|received| *received) => {
                                     match resume_store::finalize(&downloads_dir, &offer, &mut files).await {
                                         Ok(path) => {
@@ -1627,7 +1627,7 @@ async fn run_node(
                                             }
                                             Err(error) => {
                                                 warn!(%error, provider = %pending.provider, "provider response failed validation or disk write");
-                                                retry_provider(&mut swarm, &mut downloads, &mut pending_requests, &pending.transfer_id, pending.provider, pending.first_chunk, pending.chunk_count, &download_updates, &transfer_updates, &command_sender);
+                                                retry_provider(&mut swarm, &mut downloads, &mut pending_requests, pending, &download_updates, &transfer_updates, &command_sender);
                                             }
                                         }
                                     } else {
@@ -1648,10 +1648,7 @@ async fn run_node(
                                 &mut swarm,
                                 &mut downloads,
                                 &mut pending_requests,
-                                &pending.transfer_id,
-                                pending.provider,
-                                pending.first_chunk,
-                                pending.chunk_count,
+                                pending,
                                 &download_updates,
                                 &transfer_updates,
                                 &command_sender,
@@ -1874,16 +1871,15 @@ fn retry_provider(
     swarm: &mut libp2p::Swarm<Behaviour>,
     downloads: &mut HashMap<String, DownloadState>,
     pending: &mut HashMap<request_response::OutboundRequestId, PendingFileRequest>,
-    transfer_id: &str,
-    failed_provider: libp2p::PeerId,
-    failed_first_chunk: u32,
-    failed_chunk_count: u32,
+    failed_request: PendingFileRequest,
     updates: &broadcast::Sender<String>,
     transfer_updates: &broadcast::Sender<transfer::TransferProgress>,
     command_sender: &mpsc::Sender<Command>,
 ) {
+    let transfer_id = failed_request.transfer_id.as_str();
+    let failed_provider = failed_request.provider;
     if let Some(state) = downloads.get_mut(transfer_id) {
-        for index in failed_first_chunk..failed_first_chunk.saturating_add(failed_chunk_count) {
+        for index in failed_request.first_chunk..failed_request.first_chunk.saturating_add(failed_request.chunk_count) {
             state.in_flight_chunks.remove(&index);
         }
         state.providers.retain(|provider| *provider != failed_provider);
