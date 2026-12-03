@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+
+# The container is first attached to the WAN bridge (eth0), then its private
+# LAN bridge (eth1). Wait until both interfaces exist before enabling forwarding.
+while [ ! -d /sys/class/net/eth0 ] || [ ! -d /sys/class/net/eth1 ]; do
+    sleep 0.1
+done
+
+iptables -P FORWARD DROP
+iptables -A FORWARD -i eth1 -o eth0 -m conntrack --ctstate NEW,ESTABLISHED,RELATED -j ACCEPT
+iptables -A FORWARD -i eth0 -o eth1 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE
+
+exec sleep infinity
