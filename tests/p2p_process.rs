@@ -875,7 +875,10 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
     match dcutr_attempt {
         Ok(result) => result?,
         Err(_) => bail!(
-            "DCUtR did not upgrade the connection across isolated NATs within 60s;              peer_a_recent_events={peer_a_recent_events:?};              peer_b_recent_events={peer_b_recent_events:?};              dcutr_results={dcutr_results:?}"
+            "DCUtR did not upgrade the connection across isolated NATs within 60s; peer_a_recent_events={:?}; peer_b_recent_events={:?}; dcutr_results={:?}",
+            peer_a_recent_events,
+            peer_b_recent_events,
+            dcutr_results
         ),
     }
     peer_b.send(json!({"command":"request","peer_id":ready_a["peer_id"]})).await?;
