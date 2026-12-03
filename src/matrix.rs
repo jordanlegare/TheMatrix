@@ -945,6 +945,7 @@ fn timeline_entry(event_id: String, sender: String, body: &str) -> Option<RoomTi
         || body.starts_with(DHT_ANNOUNCEMENT_PREFIX)
         || body.starts_with(DHT_RELAY_ANNOUNCEMENT_PREFIX)
         || body.starts_with(DHT_CANDIDATE_ANNOUNCEMENT_PREFIX)
+        || body.starts_with(P2P_FALLBACK_REQUEST_PREFIX)
         || body.trim().is_empty()
     {
         return None;
