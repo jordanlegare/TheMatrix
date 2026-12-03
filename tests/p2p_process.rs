@@ -96,6 +96,7 @@ impl PeerProcess {
         default_gateway: Option<&str>,
         reserve_at: Option<&str>,
         advertise_ip: Option<&str>,
+        static_routes: &[(&str, &str)],
     ) -> Result<Self> {
         let image = std::env::var("THEMATRIX_P2P_TEST_DOCKER_IMAGE")
             .context("Docker process-test image is not configured")?;
@@ -126,11 +127,18 @@ impl PeerProcess {
         if let Some(gateway) = default_gateway {
             command.arg("-e").arg(format!("THEMATRIX_P2P_TEST_GATEWAY={gateway}"));
         }
-        let route_setup = if default_gateway.is_some() {
-            "set -e; ip route del default 2>/dev/null || true; ip route add default via $THEMATRIX_P2P_TEST_GATEWAY; exec /usr/local/bin/p2p_process --exact peer_child_process --ignored --nocapture"
-        } else {
-            "exec /usr/local/bin/p2p_process --exact peer_child_process --ignored --nocapture"
-        };
+        let mut route_setup = String::from("set -eu; ");
+        if default_gateway.is_some() {
+            route_setup.push_str(
+                "ip route del default 2>/dev/null || true; ip route add default via $THEMATRIX_P2P_TEST_GATEWAY; ",
+            );
+        }
+        for (destination, gateway) in static_routes {
+            route_setup.push_str(&format!("ip route replace {destination} via {gateway}; "));
+        }
+        route_setup.push_str(
+            "exec /usr/local/bin/p2p_process --exact peer_child_process --ignored --nocapture",
+        );
         command
             .arg("--entrypoint")
             .arg("/bin/sh")
@@ -673,6 +681,7 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
         None,
         None,
         Some(topology.relay_ip),
+        &[],
     ).await?;
     let relay_ready = relay_peer.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await.context("relay process did not become ready")?;
     let relay_address = relay_ready["tcp_address"]
@@ -685,6 +694,10 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
         None,
         None,
         Some(topology.checker_ip),
+        &[
+            ("172.29.11.0/24", topology.router_a_wan),
+            ("172.29.12.0/24", topology.router_b_wan),
+        ],
     ).await?;
     let checker_ready = nat_checker.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await.context("AutoNAT checker process did not become ready")?;
     let checker_address = checker_ready["tcp_address"]
@@ -697,6 +710,7 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
         Some(topology.router_a_lan),
         Some(&relay_address),
         None,
+        &[],
     ).await?;
     let ready_a = peer_a.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await.context("private peer A did not become ready")?;
     let reservation_a = peer_a.wait_for(Duration::from_secs(30), |event| event["type"] == "reservation_accepted").await.context("private peer A did not obtain a relay reservation")?;
@@ -709,6 +723,7 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
         Some(topology.router_b_lan),
         Some(&relay_address),
         None,
+        &[],
     ).await?;
     let ready_b = peer_b.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await.context("private peer B did not become ready")?;
     let reservation_b = peer_b.wait_for(Duration::from_secs(30), |event| event["type"] == "reservation_accepted").await.context("private peer B did not obtain a relay reservation")?;
@@ -731,11 +746,16 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
             .parse::<libp2p::PeerId>()?,
     );
     nat_checker.send(json!({"command":"dial","address":unreachable_address_a})).await?;
-    let rejected_direct_dial_a = nat_checker.wait_for(Duration::from_secs(10), |event| {
-        event["type"] == "dial_failed"
+    let direct_probe_a = nat_checker.wait_for(Duration::from_secs(10), |event| {
+        (event["type"] == "dial_failed" || event["type"] == "connection_established")
             && event["peer_id"] == ready_a["peer_id"]
-    }).await.context("WAN peer unexpectedly reached peer A's private-LAN listener")?;
-    assert!(rejected_direct_dial_a["error"].is_string());
+    }).await.context("WAN checker received no result for its direct probe to peer A")?;
+    assert_eq!(
+        direct_probe_a["type"],
+        "dial_failed",
+        "WAN peer unexpectedly reached peer A's private-LAN listener: {direct_probe_a}"
+    );
+    assert!(direct_probe_a["error"].is_string());
 
     peer_b.send(json!({"command":"dial","address":checker_address})).await?;
     let observed_b = nat_checker.wait_for(Duration::from_secs(20), |event| {
@@ -751,11 +771,16 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
             .parse::<libp2p::PeerId>()?,
     );
     nat_checker.send(json!({"command":"dial","address":unreachable_address_b})).await?;
-    let rejected_direct_dial_b = nat_checker.wait_for(Duration::from_secs(10), |event| {
-        event["type"] == "dial_failed"
+    let direct_probe_b = nat_checker.wait_for(Duration::from_secs(10), |event| {
+        (event["type"] == "dial_failed" || event["type"] == "connection_established")
             && event["peer_id"] == ready_b["peer_id"]
-    }).await.context("WAN peer unexpectedly reached peer B's private-LAN listener")?;
-    assert!(rejected_direct_dial_b["error"].is_string());
+    }).await.context("WAN checker received no result for its direct probe to peer B")?;
+    assert_eq!(
+        direct_probe_b["type"],
+        "dial_failed",
+        "WAN peer unexpectedly reached peer B's private-LAN listener: {direct_probe_b}"
+    );
+    assert!(direct_probe_b["error"].is_string());
 
     let circuit_address = format!(
         "{}/p2p-circuit/p2p/{}",
