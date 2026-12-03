@@ -128,13 +128,6 @@ impl ProviderCatalog {
         self.save().await
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&FileOffer, PathBuf)> {
-        self.entries.values().map(|entry| (
-            &entry.offer,
-            self.shared_dir.join(&entry.cache_file),
-        ))
-    }
-
     pub async fn save(&self) -> Result<()> {
         if let Some(parent) = self.catalog_path.parent() {
             tokio::fs::create_dir_all(parent).await
