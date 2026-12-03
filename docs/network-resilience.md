@@ -73,7 +73,7 @@ Matrix v2 remains capped at 512 MiB. The receiver does not request Matrix fallba
 
 ## Relay service resource policy
 
-Relay-client behavior is always available. Acting as a Circuit Relay v2 server is disabled by default because the protocol does not authenticate relayed peers against Matrix room membership. Set `THEMATRIX_RELAY_SERVER=true` to enable relay serving.
+Relay-client behavior is always available. Acting as a Circuit Relay v2 server is disabled by default. Set `THEMATRIX_RELAY_SERVER=true` to enable relay serving. Set `THEMATRIX_RELAY_REQUIRE_ROOM_MEMBERS=true` to require a peer to have been admitted by an authenticated, authorized Matrix room announcement or explicit local bootstrap action before its P2P connection is accepted. Because libp2p Relay v2 has no Matrix-specific per-reservation authorization callback, this uses an allow-list connection behaviour and therefore restricts all P2P connections to the node, not just relay circuits. Cached, unexpired room peers are restored into the allow-list at startup; signed withdrawals and local blocks remove peers.
 
 Default relay-server settings are 32 reservations total, one reservation per peer, eight concurrent circuits total, two circuits per peer, a one-hour maximum circuit duration, and a 64 GiB per-circuit byte budget. Reservation creation is rate-limited to four per peer per minute and circuit-source requests to twelve per peer per minute by default. The following environment variables configure those limits:
 
@@ -85,8 +85,9 @@ Default relay-server settings are 32 reservations total, one reservation per pee
 - `THEMATRIX_RELAY_MAX_CIRCUIT_BYTES` (zero disables the byte counter)
 - `THEMATRIX_RELAY_RESERVATIONS_PER_MINUTE` (default 4)
 - `THEMATRIX_RELAY_CIRCUITS_PER_MINUTE` (default 12)
+- `THEMATRIX_RELAY_REQUIRE_ROOM_MEMBERS` (default false; requires `THEMATRIX_RELAY_SERVER=true`)
 
-The byte budget applies per circuit, not to aggregate interface traffic. It is resource management, not peer authentication or a global bandwidth quota.
+The byte budget applies per circuit, not to aggregate interface traffic. Per-peer rate and capacity limits are resource controls. The optional room-member connection allow-list is the authorization boundary; it is intentionally coarse-grained and gates every P2P connection on that relay node.
 
 ## Process-level transport integration tests
 
