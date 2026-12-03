@@ -307,8 +307,7 @@ async fn run_peer_process() -> Result<()> {
                             chunks: Vec::new(),
                             error: Some("process protocol probe response".to_owned()),
                         };
-                        swarm.behaviour_mut().file_transfer.send_response(channel, response)
-                            .context("respond to process protocol probe")?;
+                        let _ = swarm.behaviour_mut().file_transfer.send_response(channel, response);
                         emit(json!({
                             "type":"file_request_received",
                             "peer_id":peer.to_string(),
