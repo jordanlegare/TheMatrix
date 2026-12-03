@@ -189,14 +189,14 @@ cargo clippy --all-targets -- -D warnings
 ~~~bash
 cargo test --bins
 
-test_binary="$(cargo test --test p2p_process --no-run --message-format=json | jq -r 'select(.reason == \"compiler-artifact\" and .target.name == \"p2p_process\" and .executable != null) | .executable' | tail -n 1)"
+test_binary="$(cargo test --test p2p_process --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .target.name == "p2p_process" and .executable != null) | .executable' | tail -n 1)"
 test -n "$test_binary"
 mkdir -p target/p2p-process
 install -m 0755 "$test_binary" target/p2p-process/p2p_process
 docker build -f tests/Dockerfile.p2p-process -t thematrix-p2p-process:ci target/p2p-process
 docker build -f tests/nat-router/Dockerfile -t thematrix-nat-router:ci tests/nat-router
-THEMATRIX_P2P_TEST_DOCKER_IMAGE=thematrix-p2p-process:ci \\
-THEMATRIX_NAT_ROUTER_IMAGE=thematrix-nat-router:ci \\
+THEMATRIX_P2P_TEST_DOCKER_IMAGE=thematrix-p2p-process:ci \
+THEMATRIX_NAT_ROUTER_IMAGE=thematrix-nat-router:ci \
 timeout --signal=TERM --kill-after=30s 12m cargo test --test p2p_process -- --test-threads=1 --nocapture
 ~~~
 
