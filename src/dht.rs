@@ -28,6 +28,7 @@ use tracing::{info, warn};
 use crate::{
     discovery,
     peer_manager::{PeerDirectory, unix_time},
+    provider_store::ProviderCatalog,
     matrix::MatrixController,
     transfer::{self, EncryptedChunk, FileOffer},
 };
@@ -658,6 +659,52 @@ struct WorkerChannels {
     transfer_updates: broadcast::Sender<transfer::TransferProgress>,
 }
 
+
+/// Relay service is opt-in because Circuit Relay v2 does not enforce Matrix
+/// room membership. Operators can tune capacity and the per-circuit byte budget
+/// without changing the relay-client behavior used by ordinary peers.
+fn relay_server_config() -> relay::Config {
+    fn env_value<T: std::str::FromStr>(name: &str, default: T) -> T {
+        match std::env::var(name) {
+            Ok(value) => match value.parse::<T>() {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    warn!(variable = name, "invalid relay setting; using default");
+                    default
+                }
+            },
+            Err(_) => default,
+        }
+    }
+
+    let enabled = env_value("THEMATRIX_RELAY_SERVER", false);
+    let max_reservations = env_value("THEMATRIX_RELAY_MAX_RESERVATIONS", 32_u32);
+    let max_reservations_per_peer = env_value("THEMATRIX_RELAY_MAX_RESERVATIONS_PER_PEER", 1_u32);
+    let max_circuits = env_value("THEMATRIX_RELAY_MAX_CIRCUITS", 8_u32);
+    let max_circuits_per_peer = env_value("THEMATRIX_RELAY_MAX_CIRCUITS_PER_PEER", 2_u32);
+    let max_circuit_seconds = env_value("THEMATRIX_RELAY_MAX_CIRCUIT_SECONDS", 3600_u64);
+    let max_circuit_bytes = env_value("THEMATRIX_RELAY_MAX_CIRCUIT_BYTES", 0_u64);
+
+    info!(
+        enabled,
+        max_reservations,
+        max_circuits,
+        max_circuit_seconds,
+        max_circuit_bytes,
+        "configured Circuit Relay v2 server resource policy"
+    );
+
+    relay::Config {
+        max_reservations: if enabled { max_reservations } else { 0 },
+        max_reservations_per_peer: if enabled { max_reservations_per_peer } else { 0 },
+        max_circuits: if enabled { max_circuits } else { 0 },
+        max_circuits_per_peer: if enabled { max_circuits_per_peer } else { 0 },
+        max_circuit_duration: Duration::from_secs(max_circuit_seconds.max(1)),
+        max_circuit_bytes,
+        ..Default::default()
+    }
+}
+
 async fn run_node(
     listen_port: u16,
     matrix: MatrixController,
@@ -680,6 +727,10 @@ async fn run_node(
     let identity = load_or_create_identity(&matrix.data_dir()).await?;
     let mut peer_directory = PeerDirectory::load(&matrix.data_dir()).await
         .context("could not load peer discovery cache")?;
+    let mut provider_catalog = ProviderCatalog::load(&matrix.data_dir()).await
+        .context("could not load persistent P2P provider catalog")?;
+    let restored_providers = provider_catalog.restore().await;
+    info!(count = restored_providers.len(), "restored persistent encrypted P2P provider snapshots");
     let _ = blocked_peer_ids_tx.send(peer_directory.blocked_peer_ids());
     let cached_addresses: Vec<String> = peer_directory.records()
         .flat_map(|record| record.addresses.iter().cloned()).collect();
@@ -717,17 +768,7 @@ async fn run_node(
         .with_behaviour(|key, relay_client| {
             let peer_id = key.public().to_peer_id();
             // Keep the publicly exposed relay service bounded.
-            let relay_config = relay::Config {
-                max_reservations: 32,
-                max_reservations_per_peer: 1,
-                max_circuits: 8,
-                max_circuits_per_peer: 2,
-                max_circuit_duration: Duration::from_secs(60 * 60),
-                // Zero disables the per-circuit byte counter; keep the separate
-                // one-hour circuit lifetime and concurrency limits as safeguards.
-                max_circuit_bytes: 0,
-                ..Default::default()
-            };
+            let relay_config = relay_server_config();
 
             Behaviour {
                 kademlia: kad::Behaviour::new(peer_id, MemoryStore::new(peer_id)),
@@ -782,8 +823,17 @@ async fn run_node(
     info!(peer_id = %swarm.local_peer_id(), port = listen_port, "DHT TCP and QUIC listeners started");
     let mut connected_to_bootstrap = false;
     let mut server_mode = false;
-    let mut pending_providers: Vec<String> = Vec::new();
-    let mut provided_files: HashMap<String, SharedFile> = HashMap::new();
+    let mut pending_providers: Vec<String> = restored_providers
+        .iter()
+        .map(|(offer, _)| offer.sha256.clone())
+        .collect();
+    let mut provided_files: HashMap<String, SharedFile> = restored_providers
+        .into_iter()
+        .map(|(offer, path)| (
+            offer.transfer_id.clone(),
+            SharedFile { offer, path },
+        ))
+        .collect();
     let mut pending_offer_queries: HashMap<kad::QueryId, (FileOffer, u8)> = HashMap::new();
     let mut downloads: HashMap<String, DownloadState> = HashMap::new();
     let mut pending_requests: HashMap<request_response::OutboundRequestId, PendingFileRequest> =
@@ -891,6 +941,10 @@ async fn run_node(
                 match command {
                     Command::ProvideFile { offer, path } => {
                         let digest = offer.sha256.clone();
+                        if let Err(error) = provider_catalog.register(offer.clone(), &path).await {
+                            warn!(%error, transfer_id = %offer.transfer_id, "could not persist P2P provider snapshot; it will not be advertised");
+                            continue;
+                        }
                         provided_files.insert(offer.transfer_id.clone(), SharedFile { offer, path });
                         if server_mode && (nat_is_public || active_relay_address.is_some()) {
                             match swarm.behaviour_mut().kademlia.start_providing(provider_key(&digest)) {
