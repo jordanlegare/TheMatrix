@@ -544,6 +544,7 @@ struct DockerNatTopology {
     routers: [String; 2],
     relay_ip: &'static str,
     checker_ip: &'static str,
+    probe_ip: &'static str,
     router_a_wan: &'static str,
     router_a_lan: &'static str,
     router_b_wan: &'static str,
@@ -565,6 +566,7 @@ impl DockerNatTopology {
             ],
             relay_ip: "172.29.10.10",
             checker_ip: "172.29.10.11",
+            probe_ip: "172.29.10.12",
             router_a_wan: "172.29.10.2",
             router_a_lan: "172.29.11.1",
             router_b_wan: "172.29.10.3",
@@ -694,10 +696,7 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
         None,
         None,
         Some(topology.checker_ip),
-        &[
-            ("172.29.11.0/24", topology.router_a_wan),
-            ("172.29.12.0/24", topology.router_b_wan),
-        ],
+        &[],
     ).await?;
     let checker_ready = nat_checker.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await.context("AutoNAT checker process did not become ready")?;
     let checker_address = checker_ready["tcp_address"]
@@ -730,8 +729,9 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
     assert_eq!(reservation_b["relay_peer_id"], relay_ready["peer_id"]);
 
     // Establish outbound sessions from both private LANs to the WAN checker.
-    // Its Identify view must contain their private listener addresses, and
-    // direct dials from the WAN to either address must fail.
+    // Its Identify view must contain their private listener addresses. Use a
+    // second, unconnected WAN process for direct probes so an existing
+    // Identify connection cannot short-circuit the dial as already connected.
     peer_a.send(json!({"command":"dial","address":checker_address})).await?;
     let observed_a = nat_checker.wait_for(Duration::from_secs(20), |event| {
         event["type"] == "identify_received" && event["peer_id"] == ready_a["peer_id"]
@@ -745,17 +745,6 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
         ready_a["peer_id"].as_str().context("peer A Peer ID missing")?
             .parse::<libp2p::PeerId>()?,
     );
-    nat_checker.send(json!({"command":"dial","address":unreachable_address_a})).await?;
-    let direct_probe_a = nat_checker.wait_for(Duration::from_secs(10), |event| {
-        (event["type"] == "dial_failed" || event["type"] == "connection_established")
-            && event["peer_id"] == ready_a["peer_id"]
-    }).await.context("WAN checker received no result for its direct probe to peer A")?;
-    assert_eq!(
-        direct_probe_a["type"],
-        "dial_failed",
-        "WAN peer unexpectedly reached peer A's private-LAN listener: {direct_probe_a}"
-    );
-    assert!(direct_probe_a["error"].is_string());
 
     peer_b.send(json!({"command":"dial","address":checker_address})).await?;
     let observed_b = nat_checker.wait_for(Duration::from_secs(20), |event| {
@@ -770,11 +759,39 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
         ready_b["peer_id"].as_str().context("peer B Peer ID missing")?
             .parse::<libp2p::PeerId>()?,
     );
-    nat_checker.send(json!({"command":"dial","address":unreachable_address_b})).await?;
-    let direct_probe_b = nat_checker.wait_for(Duration::from_secs(10), |event| {
+
+    let mut wan_probe = PeerProcess::spawn_docker(
+        "peer",
+        &topology.networks[0],
+        topology.probe_ip,
+        None,
+        None,
+        None,
+        &[
+            ("172.29.11.0/24", topology.router_a_wan),
+            ("172.29.12.0/24", topology.router_b_wan),
+        ],
+    ).await?;
+    wan_probe.wait_for(Duration::from_secs(20), |event| event["type"] == "ready")
+        .await.context("WAN direct-probe process did not become ready")?;
+
+    wan_probe.send(json!({"command":"dial","address":unreachable_address_a})).await?;
+    let direct_probe_a = wan_probe.wait_for(Duration::from_secs(10), |event| {
+        (event["type"] == "dial_failed" || event["type"] == "connection_established")
+            && event["peer_id"] == ready_a["peer_id"]
+    }).await.context("WAN direct-probe process received no result for peer A")?;
+    assert_eq!(
+        direct_probe_a["type"],
+        "dial_failed",
+        "WAN peer unexpectedly reached peer A's private-LAN listener: {direct_probe_a}"
+    );
+    assert!(direct_probe_a["error"].is_string());
+
+    wan_probe.send(json!({"command":"dial","address":unreachable_address_b})).await?;
+    let direct_probe_b = wan_probe.wait_for(Duration::from_secs(10), |event| {
         (event["type"] == "dial_failed" || event["type"] == "connection_established")
             && event["peer_id"] == ready_b["peer_id"]
-    }).await.context("WAN checker received no result for its direct probe to peer B")?;
+    }).await.context("WAN direct-probe process received no result for peer B")?;
     assert_eq!(
         direct_probe_b["type"],
         "dial_failed",
