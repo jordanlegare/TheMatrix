@@ -502,9 +502,9 @@ async fn run_peer_process() -> Result<()> {
                         }));
                     }
                     libp2p::swarm::SwarmEvent::NewExternalAddrCandidate { address } => {
-                        // The Swarm has already delivered this candidate to DCUtR.
-                        // It is now safe to confirm it for the other behaviours without
-                        // suppressing the candidate before DCUtR can collect it.
+                        // The Swarm has already delivered this candidate to behaviours
+                        // (including DCUtR). Confirm it only after that delivery so this
+                        // address remains available as a hole-punch candidate.
                         swarm.add_external_address(address.clone());
                         emit(json!({
                             "type":"external_addr_candidate",
@@ -826,6 +826,12 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
 
     let mut peer_a_recent_events = Vec::<Value>::new();
     let mut peer_b_recent_events = Vec::<Value>::new();
+    let mut peer_a_candidates = Vec::<Value>::new();
+    let mut peer_b_candidates = Vec::<Value>::new();
+    let mut peer_a_dial_failures = Vec::<Value>::new();
+    let mut peer_b_dial_failures = Vec::<Value>::new();
+    let mut peer_a_identify = Vec::<Value>::new();
+    let mut peer_b_identify = Vec::<Value>::new();
     let mut dcutr_results = Vec::<Value>::new();
     let dcutr_attempt = timeout(Duration::from_secs(60), async {
         let mut dcutr_succeeded = false;
@@ -840,10 +846,21 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
                             dcutr_results.remove(0);
                         }
                     }
-                    if peer_a_recent_events.len() == 12 {
-                        peer_a_recent_events.remove(0);
+                    if event["type"] == "external_addr_candidate" {
+                        peer_a_candidates.push(event.clone());
                     }
-                    peer_a_recent_events.push(event.clone());
+                    if event["type"] == "dial_failed" {
+                        peer_a_dial_failures.push(event.clone());
+                    }
+                    if event["type"] == "identify_received" {
+                        peer_a_identify.push(event.clone());
+                    }
+                    if event["type"] != "autonat_probe_event" {
+                        if peer_a_recent_events.len() == 20 {
+                            peer_a_recent_events.remove(0);
+                        }
+                        peer_a_recent_events.push(event.clone());
+                    }
                     if event["type"] == "dcutr_result"
                         && event["peer_id"] == ready_b["peer_id"]
                         && event["success"] == true {
@@ -863,10 +880,21 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
                             dcutr_results.remove(0);
                         }
                     }
-                    if peer_b_recent_events.len() == 12 {
-                        peer_b_recent_events.remove(0);
+                    if event["type"] == "external_addr_candidate" {
+                        peer_b_candidates.push(event.clone());
                     }
-                    peer_b_recent_events.push(event.clone());
+                    if event["type"] == "dial_failed" {
+                        peer_b_dial_failures.push(event.clone());
+                    }
+                    if event["type"] == "identify_received" {
+                        peer_b_identify.push(event.clone());
+                    }
+                    if event["type"] != "autonat_probe_event" {
+                        if peer_b_recent_events.len() == 20 {
+                            peer_b_recent_events.remove(0);
+                        }
+                        peer_b_recent_events.push(event.clone());
+                    }
                     if event["type"] == "dcutr_result"
                         && event["peer_id"] == ready_a["peer_id"]
                         && event["success"] == true {
@@ -887,9 +915,15 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
     match dcutr_attempt {
         Ok(result) => result?,
         Err(_) => bail!(
-            "DCUtR did not upgrade the connection across isolated NATs within 60s; peer_a_recent_events={:?}; peer_b_recent_events={:?}; dcutr_results={:?}",
+            "DCUtR did not upgrade the connection across isolated NATs within 60s; peer_a_recent_events={:?}; peer_b_recent_events={:?}; peer_a_candidates={:?}; peer_b_candidates={:?}; peer_a_dial_failures={:?}; peer_b_dial_failures={:?}; peer_a_identify={:?}; peer_b_identify={:?}; dcutr_results={:?}",
             peer_a_recent_events,
             peer_b_recent_events,
+            peer_a_candidates,
+            peer_b_candidates,
+            peer_a_dial_failures,
+            peer_b_dial_failures,
+            peer_a_identify,
+            peer_b_identify,
             dcutr_results
         ),
     }
