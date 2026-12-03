@@ -1340,14 +1340,37 @@ async fn run_node(
                                 .into_iter()
                                 .map(|record| (record.provider, record.addresses))
                                 .collect();
-                            let entry = downloads.entry(offer.transfer_id.clone()).or_insert_with(|| DownloadState {
-                                offer: offer.clone(),
-                                providers: Vec::new(),
-                                provider_addresses: HashMap::new(),
-                                provider_index: 0,
-                                next_chunk: 0,
-                                ciphertext: None,
-                            });
+                            if !downloads.contains_key(&offer.transfer_id) {
+                                let resume_files = if offer.protocol_version == 3 {
+                                    match resume_store::prepare(&downloads_dir, &offer).await {
+                                        Ok(files) => Some(files),
+                                        Err(error) => {
+                                            warn!(%error, transfer_id = %offer.transfer_id, "could not prepare disk-backed P2P resume state");
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
+                                let received_chunks = resume_files.as_ref()
+                                    .map(|files| files.received_chunks.clone())
+                                    .unwrap_or_else(|| vec![false; offer.total_chunks as usize]);
+                                let next_chunk = received_chunks.iter().position(|received| !received)
+                                    .unwrap_or(offer.total_chunks as usize) as u32;
+                                downloads.insert(offer.transfer_id.clone(), DownloadState {
+                                    offer: offer.clone(),
+                                    providers: Vec::new(),
+                                    provider_addresses: HashMap::new(),
+                                    provider_index: 0,
+                                    next_chunk,
+                                    ciphertext: None,
+                                    received_chunks,
+                                    resume_files,
+                                });
+                            }
+                            let Some(entry) = downloads.get_mut(&offer.transfer_id) else {
+                                continue;
+                            };
                             for provider in providers {
                                 if provider != *swarm.local_peer_id() && !entry.providers.contains(&provider) {
                                     entry.providers.push(provider);
@@ -1356,15 +1379,21 @@ async fn run_node(
                                     entry.provider_addresses.insert(provider, addresses.clone());
                                 }
                             }
-                            if entry.next_chunk == 0 && !entry.providers.is_empty() && pending_requests.values().all(|request| request.transfer_id != offer.transfer_id) {
+                            if !entry.providers.is_empty()
+                                && pending_requests.values().all(|request| request.transfer_id != offer.transfer_id)
+                            {
                                 start_next_batch(&mut swarm, entry, &mut pending_requests);
-                                let _ = download_updates.send(format!("Found {} provider(s) for {}; starting direct download…", entry.providers.len(), offer.filename));
+                                let completed_bytes = completed_plaintext_bytes(&entry.offer, &entry.received_chunks);
+                                let _ = download_updates.send(format!(
+                                    "Found {} provider(s) for {}; resuming direct download…",
+                                    entry.providers.len(), offer.filename
+                                ));
                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
                                     filename: offer.filename.clone(),
                                     direction: transfer::TransferDirection::Incoming,
                                     phase: transfer::TransferPhase::Transferring,
-                                    completed_bytes: 0,
+                                    completed_bytes,
                                     total_bytes: offer.total_bytes,
                                 });
                             }
@@ -1411,73 +1440,41 @@ async fn run_node(
                                         && response.first_chunk == pending.first_chunk
                                         && response.chunks.len() == pending.chunk_count as usize;
                                     if valid {
-                                        if let Some(state) = downloads.get_mut(&pending.transfer_id) {
-                                            let mut batch_ok = true;
-                                            for (offset, chunk) in response.chunks.iter().enumerate() {
-                                                if chunk.index != pending.first_chunk + offset as u32 {
-                                                    batch_ok = false;
-                                                    break;
+                                        let accepted = if let Some(state) = downloads.get_mut(&pending.transfer_id) {
+                                            accept_download_batch(state, &pending, &response.chunks).await
+                                        } else {
+                                            Err(anyhow::anyhow!("download state disappeared while a request was in flight"))
+                                        };
+                                        match accepted {
+                                            Ok(complete) => {
+                                                if let Some(state) = downloads.get_mut(&pending.transfer_id) {
+                                                    let completed_bytes = completed_plaintext_bytes(&state.offer, &state.received_chunks);
+                                                    let _ = transfer_updates.send(transfer::TransferProgress {
+                                                        transfer_id: state.offer.transfer_id.clone(),
+                                                        filename: state.offer.filename.clone(),
+                                                        direction: transfer::TransferDirection::Incoming,
+                                                        phase: transfer::TransferPhase::Transferring,
+                                                        completed_bytes,
+                                                        total_bytes: state.offer.total_bytes,
+                                                    });
                                                 }
-                                                match transfer::validate_offer_chunk(&state.offer, chunk) {
-                                                    Ok(ciphertext) => {
-                                                        if state.ciphertext.is_none() {
-                                                            let capacity = match usize::try_from(state.offer.encrypted_bytes) {
-                                                                Ok(capacity) => capacity,
-                                                                Err(_) => {
-                                                                    batch_ok = false;
-                                                                    break;
-                                                                }
-                                                            };
-                                                            state.ciphertext = Some(vec![0_u8; capacity]);
-                                                        }
-                                                        let offset = chunk.index as usize * transfer::CHUNK_SIZE;
-                                                        let end = offset + ciphertext.len();
-                                                        let Some(destination) = state
-                                                            .ciphertext
-                                                            .as_mut()
-                                                            .and_then(|buffer| buffer.get_mut(offset..end))
-                                                        else {
-                                                            batch_ok = false;
-                                                            break;
+                                                if complete {
+                                                    if let Some(finished) = downloads.remove(&pending.transfer_id) {
+                                                        let result = if finished.offer.protocol_version == 3 {
+                                                            match finished.resume_files.as_ref() {
+                                                                Some(files) => resume_store::finalize(&downloads_dir, &finished.offer, files).await,
+                                                                None => Err(anyhow::anyhow!("streaming download has no resume metadata")),
+                                                            }
+                                                        } else {
+                                                            match finished.ciphertext {
+                                                                Some(ciphertext) => transfer::save_verified_offer(&downloads_dir, &finished.offer, ciphertext).await,
+                                                                None => Err(anyhow::anyhow!("completed v2 download has no ciphertext buffer")),
+                                                            }
                                                         };
-                                                        destination.copy_from_slice(&ciphertext);
-                                                    }
-                                                    Err(error) => {
-                                                        warn!(%error, "provider returned an invalid encrypted chunk");
-                                                        batch_ok = false;
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                            if batch_ok {
-                                                state.next_chunk = pending.first_chunk + pending.chunk_count;
-                                                let completed_bytes = (state.next_chunk as u64)
-                                                    .saturating_mul(transfer::CHUNK_SIZE as u64)
-                                                    .min(state.offer.total_bytes);
-                                                let _ = transfer_updates.send(transfer::TransferProgress {
-                                                    transfer_id: state.offer.transfer_id.clone(),
-                                                    filename: state.offer.filename.clone(),
-                                                    direction: transfer::TransferDirection::Incoming,
-                                                    phase: transfer::TransferPhase::Transferring,
-                                                    completed_bytes,
-                                                    total_bytes: state.offer.total_bytes,
-                                                });
-                                                if state.next_chunk < state.offer.total_chunks {
-                                                    start_next_batch(&mut swarm, state, &mut pending_requests);
-                                                } else if let Some(ciphertext) = state.ciphertext.take() {
-                                                    let finished = downloads.remove(&pending.transfer_id).expect("download state exists");
-                                                    let result = transfer::save_verified_offer(
-                                                        &downloads_dir,
-                                                        &finished.offer,
-                                                        ciphertext,
-                                                    ).await;
                                                         match result {
                                                             Ok(path) => {
                                                                 completed_transfer_ids.insert(finished.offer.transfer_id.clone());
-                                                                if let Err(error) = save_completed_transfer_ids(
-                                                                    &completed_transfer_ids_path,
-                                                                    &completed_transfer_ids,
-                                                                ).await {
+                                                                if let Err(error) = save_completed_transfer_ids(&completed_transfer_ids_path, &completed_transfer_ids).await {
                                                                     warn!(%error, transfer_id = %finished.offer.transfer_id, "download succeeded but completed-transfer journal could not be saved; the offer may replay after restart");
                                                                 }
                                                                 let _ = download_updates.send(format!("Downloaded {} from {} to {}", finished.offer.filename, pending.provider, path.display()));
@@ -1497,32 +1494,23 @@ async fn run_node(
                                                                     filename: finished.offer.filename.clone(),
                                                                     direction: transfer::TransferDirection::Incoming,
                                                                     phase: transfer::TransferPhase::Failed,
-                                                                    completed_bytes: finished.offer.total_bytes,
+                                                                    completed_bytes: completed_plaintext_bytes(&finished.offer, &finished.received_chunks),
                                                                     total_bytes: finished.offer.total_bytes,
                                                                 });
                                                             }
                                                         }
                                                     }
-                                            } else {
-                                                retry_provider(
-                                                    &mut swarm,
-                                                    &mut downloads,
-                                                    &mut pending_requests,
-                                                    &pending.transfer_id,
-                                                    &download_updates,
-                                                    &transfer_updates,
-                                                );
+                                                } else if let Some(state) = downloads.get_mut(&pending.transfer_id) {
+                                                    start_next_batch(&mut swarm, state, &mut pending_requests);
+                                                }
+                                            }
+                                            Err(error) => {
+                                                warn!(%error, provider = %pending.provider, "provider response failed validation or disk write");
+                                                retry_provider(&mut swarm, &mut downloads, &mut pending_requests, &pending.transfer_id, &download_updates, &transfer_updates);
                                             }
                                         }
                                     } else {
-                                        retry_provider(
-                                            &mut swarm,
-                                            &mut downloads,
-                                            &mut pending_requests,
-                                            &pending.transfer_id,
-                                            &download_updates,
-                                            &transfer_updates,
-                                        );
+                                        retry_provider(&mut swarm, &mut downloads, &mut pending_requests, &pending.transfer_id, &download_updates, &transfer_updates);
                                     }
                                 }
                             }
