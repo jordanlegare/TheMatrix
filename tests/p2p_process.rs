@@ -491,12 +491,20 @@ async fn run_peer_process() -> Result<()> {
                         ProcessBehaviourEvent::Identify(identify::Event::Received { peer_id: remote, info, .. })
                     ) => {
                         swarm.behaviour_mut().autonat.probe_address(info.observed_addr.clone());
-                        swarm.add_external_address(info.observed_addr.clone());
+                        // Identify emits this address as NewExternalAddrCandidate. Do not
+                        // mark an unverified observation as confirmed: doing so makes Swarm
+                        // suppress the candidate event that DCUtR consumes for hole punching.
                         emit(json!({
                             "type":"identify_received",
                             "peer_id":remote.to_string(),
                             "observed_address":info.observed_addr.to_string(),
                             "listen_addresses":info.listen_addrs.iter().map(ToString::to_string).collect::<Vec<_>>()
+                        }));
+                    }
+                    libp2p::swarm::SwarmEvent::NewExternalAddrCandidate { address } => {
+                        emit(json!({
+                            "type":"external_addr_candidate",
+                            "address":address.to_string()
                         }));
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(
