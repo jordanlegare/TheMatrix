@@ -683,10 +683,10 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                             );
                         }
                     }
-                    state.set_status(if state.matrix.is_some() {
-                        "Kademlia discovery is running. Direct P2P is used when a peer is reachable; encrypted Matrix remains the fallback."
+                    state.set_status(if state.dht_offline {
+                        "Offline P2P is running from cached peers and provider snapshots. Select a Matrix room to attach live discovery and enable Matrix fallback."
                     } else {
-                        "Offline P2P is running from cached peers and provider snapshots. Sign in to Matrix to refresh discovery and enable Matrix fallback."
+                        "Kademlia discovery is running. Direct P2P is used when a peer is reachable; encrypted Matrix remains the fallback."
                     }.to_owned());
                 }
                 Err(error) => {
