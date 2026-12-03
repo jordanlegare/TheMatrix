@@ -687,7 +687,7 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
     }).await?;
     assert!(relayed["endpoint"].as_str().unwrap_or_default().contains("p2p-circuit"));
 
-    let dcutr_and_direct = timeout(Duration::from_secs(60), async {
+    timeout(Duration::from_secs(60), async {
         let mut dcutr_succeeded = false;
         let mut direct_connection = false;
         loop {
@@ -724,8 +724,6 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
             }
         }
     }).await.context("DCUtR did not upgrade the connection across isolated NATs")??;
-
-    let _ = dcutr_and_direct;
     peer_b.send(json!({"command":"request","peer_id":ready_a["peer_id"]})).await?;
     let response = peer_b.wait_for(Duration::from_secs(20), |event| {
         event["type"] == "file_response_received"
