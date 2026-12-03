@@ -313,6 +313,11 @@ impl PacketReceiver {
                     self.transfers.lock().await.insert(transfer_id, incoming);
                     let _ = self.transfer_updates.send(update);
                 }
+                WirePacket::ManifestV3 { .. } => {
+                    // P2P v3 manifests are dispatched by the DHT worker, not
+                    // by the Matrix-message transfer receiver.
+                    return Ok(());
+                }
                 WirePacket::Chunk {
                     transfer_id,
                     index,
@@ -843,6 +848,7 @@ pub fn validate_offer_chunk(offer: &FileOffer, chunk: &EncryptedChunk) -> Result
     Ok(ciphertext)
 }
 
+#[allow(dead_code)]
 pub async fn send_file_p2p_v2(
     client: &Client,
     room_id: &matrix_sdk::ruma::RoomId,
@@ -1328,6 +1334,65 @@ mod tests {
     use crate::crypto::{encrypt_file_in_place, generate_file_nonce};
     use sha2::Digest;
 
+    #[test]
+    fn streaming_v3_chunks_are_independently_authenticated() {
+        let (key, prefix) = generate_transfer_material().expect("generate key and nonce prefix");
+        let plaintext = b"a streaming chunk";
+        let digest = hex::encode(Sha256::digest(plaintext));
+        let transfer_id = "streaming-v3-test".to_owned();
+        let total_chunks = 1;
+        let offer = FileOffer {
+            protocol_version: 3,
+            transfer_id: transfer_id.clone(),
+            filename: "stream.bin".to_owned(),
+            total_bytes: plaintext.len() as u64,
+            encrypted_bytes: plaintext.len() as u64 + GCM_TAG_LEN as u64,
+            total_chunks,
+            sha256: digest.clone(),
+            key_b64: STANDARD.encode(key.0),
+            nonce_b64: STANDARD.encode(prefix),
+            capability_b64: STANDARD.encode([9_u8; 32]),
+        };
+        validate_file_offer(&offer).expect("valid v3 offer");
+        let nonce = nonce_for(prefix, 0);
+        let aad = aad_for_stream_chunk(
+            &transfer_id, offer.total_bytes, total_chunks, &digest, 0, plaintext.len(),
+        );
+        let ciphertext = encrypt_chunk(&key, &nonce, &aad, plaintext).expect("encrypt chunk");
+        let chunk = EncryptedChunk { index: 0, ciphertext_b64: STANDARD.encode(&ciphertext) };
+        let decoded = validate_offer_chunk(&offer, &chunk).expect("validate transport chunk");
+        assert_eq!(decrypt_p2p_chunk(&offer, 0, &decoded).expect("authenticate chunk"), plaintext);
+
+        let mut tampered = decoded;
+        tampered[0] ^= 0x40;
+        assert!(decrypt_p2p_chunk(&offer, 0, &tampered).is_err());
+        assert_eq!(p2p_chunk_bounds(&offer, 0).expect("chunk bounds"), (0, plaintext.len() + GCM_TAG_LEN, plaintext.len()));
+    }
+
+    #[test]
+    fn streaming_v3_empty_file_uses_one_authenticated_chunk() {
+        let (key, prefix) = generate_transfer_material().expect("generate key and prefix");
+        let transfer_id = "empty-streaming-v3".to_owned();
+        let digest = hex::encode(Sha256::digest([]));
+        let aad = aad_for_stream_chunk(&transfer_id, 0, 1, &digest, 0, 0);
+        let nonce = nonce_for(prefix, 0);
+        let ciphertext = encrypt_chunk(&key, &nonce, &aad, b"").expect("encrypt empty chunk");
+        assert_eq!(ciphertext.len(), GCM_TAG_LEN);
+        let offer = FileOffer {
+            protocol_version: 3,
+            transfer_id,
+            filename: "empty.bin".to_owned(),
+            total_bytes: 0,
+            encrypted_bytes: GCM_TAG_LEN as u64,
+            total_chunks: 1,
+            sha256: digest,
+            key_b64: STANDARD.encode(key.0),
+            nonce_b64: STANDARD.encode(prefix),
+            capability_b64: STANDARD.encode([8_u8; 32]),
+        };
+        assert_eq!(decrypt_p2p_chunk(&offer, 0, &ciphertext).expect("authenticate empty chunk"), b"");
+    }
+
     #[tokio::test]
     async fn whole_file_ciphertext_chunks_reassemble_and_save_original_bytes() {
         let directory = std::env::temp_dir()
@@ -1384,6 +1449,7 @@ mod tests {
         assert_eq!(receive.received_count, total_chunks);
         let reassembled = receive.buffer.take().expect("single contiguous buffer");
         let offer = FileOffer {
+            protocol_version: 2,
             transfer_id,
             filename: "round-trip.bin".to_owned(),
             total_bytes: original.len() as u64,
@@ -1412,6 +1478,7 @@ mod tests {
         let encrypted_bytes = total_bytes + GCM_TAG_LEN as u64;
         let total_chunks = encrypted_bytes.div_ceil(CHUNK_SIZE as u64) as u32;
         let offer = FileOffer {
+            protocol_version: 2,
             transfer_id: "large-p2p-test".to_owned(),
             filename: "large-file.bin".to_owned(),
             total_bytes,
