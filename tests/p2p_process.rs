@@ -1357,8 +1357,8 @@ async fn persistent_provider_is_reannounced_after_process_restart() -> Result<()
         Some(&provider_key),
         None,
     ).await?;
-    let first_ready = provider.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
     let first_announce = provider.wait_for(Duration::from_secs(15), |event| event["type"] == "provider_announce_started").await?;
+    let first_ready = provider.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
     assert_eq!(first_announce["key"], provider_key);
 
     provider.send(json!({"command":"stop"})).await?;
@@ -1373,9 +1373,9 @@ async fn persistent_provider_is_reannounced_after_process_restart() -> Result<()
         Some(&provider_key),
         None,
     ).await?;
+    let reannounce = restarted.wait_for(Duration::from_secs(15), |event| event["type"] == "provider_announce_started").await?;
     let restarted_ready = restarted.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
     assert_eq!(restarted_ready["peer_id"], first_ready["peer_id"], "persisted identity must retain its Peer ID");
-    let reannounce = restarted.wait_for(Duration::from_secs(15), |event| event["type"] == "provider_announce_started").await?;
     assert_eq!(reannounce["key"], provider_key);
 
     let mut consumer = PeerProcess::spawn("peer", None).await?;
