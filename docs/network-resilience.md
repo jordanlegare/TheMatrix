@@ -86,9 +86,26 @@ Default relay-server settings are 32 reservations total, one reservation per pee
 
 The byte budget applies per circuit, not to aggregate interface traffic. It is resource management, not peer authentication or a global bandwidth quota.
 
+## Process-level transport integration tests
+
+The `tests/p2p_process.rs` integration suite starts its helper peers as separate child OS processes. Each process creates its own Tokio runtime, libp2p identity, TCP/QUIC listeners, relay client, AutoNAT, Identify, and DCUtR behaviours. The parent test coordinates peers through line-delimited JSON on their standard input/output; no shared in-memory Swarm instances are used.
+
+The suite currently verifies:
+
+- **Direct QUIC:** one process dials another process using its UDP `/quic-v1` listener and verifies the established connection used the QUIC multiaddress.
+- **Relay reservations:** a separate relay-server process accepts a Circuit Relay v2 reservation from a private peer process.
+- **Relayed connectivity:** a third process dials the reserved peer through the relay address and verifies the established connection is relayed.
+- **DCUtR negotiation:** both endpoint processes run the same DCUtR and Identify behaviours as the application and report the hole-punch result for the relay-established connection.
+
+A second CI scenario builds Linux router and peer images and creates three isolated Docker bridge networks: a shared WAN plus two separate private LANs. Each private LAN has its own router container with IP forwarding, stateful forwarding rules, and outbound masquerading. Two peer containers use their respective router as the default gateway, reserve through a third relay-server process on the WAN, and are initially connected through the relay circuit. A separate WAN-side checker and an unconnected direct-probe process verify that each private peer advertises its private-LAN listener address and that a fresh WAN dial to that private address fails. The probe process installs explicit routes for each private subnet through the corresponding router's WAN interface, so the checks traverse the NAT routers rather than Docker host routes. After that isolation assertion, the fixture installs narrow TCP DNAT pinholes for the WAN ports observed on each peer's outbound connections, forwarding only those candidate ports to the corresponding private TCP listener. This models endpoint-independent cone-NAT mapping/filtering for the DCUtR exercise; it is not a claim that plain Linux MASQUERADE alone implements a full-cone NAT. The test verifies relay reservations and relayed connectivity, then checks that DCUtR upgrades the connection to a direct transport and that a /thematrix/file-transfer/3 request/response succeeds over the upgraded path. AutoNAT behaviours are enabled and exercised, but AutoNAT v1's inferred status is not treated as the authoritative NAT-isolation assertion.
+
+This is an actual multi-network router/firewall topology inside the CI runner, not just loopback, with explicit test-fixture pinholes for a cone-NAT policy. It does not claim to model endpoint-dependent/symmetric NAT, carrier-grade NAT, IPv6 firewall behavior, consumer-router quirks, or ISP-level filtering. Those cases still require external-network or additional NAT-matrix coverage.
+
+The existing three-swarm TCP test still exercises the application's authenticated chunk request/response handling and multi-provider reconstruction in one process. The new process tests intentionally focus on transport interoperability rather than duplicating the file-transfer fixture.
+
 ## Remaining transport verification
 
-The automated tests cover provider-catalog persistence and tamper detection, v3 chunk authentication including empty files and tampering, disk resume and final digest verification, P2P snapshot reconstruction for Matrix fallback, and a three-swarm localhost TCP test that downloads different authenticated chunks from two providers concurrently. The three swarms run as test instances in one process; they do not establish separate-process interoperability, Kademlia provider-record propagation, QUIC, real NAT mappings, Circuit Relay reservations, or DCUtR. The manual topology verification matrix below remains required before release.
+The current automated transport suite covers independent OS processes, QUIC request/response negotiation, Circuit Relay v2 reservation and relayed dialing, WAN-side private-address reachability rejection, a dual-LAN stateful-NAT DCUtR upgrade, and the existing three-swarm authenticated TCP chunk-transfer test. Kademlia provider-record propagation after process restart, QUIC file transfer across separate networks, and additional symmetric-NAT/CGNAT/consumer-router combinations remain release verification items. The manual topology verification matrix below remains required before release.
 
 ## Automated tests and multi-node verification
 
@@ -100,7 +117,7 @@ The unit tests cover:
 - cache persistence across reload;
 - signed announcement capability intersection and sender binding.
 
-These tests exercise peer-directory and protocol logic; they do not simulate actual socket connectivity, NAT mappings, Circuit Relay reservations, or DCUtR. Before release, run the following manual multi-node matrix with at least three independent TheMatrix installations in the same encrypted room:
+The peer-directory unit tests exercise policy and cache logic. The separate integration suite covers real sockets, child processes, a Linux NAT topology, relay reservations, and DCUtR. Before release, run the following additional manual multi-node matrix with at least three independent TheMatrix installations in the same encrypted room:
 
 1. Start three nodes and verify that each discovers the other two and Kademlia bootstraps through more than one candidate.
 2. Disconnect Matrix sync on one already-running node while leaving libp2p networking available; verify existing P2P connections and transfers continue.

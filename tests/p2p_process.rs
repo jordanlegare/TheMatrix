@@ -1,0 +1,1200 @@
+use std::{
+    process::Stdio,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail};
+use futures::StreamExt;
+use libp2p::{
+    Multiaddr, StreamProtocol, SwarmBuilder, autonat, dcutr, identify, identity::Keypair, noise,
+    relay, request_response, tcp, yamux, multiaddr::Protocol,
+    swarm::NetworkBehaviour,
+};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
+    process::{Child, ChildStdin, ChildStdout, Command},
+    sync::mpsc,
+    time::{timeout, timeout_at},
+};
+
+const EVENT_PREFIX: &str = "THEMATRIX_P2P_TEST_EVENT ";
+const FILE_TRANSFER_V3: &str = "/thematrix/file-transfer/3";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ProbeFileRequest {
+    protocol_version: u8,
+    sha256: String,
+    transfer_id: String,
+    capability_b64: String,
+    first_chunk: u32,
+    chunk_count: u32,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ProbeChunk {
+    index: u32,
+    ciphertext_b64: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ProbeFileResponse {
+    sha256: String,
+    transfer_id: String,
+    first_chunk: u32,
+    chunks: Vec<ProbeChunk>,
+    error: Option<String>,
+}
+
+#[derive(NetworkBehaviour)]
+struct ProcessBehaviour {
+    autonat: autonat::Behaviour,
+    dcutr: dcutr::Behaviour,
+    identify: identify::Behaviour,
+    file_transfer: request_response::json::Behaviour<ProbeFileRequest, ProbeFileResponse>,
+    relay_client: relay::client::Behaviour,
+    relay_server: relay::Behaviour,
+}
+
+struct PeerProcess {
+    child: Child,
+    stdin: ChildStdin,
+    output: Lines<BufReader<ChildStdout>>,
+    event_history: Vec<Value>,
+    container_name: Option<String>,
+}
+
+impl PeerProcess {
+    async fn spawn(role: &str, reserve_at: Option<&str>) -> Result<Self> {
+        let executable = std::env::current_exe().context("locate integration-test executable")?;
+        let mut command = Command::new(executable);
+        command
+            .args(["--exact", "peer_child_process", "--ignored", "--nocapture"])
+            .env("THEMATRIX_P2P_TEST_ROLE", role)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        if let Some(address) = reserve_at {
+            command.env("THEMATRIX_P2P_TEST_RESERVE_AT", address);
+        }
+
+        let mut child = command.spawn().context("spawn independent libp2p peer process")?;
+        let stdin = child.stdin.take().context("open child stdin")?;
+        let stdout = child.stdout.take().context("open child stdout")?;
+        Ok(Self {
+            child,
+            stdin,
+            output: BufReader::new(stdout).lines(),
+            event_history: Vec::new(),
+            container_name: None,
+        })
+    }
+
+    async fn spawn_docker(
+        role: &str,
+        network: &str,
+        container_ip: &str,
+        default_gateway: Option<&str>,
+        reserve_at: Option<&str>,
+        advertise_ip: Option<&str>,
+        static_routes: &[(&str, &str)],
+    ) -> Result<Self> {
+        let image = std::env::var("THEMATRIX_P2P_TEST_DOCKER_IMAGE")
+            .context("Docker process-test image is not configured")?;
+        let name = format!("thematrix-p2p-{}", uuid::Uuid::new_v4().simple());
+        let mut command = Command::new("docker");
+        command
+            .arg("run")
+            .arg("--rm")
+            .arg("-i")
+            .arg("--name")
+            .arg(&name)
+            .arg("--network")
+            .arg(network)
+            .arg("--ip")
+            .arg(container_ip)
+            .arg("--cap-add")
+            .arg("NET_ADMIN")
+            .arg("-e")
+            .arg(format!("THEMATRIX_P2P_TEST_ROLE={role}"))
+            .arg("-e")
+            .arg("THEMATRIX_P2P_TEST_BIND_IP=0.0.0.0");
+        if let Some(address) = reserve_at {
+            command.arg("-e").arg(format!("THEMATRIX_P2P_TEST_RESERVE_AT={address}"));
+        }
+        if let Some(ip) = advertise_ip {
+            command.arg("-e").arg(format!("THEMATRIX_P2P_TEST_ADVERTISE_IP={ip}"));
+        }
+        if let Some(gateway) = default_gateway {
+            command.arg("-e").arg(format!("THEMATRIX_P2P_TEST_GATEWAY={gateway}"));
+        }
+        let mut route_setup = String::from("set -eu; ");
+        if default_gateway.is_some() {
+            route_setup.push_str(
+                "ip route del default 2>/dev/null || true; ip route add default via $THEMATRIX_P2P_TEST_GATEWAY; ",
+            );
+        }
+        for (destination, gateway) in static_routes {
+            route_setup.push_str(&format!("ip route replace {destination} via {gateway}; "));
+        }
+        route_setup.push_str(
+            "exec /usr/local/bin/p2p_process --exact peer_child_process --ignored --nocapture",
+        );
+        command
+            .arg("--entrypoint")
+            .arg("/bin/sh")
+            .arg(&image)
+            .arg("-c")
+            .arg(route_setup)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+
+        let mut child = command.spawn().context("spawn libp2p peer in isolated Docker network")?;
+        let stdin = child.stdin.take().context("open container stdin")?;
+        let stdout = child.stdout.take().context("open container stdout")?;
+        Ok(Self {
+            child,
+            stdin,
+            output: BufReader::new(stdout).lines(),
+            event_history: Vec::new(),
+            container_name: Some(name),
+        })
+    }
+
+    async fn send(&mut self, message: Value) -> Result<()> {
+        let mut encoded = serde_json::to_vec(&message)?;
+        encoded.push(b'\n');
+        self.stdin.write_all(&encoded).await.context("send command to peer process")?;
+        self.stdin.flush().await.context("flush peer-process command")
+    }
+
+    async fn next_event(&mut self) -> Result<Value> {
+        loop {
+            let Some(line) = self.output.next_line().await.context("read child process output")? else {
+                bail!("peer process exited before emitting the expected event");
+            };
+            let Some(payload) = line.strip_prefix(EVENT_PREFIX) else {
+                continue;
+            };
+            let event: Value = serde_json::from_str(payload)
+                .context("parse peer-process event")?;
+            self.event_history.push(event.clone());
+            return Ok(event);
+        }
+    }
+
+    fn event_history(&self) -> &[Value] {
+        &self.event_history
+    }
+
+    async fn drain_events(&mut self, idle: Duration) -> Result<()> {
+        loop {
+            match timeout(idle, self.next_event()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Ok(()),
+            }
+        }
+    }
+
+    async fn wait_for<F>(&mut self, limit: Duration, mut predicate: F) -> Result<Value>
+    where
+        F: FnMut(&Value) -> bool,
+    {
+        let deadline = tokio::time::Instant::now() + limit;
+        let mut last_event = Value::Null;
+        loop {
+            match timeout_at(deadline, self.next_event()).await {
+                Ok(Ok(event)) => {
+                    if predicate(&event) {
+                        return Ok(event);
+                    }
+                    last_event = event;
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(_) => bail!(
+                    "timed out after {limit:?} waiting for peer-process event; last event: {last_event}"
+                ),
+            }
+        }
+    }
+}
+
+impl Drop for PeerProcess {
+    fn drop(&mut self) {
+        if let Some(name) = &self.container_name {
+            let _ = std::process::Command::new("docker")
+                .args(["rm", "-f", name])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        let _ = self.child.start_kill();
+    }
+}
+
+fn emit(event: Value) {
+    println!("{EVENT_PREFIX}{event}");
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+}
+
+fn with_peer_component(address: &str, peer_id: libp2p::PeerId) -> String {
+    let mut multiaddr = address.parse::<Multiaddr>()
+        .expect("libp2p listen event must contain a valid multiaddress");
+    if !matches!(multiaddr.iter().last(), Some(Protocol::P2p(_))) {
+        multiaddr.push(Protocol::P2p(peer_id));
+    }
+    multiaddr.to_string()
+}
+
+/// This ignored test is the executable entry point for the child peers.
+/// The parent tests launch this test binary multiple times, so each swarm has
+/// an independent process, Tokio runtime, identity, sockets, and behaviour.
+#[tokio::test]
+#[ignore]
+async fn peer_child_process() {
+    if std::env::var_os("THEMATRIX_P2P_TEST_ROLE").is_none() {
+        return;
+    }
+
+    if let Err(error) = run_peer_process().await {
+        emit(json!({"type":"fatal","error":format!("{error:#}")}));
+        panic!("peer process failed: {error:#}");
+    }
+}
+
+async fn run_peer_process() -> Result<()> {
+    let role = std::env::var("THEMATRIX_P2P_TEST_ROLE")?;
+    let identity = Keypair::generate_ed25519();
+    let peer_id = identity.public().to_peer_id();
+    let relay_enabled = role == "relay";
+    let mut swarm = SwarmBuilder::with_existing_identity(identity.clone())
+        .with_tokio()
+        .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default)?
+        .with_quic()
+        .with_relay_client(noise::Config::new, yamux::Config::default)?
+        .with_behaviour(|key, relay_client| {
+            let id = key.public().to_peer_id();
+            let relay_config = relay::Config {
+                max_reservations: if relay_enabled { 8 } else { 0 },
+                max_reservations_per_peer: if relay_enabled { 2 } else { 0 },
+                max_circuits: if relay_enabled { 8 } else { 0 },
+                max_circuits_per_peer: if relay_enabled { 2 } else { 0 },
+                ..Default::default()
+            };
+            ProcessBehaviour {
+                autonat: autonat::Behaviour::new(id, autonat::Config {
+                    boot_delay: Duration::from_secs(2),
+                    retry_interval: Duration::from_secs(3),
+                    timeout: Duration::from_secs(5),
+                    use_connected: false,
+                    only_global_ips: false,
+                    ..Default::default()
+                }),
+                dcutr: dcutr::Behaviour::new(id),
+                identify: identify::Behaviour::new(identify::Config::new(
+                    "/thematrix/integration-test/1.0.0".to_owned(),
+                    key.public(),
+                )),
+                file_transfer: request_response::json::Behaviour::<
+                    ProbeFileRequest,
+                    ProbeFileResponse,
+                >::new(
+                    [(
+                        StreamProtocol::new(FILE_TRANSFER_V3),
+                        request_response::ProtocolSupport::Full,
+                    )],
+                    request_response::Config::default(),
+                ),
+                relay_client,
+                relay_server: relay::Behaviour::new(id, relay_config),
+            }
+        })?
+        .build();
+
+    let bind_ip = std::env::var("THEMATRIX_P2P_TEST_BIND_IP")
+        .unwrap_or_else(|_| "127.0.0.1".to_owned());
+    swarm.listen_on(format!("/ip4/{bind_ip}/tcp/0").parse()?)?;
+    swarm.listen_on(format!("/ip4/{bind_ip}/udp/0/quic-v1").parse()?)?;
+
+    if let Ok(relay_address) = std::env::var("THEMATRIX_P2P_TEST_RESERVE_AT") {
+        let mut reservation_address = relay_address.parse::<Multiaddr>()?;
+        reservation_address.push(Protocol::P2pCircuit);
+        swarm.listen_on(reservation_address)
+            .context("request Circuit Relay v2 reservation")?;
+    }
+
+    let (command_tx, mut command_rx) = mpsc::unbounded_channel::<Value>();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(tokio::io::stdin()).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            match serde_json::from_str::<Value>(&line) {
+                Ok(command) => {
+                    if command_tx.send(command).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut tcp_address: Option<String> = None;
+    let mut quic_address: Option<String> = None;
+    let mut ready_emitted = false;
+
+    loop {
+        tokio::select! {
+            command = command_rx.recv() => {
+                let Some(command) = command else { continue; };
+                match command["command"].as_str().unwrap_or_default() {
+                    "dial" => {
+                        let address = command["address"].as_str()
+                            .context("dial command has no multiaddress")?
+                            .parse::<Multiaddr>()
+                            .context("dial command contains an invalid multiaddress")?;
+                        swarm.dial(address).context("dial peer from child process")?;
+                    }
+                    "request" => {
+                        let remote = command["peer_id"].as_str()
+                            .context("request command has no Peer ID")?
+                            .parse::<libp2p::PeerId>()
+                            .context("request command contains an invalid Peer ID")?;
+                        swarm.behaviour_mut().file_transfer.send_request(&remote, ProbeFileRequest {
+                            protocol_version: 3,
+                            sha256: "00".repeat(32),
+                            transfer_id: "quic-protocol-probe".to_owned(),
+                            capability_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
+                            first_chunk: 0,
+                            chunk_count: 1,
+                        });
+                    }
+                    "add_autonat_server" => {
+                        let address = command["address"].as_str()
+                            .context("AutoNAT server command has no address")?
+                            .parse::<Multiaddr>()
+                            .context("AutoNAT server command has an invalid multiaddress")?;
+                        let mut transport_address = address;
+                        let server = match transport_address.pop() {
+                            Some(Protocol::P2p(peer_id)) => peer_id,
+                            _ => bail!("AutoNAT server address must end in /p2p/<peer-id>"),
+                        };
+                        swarm.behaviour_mut().autonat.add_server(server, Some(transport_address));
+                    }
+                    "report_autonat" => {
+                        let status = swarm.behaviour().autonat.nat_status();
+                        emit(json!({
+                            "type":"autonat_status",
+                            "new":format!("{status:?}")
+                        }));
+                    }
+                    "stop" => return Ok(()),
+                    other => bail!("unknown child-process command: {other}"),
+                }
+            }
+            event = swarm.select_next_some() => {
+                match event {
+                    libp2p::swarm::SwarmEvent::NewListenAddr { address, .. } => {
+                        let mut text = address.to_string();
+                        if let Ok(advertise_ip) = std::env::var("THEMATRIX_P2P_TEST_ADVERTISE_IP") {
+                            text = text.replace("/ip4/0.0.0.0", &format!("/ip4/{advertise_ip}"));
+                        }
+                        if !text.contains("/p2p-circuit") {
+                            if text.contains("/tcp/") {
+                                tcp_address = Some(text);
+                            } else if text.contains("/quic-v1") {
+                                quic_address = Some(text);
+                            }
+                        }
+                        if let (false, Some(tcp), Some(quic)) =
+                            (ready_emitted, &tcp_address, &quic_address)
+                        {
+                            emit(json!({
+                                "type":"ready",
+                                "role":role,
+                                "peer_id":peer_id.to_string(),
+                                "pid":std::process::id(),
+                                "tcp_address":with_peer_component(tcp, peer_id),
+                                "quic_address":with_peer_component(quic, peer_id)
+                            }));
+                            ready_emitted = true;
+                        }
+                    }
+                    libp2p::swarm::SwarmEvent::ConnectionEstablished {
+                        peer_id: remote,
+                        endpoint,
+                        ..
+                    } => {
+                        emit(json!({
+                            "type":"connection_established",
+                            "peer_id":remote.to_string(),
+                            "endpoint":format!("{endpoint:?}")
+                        }));
+                    }
+                    libp2p::swarm::SwarmEvent::OutgoingConnectionError {
+                        peer_id,
+                        error,
+                        ..
+                    } => {
+                        emit(json!({
+                            "type":"dial_failed",
+                            "peer_id":peer_id.map(|id| id.to_string()),
+                            "error":format!("{error:?}")
+                        }));
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(
+                        ProcessBehaviourEvent::FileTransfer(request_response::Event::Message {
+                            peer,
+                            message: request_response::Message::Request { request, channel, .. },
+                            ..
+                        })
+                    ) => {
+                        let response = ProbeFileResponse {
+                            sha256: request.sha256.clone(),
+                            transfer_id: request.transfer_id.clone(),
+                            first_chunk: request.first_chunk,
+                            chunks: vec![ProbeChunk {
+                                index: request.first_chunk,
+                                ciphertext_b64: "cHJvYmUtY2lwaGVydGV4dA==".to_owned(),
+                            }],
+                            error: None,
+                        };
+                        let _ = swarm.behaviour_mut().file_transfer.send_response(channel, response);
+                        emit(json!({
+                            "type":"file_request_received",
+                            "peer_id":peer.to_string(),
+                            "transfer_id":request.transfer_id
+                        }));
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(
+                        ProcessBehaviourEvent::FileTransfer(request_response::Event::Message {
+                            peer,
+                            message: request_response::Message::Response { response, .. },
+                            ..
+                        })
+                    ) => {
+                        emit(json!({
+                            "type":"file_response_received",
+                            "peer_id":peer.to_string(),
+                            "transfer_id":response.transfer_id,
+                            "error":response.error,
+                            "chunk_count":response.chunks.len(),
+                            "chunk_index":response.chunks.first().map(|chunk| chunk.index),
+                            "ciphertext_b64":response.chunks.first().map(|chunk| chunk.ciphertext_b64.clone())
+                        }));
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(
+                        ProcessBehaviourEvent::RelayClient(
+                            relay::client::Event::ReservationReqAccepted { relay_peer_id, .. }
+                        )
+                    ) => {
+                        emit(json!({
+                            "type":"reservation_accepted",
+                            "relay_peer_id":relay_peer_id.to_string()
+                        }));
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(
+                        ProcessBehaviourEvent::Dcutr(event)
+                    ) => {
+                        emit(json!({
+                            "type":"dcutr_result",
+                            "peer_id":event.remote_peer_id.to_string(),
+                            "success":event.result.is_ok(),
+                            "result":format!("{:?}",event.result)
+                        }));
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(
+                        ProcessBehaviourEvent::Identify(identify::Event::Received { peer_id: remote, info, .. })
+                    ) => {
+                        swarm.behaviour_mut().autonat.probe_address(info.observed_addr.clone());
+                        // Identify emits this address as NewExternalAddrCandidate. Do not
+                        // mark an unverified observation as confirmed: doing so makes Swarm
+                        // suppress the candidate event that DCUtR consumes for hole punching.
+                        emit(json!({
+                            "type":"identify_received",
+                            "peer_id":remote.to_string(),
+                            "observed_address":info.observed_addr.to_string(),
+                            "listen_addresses":info.listen_addrs.iter().map(ToString::to_string).collect::<Vec<_>>()
+                        }));
+                    }
+                    libp2p::swarm::SwarmEvent::NewExternalAddrCandidate { address } => {
+                        // The Swarm has already delivered this candidate to behaviours
+                        // (including DCUtR). Confirm it only after that delivery so this
+                        // address remains available as a hole-punch candidate.
+                        swarm.add_external_address(address.clone());
+                        emit(json!({
+                            "type":"external_addr_candidate",
+                            "address":address.to_string()
+                        }));
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(
+                        ProcessBehaviourEvent::Autonat(autonat::Event::StatusChanged { old, new })
+                    ) => {
+                        emit(json!({
+                            "type":"autonat_status",
+                            "old":format!("{old:?}"),
+                            "new":format!("{new:?}")
+                        }));
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(
+                        ProcessBehaviourEvent::Autonat(event)
+                    ) => {
+                        emit(json!({
+                            "type":"autonat_probe_event",
+                            "event":format!("{event:?}")
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn tcp_port_for_ip(address: &str, ip: &str) -> Option<u16> {
+    let prefix = format!("/ip4/{ip}/tcp/");
+    address
+        .strip_prefix(&prefix)?
+        .split('/')
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn candidate_tcp_ports(
+    peer: &PeerProcess,
+    router_wan_ip: &str,
+    observed_address: &str,
+    private_listener: &str,
+) -> Vec<u16> {
+    let mut ports = peer
+        .event_history()
+        .iter()
+        .filter(|event| event["type"] == "external_addr_candidate")
+        .filter_map(|event| event["address"].as_str())
+        .filter_map(|address| tcp_port_for_ip(address, router_wan_ip))
+        .collect::<Vec<_>>();
+    if let Some(port) = tcp_port_for_ip(observed_address, router_wan_ip) {
+        ports.push(port);
+    }
+    if let Some(port) = private_listener
+        .strip_prefix("/ip4/")
+        .and_then(|address| address.split('/').next())
+        .and_then(|internal_ip| tcp_port_for_ip(private_listener, internal_ip))
+    {
+        ports.push(port);
+    }
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
+fn docker_ok(args: &[String]) -> Result<String> {
+    let output = std::process::Command::new("docker")
+        .args(args)
+        .output()
+        .context("run Docker network integration command")?;
+    if !output.status.success() {
+        bail!(
+            "docker {:?} failed: {}{}",
+            args,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+struct DockerNatTopology {
+    networks: [String; 3],
+    routers: [String; 2],
+    relay_ip: &'static str,
+    checker_ip: &'static str,
+    probe_ip: &'static str,
+    router_a_wan: &'static str,
+    router_a_lan: &'static str,
+    router_b_wan: &'static str,
+    router_b_lan: &'static str,
+}
+
+impl DockerNatTopology {
+    fn create() -> Result<Self> {
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let topology = Self {
+            networks: [
+                format!("thematrix-wan-{suffix}"),
+                format!("thematrix-lan-a-{suffix}"),
+                format!("thematrix-lan-b-{suffix}"),
+            ],
+            routers: [
+                format!("thematrix-router-a-{suffix}"),
+                format!("thematrix-router-b-{suffix}"),
+            ],
+            relay_ip: "172.29.10.10",
+            checker_ip: "172.29.10.11",
+            probe_ip: "172.29.10.12",
+            router_a_wan: "172.29.10.2",
+            router_a_lan: "172.29.11.1",
+            router_b_wan: "172.29.10.3",
+            router_b_lan: "172.29.12.1",
+        };
+        topology.setup()?;
+        Ok(topology)
+    }
+
+    fn open_tcp_mapping(
+        &self,
+        router: &str,
+        router_wan_ip: &str,
+        external_port: u16,
+        peer_lan_ip: &str,
+        peer_listen_port: u16,
+    ) -> Result<()> {
+        let port = external_port.to_string();
+        let listen_port = peer_listen_port.to_string();
+        let target = format!("{peer_lan_ip}:{peer_listen_port}");
+        docker_ok(&[
+            "exec".to_owned(),
+            router.to_owned(),
+            "iptables".to_owned(),
+            "-t".to_owned(),
+            "nat".to_owned(),
+            "-I".to_owned(),
+            "PREROUTING".to_owned(),
+            "1".to_owned(),
+            "-i".to_owned(),
+            "eth0".to_owned(),
+            "-d".to_owned(),
+            router_wan_ip.to_owned(),
+            "-p".to_owned(),
+            "tcp".to_owned(),
+            "--dport".to_owned(),
+            port.clone(),
+            "-j".to_owned(),
+            "DNAT".to_owned(),
+            "--to-destination".to_owned(),
+            target,
+        ])?;
+        docker_ok(&[
+            "exec".to_owned(),
+            router.to_owned(),
+            "iptables".to_owned(),
+            "-I".to_owned(),
+            "FORWARD".to_owned(),
+            "1".to_owned(),
+            "-i".to_owned(),
+            "eth0".to_owned(),
+            "-o".to_owned(),
+            "eth1".to_owned(),
+            "-p".to_owned(),
+            "tcp".to_owned(),
+            "-d".to_owned(),
+            peer_lan_ip.to_owned(),
+            "--dport".to_owned(),
+            listen_port,
+            "-m".to_owned(),
+            "conntrack".to_owned(),
+            "--ctstate".to_owned(),
+            "NEW".to_owned(),
+            "--ctorigdst".to_owned(),
+            router_wan_ip.to_owned(),
+            "--ctorigdstport".to_owned(),
+            port.clone(),
+            "-j".to_owned(),
+            "ACCEPT".to_owned(),
+        ])?;
+        Ok(())
+    }
+
+    fn setup(&self) -> Result<()> {
+        let network_config = [
+            ("172.29.10.0/24", "172.29.10.254"),
+            ("172.29.11.0/24", "172.29.11.254"),
+            ("172.29.12.0/24", "172.29.12.254"),
+        ];
+        for (network, (subnet, gateway)) in self.networks.iter().zip(network_config) {
+            docker_ok(&[
+                "network".to_owned(),
+                "create".to_owned(),
+                "--driver".to_owned(),
+                "bridge".to_owned(),
+                "--subnet".to_owned(),
+                subnet.to_owned(),
+                "--gateway".to_owned(),
+                gateway.to_owned(),
+                network.clone(),
+            ])?;
+        }
+
+        let router_image = std::env::var("THEMATRIX_NAT_ROUTER_IMAGE")
+            .context("Docker NAT-router image is not configured")?;
+        for (router, wan_ip, lan_network, lan_ip) in [
+            (&self.routers[0], self.router_a_wan, &self.networks[1], self.router_a_lan),
+            (&self.routers[1], self.router_b_wan, &self.networks[2], self.router_b_lan),
+        ] {
+            docker_ok(&[
+                "run".to_owned(),
+                "-d".to_owned(),
+                "--name".to_owned(),
+                router.clone(),
+                "--network".to_owned(),
+                self.networks[0].clone(),
+                "--ip".to_owned(),
+                wan_ip.to_owned(),
+                "--cap-add".to_owned(),
+                "NET_ADMIN".to_owned(),
+                "--sysctl".to_owned(),
+                "net.ipv4.ip_forward=1".to_owned(),
+                router_image.clone(),
+            ])?;
+            docker_ok(&[
+                "network".to_owned(), "connect".to_owned(),
+                "--ip".to_owned(), lan_ip.to_owned(),
+                lan_network.clone(), router.clone(),
+            ])?;
+        }
+
+        for router in &self.routers {
+            let mut ready = false;
+            for _ in 0..100 {
+                let status = std::process::Command::new("docker")
+                    .args(["exec", router, "test", "-f", "/tmp/thematrix-nat-ready"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .context("check NAT router initialization")?;
+                if status.success() {
+                    ready = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if !ready {
+                bail!("NAT router {router} did not initialize its forwarding rules");
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DockerNatTopology {
+    fn drop(&mut self) {
+        for router in &self.routers {
+            let _ = std::process::Command::new("docker")
+                .args(["rm", "-f", router])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        for network in &self.networks {
+            let _ = std::process::Command::new("docker")
+                .args(["network", "rm", network])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct() -> Result<()> {
+    if std::env::var_os("THEMATRIX_P2P_TEST_DOCKER_IMAGE").is_none()
+        || std::env::var_os("THEMATRIX_NAT_ROUTER_IMAGE").is_none()
+    {
+        eprintln!("skipping Docker NAT integration: CI container images are not configured");
+        return Ok(());
+    }
+
+    let topology = DockerNatTopology::create()?;
+    let mut relay_peer = PeerProcess::spawn_docker(
+        "relay",
+        &topology.networks[0],
+        topology.relay_ip,
+        None,
+        None,
+        Some(topology.relay_ip),
+        &[],
+    ).await?;
+    let relay_ready = relay_peer.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await.context("relay process did not become ready")?;
+    let relay_address = relay_ready["tcp_address"]
+        .as_str().context("relay address missing")?.to_owned();
+
+    let mut nat_checker = PeerProcess::spawn_docker(
+        "peer",
+        &topology.networks[0],
+        topology.checker_ip,
+        None,
+        None,
+        Some(topology.checker_ip),
+        &[],
+    ).await?;
+    let checker_ready = nat_checker.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await.context("AutoNAT checker process did not become ready")?;
+    let checker_address = checker_ready["tcp_address"]
+        .as_str().context("AutoNAT checker address missing")?.to_owned();
+
+    let mut peer_a = PeerProcess::spawn_docker(
+        "peer",
+        &topology.networks[1],
+        "172.29.11.10",
+        Some(topology.router_a_lan),
+        Some(&relay_address),
+        None,
+        &[],
+    ).await?;
+    let ready_a = peer_a.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await.context("private peer A did not become ready")?;
+    let reservation_a = peer_a.wait_for(Duration::from_secs(30), |event| event["type"] == "reservation_accepted").await.context("private peer A did not obtain a relay reservation")?;
+    assert_eq!(reservation_a["relay_peer_id"], relay_ready["peer_id"]);
+
+    let mut peer_b = PeerProcess::spawn_docker(
+        "peer",
+        &topology.networks[2],
+        "172.29.12.10",
+        Some(topology.router_b_lan),
+        Some(&relay_address),
+        None,
+        &[],
+    ).await?;
+    let ready_b = peer_b.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await.context("private peer B did not become ready")?;
+    let reservation_b = peer_b.wait_for(Duration::from_secs(30), |event| event["type"] == "reservation_accepted").await.context("private peer B did not obtain a relay reservation")?;
+    assert_eq!(reservation_b["relay_peer_id"], relay_ready["peer_id"]);
+
+    // Establish outbound sessions from both private LANs to the WAN checker.
+    // Its Identify view must contain their private listener addresses. Use a
+    // second, unconnected WAN process for direct probes so an existing
+    // Identify connection cannot short-circuit the dial as already connected.
+    peer_a.send(json!({"command":"dial","address":checker_address})).await?;
+    let observed_a = nat_checker.wait_for(Duration::from_secs(20), |event| {
+        event["type"] == "identify_received" && event["peer_id"] == ready_a["peer_id"]
+    }).await.context("WAN checker did not observe private peer A")?;
+    let private_lan_address_a = observed_a["listen_addresses"].as_array()
+        .and_then(|addresses| addresses.iter().filter_map(Value::as_str)
+            .find(|address| address.starts_with("/ip4/172.29.11.10/tcp/")))
+        .context("peer A did not advertise its private-LAN TCP listener")?;
+    let unreachable_address_a = with_peer_component(
+        private_lan_address_a,
+        ready_a["peer_id"].as_str().context("peer A Peer ID missing")?
+            .parse::<libp2p::PeerId>()?,
+    );
+
+    peer_b.send(json!({"command":"dial","address":checker_address})).await?;
+    let observed_b = nat_checker.wait_for(Duration::from_secs(20), |event| {
+        event["type"] == "identify_received" && event["peer_id"] == ready_b["peer_id"]
+    }).await.context("WAN checker did not observe private peer B")?;
+    let private_lan_address_b = observed_b["listen_addresses"].as_array()
+        .and_then(|addresses| addresses.iter().filter_map(Value::as_str)
+            .find(|address| address.starts_with("/ip4/172.29.12.10/tcp/")))
+        .context("peer B did not advertise its private-LAN TCP listener")?;
+    let unreachable_address_b = with_peer_component(
+        private_lan_address_b,
+        ready_b["peer_id"].as_str().context("peer B Peer ID missing")?
+            .parse::<libp2p::PeerId>()?,
+    );
+
+    let mut wan_probe = PeerProcess::spawn_docker(
+        "peer",
+        &topology.networks[0],
+        topology.probe_ip,
+        None,
+        None,
+        None,
+        &[
+            ("172.29.11.0/24", topology.router_a_wan),
+            ("172.29.12.0/24", topology.router_b_wan),
+        ],
+    ).await?;
+    wan_probe.wait_for(Duration::from_secs(20), |event| event["type"] == "ready")
+        .await.context("WAN direct-probe process did not become ready")?;
+
+    wan_probe.send(json!({"command":"dial","address":unreachable_address_a})).await?;
+    let direct_probe_a = wan_probe.wait_for(Duration::from_secs(10), |event| {
+        (event["type"] == "dial_failed" || event["type"] == "connection_established")
+            && event["peer_id"] == ready_a["peer_id"]
+    }).await.context("WAN direct-probe process received no result for peer A")?;
+    assert_eq!(
+        direct_probe_a["type"],
+        "dial_failed",
+        "WAN peer unexpectedly reached peer A's private-LAN listener: {direct_probe_a}"
+    );
+    assert!(direct_probe_a["error"].is_string());
+
+    wan_probe.send(json!({"command":"dial","address":unreachable_address_b})).await?;
+    let direct_probe_b = wan_probe.wait_for(Duration::from_secs(10), |event| {
+        (event["type"] == "dial_failed" || event["type"] == "connection_established")
+            && event["peer_id"] == ready_b["peer_id"]
+    }).await.context("WAN direct-probe process received no result for peer B")?;
+    assert_eq!(
+        direct_probe_b["type"],
+        "dial_failed",
+        "WAN peer unexpectedly reached peer B's private-LAN listener: {direct_probe_b}"
+    );
+    assert!(direct_probe_b["error"].is_string());
+
+    // Drain Identify/candidate events emitted while the outbound checker
+    // sessions were being established. Those observations give us the
+    // external TCP ports opened by each cone-NAT mapping.
+    peer_a.drain_events(Duration::from_millis(300)).await?;
+    peer_b.drain_events(Duration::from_millis(300)).await?;
+
+    let ports_a = candidate_tcp_ports(
+        &peer_a,
+        topology.router_a_wan,
+        observed_a["observed_address"].as_str().context("peer A observed address missing")?,
+        private_lan_address_a,
+    );
+    let ports_b = candidate_tcp_ports(
+        &peer_b,
+        topology.router_b_wan,
+        observed_b["observed_address"].as_str().context("peer B observed address missing")?,
+        private_lan_address_b,
+    );
+    let peer_a_listen_port = tcp_port_for_ip(private_lan_address_a, "172.29.11.10")
+        .context("peer A private TCP listener port missing")?;
+    let peer_b_listen_port = tcp_port_for_ip(private_lan_address_b, "172.29.12.10")
+        .context("peer B private TCP listener port missing")?;
+
+    for port in ports_a {
+        topology.open_tcp_mapping(
+            &topology.routers[0],
+            topology.router_a_wan,
+            port,
+            "172.29.11.10",
+            peer_a_listen_port,
+        )?;
+    }
+    for port in ports_b {
+        topology.open_tcp_mapping(
+            &topology.routers[1],
+            topology.router_b_wan,
+            port,
+            "172.29.12.10",
+            peer_b_listen_port,
+        )?;
+    }
+
+    let circuit_address = format!(
+        "{}/p2p-circuit/p2p/{}",
+        relay_address,
+        ready_a["peer_id"].as_str().context("NAT peer A Peer ID missing")?
+    );
+    peer_b.send(json!({"command":"dial","address":circuit_address})).await?;
+    let relayed = peer_b.wait_for(Duration::from_secs(30), |event| {
+        event["type"] == "connection_established"
+            && event["peer_id"] == ready_a["peer_id"]
+            && event["endpoint"].as_str().is_some_and(|endpoint| endpoint.contains("p2p-circuit"))
+    }).await.context("private peer B could not establish the relay circuit to peer A")?;
+    assert!(relayed["endpoint"].as_str().unwrap_or_default().contains("p2p-circuit"));
+
+    let mut peer_a_recent_events = Vec::<Value>::new();
+    let mut peer_b_recent_events = Vec::<Value>::new();
+    let mut peer_a_candidates = Vec::<Value>::new();
+    let mut peer_b_candidates = Vec::<Value>::new();
+    let mut peer_a_dial_failures = Vec::<Value>::new();
+    let mut peer_b_dial_failures = Vec::<Value>::new();
+    let mut peer_a_identify = Vec::<Value>::new();
+    let mut peer_b_identify = Vec::<Value>::new();
+    let mut dcutr_results = Vec::<Value>::new();
+    let dcutr_attempt = timeout(Duration::from_secs(60), async {
+        let mut dcutr_succeeded = false;
+        let mut direct_connection = false;
+        loop {
+            tokio::select! {
+                event = peer_a.next_event() => {
+                    let event = event?;
+                    if event["type"] == "dcutr_result" {
+                        dcutr_results.push(json!({"peer":"a","event":event.clone()}));
+                        if dcutr_results.len() > 12 {
+                            dcutr_results.remove(0);
+                        }
+                    }
+                    if event["type"] == "external_addr_candidate" {
+                        peer_a_candidates.push(event.clone());
+                    }
+                    if event["type"] == "dial_failed" {
+                        peer_a_dial_failures.push(event.clone());
+                    }
+                    if event["type"] == "identify_received" {
+                        peer_a_identify.push(event.clone());
+                    }
+                    if event["type"] != "autonat_probe_event" {
+                        if peer_a_recent_events.len() == 20 {
+                            peer_a_recent_events.remove(0);
+                        }
+                        peer_a_recent_events.push(event.clone());
+                    }
+                    if event["type"] == "dcutr_result"
+                        && event["peer_id"] == ready_b["peer_id"]
+                        && event["success"] == true {
+                        dcutr_succeeded = true;
+                    }
+                    if event["type"] == "connection_established"
+                        && event["peer_id"] == ready_b["peer_id"]
+                        && event["endpoint"].as_str().is_some_and(|endpoint| !endpoint.contains("p2p-circuit")) {
+                        direct_connection = true;
+                    }
+                }
+                event = peer_b.next_event() => {
+                    let event = event?;
+                    if event["type"] == "dcutr_result" {
+                        dcutr_results.push(json!({"peer":"b","event":event.clone()}));
+                        if dcutr_results.len() > 12 {
+                            dcutr_results.remove(0);
+                        }
+                    }
+                    if event["type"] == "external_addr_candidate" {
+                        peer_b_candidates.push(event.clone());
+                    }
+                    if event["type"] == "dial_failed" {
+                        peer_b_dial_failures.push(event.clone());
+                    }
+                    if event["type"] == "identify_received" {
+                        peer_b_identify.push(event.clone());
+                    }
+                    if event["type"] != "autonat_probe_event" {
+                        if peer_b_recent_events.len() == 20 {
+                            peer_b_recent_events.remove(0);
+                        }
+                        peer_b_recent_events.push(event.clone());
+                    }
+                    if event["type"] == "dcutr_result"
+                        && event["peer_id"] == ready_a["peer_id"]
+                        && event["success"] == true {
+                        dcutr_succeeded = true;
+                    }
+                    if event["type"] == "connection_established"
+                        && event["peer_id"] == ready_a["peer_id"]
+                        && event["endpoint"].as_str().is_some_and(|endpoint| !endpoint.contains("p2p-circuit")) {
+                        direct_connection = true;
+                    }
+                }
+            }
+            if dcutr_succeeded && direct_connection {
+                return Ok::<(), anyhow::Error>(());
+            }
+        }
+    }).await;
+    match dcutr_attempt {
+        Ok(result) => result?,
+        Err(_) => bail!(
+            "DCUtR did not upgrade the connection across isolated NATs within 60s; peer_a_recent_events={:?}; peer_b_recent_events={:?}; peer_a_candidates={:?}; peer_b_candidates={:?}; peer_a_dial_failures={:?}; peer_b_dial_failures={:?}; peer_a_identify={:?}; peer_b_identify={:?}; dcutr_results={:?}",
+            peer_a_recent_events,
+            peer_b_recent_events,
+            peer_a_candidates,
+            peer_b_candidates,
+            peer_a_dial_failures,
+            peer_b_dial_failures,
+            peer_a_identify,
+            peer_b_identify,
+            dcutr_results
+        ),
+    }
+    peer_b.send(json!({"command":"request","peer_id":ready_a["peer_id"]})).await?;
+    let response = peer_b.wait_for(Duration::from_secs(20), |event| {
+        event["type"] == "file_response_received"
+            && event["transfer_id"] == "quic-protocol-probe"
+    }).await?;
+    assert!(response["error"].is_null());
+    assert_eq!(response["chunk_count"], 1);
+    assert_eq!(response["chunk_index"], 0);
+    assert_eq!(response["ciphertext_b64"], "cHJvYmUtY2lwaGVydGV4dA==");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn independent_processes_establish_a_direct_quic_connection() -> Result<()> {
+    let mut listener = PeerProcess::spawn("peer", None).await?;
+    let mut dialer = PeerProcess::spawn("peer", None).await?;
+    let listener_ready = listener.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+    let dialer_ready = dialer.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+
+    assert_ne!(listener_ready["pid"], dialer_ready["pid"], "peers must run as separate OS processes");
+    let quic_address = listener_ready["quic_address"]
+        .as_str().context("listener QUIC address missing")?.to_owned();
+    dialer.send(json!({"command":"dial","address":quic_address})).await?;
+
+    let connection = dialer.wait_for(Duration::from_secs(20), |event| {
+        event["type"] == "connection_established"
+            && event["peer_id"] == listener_ready["peer_id"]
+            && event["endpoint"].as_str().is_some_and(|endpoint| endpoint.contains("quic-v1"))
+    }).await?;
+
+    assert!(connection["endpoint"].as_str().unwrap_or_default().contains("quic-v1"));
+
+    dialer.send(json!({
+        "command":"request",
+        "peer_id":listener_ready["peer_id"]
+    })).await?;
+    let response = dialer.wait_for(Duration::from_secs(15), |event| {
+        event["type"] == "file_response_received"
+            && event["transfer_id"] == "quic-protocol-probe"
+    }).await?;
+    assert!(response["error"].is_null());
+    assert_eq!(response["chunk_count"], 1);
+    assert_eq!(response["chunk_index"], 0);
+    assert_eq!(response["ciphertext_b64"], "cHJvYmUtY2lwaGVydGV4dA==");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn separate_processes_reserve_relay_and_run_dcutr_over_a_circuit() -> Result<()> {
+    let mut relay_peer = PeerProcess::spawn("relay", None).await?;
+    let relay_ready = relay_peer.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+    let relay_address = relay_ready["tcp_address"].as_str().context("relay TCP address missing")?;
+
+    let mut private_peer = PeerProcess::spawn("peer", Some(relay_address)).await?;
+    let private_ready = private_peer.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+    let reservation = private_peer.wait_for(Duration::from_secs(20), |event| {
+        event["type"] == "reservation_accepted"
+    }).await?;
+    assert_eq!(reservation["relay_peer_id"], relay_ready["peer_id"]);
+
+    let mut remote_peer = PeerProcess::spawn("peer", None).await?;
+    let remote_ready = remote_peer.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+    assert_ne!(private_ready["pid"], remote_ready["pid"]);
+    assert_ne!(private_ready["pid"], relay_ready["pid"]);
+    assert_ne!(remote_ready["pid"], relay_ready["pid"]);
+
+    let circuit_address = format!(
+        "{}/p2p-circuit/p2p/{}",
+        relay_address,
+        private_ready["peer_id"].as_str().context("private Peer ID missing")?
+    );
+    remote_peer.send(json!({"command":"dial","address":circuit_address})).await?;
+
+    let circuit_connection = remote_peer.wait_for(Duration::from_secs(20), |event| {
+        event["type"] == "connection_established"
+            && event["peer_id"] == private_ready["peer_id"]
+            && event["endpoint"].as_str().is_some_and(|endpoint| endpoint.contains("p2p-circuit"))
+    }).await?;
+    assert!(circuit_connection["endpoint"].as_str().unwrap_or_default().contains("p2p-circuit"));
+
+    // The relay circuit triggers the same DCUtR behaviour used by the app.
+    // In this loopback topology it verifies the hole-punch negotiation path;
+    // it does not claim to emulate every consumer-router/NAT filtering policy.
+    let dcutr_observed = timeout(Duration::from_secs(20), async {
+        loop {
+            tokio::select! {
+                event = private_peer.next_event() => {
+                    let event = event?;
+                    if event["type"] == "dcutr_result"
+                        && event["peer_id"] == remote_ready["peer_id"] {
+                        return Ok::<bool, anyhow::Error>(true);
+                    }
+                }
+                event = remote_peer.next_event() => {
+                    let event = event?;
+                    if event["type"] == "dcutr_result"
+                        && event["peer_id"] == private_ready["peer_id"] {
+                        return Ok::<bool, anyhow::Error>(true);
+                    }
+                }
+            }
+        }
+    }).await.context("timed out waiting for DCUtR hole-punch result")??;
+    assert!(dcutr_observed);
+
+    Ok(())
+}
