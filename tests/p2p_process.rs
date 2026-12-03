@@ -533,8 +533,12 @@ impl DockerNatTopology {
     }
 
     fn setup(&self) -> Result<()> {
-        let subnets = ["172.29.10.0/24", "172.29.11.0/24", "172.29.12.0/24"];
-        for (network, subnet) in self.networks.iter().zip(subnets) {
+        let network_config = [
+            ("172.29.10.0/24", "172.29.10.254"),
+            ("172.29.11.0/24", "172.29.11.254"),
+            ("172.29.12.0/24", "172.29.12.254"),
+        ];
+        for (network, (subnet, gateway)) in self.networks.iter().zip(network_config) {
             docker_ok(&[
                 "network".to_owned(),
                 "create".to_owned(),
@@ -542,6 +546,8 @@ impl DockerNatTopology {
                 "bridge".to_owned(),
                 "--subnet".to_owned(),
                 subnet.to_owned(),
+                "--gateway".to_owned(),
+                gateway.to_owned(),
                 network.clone(),
             ])?;
         }
