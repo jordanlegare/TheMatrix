@@ -35,6 +35,20 @@ use crate::{
 };
 
 pub const DEFAULT_LISTEN_PORT: u16 = 4001;
+
+/// Resolve the configured TCP/UDP listener port once at startup.
+pub fn configured_listen_port() -> u16 {
+    match std::env::var("THEMATRIX_LISTEN_PORT") {
+        Ok(value) => match value.parse::<u16>() {
+            Ok(port) if port != 0 => port,
+            _ => {
+                warn!(value, "invalid THEMATRIX_LISTEN_PORT; using the default");
+                DEFAULT_LISTEN_PORT
+            }
+        },
+        Err(_) => DEFAULT_LISTEN_PORT,
+    }
+}
 const FALLBACK_AFTER: Duration = Duration::from_secs(5 * 60);
 const LOOKUP_RETRY_DELAY: Duration = Duration::from_secs(15);
 const EXTERNAL_IP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(8);
@@ -707,6 +721,8 @@ fn relay_server_config() -> relay::Config {
     let max_circuits_per_peer = env_value("THEMATRIX_RELAY_MAX_CIRCUITS_PER_PEER", 2_usize);
     let max_circuit_seconds = env_value("THEMATRIX_RELAY_MAX_CIRCUIT_SECONDS", 3600_u64);
     let max_circuit_bytes = env_value("THEMATRIX_RELAY_MAX_CIRCUIT_BYTES", 64_u64 * 1024 * 1024 * 1024);
+    let reservations_per_minute = env_value("THEMATRIX_RELAY_RESERVATIONS_PER_MINUTE", 4_u32).max(1);
+    let circuits_per_minute = env_value("THEMATRIX_RELAY_CIRCUITS_PER_MINUTE", 12_u32).max(1);
 
     info!(
         enabled,
@@ -714,10 +730,12 @@ fn relay_server_config() -> relay::Config {
         max_circuits,
         max_circuit_seconds,
         max_circuit_bytes,
-        "configured Circuit Relay v2 server resource policy"
+        reservations_per_minute,
+        circuits_per_minute,
+        "configured Circuit Relay v2 resource and abuse-rate policy"
     );
 
-    relay::Config {
+    let config = relay::Config {
         max_reservations: if enabled { max_reservations } else { 0 },
         max_reservations_per_peer: if enabled { max_reservations_per_peer } else { 0 },
         max_circuits: if enabled { max_circuits } else { 0 },
@@ -725,6 +743,19 @@ fn relay_server_config() -> relay::Config {
         max_circuit_duration: Duration::from_secs(max_circuit_seconds.max(1)),
         max_circuit_bytes,
         ..Default::default()
+    };
+    if enabled {
+        config
+            .reservation_rate_per_peer(
+                std::num::NonZeroU32::new(reservations_per_minute).expect("clamped to non-zero"),
+                Duration::from_secs(60),
+            )
+            .circuit_src_per_peer(
+                std::num::NonZeroU32::new(circuits_per_minute).expect("clamped to non-zero"),
+                Duration::from_secs(60),
+            )
+    } else {
+        config
     }
 }
 
@@ -821,18 +852,34 @@ async fn run_node(
         .build();
 
     swarm.behaviour_mut().kademlia.set_mode(Some(kad::Mode::Client));
-    let listen_address: Multiaddr = format!("/ip4/0.0.0.0/tcp/{listen_port}")
-        .parse()
-        .context("could not construct the DHT TCP listen address")?;
-    swarm.listen_on(listen_address).context("could not bind the DHT TCP listener")?;
+    let listen_addresses = [
+        format!("/ip4/0.0.0.0/tcp/{listen_port}"),
+        format!("/ip4/0.0.0.0/udp/{listen_port}/quic-v1"),
+    ];
+    for address in listen_addresses {
+        let multiaddr: Multiaddr = address.parse()
+            .context("could not construct an IPv4 DHT listen address")?;
+        swarm.listen_on(multiaddr)
+            .context("could not bind a required IPv4 DHT listener")?;
+    }
 
-    let quic_listen_address: Multiaddr =
-        format!("/ip4/0.0.0.0/udp/{listen_port}/quic-v1")
-            .parse()
-            .context("could not construct the DHT QUIC listen address")?;
-    swarm
-        .listen_on(quic_listen_address)
-        .context("could not bind the DHT QUIC listener")?;
+    let enable_ipv6 = std::env::var("THEMATRIX_ENABLE_IPV6")
+        .map(|value| !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+        .unwrap_or(true);
+    if enable_ipv6 {
+        for address in [
+            format!("/ip6/::/tcp/{listen_port}"),
+            format!("/ip6/::/udp/{listen_port}/quic-v1"),
+        ] {
+            match address.parse::<Multiaddr>() {
+                Ok(multiaddr) => match swarm.listen_on(multiaddr) {
+                    Ok(_) => info!(%address, "enabled IPv6 DHT listener"),
+                    Err(error) => warn!(%address, %error, "IPv6 listener unavailable; IPv4 and relay paths remain active"),
+                },
+                Err(error) => warn!(%address, %error, "could not parse optional IPv6 listener"),
+            }
+        }
+    }
 
     let mut bootstrap_ids = Vec::new();
     let mut bootstrap_addresses: HashMap<libp2p::PeerId, Vec<Multiaddr>> = HashMap::new();
@@ -856,6 +903,9 @@ async fn run_node(
         .iter()
         .map(|(offer, _)| (offer.sha256.clone(), offer.protocol_version))
         .collect();
+    let mut pending_provider_queries: HashMap<kad::QueryId, (String, u8)> = HashMap::new();
+    let mut provider_retry_timer = tokio::time::interval(Duration::from_secs(30));
+    provider_retry_timer.tick().await;
     let mut provided_files: HashMap<String, SharedFile> = restored_providers
         .into_iter()
         .map(|(offer, path)| (
@@ -921,6 +971,13 @@ async fn run_node(
                     warn!(%error, "could not save expired peer cache");
                 }
             }
+            _ = provider_retry_timer.tick(), if server_mode && !pending_providers.is_empty() => {
+                publish_pending_providers(
+                    &mut swarm,
+                    &mut pending_providers,
+                    &mut pending_provider_queries,
+                );
+            }
             _ = reconnect_timer.tick() => {
                 for address in peer_directory.retry_candidates(unix_time()) {
                     let Ok((_, peer_id)) = split_peer_address(&address) else { continue; };
@@ -963,8 +1020,13 @@ async fn run_node(
             }
             _ = &mut fallback_timer, if !connected_to_bootstrap && !fallback_attempted && !server_mode => {
                 promote_to_server(&mut swarm);
-                fallback_attempted = true;
                 server_mode = true;
+                publish_pending_providers(
+                    &mut swarm,
+                    &mut pending_providers,
+                    &mut pending_provider_queries,
+                );
+                fallback_attempted = true;
             }
             command = commands.recv() => {
                 let Some(command) = command else { break; };
@@ -979,8 +1041,14 @@ async fn run_node(
                             provided_files.insert(transfer_id, SharedFile { offer, path });
                             if server_mode && (nat_is_public || active_relay_address.is_some()) {
                                 match swarm.behaviour_mut().kademlia.start_providing(provider_key(&digest, protocol_version)) {
-                                    Ok(query) => info!(?query, %digest, protocol_version, "announced P2P file provider in Kademlia"),
-                                    Err(error) => warn!(%error, %digest, protocol_version, "could not announce P2P file provider; durable snapshot will be retried after restart"),
+                                    Ok(query) => {
+                                        pending_provider_queries.insert(query, (digest.clone(), protocol_version));
+                                        info!(?query, %digest, protocol_version, "announced P2P file provider in Kademlia");
+                                    }
+                                    Err(error) => {
+                                        pending_providers.push((digest.clone(), protocol_version));
+                                        warn!(%error, %digest, protocol_version, "provider announcement queued for retry");
+                                    }
                                 }
                             } else if !pending_providers.contains(&(digest.clone(), protocol_version)) {
                                 pending_providers.push((digest.clone(), protocol_version));
@@ -1290,6 +1358,11 @@ async fn run_node(
                                 promote_to_server(&mut swarm);
                                 server_mode = true;
                             }
+                            publish_pending_providers(
+                                &mut swarm,
+                                &mut pending_providers,
+                                &mut pending_provider_queries,
+                            );
                             let _ = swarm.behaviour_mut().kademlia.bootstrap();
                             info!(%peer_id, relayed = endpoint.is_relayed(), "connected to a Matrix-discovered bootstrap peer");
                         }
@@ -1361,7 +1434,11 @@ async fn run_node(
                                     }
                                     Err(error) => warn!(%error, "could not publish AutoNAT-verified direct address"),
                                 }
-                                publish_pending_providers(&mut swarm, &mut pending_providers);
+                                publish_pending_providers(
+                                    &mut swarm,
+                                    &mut pending_providers,
+                                    &mut pending_provider_queries,
+                                );
                             }
                             autonat::NatStatus::Private => {
                                 nat_is_public = false;
@@ -1421,7 +1498,11 @@ async fn run_node(
                                 promote_to_server(&mut swarm);
                                 server_mode = true;
                             }
-                            publish_pending_providers(&mut swarm, &mut pending_providers);
+                            publish_pending_providers(
+                                &mut swarm,
+                                &mut pending_providers,
+                                &mut pending_provider_queries,
+                            );
                         }
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Dcutr(event)) => {
@@ -1438,6 +1519,27 @@ async fn run_node(
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Autonat(event)) => {
                         tracing::debug!(?event, "AutoNAT event");
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Kademlia(kad::Event::OutboundQueryProgressed {
+                        id,
+                        result: kad::QueryResult::StartProviding(Ok(_)),
+                        ..
+                    })) => {
+                        if let Some((digest, protocol_version)) = pending_provider_queries.remove(&id) {
+                            info!(%digest, protocol_version, "Kademlia provider announcement completed");
+                        }
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Kademlia(kad::Event::OutboundQueryProgressed {
+                        id,
+                        result: kad::QueryResult::StartProviding(Err(error)),
+                        ..
+                    })) => {
+                        if let Some(provider) = pending_provider_queries.remove(&id) {
+                            if !pending_providers.contains(&provider) {
+                                pending_providers.push(provider.clone());
+                            }
+                            warn!(%error, digest = %provider.0, protocol_version = provider.1, "Kademlia provider publication failed; retry queued");
+                        }
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Kademlia(kad::Event::OutboundQueryProgressed {
                         id,
@@ -1723,11 +1825,19 @@ fn promote_to_server(swarm: &mut libp2p::Swarm<Behaviour>) {
 fn publish_pending_providers(
     swarm: &mut libp2p::Swarm<Behaviour>,
     pending_providers: &mut Vec<(String, u8)>,
+    pending_queries: &mut HashMap<kad::QueryId, (String, u8)>,
 ) {
-    for (digest, protocol_version) in pending_providers.drain(..) {
+    let queued = std::mem::take(pending_providers);
+    for (digest, protocol_version) in queued {
         match swarm.behaviour_mut().kademlia.start_providing(provider_key(&digest, protocol_version)) {
-            Ok(query) => info!(?query, %digest, protocol_version, "announced queued file provider in Kademlia"),
-            Err(error) => warn!(%error, protocol_version, "could not announce queued file provider in Kademlia"),
+            Ok(query) => {
+                pending_queries.insert(query, (digest.clone(), protocol_version));
+                info!(?query, %digest, protocol_version, "announced queued file provider in Kademlia");
+            }
+            Err(error) => {
+                pending_providers.push((digest.clone(), protocol_version));
+                warn!(%error, %digest, protocol_version, "could not announce queued file provider; retained for retry");
+            }
         }
     }
 }
