@@ -97,13 +97,15 @@ The suite currently verifies:
 - **Relayed connectivity:** a third process dials the reserved peer through the relay address and verifies the established connection is relayed.
 - **DCUtR negotiation:** both endpoint processes run the same DCUtR and Identify behaviours as the application and report the hole-punch result for the relay-established connection.
 
-The DCUtR test uses loopback addresses. It validates process-level relay rendezvous and the DCUtR negotiation/upgrade code path, but it is **not** a simulation of arbitrary home-router NAT filtering, symmetric NAT, carrier-grade NAT, or multiple public networks. AutoNAT status is observed through the live behaviours; a definitive external-reachability verdict requires a peer on a genuinely separate public network. Treat router-specific hole-punch success as unverified until the manual topology matrix below has been run.
+A second CI scenario builds Linux router and peer images and creates three isolated Docker bridge networks: a shared WAN plus two separate private LANs. Each private LAN has its own router container with IP forwarding, stateful forwarding rules, and outbound masquerading. Two peer containers use their respective router as the default gateway, reserve through a third relay-server process on the WAN, and are initially connected through the relay circuit. Separate AutoNAT checker, relay, and peer processes verify that the private nodes are classified as private, that the reservation and relayed connection succeed, and that DCUtR upgrades the connection to a direct transport. The test then sends a /thematrix/file-transfer/3 request/response over the upgraded path.
+
+This is an actual multi-network, stateful-NAT topology inside the CI runner, not just loopback. It provides repeatable coverage of the tested Linux NAT mapping/filtering policy. It does not claim to model every consumer router, endpoint-dependent/symmetric mapping policy, carrier-grade NAT, IPv6 firewall behavior, or ISP-level filtering. Those cases still require external-network or additional NAT-matrix coverage.
 
 The existing three-swarm TCP test still exercises the application's authenticated chunk request/response handling and multi-provider reconstruction in one process. The new process tests intentionally focus on transport interoperability rather than duplicating the file-transfer fixture.
 
 ## Remaining transport verification
 
-The current automated transport suite covers independent OS processes, a direct QUIC connection, Circuit Relay v2 reservation and relayed dialing, and the DCUtR result path, in addition to the existing three-swarm authenticated TCP chunk-transfer test. Kademlia provider-record propagation after process restart, QUIC file transfer across separate networks, and successful hole punching through real consumer-router/NAT combinations remain release verification items. The manual topology verification matrix below remains required before release.
+The current automated transport suite covers independent OS processes, QUIC request/response negotiation, Circuit Relay v2 reservation and relayed dialing, AutoNAT private classification, a dual-LAN stateful-NAT DCUtR upgrade, and the existing three-swarm authenticated TCP chunk-transfer test. Kademlia provider-record propagation after process restart, QUIC file transfer across separate networks, and additional symmetric-NAT/CGNAT/consumer-router combinations remain release verification items. The manual topology verification matrix below remains required before release.
 
 ## Automated tests and multi-node verification
 
@@ -115,7 +117,7 @@ The unit tests cover:
 - cache persistence across reload;
 - signed announcement capability intersection and sender binding.
 
-These tests exercise peer-directory and protocol logic; they do not simulate actual socket connectivity, NAT mappings, Circuit Relay reservations, or DCUtR. Before release, run the following manual multi-node matrix with at least three independent TheMatrix installations in the same encrypted room:
+The peer-directory unit tests exercise policy and cache logic. The separate integration suite covers real sockets, child processes, a Linux NAT topology, relay reservations, and DCUtR. Before release, run the following additional manual multi-node matrix with at least three independent TheMatrix installations in the same encrypted room:
 
 1. Start three nodes and verify that each discovers the other two and Kademlia bootstraps through more than one candidate.
 2. Disconnect Matrix sync on one already-running node while leaving libp2p networking available; verify existing P2P connections and transfers continue.
