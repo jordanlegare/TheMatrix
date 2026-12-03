@@ -419,7 +419,7 @@ async fn run_peer_process() -> Result<()> {
 
     if let Some(key) = persistent_provider_key.as_deref() {
         let query = swarm.behaviour_mut().kademlia
-            .start_providing(kad::RecordKey::new(key))
+            .start_providing(kad::RecordKey::new(&key))
             .context("restore provider announcement in process-level Kademlia fixture")?;
         emit(json!({
             "type":"provider_announce_started",
@@ -526,7 +526,7 @@ async fn run_peer_process() -> Result<()> {
                         swarm.behaviour_mut().kademlia.add_address(&remote, transport);
                         swarm.dial(address).context("dial provider for Kademlia lookup")?;
                         let query = swarm.behaviour_mut().kademlia
-                            .get_providers(kad::RecordKey::new(key));
+                            .get_providers(kad::RecordKey::new(&key));
                         emit(json!({
                             "type":"provider_lookup_started",
                             "peer_id":remote.to_string(),
