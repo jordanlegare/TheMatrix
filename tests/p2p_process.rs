@@ -348,6 +348,13 @@ async fn run_peer_process() -> Result<()> {
                         };
                         swarm.behaviour_mut().autonat.add_server(server, Some(transport_address));
                     }
+                    "report_autonat" => {
+                        let status = swarm.behaviour().autonat.nat_status();
+                        emit(json!({
+                            "type":"autonat_status",
+                            "new":format!("{status:?}")
+                        }));
+                    }
                     "stop" => return Ok(()),
                     other => bail!("unknown child-process command: {other}"),
                 }
@@ -655,6 +662,8 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
 
     peer_a.send(json!({"command":"add_autonat_server","address":checker_address})).await?;
     peer_b.send(json!({"command":"add_autonat_server","address":checker_address})).await?;
+    peer_a.send(json!({"command":"report_autonat"})).await?;
+    peer_b.send(json!({"command":"report_autonat"})).await?;
     let nat_a = peer_a.wait_for(Duration::from_secs(45), |event| {
         event["type"] == "autonat_status" && event["new"] == "Private"
     }).await?;
