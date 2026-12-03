@@ -882,6 +882,7 @@ pub async fn send_file_p2p_v2(
         .to_owned();
     let total_bytes = bytes.len() as u64;
     let digest = hex::encode(Sha256::digest(&bytes));
+    let transfer_id = uuid::Uuid::new_v4().to_string();
     let _ = updates.send(TransferProgress {
         transfer_id: transfer_id.clone(),
         filename: filename.clone(),
@@ -938,6 +939,7 @@ pub async fn send_file_p2p_v2(
     dht.advertise_file(offer.clone(), cache_path.clone()).await?;
 
     let manifest = WirePacket::Manifest {
+        protocol_version: 2,
         transfer_id: offer.transfer_id.clone(),
         filename: offer.filename.clone(),
         total_bytes: offer.total_bytes,
