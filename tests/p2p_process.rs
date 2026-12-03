@@ -255,6 +255,7 @@ async fn run_peer_process() -> Result<()> {
                     boot_delay: Duration::from_secs(2),
                     retry_interval: Duration::from_secs(3),
                     timeout: Duration::from_secs(5),
+                    use_connected: false,
                     only_global_ips: false,
                     ..Default::default()
                 }),
