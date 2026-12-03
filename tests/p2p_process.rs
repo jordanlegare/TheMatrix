@@ -1564,7 +1564,7 @@ async fn persistent_provider_is_reannounced_after_process_restart() -> Result<()
     let exit = timeout(Duration::from_secs(5), provider.child.wait())
         .await
         .context("provider child did not exit after termination")??;
-    assert!(exit.success(), "provider child process exited unsuccessfully: {exit}");
+    assert!(!exit.success(), "provider child should have been terminated before restart: {exit}");
     drop(provider);
 
     let mut restarted = PeerProcess::spawn_with_provider_state(
