@@ -1876,125 +1876,388 @@ fn format_duration(seconds: u64) -> String {
 }
 
 fn downloads_view(state: &App) -> Element<'_, Message> {
-    let active_count = state.transfer_queue.iter().filter(|item| matches!(
-        item.phase,
+    let is_active = |phase: TransferPhase| matches!(
+        phase,
         TransferPhase::Preparing | TransferPhase::Discovering | TransferPhase::Transferring
-    )).count();
-    let completed_count = state.transfer_queue.iter().filter(|item| item.phase == TransferPhase::Complete).count();
+    );
+    let active_count = state.transfer_queue.iter().filter(|item| is_active(item.phase)).count();
+    let completed_count = state.transfer_queue.iter()
+        .filter(|item| item.phase == TransferPhase::Complete).count();
+    let failed_count = state.transfer_queue.iter()
+        .filter(|item| item.phase == TransferPhase::Failed).count();
     let offers = p2p_offers(state);
+    let p2p_status = if state.dht.is_none() {
+        "P2P worker offline"
+    } else if state.dht.as_ref().is_some_and(DhtHandle::is_connected_to_network) {
+        "P2P connected"
+    } else {
+        "P2P waiting for peers"
+    };
+
+    let section_title = |title: &'static str, count: usize| {
+        row![
+            text(title).size(16),
+            space().width(Length::Fill),
+            text(count.to_string()).size(11),
+        ]
+        .align_y(iced::Alignment::Center)
+    };
+
+    let empty_state = |heading: &'static str, detail: &'static str| -> Element<'_, Message> {
+        container(
+            column![
+                text("—").size(22),
+                text(heading).size(13),
+                text(detail).size(11),
+            ]
+            .spacing(5)
+            .align_x(iced::Alignment::Center)
+            .width(Length::Fill),
+        )
+        .padding(20)
+        .width(Length::Fill)
+        .style(container::rounded_box)
+        .into()
+    };
+
+    let active_rows = state.transfer_queue.iter()
+        .filter(|item| is_active(item.phase))
+        .rev()
+        .fold(column![], |list, item| {
+            let ratio = if item.total_bytes == 0 {
+                0.0
+            } else {
+                (item.completed_bytes as f64 / item.total_bytes as f64).clamp(0.0, 1.0) as f32
+            };
+            let (action, state_label) = match item.phase {
+                TransferPhase::Preparing => ("PREPARING", "Preparing file"),
+                TransferPhase::Discovering => ("DISCOVERING", "Finding available peers"),
+                TransferPhase::Transferring => (
+                    if item.direction == TransferDirection::Incoming { "DOWNLOADING" } else { "UPLOADING" },
+                    if item.direction == TransferDirection::Incoming { "Downloading" } else { "Uploading" },
+                ),
+                _ => ("ACTIVE", "Transfer in progress"),
+            };
+            let direction = if item.direction == TransferDirection::Incoming {
+                "Download"
+            } else {
+                "Upload"
+            };
+            let amount = format!(
+                "{} of {} · {:.0}%",
+                format_bytes(item.completed_bytes.min(item.total_bytes)),
+                format_bytes(item.total_bytes),
+                ratio * 100.0
+            );
+            let peers = item.provider_count.map(|count| {
+                if count == 1 { "1 peer".to_owned() } else { format!("{count} peers") }
+            }).unwrap_or_else(|| "Peer count unavailable".to_owned());
+            let eta = transfer_eta_label(state, item);
+            let progress_detail = if item.phase == TransferPhase::Transferring {
+                amount
+            } else {
+                state_label.to_owned()
+            };
+
+            list.push(
+                container(
+                    column![
+                        row![
+                            column![
+                                text(item.filename.clone()).size(14),
+                                text(format!("{direction} · {}", format_bytes(item.total_bytes))).size(11),
+                            ]
+                            .spacing(3)
+                            .width(Length::Fill),
+                            container(text(action).size(9))
+                                .padding([5, 8])
+                                .style(container::rounded_box),
+                        ]
+                        .align_y(iced::Alignment::Center),
+                        progress_bar(0.0..=1.0, ratio),
+                        row![
+                            text(progress_detail).size(10),
+                            space().width(Length::Fill),
+                            text(peers).size(10),
+                            text(eta).size(10),
+                        ]
+                        .align_y(iced::Alignment::Center),
+                    ]
+                    .spacing(8)
+                    .width(Length::Fill),
+                )
+                .padding(13)
+                .width(Length::Fill)
+                .style(container::rounded_box),
+            )
+        });
+    let active_content: Element<'_, Message> = if active_count == 0 {
+        empty_state("No transfers in progress", "New downloads and uploads will appear here automatically.")
+    } else {
+        active_rows.into()
+    };
+
     let offer_rows = offers.iter().fold(column![], |list, offer| {
         let sender = state.room_timeline.iter().find_map(|entry| match &entry.content {
             RoomTimelineContent::FileShared { p2p_offer: Some(candidate), .. }
-                if candidate.transfer_id == offer.transfer_id => Some(entry.sender.as_str()),
+                if candidate.transfer_id == offer.transfer_id => Some(entry.sender.clone()),
             _ => None,
-        }).unwrap_or("Room peer");
-        let progress = state.transfer_queue.iter().find(|item| item.transfer_id == offer.transfer_id);
+        }).unwrap_or_else(|| "Room peer".to_owned());
+        let progress = state.transfer_queue.iter()
+            .find(|item| item.transfer_id == offer.transfer_id);
         let provider_count = progress.and_then(|item| item.provider_count);
-        let is_complete = progress.is_some_and(|item| item.phase == TransferPhase::Complete);
-        let is_active = progress.is_some_and(|item| matches!(
-            item.phase,
-            TransferPhase::Preparing | TransferPhase::Discovering | TransferPhase::Transferring
-        ));
+        let phase = progress.map(|item| item.phase);
+        let is_complete = phase == Some(TransferPhase::Complete);
+        let is_downloading = phase.is_some_and(is_active);
         let status = if is_complete {
-            "Downloaded".to_owned()
-        } else if is_active {
-            provider_count.map(|count| format!("Downloading · {count} peer(s) found"))
-                .unwrap_or_else(|| "Downloading".to_owned())
+            "DOWNLOADED".to_owned()
+        } else if is_downloading {
+            "IN PROGRESS".to_owned()
         } else {
             match provider_count {
-                Some(0) => "No peers currently advertise this file".to_owned(),
-                Some(1) => "Available · 1 peer advertises this file".to_owned(),
-                Some(count) => format!("Available · {count} peers advertise this file"),
-                None => "Peer availability not checked yet".to_owned(),
+                Some(0) => "NO PEERS FOUND".to_owned(),
+                Some(1) => "AVAILABLE · 1 PEER".to_owned(),
+                Some(count) => format!("AVAILABLE · {count} PEERS"),
+                None => "AVAILABILITY NOT CHECKED".to_owned(),
+            }
+        };
+        let status_detail = if is_complete {
+            "This file is already in your completed transfers.".to_owned()
+        } else if is_downloading {
+            "A transfer for this file is already running.".to_owned()
+        } else {
+            match provider_count {
+                Some(0) => "No peers are advertising this file right now. Search again to refresh availability.".to_owned(),
+                Some(1) => "One remote peer currently advertises this file.".to_owned(),
+                Some(count) => format!("{count} remote peers currently advertise this file."),
+                None => "Check peer availability or start a download to search the network.".to_owned(),
             }
         };
         let action: Element<'_, Message> = if is_complete {
-            text("Downloaded").into()
-        } else if is_active {
-            button("Downloading…").on_press_maybe(None).into()
+            container(text("Downloaded").size(11))
+                .padding([7, 10])
+                .style(container::rounded_box)
+                .into()
+        } else if is_downloading {
+            container(text("In progress").size(11))
+                .padding([7, 10])
+                .style(container::rounded_box)
+                .into()
         } else if provider_count == Some(0) {
-            button("Search again").on_press(Message::SearchProviders(offer.transfer_id.clone())).into()
+            button("Search again")
+                .on_press(Message::SearchProviders(offer.transfer_id.clone()))
+                .into()
         } else {
-            button("Download").on_press(Message::RequestDownload(offer.transfer_id.clone())).into()
+            button("Download")
+                .on_press(Message::RequestDownload(offer.transfer_id.clone()))
+                .into()
         };
-        list.push(container(
-            row![
-                column![
-                    text(offer.filename.clone()).size(15),
-                    text(format!("Shared by {sender} · {}", format_bytes(offer.total_bytes))).size(11),
-                    text(status).size(11),
-                ].spacing(4).width(Length::Fill),
-                action,
-            ].spacing(12).align_y(iced::Alignment::Center)
-        ).padding(12).width(Length::Fill).style(container::rounded_box))
+        list.push(
+            container(
+                row![
+                    column![
+                        row![
+                            text(offer.filename.clone()).size(14),
+                            space().width(Length::Fill),
+                            container(text(status).size(9))
+                                .padding([5, 8])
+                                .style(container::rounded_box),
+                        ]
+                        .align_y(iced::Alignment::Center),
+                        text(format!("Shared by {sender} · {}", format_bytes(offer.total_bytes))).size(10),
+                        text(status_detail).size(11),
+                    ]
+                    .spacing(5)
+                    .width(Length::Fill),
+                    action,
+                ]
+                .spacing(12)
+                .align_y(iced::Alignment::Center)
+                .width(Length::Fill),
+            )
+            .padding(13)
+            .width(Length::Fill)
+            .style(container::rounded_box),
+        )
     });
-    let active_rows = state.transfer_queue.iter().filter(|item| matches!(
-        item.phase,
-        TransferPhase::Preparing | TransferPhase::Discovering | TransferPhase::Transferring
-    )).rev().fold(column![], |list, item| {
-        let ratio = if item.total_bytes == 0 { 0.0 } else {
-            (item.completed_bytes as f64 / item.total_bytes as f64).clamp(0.0, 1.0) as f32
-        };
-        let direction = if item.direction == TransferDirection::Incoming { "Downloading" } else { "Uploading" };
-        let peers = item.provider_count.map(|count| format!(" · {count} peer(s)")).unwrap_or_default();
-        list.push(container(column![
-            row![
-                text(format!("{direction} · {}", item.filename)).size(14),
-                space().width(Length::Fill),
-                text(format!("{:.0}%", ratio * 100.0)).size(12),
-            ],
-            progress_bar(0.0..=1.0, ratio),
-            row![
-                text(format!("{} / {}{}", format_bytes(item.completed_bytes), format_bytes(item.total_bytes), peers)).size(11),
-                space().width(Length::Fill),
-                text(transfer_eta_label(state, item)).size(11),
-            ],
-        ].spacing(7).width(Length::Fill))
-            .padding(12).width(Length::Fill).style(container::rounded_box))
-    });
-    let completed_rows = state.transfer_queue.iter().filter(|item| item.phase == TransferPhase::Complete)
-        .rev().take(30).fold(column![], |list, item| {
-            let label = if item.direction == TransferDirection::Incoming { "Downloaded" } else { "Shared" };
-            list.push(container(row![
-                text("✓").size(15),
-                column![
-                    text(&item.filename).size(13),
-                    text(format!("{label} · {}", format_bytes(item.total_bytes))).size(11),
-                ].spacing(2).width(Length::Fill),
-                text("Complete").size(11),
-            ].spacing(10).align_y(iced::Alignment::Center))
-                .padding(10).width(Length::Fill).style(container::rounded_box))
+    let offer_content: Element<'_, Message> = if offers.is_empty() {
+        empty_state(
+            "No peer-shared files yet",
+            "P2P file offers shared in this encrypted room will appear here.",
+        )
+    } else {
+        offer_rows.into()
+    };
+
+    let failed_rows = state.transfer_queue.iter()
+        .filter(|item| item.phase == TransferPhase::Failed)
+        .rev()
+        .fold(column![], |list, item| {
+            let offer_available = p2p_offer_for_transfer(state, &item.transfer_id).is_some();
+            let action: Element<'_, Message> = if offer_available && item.provider_count == Some(0) {
+                button("Search peers")
+                    .on_press(Message::SearchProviders(item.transfer_id.clone()))
+                    .into()
+            } else if offer_available {
+                button("Retry download")
+                    .on_press(Message::RequestDownload(item.transfer_id.clone()))
+                    .into()
+            } else {
+                text("No retry action available").size(10).into()
+            };
+            list.push(
+                container(
+                    row![
+                        column![
+                            text(item.filename.clone()).size(13),
+                            text(format!(
+                                "{} · {} of {} received",
+                                if item.direction == TransferDirection::Incoming { "Download failed" } else { "Upload failed" },
+                                format_bytes(item.completed_bytes),
+                                format_bytes(item.total_bytes),
+                            )).size(10),
+                        ]
+                        .spacing(3)
+                        .width(Length::Fill),
+                        action,
+                    ]
+                    .align_y(iced::Alignment::Center),
+                )
+                .padding(12)
+                .width(Length::Fill)
+                .style(container::rounded_box),
+            )
         });
-    let active_content: Element<'_, Message> = if active_count == 0 { text("No active transfers.").into() } else { active_rows.into() };
-    let offer_content: Element<'_, Message> = if offers.is_empty() { text("No P2P file offers from other room members have been received yet.").into() } else { offer_rows.into() };
-    let completed_content: Element<'_, Message> = if completed_count == 0 { text("Completed transfers will appear here.").into() } else { completed_rows.into() };
-    container(column![
-        row![
-            column![
-                text("Downloads").size(25),
-                text("P2P transfers and files advertised by other room peers").size(12),
-            ].spacing(4),
-            space().width(Length::Fill),
-            button("Refresh availability").on_press(Message::OpenDownloads),
-            button(if state.downloads_fullscreen { "Exit full screen" } else { "Full screen" })
-                .on_press(Message::ToggleDownloadsFullscreen),
-            button("×").on_press(Message::CloseDownloads),
-        ].align_y(iced::Alignment::Center),
-        row![
-            container(column![text("Active").size(11), text(active_count.to_string()).size(22)]).padding(12).width(Length::Fill).style(container::rounded_box),
-            container(column![text("Completed").size(11), text(completed_count.to_string()).size(22)]).padding(12).width(Length::Fill).style(container::rounded_box),
-            container(column![text("Peer offers").size(11), text(offers.len().to_string()).size(22)]).padding(12).width(Length::Fill).style(container::rounded_box),
-        ].spacing(10),
-        scrollable(column![
-            text("In progress").size(17),
-            active_content,
-            text("Available from peers").size(17),
-            offer_content,
-            text("Completed").size(17),
-            completed_content,
-        ].spacing(9)).height(Length::Fill),
-    ].spacing(14).padding(20).width(Length::Fill).height(Length::Fill))
-        .width(Length::Fill).height(Length::Fill).into()
+    let failed_content: Element<'_, Message> = if failed_count == 0 {
+        space().height(Length::Fixed(0.0)).into()
+    } else {
+        column![
+            section_title("Needs attention", failed_count),
+            failed_rows,
+        ]
+        .spacing(8)
+        .into()
+    };
+
+    let completed_rows = state.transfer_queue.iter()
+        .filter(|item| item.phase == TransferPhase::Complete)
+        .rev()
+        .take(40)
+        .fold(column![], |list, item| {
+            let direction = if item.direction == TransferDirection::Incoming {
+                "Downloaded"
+            } else {
+                "Uploaded"
+            };
+            list.push(
+                container(
+                    row![
+                        column![
+                            text(item.filename.clone()).size(13),
+                            text(format!("{direction} · {}", format_bytes(item.total_bytes))).size(10),
+                        ]
+                        .spacing(3)
+                        .width(Length::Fill),
+                        container(text("COMPLETE").size(9))
+                            .padding([5, 8])
+                            .style(container::rounded_box),
+                    ]
+                    .align_y(iced::Alignment::Center),
+                )
+                .padding(11)
+                .width(Length::Fill)
+                .style(container::rounded_box),
+            )
+        });
+    let completed_content: Element<'_, Message> = if completed_count == 0 {
+        empty_state("No completed transfers", "Successfully finished downloads and uploads will be listed here.")
+    } else {
+        completed_rows.into()
+    };
+
+    container(
+        column![
+            row![
+                column![
+                    text("Downloads").size(26),
+                    text("Manage P2P transfers and discover files shared by peers in this room.").size(12),
+                    row![
+                        container(text(p2p_status).size(10))
+                            .padding([5, 9])
+                            .style(container::rounded_box),
+                        text(format!("{} peer-shared files", offers.len())).size(10),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Alignment::Center),
+                ]
+                .spacing(5)
+                .width(Length::Fill),
+                column![
+                    row![
+                        button("Refresh peers").on_press(Message::OpenDownloads),
+                        button(if state.downloads_fullscreen { "Exit full screen" } else { "Full screen" })
+                            .on_press(Message::ToggleDownloadsFullscreen),
+                    ]
+                    .spacing(7),
+                    row![
+                        space().width(Length::Fill),
+                        button("Close").on_press(Message::CloseDownloads),
+                    ],
+                ]
+                .spacing(5),
+            ]
+            .spacing(14)
+            .align_y(iced::Alignment::Center),
+            row![
+                container(column![
+                    text("IN PROGRESS").size(9),
+                    text(active_count.to_string()).size(23),
+                    text("Active transfers").size(10),
+                ].spacing(3))
+                    .padding(13)
+                    .width(Length::Fill)
+                    .style(container::rounded_box),
+                container(column![
+                    text("COMPLETED").size(9),
+                    text(completed_count.to_string()).size(23),
+                    text("Finished transfers").size(10),
+                ].spacing(3))
+                    .padding(13)
+                    .width(Length::Fill)
+                    .style(container::rounded_box),
+                container(column![
+                    text("AVAILABLE").size(9),
+                    text(offers.len().to_string()).size(23),
+                    text("Peer-shared files").size(10),
+                ].spacing(3))
+                    .padding(13)
+                    .width(Length::Fill)
+                    .style(container::rounded_box),
+            ]
+            .spacing(10),
+            scrollable(
+                column![
+                    section_title("In progress", active_count),
+                    active_content,
+                    section_title("Available from peers", offers.len()),
+                    offer_content,
+                    failed_content,
+                    section_title("Completed", completed_count),
+                    completed_content,
+                ]
+                .spacing(9)
+                .width(Length::Fill),
+            )
+            .height(Length::Fill),
+        ]
+        .spacing(16)
+        .padding(20)
+        .width(Length::Fill)
+        .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
 }
 
 fn alert_view(state: &App) -> Element<'_, Message> {
