@@ -1920,7 +1920,7 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
         list.push(container(
             row![
                 column![
-                    text(&offer.filename).size(15),
+                    text(offer.filename.clone()).size(15),
                     text(format!("Shared by {sender} · {}", format_bytes(offer.total_bytes))).size(11),
                     text(status).size(11),
                 ].spacing(4).width(Length::Fill),
