@@ -2,7 +2,7 @@
 
 TheMatrix is an experimental Rust desktop application for sharing files through end-to-end encrypted Matrix rooms. Its Iced desktop UI uses the Matrix Rust SDK for login, room membership, chat, synchronization, and room encryption. A libp2p overlay provides peer discovery and an optional peer-to-peer file-data path.
 
-> **Project status: alpha prototype.** The application and its network protocol are still evolving. The repository has unit tests, but there is no automated multi-device interoperability suite or independent security audit. Do not rely on it for high-value or highly sensitive data.
+> **Project status: alpha prototype.** The application and its network protocol are still evolving. The repository has unit tests and a three-swarm localhost TCP transfer test, but there is no separate-process NAT/relay interoperability suite or independent security audit. Do not rely on it for high-value or highly sensitive data.
 
 ## What is implemented
 
