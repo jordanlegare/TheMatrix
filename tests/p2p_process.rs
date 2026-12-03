@@ -6,8 +6,8 @@ use std::{
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use libp2p::{
-    Multiaddr, SwarmBuilder, autonat, dcutr, identify, identity::Keypair, noise, relay, tcp, yamux,
-    multiaddr::Protocol,
+    Multiaddr, StreamProtocol, SwarmBuilder, autonat, dcutr, identify, identity::Keypair, noise,
+    relay, request_response, tcp, yamux, multiaddr::Protocol,
     swarm::NetworkBehaviour,
 };
 use serde_json::{Value, json};
@@ -19,12 +19,39 @@ use tokio::{
 };
 
 const EVENT_PREFIX: &str = "THEMATRIX_P2P_TEST_EVENT ";
+const FILE_TRANSFER_V3: &str = "/thematrix/file-transfer/3";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ProbeFileRequest {
+    protocol_version: u8,
+    sha256: String,
+    transfer_id: String,
+    capability_b64: String,
+    first_chunk: u32,
+    chunk_count: u32,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ProbeChunk {
+    index: u32,
+    ciphertext_b64: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ProbeFileResponse {
+    sha256: String,
+    transfer_id: String,
+    first_chunk: u32,
+    chunks: Vec<ProbeChunk>,
+    error: Option<String>,
+}
 
 #[derive(NetworkBehaviour)]
 struct ProcessBehaviour {
     autonat: autonat::Behaviour,
     dcutr: dcutr::Behaviour,
     identify: identify::Behaviour,
+    file_transfer: request_response::json::Behaviour<ProbeFileRequest, ProbeFileResponse>,
     relay_client: relay::client::Behaviour,
     relay_server: relay::Behaviour,
 }
@@ -159,6 +186,16 @@ async fn run_peer_process() -> Result<()> {
                     "/thematrix/integration-test/1.0.0".to_owned(),
                     key.public(),
                 )),
+                file_transfer: request_response::json::Behaviour::<
+                    ProbeFileRequest,
+                    ProbeFileResponse,
+                >::new(
+                    [(
+                        StreamProtocol::new(FILE_TRANSFER_V3),
+                        request_response::ProtocolSupport::Full,
+                    )],
+                    request_response::Config::default(),
+                ),
                 relay_client,
                 relay_server: relay::Behaviour::new(id, relay_config),
             }
@@ -202,6 +239,20 @@ async fn run_peer_process() -> Result<()> {
                             .context("dial command contains an invalid multiaddress")?;
                         swarm.dial(address).context("dial peer from child process")?;
                     }
+                    "request" => {
+                        let remote = command["peer_id"].as_str()
+                            .context("request command has no Peer ID")?
+                            .parse::<libp2p::PeerId>()
+                            .context("request command contains an invalid Peer ID")?;
+                        swarm.behaviour_mut().file_transfer.send_request(&remote, ProbeFileRequest {
+                            protocol_version: 3,
+                            sha256: "00".repeat(32),
+                            transfer_id: "quic-protocol-probe".to_owned(),
+                            capability_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
+                            first_chunk: 0,
+                            chunk_count: 1,
+                        });
+                    }
                     "stop" => return Ok(()),
                     other => bail!("unknown child-process command: {other}"),
                 }
@@ -240,6 +291,42 @@ async fn run_peer_process() -> Result<()> {
                             "type":"connection_established",
                             "peer_id":remote.to_string(),
                             "endpoint":format!("{endpoint:?}")
+                        }));
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(
+                        ProcessBehaviourEvent::FileTransfer(request_response::Event::Message {
+                            peer,
+                            message: request_response::Message::Request { request, channel, .. },
+                            ..
+                        })
+                    ) => {
+                        let response = ProbeFileResponse {
+                            sha256: request.sha256.clone(),
+                            transfer_id: request.transfer_id.clone(),
+                            first_chunk: request.first_chunk,
+                            chunks: Vec::new(),
+                            error: Some("process protocol probe response".to_owned()),
+                        };
+                        swarm.behaviour_mut().file_transfer.send_response(channel, response)
+                            .context("respond to process protocol probe")?;
+                        emit(json!({
+                            "type":"file_request_received",
+                            "peer_id":peer.to_string(),
+                            "transfer_id":request.transfer_id
+                        }));
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(
+                        ProcessBehaviourEvent::FileTransfer(request_response::Event::Message {
+                            peer,
+                            message: request_response::Message::Response { response, .. },
+                            ..
+                        })
+                    ) => {
+                        emit(json!({
+                            "type":"file_response_received",
+                            "peer_id":peer.to_string(),
+                            "transfer_id":response.transfer_id,
+                            "error":response.error
                         }));
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(
@@ -307,6 +394,16 @@ async fn independent_processes_establish_a_direct_quic_connection() -> Result<()
     }).await?;
 
     assert!(connection["endpoint"].as_str().unwrap_or_default().contains("quic-v1"));
+
+    dialer.send(json!({
+        "command":"request",
+        "peer_id":listener_ready["peer_id"]
+    })).await?;
+    let response = dialer.wait_for(Duration::from_secs(15), |event| {
+        event["type"] == "file_response_received"
+            && event["transfer_id"] == "quic-protocol-probe"
+    }).await?;
+    assert_eq!(response["error"], "process protocol probe response");
     Ok(())
 }
 
