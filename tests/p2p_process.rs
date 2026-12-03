@@ -1483,6 +1483,11 @@ async fn relay_member_gate_rejects_unknown_peers_and_accepts_admitted_room_peers
     let mut relay = PeerProcess::spawn("restricted-relay", None).await?;
     let relay_ready = relay.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
     assert_eq!(relay_ready["admission_enabled"], true, "restricted relay must have its admission behaviour enabled");
+    assert_eq!(relay_ready["allowed_peer_count"], 0, "restricted relay must start with an empty allow-list");
+    eprintln!(
+        "[p2p] restricted relay admission enabled={}, pre-admitted peers={}",
+        relay_ready["admission_enabled"], relay_ready["allowed_peer_count"]
+    );
 
     let mut client = PeerProcess::spawn("peer", None).await?;
     let client_ready = client.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
