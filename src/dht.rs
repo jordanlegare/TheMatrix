@@ -47,6 +47,7 @@ const MAX_UPNP_MAPPING_ENTRIES: u32 = 1024;
 const IDENTIFY_PROTOCOL: &str = "/thematrix/1.0.0";
 const MAX_LOOKUP_RETRIES: u8 = 20;
 const MAX_BATCH_CHUNKS: u32 = 4;
+const MAX_PARALLEL_BATCHES: usize = 4;
 const FILE_TRANSFER_PROTOCOL_V2: &str = "/thematrix/file-transfer/2";
 const FILE_TRANSFER_PROTOCOL_V3: &str = "/thematrix/file-transfer/3";
 fn default_file_protocol_version() -> u8 { 2 }
@@ -1617,46 +1618,70 @@ fn start_next_batch(
     state: &mut DownloadState,
     pending: &mut HashMap<request_response::OutboundRequestId, PendingFileRequest>,
 ) {
-    if state.providers.is_empty() || state.provider_index >= state.providers.len() {
+    if state.providers.is_empty() {
         return;
     }
-    while state.next_chunk < state.offer.total_chunks
-        && state.received_chunks.get(state.next_chunk as usize).copied().unwrap_or(false)
-    {
-        state.next_chunk += 1;
+
+    loop {
+        let active_for_transfer = pending.values()
+            .filter(|request| request.transfer_id == state.offer.transfer_id)
+            .count();
+        if active_for_transfer >= MAX_PARALLEL_BATCHES {
+            break;
+        }
+
+        let active_peers: HashSet<libp2p::PeerId> = pending.values()
+            .filter(|request| request.transfer_id == state.offer.transfer_id)
+            .map(|request| request.provider)
+            .collect();
+        let Some(provider_offset) = (0..state.providers.len())
+            .map(|offset| (state.provider_index + offset) % state.providers.len())
+            .find(|index| !active_peers.contains(&state.providers[*index]))
+        else {
+            break;
+        };
+        let provider = state.providers[provider_offset];
+
+        let Some(first_chunk) = (0..state.offer.total_chunks)
+            .find(|index| !state.received_chunks[*index as usize] && !state.in_flight_chunks.contains(index))
+        else {
+            break;
+        };
+        let mut chunk_count = 0_u32;
+        while chunk_count < MAX_BATCH_CHUNKS
+            && first_chunk + chunk_count < state.offer.total_chunks
+            && !state.received_chunks[(first_chunk + chunk_count) as usize]
+            && !state.in_flight_chunks.contains(&(first_chunk + chunk_count))
+        {
+            chunk_count += 1;
+        }
+        if chunk_count == 0 {
+            break;
+        }
+
+        let request = FileRequest {
+            protocol_version: state.offer.protocol_version,
+            sha256: state.offer.sha256.clone(),
+            transfer_id: state.offer.transfer_id.clone(),
+            capability_b64: state.offer.capability_b64.clone(),
+            first_chunk,
+            chunk_count,
+        };
+        let addresses = state.provider_addresses.get(&provider).cloned().unwrap_or_default();
+        let request_id = swarm.behaviour_mut().file_transfer
+            .send_request_with_addresses(&provider, request, addresses);
+        pending.insert(request_id, PendingFileRequest {
+            transfer_id: state.offer.transfer_id.clone(),
+            provider,
+            first_chunk,
+            chunk_count,
+        });
+        for index in first_chunk..first_chunk + chunk_count {
+            state.in_flight_chunks.insert(index);
+        }
+        state.provider_index = (provider_offset + 1) % state.providers.len();
+        state.next_chunk = first_chunk + chunk_count;
     }
-    if state.next_chunk >= state.offer.total_chunks {
-        return;
-    }
-    let first_chunk = state.next_chunk;
-    let mut chunk_count = 0_u32;
-    while chunk_count < MAX_BATCH_CHUNKS
-        && first_chunk + chunk_count < state.offer.total_chunks
-        && !state.received_chunks[(first_chunk + chunk_count) as usize]
-    {
-        chunk_count += 1;
-    }
-    if chunk_count == 0 {
-        return;
-    }
-    let request = FileRequest {
-        protocol_version: state.offer.protocol_version,
-        sha256: state.offer.sha256.clone(),
-        transfer_id: state.offer.transfer_id.clone(),
-        capability_b64: state.offer.capability_b64.clone(),
-        first_chunk,
-        chunk_count,
-    };
-    let provider = state.providers[state.provider_index];
-    let addresses = state.provider_addresses.get(&provider).cloned().unwrap_or_default();
-    let request_id = swarm.behaviour_mut().file_transfer.send_request_with_addresses(&provider, request, addresses);
-    pending.insert(request_id, PendingFileRequest {
-        transfer_id: state.offer.transfer_id.clone(),
-        provider,
-        first_chunk,
-        chunk_count,
-    });
-    state.next_chunk = first_chunk + chunk_count;
 }
 
 
@@ -1726,32 +1751,48 @@ fn retry_provider(
     downloads: &mut HashMap<String, DownloadState>,
     pending: &mut HashMap<request_response::OutboundRequestId, PendingFileRequest>,
     transfer_id: &str,
+    failed_provider: libp2p::PeerId,
     updates: &broadcast::Sender<String>,
     transfer_updates: &broadcast::Sender<transfer::TransferProgress>,
 ) {
     if let Some(state) = downloads.get_mut(transfer_id) {
-        state.provider_index += 1;
-        state.next_chunk = state.received_chunks.iter().position(|received| !received)
-            .unwrap_or(state.offer.total_chunks as usize) as u32;
-        pending.retain(|_, request| request.transfer_id != transfer_id);
-        if state.provider_index < state.providers.len() {
-            let _ = updates.send(format!("Retrying {} from another provider…", state.offer.filename));
+        state.providers.retain(|provider| *provider != failed_provider);
+        state.provider_addresses.remove(&failed_provider);
+
+        let cancelled: Vec<(request_response::OutboundRequestId, u32, u32)> = pending.iter()
+            .filter(|(_, request)| request.transfer_id == transfer_id && request.provider == failed_provider)
+            .map(|(id, request)| (*id, request.first_chunk, request.chunk_count))
+            .collect();
+        for (_, first_chunk, chunk_count) in &cancelled {
+            for index in *first_chunk..first_chunk.saturating_add(*chunk_count) {
+                state.in_flight_chunks.remove(&index);
+            }
+        }
+        pending.retain(|_, request| !(request.transfer_id == transfer_id && request.provider == failed_provider));
+        state.next_chunk = 0;
+
+        if !state.providers.is_empty() {
+            let _ = updates.send(format!(
+                "Provider {failed_provider} failed; continuing {} across remaining providers…",
+                state.offer.filename
+            ));
             start_next_batch(swarm, state, pending);
         } else {
-            let failed = transfer::TransferProgress {
-                transfer_id: state.offer.transfer_id.clone(),
-                filename: state.offer.filename.clone(),
-                direction: transfer::TransferDirection::Incoming,
-                phase: transfer::TransferPhase::Failed,
-                completed_bytes: (state.next_chunk as u64)
-                    .saturating_mul(transfer::CHUNK_SIZE as u64)
-                    .min(state.offer.total_bytes),
-                total_bytes: state.offer.total_bytes,
-            };
-            let name = state.offer.filename.clone();
-            downloads.remove(transfer_id);
-            let _ = updates.send(format!("All providers failed for {name}."));
-            let _ = transfer_updates.send(failed);
+            let active_requests = pending.values().any(|request| request.transfer_id == transfer_id);
+            if !active_requests {
+                let failed = transfer::TransferProgress {
+                    transfer_id: state.offer.transfer_id.clone(),
+                    filename: state.offer.filename.clone(),
+                    direction: transfer::TransferDirection::Incoming,
+                    phase: transfer::TransferPhase::Failed,
+                    completed_bytes: completed_plaintext_bytes(&state.offer, &state.received_chunks),
+                    total_bytes: state.offer.total_bytes,
+                };
+                let name = state.offer.filename.clone();
+                downloads.remove(transfer_id);
+                let _ = updates.send(format!("All providers failed for {name}; verified partial chunks remain resumable."));
+                let _ = transfer_updates.send(failed);
+            }
         }
     }
 }
