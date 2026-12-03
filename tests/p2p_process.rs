@@ -1740,7 +1740,7 @@ async fn independent_processes_establish_direct_ipv6_quic() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn separate_processes_reserve_relay_and_run_dcutr_over_a_circuit() -> Result<()> {
+async fn separate_processes_reserve_relay_and_transfer_files_over_a_circuit() -> Result<()> {
     let mut relay_peer = PeerProcess::spawn("relay", None).await?;
     let relay_ready = relay_peer.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
     let relay_address = relay_ready["tcp_address"].as_str().context("relay TCP address missing")?;
@@ -1772,30 +1772,21 @@ async fn separate_processes_reserve_relay_and_run_dcutr_over_a_circuit() -> Resu
     }).await?;
     assert!(circuit_connection["endpoint"].as_str().unwrap_or_default().contains("p2p-circuit"));
 
-    // The relay circuit triggers the same DCUtR behaviour used by the app.
-    // In this loopback topology it verifies the hole-punch negotiation path;
-    // it does not claim to emulate every consumer-router/NAT filtering policy.
-    let dcutr_observed = timeout(Duration::from_secs(20), async {
-        loop {
-            tokio::select! {
-                event = private_peer.next_event() => {
-                    let event = event?;
-                    if event["type"] == "dcutr_result"
-                        && event["peer_id"] == remote_ready["peer_id"] {
-                        return Ok::<bool, anyhow::Error>(true);
-                    }
-                }
-                event = remote_peer.next_event() => {
-                    let event = event?;
-                    if event["type"] == "dcutr_result"
-                        && event["peer_id"] == private_ready["peer_id"] {
-                        return Ok::<bool, anyhow::Error>(true);
-                    }
-                }
-            }
-        }
-    }).await.context("timed out waiting for DCUtR hole-punch result")??;
-    assert!(dcutr_observed);
+    // Validate the actual relayed data path. DCUtR success is exercised by
+    // the isolated-LAN cone-NAT test above; this loopback topology has no
+    // public AutoNAT server and must not infer DCUtR support from that fixture.
+    remote_peer.send(json!({
+        "command":"request",
+        "peer_id":private_ready["peer_id"]
+    })).await?;
+    let response = remote_peer.wait_for(Duration::from_secs(15), |event| {
+        event["type"] == "file_response_received"
+            && event["transfer_id"] == "quic-protocol-probe"
+    }).await.context("relay circuit did not carry a file request/response")?;
+    assert!(response["error"].is_null());
+    assert_eq!(response["chunk_count"], 1);
+    assert_eq!(response["chunk_index"], 0);
+    assert_eq!(response["ciphertext_b64"], "cHJvYmUtY2lwaGVydGV4dA==");
 
     Ok(())
 }
