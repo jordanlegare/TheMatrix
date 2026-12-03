@@ -1,0 +1,8 @@
+FROM ubuntu:26.04
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates iproute2 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY p2p_process /usr/local/bin/p2p_process
+RUN chmod 0755 /usr/local/bin/p2p_process
