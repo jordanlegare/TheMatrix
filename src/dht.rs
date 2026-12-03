@@ -1235,6 +1235,18 @@ async fn run_node(
                         }
                     }
                     Command::DiscoverProviders { offer } => {
+                        if completed_transfer_ids.contains(&offer.transfer_id) {
+                            let _ = transfer_updates.send(transfer::TransferProgress {
+                                transfer_id: offer.transfer_id.clone(),
+                                filename: offer.filename.clone(),
+                                direction: transfer::TransferDirection::Incoming,
+                                phase: transfer::TransferPhase::Complete,
+                                completed_bytes: offer.total_bytes,
+                                total_bytes: offer.total_bytes,
+                                provider_count: None,
+                            });
+                            continue;
+                        }
                         if downloads.contains_key(&offer.transfer_id)
                             || pending_offer_queries.values().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id)
                             || pending_discovery_queries.values().any(|(existing, _)| existing.transfer_id == offer.transfer_id)
