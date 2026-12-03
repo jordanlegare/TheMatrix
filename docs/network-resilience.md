@@ -86,9 +86,24 @@ Default relay-server settings are 32 reservations total, one reservation per pee
 
 The byte budget applies per circuit, not to aggregate interface traffic. It is resource management, not peer authentication or a global bandwidth quota.
 
+## Process-level transport integration tests
+
+The `tests/p2p_process.rs` integration suite starts its helper peers as separate child OS processes. Each process creates its own Tokio runtime, libp2p identity, TCP/QUIC listeners, relay client, AutoNAT, Identify, and DCUtR behaviours. The parent test coordinates peers through line-delimited JSON on their standard input/output; no shared in-memory Swarm instances are used.
+
+The suite currently verifies:
+
+- **Direct QUIC:** one process dials another process using its UDP `/quic-v1` listener and verifies the established connection used the QUIC multiaddress.
+- **Relay reservations:** a separate relay-server process accepts a Circuit Relay v2 reservation from a private peer process.
+- **Relayed connectivity:** a third process dials the reserved peer through the relay address and verifies the established connection is relayed.
+- **DCUtR negotiation:** both endpoint processes run the same DCUtR and Identify behaviours as the application and report the hole-punch result for the relay-established connection.
+
+The DCUtR test uses loopback addresses. It validates process-level relay rendezvous and the DCUtR negotiation/upgrade code path, but it is **not** a simulation of arbitrary home-router NAT filtering, symmetric NAT, carrier-grade NAT, or multiple public networks. AutoNAT status is observed through the live behaviours; a definitive external-reachability verdict requires a peer on a genuinely separate public network. Treat router-specific hole-punch success as unverified until the manual topology matrix below has been run.
+
+The existing three-swarm TCP test still exercises the application's authenticated chunk request/response handling and multi-provider reconstruction in one process. The new process tests intentionally focus on transport interoperability rather than duplicating the file-transfer fixture.
+
 ## Remaining transport verification
 
-The automated tests cover provider-catalog persistence and tamper detection, v3 chunk authentication including empty files and tampering, disk resume and final digest verification, P2P snapshot reconstruction for Matrix fallback, and a three-swarm localhost TCP test that downloads different authenticated chunks from two providers concurrently. The three swarms run as test instances in one process; they do not establish separate-process interoperability, Kademlia provider-record propagation, QUIC, real NAT mappings, Circuit Relay reservations, or DCUtR. The manual topology verification matrix below remains required before release.
+The current automated transport suite covers independent OS processes, a direct QUIC connection, Circuit Relay v2 reservation and relayed dialing, and the DCUtR result path, in addition to the existing three-swarm authenticated TCP chunk-transfer test. Kademlia provider-record propagation after process restart, QUIC file transfer across separate networks, and successful hole punching through real consumer-router/NAT combinations remain release verification items. The manual topology verification matrix below remains required before release.
 
 ## Automated tests and multi-node verification
 
