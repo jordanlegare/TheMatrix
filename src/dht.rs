@@ -874,6 +874,8 @@ async fn run_node(
             HashSet::new()
         }
     };
+    let mut fallback_requested_ids = HashSet::<String>::new();
+    let mut fallback_served_ids = HashSet::<String>::new();
     let fallback_timer = tokio::time::sleep(FALLBACK_AFTER);
     tokio::pin!(fallback_timer);
     let mut fallback_attempted = false;
@@ -981,6 +983,46 @@ async fn run_node(
                         } else if !pending_providers.contains(&(digest.clone(), offer.protocol_version)) {
                             pending_providers.push((digest.clone(), offer.protocol_version));
                             info!(%digest, "queued file provider until this node becomes a Kademlia server");
+                        }
+                    }
+                    Command::RequestMatrixFallback { transfer_id } => {
+                        if fallback_requested_ids.contains(&transfer_id) || !matrix.auto_download_enabled() {
+                            continue;
+                        }
+                        match matrix.request_matrix_fallback(&transfer_id).await {
+                            Ok(()) => {
+                                fallback_requested_ids.insert(transfer_id.clone());
+                                let _ = download_updates.send(format!(
+                                    "No P2P provider completed transfer {transfer_id}; requested encrypted Matrix fallback."
+                                ));
+                                info!(%transfer_id, "requested Matrix fallback for failed P2P transfer");
+                            }
+                            Err(error) => warn!(%error, %transfer_id, "could not request Matrix fallback"),
+                        }
+                    }
+                    Command::FallbackRequested { transfer_id, sender } => {
+                        if !fallback_served_ids.insert(transfer_id.clone()) {
+                            continue;
+                        }
+                        if let Some(shared) = provided_files.get(&transfer_id) {
+                            let offer = shared.offer.clone();
+                            let path = shared.path.clone();
+                            let matrix = matrix.clone();
+                            let updates = download_updates.clone();
+                            tokio::spawn(async move {
+                                match matrix.send_p2p_matrix_fallback(&offer, &path).await {
+                                    Ok(()) => info!(%transfer_id, %sender, "fulfilled P2P fallback request through encrypted Matrix transfer"),
+                                    Err(error) => {
+                                        let _ = updates.send(format!(
+                                            "Matrix fallback for {} requested by {} could not be sent: {error:#}",
+                                            offer.filename, sender
+                                        ));
+                                        warn!(%error, %transfer_id, %sender, "could not fulfill P2P fallback request");
+                                    }
+                                }
+                            });
+                        } else {
+                            warn!(%transfer_id, %sender, "received Matrix fallback request but the encrypted P2P snapshot is not available locally");
                         }
                     }
                     Command::DownloadOffer { offer, attempt } => {
@@ -1472,6 +1514,16 @@ async fn run_node(
                                     completed_bytes: 0,
                                     total_bytes: offer.total_bytes,
                                 });
+                                if offer.total_bytes <= transfer::MATRIX_MAX_FILE_SIZE as u64 {
+                                    let _ = command_sender.send(Command::RequestMatrixFallback {
+                                        transfer_id: offer.transfer_id.clone(),
+                                    }).await;
+                                } else {
+                                    let _ = download_updates.send(format!(
+                                        "Matrix fallback is unavailable for {} because it exceeds the 512 MiB Matrix transfer limit.",
+                                        offer.filename
+                                    ));
+                                }
                             }
                         }
                     }
