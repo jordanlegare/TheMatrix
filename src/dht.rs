@@ -46,10 +46,14 @@ const MAX_UPNP_MAPPING_ENTRIES: u32 = 1024;
 const IDENTIFY_PROTOCOL: &str = "/thematrix/1.0.0";
 const MAX_LOOKUP_RETRIES: u8 = 20;
 const MAX_BATCH_CHUNKS: u32 = 4;
-const FILE_TRANSFER_PROTOCOL: &str = "/thematrix/file-transfer/2";
+const FILE_TRANSFER_PROTOCOL_V2: &str = "/thematrix/file-transfer/2";
+const FILE_TRANSFER_PROTOCOL_V3: &str = "/thematrix/file-transfer/3";
+fn default_file_protocol_version() -> u8 { 2 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct FileRequest {
+    #[serde(default = "default_file_protocol_version")]
+    protocol_version: u8,
     sha256: String,
     transfer_id: String,
     capability_b64: String,
@@ -773,10 +777,16 @@ async fn run_node(
             Behaviour {
                 kademlia: kad::Behaviour::new(peer_id, MemoryStore::new(peer_id)),
                 file_transfer: request_response::json::Behaviour::<FileRequest, FileResponse>::new(
-                    [(
-                        StreamProtocol::new(FILE_TRANSFER_PROTOCOL),
-                        request_response::ProtocolSupport::Full,
-                    )],
+                    [
+                        (
+                            StreamProtocol::new(FILE_TRANSFER_PROTOCOL_V3),
+                            request_response::ProtocolSupport::Full,
+                        ),
+                        (
+                            StreamProtocol::new(FILE_TRANSFER_PROTOCOL_V2),
+                            request_response::ProtocolSupport::Full,
+                        ),
+                    ],
                     request_response::Config::default(),
                 ),
                 autonat: autonat::Behaviour::new(peer_id, autonat::Config::default()),
@@ -823,9 +833,9 @@ async fn run_node(
     info!(peer_id = %swarm.local_peer_id(), port = listen_port, "DHT TCP and QUIC listeners started");
     let mut connected_to_bootstrap = false;
     let mut server_mode = false;
-    let mut pending_providers: Vec<String> = restored_providers
+    let mut pending_providers: Vec<(String, u8)> = restored_providers
         .iter()
-        .map(|(offer, _)| offer.sha256.clone())
+        .map(|(offer, _)| (offer.sha256.clone(), offer.protocol_version))
         .collect();
     let mut provided_files: HashMap<String, SharedFile> = restored_providers
         .into_iter()
@@ -947,12 +957,12 @@ async fn run_node(
                         }
                         provided_files.insert(offer.transfer_id.clone(), SharedFile { offer, path });
                         if server_mode && (nat_is_public || active_relay_address.is_some()) {
-                            match swarm.behaviour_mut().kademlia.start_providing(provider_key(&digest)) {
+                            match swarm.behaviour_mut().kademlia.start_providing(provider_key(&digest, offer.protocol_version)) {
                                 Ok(query) => info!(?query, %digest, "announced P2P file provider in Kademlia"),
                                 Err(error) => warn!(%error, %digest, "could not announce P2P file provider"),
                             }
-                        } else if !pending_providers.contains(&digest) {
-                            pending_providers.push(digest.clone());
+                        } else if !pending_providers.contains(&(digest.clone(), offer.protocol_version)) {
+                            pending_providers.push((digest.clone(), offer.protocol_version));
                             info!(%digest, "queued file provider until this node becomes a Kademlia server");
                         }
                     }
@@ -980,7 +990,7 @@ async fn run_node(
                             completed_bytes: 0,
                             total_bytes: offer.total_bytes,
                         });
-                        let query = swarm.behaviour_mut().kademlia.get_providers(provider_key(&offer.sha256));
+                        let query = swarm.behaviour_mut().kademlia.get_providers(provider_key(&offer.sha256, offer.protocol_version));
                         pending_offer_queries.insert(query, (offer, attempt));
                     }
                     Command::AddBootstrap(address) => {
@@ -1322,7 +1332,7 @@ async fn run_node(
                         ..
                     })) => {
                         if let Some((offer, attempt)) = pending_offer_queries.get_mut(&id) {
-                            let records = swarm.behaviour_mut().kademlia.store_mut().providers(&provider_key(&offer.sha256));
+                            let records = swarm.behaviour_mut().kademlia.store_mut().providers(&provider_key(&offer.sha256, offer.protocol_version));
                             let address_map: HashMap<libp2p::PeerId, Vec<Multiaddr>> = records
                                 .into_iter()
                                 .map(|record| (record.provider, record.addresses))
@@ -1599,12 +1609,12 @@ fn promote_to_server(swarm: &mut libp2p::Swarm<Behaviour>) {
 
 fn publish_pending_providers(
     swarm: &mut libp2p::Swarm<Behaviour>,
-    pending_providers: &mut Vec<String>,
+    pending_providers: &mut Vec<(String, u8)>,
 ) {
-    for digest in pending_providers.drain(..) {
-        match swarm.behaviour_mut().kademlia.start_providing(provider_key(&digest)) {
-            Ok(query) => info!(?query, %digest, "announced queued file provider in Kademlia"),
-            Err(error) => warn!(%error, %digest, "could not announce queued file provider in Kademlia"),
+    for (digest, protocol_version) in pending_providers.drain(..) {
+        match swarm.behaviour_mut().kademlia.start_providing(provider_key(&digest, protocol_version)) {
+            Ok(query) => info!(?query, %digest, protocol_version, "announced queued file provider in Kademlia"),
+            Err(error) => warn!(%error, protocol_version, "could not announce queued file provider in Kademlia"),
         }
     }
 }
@@ -1620,6 +1630,7 @@ fn start_next_batch(
     let first_chunk = state.next_chunk;
     let chunk_count = MAX_BATCH_CHUNKS.min(state.offer.total_chunks - first_chunk);
     let request = FileRequest {
+        protocol_version: state.offer.protocol_version,
         sha256: state.offer.sha256.clone(),
         transfer_id: state.offer.transfer_id.clone(),
         capability_b64: state.offer.capability_b64.clone(),
@@ -1687,7 +1698,8 @@ async fn serve_file_request(
     let Some(shared) = files.get(&request.transfer_id) else {
         return fail("transfer is not available on this provider".to_owned());
     };
-    if request.sha256 != shared.offer.sha256
+    if request.protocol_version != shared.offer.protocol_version
+        || request.sha256 != shared.offer.sha256
         || request.capability_b64 != shared.offer.capability_b64
         || request.chunk_count == 0
         || request.chunk_count > MAX_BATCH_CHUNKS
@@ -1704,9 +1716,10 @@ async fn serve_file_request(
     };
     let mut chunks = Vec::with_capacity(request.chunk_count as usize);
     for index in request.first_chunk..request.first_chunk + request.chunk_count {
-        let offset = index as u64 * transfer::CHUNK_SIZE as u64;
-        let length = shared.offer.encrypted_bytes.saturating_sub(offset)
-            .min(transfer::CHUNK_SIZE as u64) as usize;
+        let (offset, length, _) = match transfer::p2p_chunk_bounds(&shared.offer, index) {
+            Ok(bounds) => bounds,
+            Err(error) => return fail(format!("invalid requested chunk: {error:#}")),
+        };
         let mut ciphertext = vec![0; length];
         if file.seek(std::io::SeekFrom::Start(offset)).await.is_err()
             || file.read_exact(&mut ciphertext).await.is_err()
@@ -1780,8 +1793,8 @@ async fn save_completed_transfer_ids(path: &Path, ids: &HashSet<String>) -> Resu
     Ok(())
 }
 
-fn provider_key(digest: &str) -> kad::RecordKey {
-    let key = format!("thematrix:file:v2:{digest}");
+fn provider_key(digest: &str, protocol_version: u8) -> kad::RecordKey {
+    let key = format!("thematrix:file:v{protocol_version}:{digest}");
     kad::RecordKey::new(&key)
 }
 
