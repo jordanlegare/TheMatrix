@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 use iced::{
@@ -18,7 +19,7 @@ use crate::{
         InviteStatus, MatrixController, MemberPresence, RoomMemberInfo, RoomSnapshot,
         RoomTimelineContent, RoomTimelineEntry, RoomUpdate,
     },
-    transfer::{TransferDirection, TransferPhase, TransferProgress},
+    transfer::{FileOffer, TransferDirection, TransferPhase, TransferProgress},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +50,7 @@ pub enum WindowKind {
     Chat,
     Alert,
     Network,
+    Downloads,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +69,13 @@ pub enum Message {
     OpenLog,
     OpenNetwork,
     CloseNetwork,
+    OpenDownloads,
+    CloseDownloads,
+    ToggleDownloadsFullscreen,
+    SearchProviders(String),
+    RequestDownload(String),
+    ProviderSearchQueued(Result<(), String>),
+    DownloadRequested(Result<(), String>),
     SelectPeer(String),
     BlockPeer(String),
     PeerBlockUpdated(Result<(String, bool), String>),
@@ -160,6 +169,9 @@ pub struct App {
     chat_window: Option<window::Id>,
     alert_window: Option<window::Id>,
     network_window: Option<window::Id>,
+    downloads_window: Option<window::Id>,
+    downloads_fullscreen: bool,
+    transfer_started_at: HashMap<String, (Instant, u64)>,
     dht_starting: bool,
     dht_offline: bool,
     dht_attaching: bool,
@@ -213,6 +225,9 @@ impl Default for App {
             chat_window: None,
             alert_window: None,
             network_window: None,
+            downloads_window: None,
+            downloads_fullscreen: false,
+            transfer_started_at: HashMap::new(),
             dht_starting: false,
             dht_offline: false,
             dht_attaching: false,
@@ -267,6 +282,7 @@ pub fn title(state: &App, id: window::Id) -> String {
         Some(WindowKind::Chat) => "TheMatrix — Encrypted room".to_owned(),
         Some(WindowKind::Alert) => "TheMatrix — Activity log".to_owned(),
         Some(WindowKind::Network) => "TheMatrix — Network".to_owned(),
+        Some(WindowKind::Downloads) => "TheMatrix — Downloads".to_owned(),
         None => "TheMatrix".to_owned(),
     }
 }
@@ -286,6 +302,10 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
                 WindowKind::Chat => state.chat_window = Some(id),
                 WindowKind::Alert => state.alert_window = Some(id),
                 WindowKind::Network => state.network_window = Some(id),
+                WindowKind::Downloads => {
+                    state.downloads_window = Some(id);
+                    state.downloads_fullscreen = false;
+                }
             }
             let close_task = if let Some(previous_window) = close_after {
                 window::close(previous_window)
@@ -316,6 +336,10 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
                 state.alert_window = None;
             }
             if state.network_window == Some(id) { state.network_window = None; }
+            if state.downloads_window == Some(id) {
+                state.downloads_window = None;
+                state.downloads_fullscreen = false;
+            }
             if state.windows.is_empty() {
                 begin_shutdown(state)
             } else {
@@ -368,6 +392,74 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         Message::CloseNetwork => {
             if let Some(id) = state.network_window { return window::close(id); }
         }
+        Message::OpenDownloads => {
+            let mut tasks = Vec::new();
+            if state.downloads_window.is_none() {
+                tasks.push(open_window(WindowKind::Downloads, None));
+            }
+            if let Some(dht) = state.dht.clone() {
+                for offer in p2p_offers(state) {
+                    let dht = dht.clone();
+                    tasks.push(Task::perform(
+                        async move {
+                            dht.discover_providers(offer).await
+                                .map_err(|error| format!("{error:#}"))
+                        },
+                        Message::ProviderSearchQueued,
+                    ));
+                }
+            } else {
+                state.set_status("Kademlia is not running; peer availability appears after P2P connects.".to_owned());
+            }
+            return Task::batch(tasks);
+        }
+        Message::CloseDownloads => {
+            if let Some(id) = state.downloads_window { return window::close(id); }
+        }
+        Message::ToggleDownloadsFullscreen => {
+            if let Some(id) = state.downloads_window {
+                state.downloads_fullscreen = !state.downloads_fullscreen;
+                let mode = if state.downloads_fullscreen { window::Mode::Fullscreen } else { window::Mode::Windowed };
+                return window::change_mode(id, mode);
+            }
+        }
+        Message::SearchProviders(transfer_id) => {
+            let Some(dht) = state.dht.clone() else {
+                state.set_status("Kademlia is not running; connect to P2P before searching for providers.".to_owned());
+                return Task::none();
+            };
+            let Some(offer) = p2p_offer_for_transfer(state, &transfer_id) else {
+                state.set_status("This room item is not a downloadable P2P offer.".to_owned());
+                return Task::none();
+            };
+            return Task::perform(
+                async move { dht.discover_providers(offer).await.map_err(|error| format!("{error:#}")) },
+                Message::ProviderSearchQueued,
+            );
+        }
+        Message::RequestDownload(transfer_id) => {
+            let Some(dht) = state.dht.clone() else {
+                state.set_status("Kademlia is not running; connect to P2P before downloading.".to_owned());
+                return Task::none();
+            };
+            let Some(offer) = p2p_offer_for_transfer(state, &transfer_id) else {
+                state.set_status("This room item is not a downloadable P2P offer.".to_owned());
+                return Task::none();
+            };
+            return Task::perform(
+                async move { dht.download_offer(offer).await.map_err(|error| format!("{error:#}")) },
+                Message::DownloadRequested,
+            );
+        }
+        Message::ProviderSearchQueued(result) => {
+            if let Err(error) = result {
+                return show_alert(state, "Could not search for file providers", &error);
+            }
+        }
+        Message::DownloadRequested(result) => match result {
+            Ok(()) => state.set_status("Download requested. Searching advertised peers…".to_owned()),
+            Err(error) => return show_alert(state, "Could not start download", &error),
+        },
         Message::SelectPeer(peer_id) => state.selected_peer_id = peer_id,
         Message::BootstrapAddressInputChanged(value) => state.bootstrap_address_input = value,
         Message::AddBootstrapAddress => {
@@ -1091,6 +1183,7 @@ pub fn view(state: &App, window_id: window::Id) -> Element<'_, Message> {
         Some(WindowKind::Chat) => chat_view(state),
         Some(WindowKind::Alert) => alert_view(state),
         Some(WindowKind::Network) => network_view(state),
+        Some(WindowKind::Downloads) => downloads_view(state),
         None => column![text("Window unavailable")].into()
     };
     content.map(move |message| Message::Ui(window_id, Box::new(message)))
@@ -1257,7 +1350,7 @@ fn chat_view(state: &App) -> Element<'_, Message> {
                 .width(Length::Fill)
                 .style(container::rounded_box),
             ),
-            RoomTimelineContent::FileShared { filename, total_bytes } => list.push(
+            RoomTimelineContent::FileShared { filename, total_bytes, .. } => list.push(
                 container(
                     column![
                         text(format!("{} shared a file", entry.sender)).size(12),
@@ -1370,15 +1463,18 @@ fn chat_view(state: &App) -> Element<'_, Message> {
         button("✉").on_press(Message::ToggleInvitePopup),
         button("Send")
             .on_press_maybe((!state.busy && !state.chat_draft.trim().is_empty()).then_some(Message::SendChat)),
+        button("Downloads").on_press(Message::OpenDownloads),
         button("Network").on_press(Message::OpenNetwork),
         button("!").on_press(Message::OpenLog),
     ]
     .spacing(8);
 
     let active_transfers = state.transfer_queue.iter().filter(|item| {
-        !matches!(item.phase, TransferPhase::Offered | TransferPhase::Complete | TransferPhase::Failed)
+        matches!(item.phase, TransferPhase::Preparing | TransferPhase::Discovering | TransferPhase::Transferring)
     }).count();
-    let transfer_rows = state.transfer_queue.iter().rev().take(8).fold(
+    let transfer_rows = state.transfer_queue.iter()
+        .filter(|item| !matches!(item.phase, TransferPhase::Available | TransferPhase::Unavailable))
+        .rev().take(8).fold(
         column![text(format!("Transfers · {active_transfers} active")).size(13)],
         |list, item| {
             let direction = match item.direction {
@@ -1391,6 +1487,8 @@ fn chat_view(state: &App) -> Element<'_, Message> {
                 TransferPhase::Preparing => "Preparing",
                 TransferPhase::Discovering => "Finding peers",
                 TransferPhase::Transferring => "Transferring",
+                TransferPhase::Available => "Available from peers",
+                TransferPhase::Unavailable => "No P2P providers",
                 TransferPhase::Offered => "Offer published",
                 TransferPhase::Complete => "Complete",
                 TransferPhase::Failed => "Failed",
@@ -1417,6 +1515,11 @@ fn chat_view(state: &App) -> Element<'_, Message> {
                     ratio * 100.0
                 )
             };
+            let amount = match item.provider_count {
+                Some(count) if item.direction == TransferDirection::Incoming =>
+                    format!("{amount} · {count} peer(s) advertising"),
+                _ => amount,
+            };
             list.push(
                 column![
                     row![
@@ -1426,6 +1529,7 @@ fn chat_view(state: &App) -> Element<'_, Message> {
                     ],
                     progress,
                     text(amount).size(10),
+                    text(transfer_eta_label(state, item)).size(10),
                 ]
                 .spacing(3)
             )
@@ -1554,6 +1658,17 @@ fn chat_view(state: &App) -> Element<'_, Message> {
 
 fn upsert_transfer_progress(state: &mut App, updates: Vec<TransferProgress>) {
     for update in updates {
+        let previous_phase = state.transfer_queue.iter()
+            .find(|entry| entry.transfer_id == update.transfer_id)
+            .map(|entry| entry.phase);
+        if update.phase == TransferPhase::Transferring
+            && previous_phase != Some(TransferPhase::Transferring)
+        {
+            state.transfer_started_at.insert(update.transfer_id.clone(), (Instant::now(), update.completed_bytes));
+        } else {
+            state.transfer_started_at.entry(update.transfer_id.clone())
+                .or_insert_with(|| (Instant::now(), update.completed_bytes));
+        }
         if let Some(existing) = state
             .transfer_queue
             .iter_mut()
@@ -1567,7 +1682,11 @@ fn upsert_transfer_progress(state: &mut App, updates: Vec<TransferProgress>) {
     // Keep the visible queue useful without letting it grow like the activity log.
     if state.transfer_queue.len() > 60 {
         let remove = state.transfer_queue.len() - 60;
-        state.transfer_queue.drain(0..remove);
+        let removed: Vec<String> = state.transfer_queue.drain(0..remove)
+            .map(|item| item.transfer_id).collect();
+        for transfer_id in removed {
+            state.transfer_started_at.remove(&transfer_id);
+        }
     }
 }
 
@@ -1710,6 +1829,174 @@ fn diagnostics_report(state: &App) -> String {
     report
 }
 
+fn p2p_offers(state: &App) -> Vec<FileOffer> {
+    let mut seen = HashSet::new();
+    state.room_timeline.iter().filter_map(|entry| {
+        if entry.sender == state.user_id { return None; }
+        let offer = match &entry.content {
+            RoomTimelineContent::FileShared { p2p_offer: Some(offer), .. } => offer,
+            _ => return None,
+        };
+        seen.insert(offer.transfer_id.clone()).then(|| offer.clone())
+    }).collect()
+}
+
+fn p2p_offer_for_transfer(state: &App, transfer_id: &str) -> Option<FileOffer> {
+    state.room_timeline.iter().find_map(|entry| match &entry.content {
+        RoomTimelineContent::FileShared { p2p_offer: Some(offer), .. }
+            if offer.transfer_id == transfer_id => Some(offer.clone()),
+        _ => None,
+    })
+}
+
+fn transfer_eta_label(state: &App, progress: &TransferProgress) -> String {
+    if progress.phase != TransferPhase::Transferring || progress.completed_bytes >= progress.total_bytes {
+        return String::new();
+    }
+    let Some((started, initial_bytes)) = state.transfer_started_at.get(&progress.transfer_id) else {
+        return "ETA calculating…".to_owned();
+    };
+    let elapsed = started.elapsed().as_secs_f64();
+    let transferred = progress.completed_bytes.saturating_sub(*initial_bytes);
+    if elapsed < 1.5 || transferred == 0 { return "ETA calculating…".to_owned(); }
+    let speed = transferred as f64 / elapsed;
+    if !speed.is_finite() || speed < 1.0 { return "ETA unavailable".to_owned(); }
+    let seconds = (progress.total_bytes.saturating_sub(progress.completed_bytes) as f64 / speed).ceil() as u64;
+    format!("ETA {} · {}/s", format_duration(seconds), format_bytes(speed as u64))
+}
+
+fn format_duration(seconds: u64) -> String {
+    if seconds < 60 { return "less than a minute".to_owned(); }
+    let minutes = seconds / 60;
+    if minutes < 60 { format!("{minutes} min") } else {
+        let hours = minutes / 60;
+        let remaining = minutes % 60;
+        if remaining == 0 { format!("{hours} hr") } else { format!("{hours} hr {remaining} min") }
+    }
+}
+
+fn downloads_view(state: &App) -> Element<'_, Message> {
+    let active_count = state.transfer_queue.iter().filter(|item| matches!(
+        item.phase,
+        TransferPhase::Preparing | TransferPhase::Discovering | TransferPhase::Transferring
+    )).count();
+    let completed_count = state.transfer_queue.iter().filter(|item| item.phase == TransferPhase::Complete).count();
+    let offers = p2p_offers(state);
+    let offer_rows = offers.iter().fold(column![], |list, offer| {
+        let sender = state.room_timeline.iter().find_map(|entry| match &entry.content {
+            RoomTimelineContent::FileShared { p2p_offer: Some(candidate), .. }
+                if candidate.transfer_id == offer.transfer_id => Some(entry.sender.as_str()),
+            _ => None,
+        }).unwrap_or("Room peer");
+        let progress = state.transfer_queue.iter().find(|item| item.transfer_id == offer.transfer_id);
+        let provider_count = progress.and_then(|item| item.provider_count);
+        let is_complete = progress.is_some_and(|item| item.phase == TransferPhase::Complete);
+        let is_active = progress.is_some_and(|item| matches!(
+            item.phase,
+            TransferPhase::Preparing | TransferPhase::Discovering | TransferPhase::Transferring
+        ));
+        let status = if is_complete {
+            "Downloaded".to_owned()
+        } else if is_active {
+            provider_count.map(|count| format!("Downloading · {count} peer(s) found"))
+                .unwrap_or_else(|| "Downloading".to_owned())
+        } else {
+            match provider_count {
+                Some(0) => "No peers currently advertise this file".to_owned(),
+                Some(1) => "Available · 1 peer advertises this file".to_owned(),
+                Some(count) => format!("Available · {count} peers advertise this file"),
+                None => "Peer availability not checked yet".to_owned(),
+            }
+        };
+        let action: Element<'_, Message> = if is_complete {
+            text("Downloaded").into()
+        } else if is_active {
+            button("Downloading…").on_press_maybe(None).into()
+        } else if provider_count == Some(0) {
+            button("Search again").on_press(Message::SearchProviders(offer.transfer_id.clone())).into()
+        } else {
+            button("Download").on_press(Message::RequestDownload(offer.transfer_id.clone())).into()
+        };
+        list.push(container(
+            row![
+                column![
+                    text(&offer.filename).size(15),
+                    text(format!("Shared by {sender} · {}", format_bytes(offer.total_bytes))).size(11),
+                    text(status).size(11),
+                ].spacing(4).width(Length::Fill),
+                action,
+            ].spacing(12).align_y(iced::Alignment::Center)
+        ).padding(12).width(Length::Fill).style(container::rounded_box))
+    });
+    let active_rows = state.transfer_queue.iter().filter(|item| matches!(
+        item.phase,
+        TransferPhase::Preparing | TransferPhase::Discovering | TransferPhase::Transferring
+    )).rev().fold(column![], |list, item| {
+        let ratio = if item.total_bytes == 0 { 0.0 } else {
+            (item.completed_bytes as f64 / item.total_bytes as f64).clamp(0.0, 1.0) as f32
+        };
+        let direction = if item.direction == TransferDirection::Incoming { "Downloading" } else { "Uploading" };
+        let peers = item.provider_count.map(|count| format!(" · {count} peer(s)")).unwrap_or_default();
+        list.push(container(column![
+            row![
+                text(format!("{direction} · {}", item.filename)).size(14),
+                space().width(Length::Fill),
+                text(format!("{:.0}%", ratio * 100.0)).size(12),
+            ],
+            progress_bar(0.0..=1.0, ratio),
+            row![
+                text(format!("{} / {}{}", format_bytes(item.completed_bytes), format_bytes(item.total_bytes), peers)).size(11),
+                space().width(Length::Fill),
+                text(transfer_eta_label(state, item)).size(11),
+            ],
+        ].spacing(7).width(Length::Fill))
+            .padding(12).width(Length::Fill).style(container::rounded_box))
+    });
+    let completed_rows = state.transfer_queue.iter().filter(|item| item.phase == TransferPhase::Complete)
+        .rev().take(30).fold(column![], |list, item| {
+            let label = if item.direction == TransferDirection::Incoming { "Downloaded" } else { "Shared" };
+            list.push(container(row![
+                text("✓").size(15),
+                column![
+                    text(&item.filename).size(13),
+                    text(format!("{label} · {}", format_bytes(item.total_bytes))).size(11),
+                ].spacing(2).width(Length::Fill),
+                text("Complete").size(11),
+            ].spacing(10).align_y(iced::Alignment::Center))
+                .padding(10).width(Length::Fill).style(container::rounded_box))
+        });
+    let active_content: Element<'_, Message> = if active_count == 0 { text("No active transfers.").into() } else { active_rows.into() };
+    let offer_content: Element<'_, Message> = if offers.is_empty() { text("No P2P file offers from other room members have been received yet.").into() } else { offer_rows.into() };
+    let completed_content: Element<'_, Message> = if completed_count == 0 { text("Completed transfers will appear here.").into() } else { completed_rows.into() };
+    container(column![
+        row![
+            column![
+                text("Downloads").size(25),
+                text("P2P transfers and files advertised by other room peers").size(12),
+            ].spacing(4),
+            space().width(Length::Fill),
+            button("Refresh availability").on_press(Message::OpenDownloads),
+            button(if state.downloads_fullscreen { "Exit full screen" } else { "Full screen" })
+                .on_press(Message::ToggleDownloadsFullscreen),
+            button("×").on_press(Message::CloseDownloads),
+        ].align_y(iced::Alignment::Center),
+        row![
+            container(column![text("Active").size(11), text(active_count.to_string()).size(22)]).padding(12).width(Length::Fill).style(container::rounded_box),
+            container(column![text("Completed").size(11), text(completed_count.to_string()).size(22)]).padding(12).width(Length::Fill).style(container::rounded_box),
+            container(column![text("Peer offers").size(11), text(offers.len().to_string()).size(22)]).padding(12).width(Length::Fill).style(container::rounded_box),
+        ].spacing(10),
+        scrollable(column![
+            text("In progress").size(17),
+            active_content,
+            text("Available from peers").size(17),
+            offer_content,
+            text("Completed").size(17),
+            completed_content,
+        ].spacing(9)).height(Length::Fill),
+    ].spacing(14).padding(20).width(Length::Fill).height(Length::Fill))
+        .width(Length::Fill).height(Length::Fill).into()
+}
+
 fn alert_view(state: &App) -> Element<'_, Message> {
     let log_text = state
         .event_log
@@ -1769,9 +2056,12 @@ fn open_window(kind: WindowKind, close_after: Option<window::Id>) -> Task<Messag
         WindowKind::Chat => iced::Size::new(1280.0, 900.0),
         WindowKind::Alert => iced::Size::new(900.0, 700.0),
         WindowKind::Network => iced::Size::new(980.0, 760.0),
+        WindowKind::Downloads => iced::Size::new(1040.0, 820.0),
     };
     let (id, open) = window::open(window::Settings {
         size,
+        min_size: (kind == WindowKind::Downloads).then_some(iced::Size::new(640.0, 480.0)),
+        resizable: kind == WindowKind::Downloads,
         ..window::Settings::default()
     });
     open.map(move |_| Message::WindowOpened {
@@ -1785,4 +2075,104 @@ fn app_data_dir() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("thematrix")
+}
+
+
+#[cfg(test)]
+mod downloads_tests {
+    use super::*;
+
+    fn test_offer(id: &str) -> FileOffer {
+        FileOffer {
+            protocol_version: 3,
+            transfer_id: id.to_owned(),
+            filename: "sample.bin".to_owned(),
+            total_bytes: 5_000,
+            encrypted_bytes: 5_016,
+            total_chunks: 1,
+            sha256: "0".repeat(64),
+            key_b64: String::new(),
+            nonce_b64: String::new(),
+            capability_b64: String::new(),
+        }
+    }
+
+    #[test]
+    fn eta_waits_for_progress_before_estimating() {
+        let mut state = App::default();
+        state.transfer_started_at.insert(
+            "transfer".to_owned(),
+            (Instant::now() - std::time::Duration::from_secs(4), 500),
+        );
+        let progress = TransferProgress {
+            transfer_id: "transfer".to_owned(),
+            filename: "sample.bin".to_owned(),
+            direction: TransferDirection::Incoming,
+            phase: TransferPhase::Transferring,
+            completed_bytes: 500,
+            total_bytes: 5_000,
+            provider_count: Some(2),
+        };
+        assert_eq!(transfer_eta_label(&state, &progress), "ETA calculating…");
+    }
+
+    #[test]
+    fn eta_uses_observed_throughput() {
+        let mut state = App::default();
+        state.transfer_started_at.insert(
+            "transfer".to_owned(),
+            (Instant::now() - std::time::Duration::from_secs(4), 0),
+        );
+        let progress = TransferProgress {
+            transfer_id: "transfer".to_owned(),
+            filename: "sample.bin".to_owned(),
+            direction: TransferDirection::Incoming,
+            phase: TransferPhase::Transferring,
+            completed_bytes: 1_000,
+            total_bytes: 5_000,
+            provider_count: Some(2),
+        };
+        let eta = transfer_eta_label(&state, &progress);
+        assert!(eta.starts_with("ETA less than a minute"), "{eta}");
+        assert!(eta.contains("/s"), "{eta}");
+    }
+
+    #[test]
+    fn inventory_deduplicates_peer_offers_and_hides_local_shares() {
+        let mut state = App::default();
+        state.user_id = "@local:example.org".to_owned();
+        let offer = test_offer("remote-transfer");
+        state.room_timeline = vec![
+            RoomTimelineEntry {
+                event_id: "$one".to_owned(),
+                sender: "@peer:example.org".to_owned(),
+                content: RoomTimelineContent::FileShared {
+                    filename: offer.filename.clone(),
+                    total_bytes: offer.total_bytes,
+                    p2p_offer: Some(offer.clone()),
+                },
+            },
+            RoomTimelineEntry {
+                event_id: "$duplicate".to_owned(),
+                sender: "@peer:example.org".to_owned(),
+                content: RoomTimelineContent::FileShared {
+                    filename: offer.filename.clone(),
+                    total_bytes: offer.total_bytes,
+                    p2p_offer: Some(offer.clone()),
+                },
+            },
+            RoomTimelineEntry {
+                event_id: "$local".to_owned(),
+                sender: "@local:example.org".to_owned(),
+                content: RoomTimelineContent::FileShared {
+                    filename: "own.bin".to_owned(),
+                    total_bytes: 12,
+                    p2p_offer: Some(test_offer("local-transfer")),
+                },
+            },
+        ];
+        let offers = p2p_offers(&state);
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].transfer_id, "remote-transfer");
+    }
 }

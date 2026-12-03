@@ -70,6 +70,8 @@ pub enum TransferPhase {
     Preparing,
     Discovering,
     Transferring,
+    Available,
+    Unavailable,
     Offered,
     Complete,
     Failed,
@@ -83,6 +85,8 @@ pub struct TransferProgress {
     pub phase: TransferPhase,
     pub completed_bytes: u64,
     pub total_bytes: u64,
+    /// Number of remote Kademlia providers advertising this transfer, when known.
+    pub provider_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -311,6 +315,7 @@ impl PacketReceiver {
                         phase: TransferPhase::Transferring,
                         completed_bytes: 0,
                         total_bytes: incoming.total_bytes,
+                        provider_count: None,
                     };
                     self.transfers.lock().await.insert(transfer_id, incoming);
                     let _ = self.transfer_updates.send(update);
@@ -352,6 +357,7 @@ impl PacketReceiver {
                             phase: TransferPhase::Transferring,
                             completed_bytes: state.received_bytes,
                             total_bytes: state.total_bytes,
+                            provider_count: None,
                         });
                         if complete {
                             transfers.remove(&transfer_id)
@@ -425,6 +431,7 @@ impl PacketReceiver {
                         phase: TransferPhase::Transferring,
                         completed_bytes: 0,
                         total_bytes: incoming.total_bytes,
+                        provider_count: None,
                     };
                     self.transfers.lock().await.insert(transfer_id, incoming);
                     let _ = self.transfer_updates.send(update);
@@ -479,6 +486,7 @@ impl PacketReceiver {
                                 phase: TransferPhase::Transferring,
                                 completed_bytes: state.received_bytes,
                                 total_bytes: state.total_bytes,
+                                provider_count: None,
                             });
                             if complete {
                                 transfers.remove(&transfer_id)
@@ -506,6 +514,7 @@ impl PacketReceiver {
             phase: TransferPhase::Transferring,
             completed_bytes: state.total_bytes,
             total_bytes: state.total_bytes,
+            provider_count: None,
         };
         let result = self.finish_transfer_inner(state).await;
         let mut completed = pending;
@@ -896,6 +905,7 @@ pub async fn send_file_p2p_v2(
         phase: TransferPhase::Preparing,
         completed_bytes: 0,
         total_bytes,
+        provider_count: None,
     });
     let (key, _) = generate_transfer_material()?;
     let nonce = generate_file_nonce()?;
@@ -965,6 +975,7 @@ pub async fn send_file_p2p_v2(
         phase: TransferPhase::Offered,
         completed_bytes: 0,
         total_bytes,
+        provider_count: None,
     });
     info!(digest = %digest, encrypted_bytes, "published whole-file encrypted P2P manifest to the Matrix room");
     Ok(digest)
@@ -1003,6 +1014,7 @@ pub async fn send_file_p2p(
         transfer_id: transfer_id.clone(), filename: filename.clone(),
         direction: TransferDirection::Outgoing, phase: TransferPhase::Preparing,
         completed_bytes: 0, total_bytes,
+        provider_count: None,
     });
 
     // First pass computes the final plaintext digest without retaining the file.
@@ -1082,6 +1094,7 @@ pub async fn send_file_p2p(
             transfer_id: transfer_id.clone(), filename: filename.clone(),
             direction: TransferDirection::Outgoing, phase: TransferPhase::Preparing,
             completed_bytes: plaintext_total, total_bytes,
+            provider_count: None,
         });
     }
     let extra = input.read(&mut buffer[..1]).await
@@ -1116,6 +1129,7 @@ pub async fn send_file_p2p(
         transfer_id: offer.transfer_id.clone(), filename: offer.filename.clone(),
         direction: TransferDirection::Outgoing, phase: TransferPhase::Offered,
         completed_bytes: total_bytes, total_bytes,
+        provider_count: None,
     });
     info!(digest = %digest, total_bytes, encrypted_bytes, "published streaming P2P v3 manifest");
     Ok(digest)
@@ -1360,6 +1374,7 @@ pub async fn send_file_with_transfer_id(
         phase: TransferPhase::Preparing,
         completed_bytes: 0,
         total_bytes,
+        provider_count: None,
     });
     let (key, _) = generate_transfer_material()?;
     let nonce = generate_file_nonce()?;
@@ -1409,6 +1424,7 @@ pub async fn send_file_with_transfer_id(
             phase: TransferPhase::Transferring,
             completed_bytes,
             total_bytes,
+            provider_count: None,
         });
     }
     let _ = updates.send(TransferProgress {
@@ -1418,6 +1434,7 @@ pub async fn send_file_with_transfer_id(
         phase: TransferPhase::Complete,
         completed_bytes: total_bytes,
         total_bytes,
+        provider_count: None,
     });
     Ok(digest)
 }

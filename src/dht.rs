@@ -185,7 +185,8 @@ impl fmt::Debug for DhtHandle {
 #[derive(Debug)]
 enum Command {
     ProvideFile { offer: FileOffer, path: PathBuf, completed: oneshot::Sender<Result<()>> },
-    DownloadOffer { offer: FileOffer, attempt: u8 },
+    DiscoverProviders { offer: FileOffer },
+    DownloadOffer { offer: FileOffer, attempt: u8, manual: bool },
     AddBootstrap(String),
     RemoveBootstrap(String),
     SetPeerBlocked { peer_id: String, blocked: bool, completed: oneshot::Sender<Result<()>> },
@@ -249,6 +250,23 @@ impl DhtHandle {
         self.commands.send(Command::AttachMatrix { matrix, completed }).await
             .context("DHT worker is not running while attaching Matrix")?;
         result.await.context("DHT worker stopped before attaching Matrix")?
+    }
+
+    /// Query Kademlia for remote peers advertising a P2P file.
+    pub async fn discover_providers(&self, offer: FileOffer) -> Result<()> {
+        transfer::validate_file_offer(&offer)?;
+        self.commands.send(Command::DiscoverProviders { offer }).await
+            .context("DHT worker is not running while discovering file providers")
+    }
+
+    /// Start a user-requested transfer even when automatic downloads are disabled.
+    pub async fn download_offer(&self, offer: FileOffer) -> Result<()> {
+        transfer::validate_file_offer(&offer)?;
+        self.commands.send(Command::DownloadOffer {
+            offer,
+            attempt: 0,
+            manual: true,
+        }).await.context("DHT worker is not running while starting a download")
     }
 
     pub async fn shutdown(&self) -> Result<()> {
@@ -383,7 +401,7 @@ fn spawn_matrix_bridges(controller: MatrixController, command_sender: mpsc::Send
     let commands = command_sender.clone();
     tokio::spawn(async move {
         while let Some(offer) = offer_rx.recv().await {
-            if commands.send(Command::DownloadOffer { offer, attempt: 0 }).await.is_err() { break; }
+            if commands.send(Command::DownloadOffer { offer, attempt: 0, manual: false }).await.is_err() { break; }
         }
     });
 
@@ -443,6 +461,7 @@ struct DownloadState {
     received_chunks: Vec<bool>,
     in_flight_chunks: HashSet<u32>,
     resume_files: Option<ResumeFiles>,
+    manual: bool,
 }
 
 struct PendingFileRequest {
@@ -1003,7 +1022,11 @@ async fn run_node(
             SharedFile { offer, path },
         ))
         .collect();
-    let mut pending_offer_queries: HashMap<kad::QueryId, (FileOffer, u8)> = HashMap::new();
+    let mut pending_offer_queries: HashMap<kad::QueryId, (FileOffer, u8, bool)> = HashMap::new();
+    let mut pending_discovery_queries: HashMap<
+        kad::QueryId,
+        (FileOffer, HashSet<libp2p::PeerId>),
+    > = HashMap::new();
     let mut downloads: HashMap<String, DownloadState> = HashMap::new();
     let mut pending_requests: HashMap<request_response::OutboundRequestId, PendingFileRequest> =
         HashMap::new();
@@ -1211,8 +1234,22 @@ async fn run_node(
                             warn!(%transfer_id, %sender, "received Matrix fallback request but the encrypted P2P snapshot is not available locally");
                         }
                     }
-                    Command::DownloadOffer { offer, attempt } => {
-                        if !matrix.as_ref().map(|controller| controller.auto_download_enabled()).unwrap_or(offline_auto_download) {
+                    Command::DiscoverProviders { offer } => {
+                        if downloads.contains_key(&offer.transfer_id)
+                            || pending_offer_queries.values().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id)
+                            || pending_discovery_queries.values().any(|(existing, _)| existing.transfer_id == offer.transfer_id)
+                        {
+                            continue;
+                        }
+                        let query = swarm.behaviour_mut().kademlia.get_providers(
+                            provider_key(&offer.sha256, offer.protocol_version),
+                        );
+                        pending_discovery_queries.insert(query, (offer, HashSet::new()));
+                    }
+                    Command::DownloadOffer { offer, attempt, manual } => {
+                        if !manual
+                            && !matrix.as_ref().map(|controller| controller.auto_download_enabled()).unwrap_or(offline_auto_download)
+                        {
                             continue;
                         }
                         if completed_transfer_ids.contains(&offer.transfer_id) {
@@ -1243,6 +1280,7 @@ async fn run_node(
                                                 phase: transfer::TransferPhase::Complete,
                                                 completed_bytes: offer.total_bytes,
                                                 total_bytes: offer.total_bytes,
+                                                provider_count: None,
                                             });
                                             continue;
                                         }
@@ -1257,7 +1295,7 @@ async fn run_node(
                             // A client may still search for providers. Its lookup below
                             // uses the DHT routing information learned via Matrix peers.
                         }
-                        if downloads.contains_key(&offer.transfer_id) || pending_offer_queries.values().any(|(existing, _)| existing.transfer_id == offer.transfer_id) {
+                        if downloads.contains_key(&offer.transfer_id) || pending_offer_queries.values().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id) {
                             continue;
                         }
                         let _ = download_updates.send(format!("Looking for providers for {}…", offer.filename));
@@ -1268,9 +1306,10 @@ async fn run_node(
                             phase: transfer::TransferPhase::Discovering,
                             completed_bytes: 0,
                             total_bytes: offer.total_bytes,
+                            provider_count: None,
                         });
                         let query = swarm.behaviour_mut().kademlia.get_providers(provider_key(&offer.sha256, offer.protocol_version));
-                        pending_offer_queries.insert(query, (offer, attempt));
+                        pending_offer_queries.insert(query, (offer, attempt, manual));
                     }
                     Command::AddBootstrap(address) => {
                         match split_peer_address(&address) {
@@ -1689,7 +1728,28 @@ async fn run_node(
                         result: kad::QueryResult::GetProviders(Ok(kad::GetProvidersOk::FoundProviders { providers, .. })),
                         ..
                     })) => {
-                        if let Some((offer, attempt)) = pending_offer_queries.get_mut(&id) {
+                        if let Some((offer, found)) = pending_discovery_queries.get_mut(&id) {
+                            for provider in &providers {
+                                if provider != swarm.local_peer_id() {
+                                    found.insert(provider.clone());
+                                }
+                            }
+                            let count = found.len();
+                            let _ = transfer_updates.send(transfer::TransferProgress {
+                                transfer_id: offer.transfer_id.clone(),
+                                filename: offer.filename.clone(),
+                                direction: transfer::TransferDirection::Incoming,
+                                phase: if count > 0 {
+                                    transfer::TransferPhase::Available
+                                } else {
+                                    transfer::TransferPhase::Discovering
+                                },
+                                completed_bytes: 0,
+                                total_bytes: offer.total_bytes,
+                                provider_count: Some(count),
+                            });
+                        }
+                        if let Some((offer, attempt, _manual)) = pending_offer_queries.get_mut(&id) {
                             let records = swarm.behaviour_mut().kademlia.store_mut().providers(&provider_key(&offer.sha256, offer.protocol_version));
                             let address_map: HashMap<libp2p::PeerId, Vec<Multiaddr>> = records
                                 .into_iter()
@@ -1722,6 +1782,7 @@ async fn run_node(
                                     received_chunks,
                                     in_flight_chunks: HashSet::new(),
                                     resume_files,
+                                    manual,
                                 });
                             }
                             let Some(entry) = downloads.get_mut(&offer.transfer_id) else {
@@ -1751,6 +1812,7 @@ async fn run_node(
                                     phase: transfer::TransferPhase::Transferring,
                                     completed_bytes,
                                     total_bytes: offer.total_bytes,
+                                    provider_count: Some(entry.providers.len()),
                                 });
                             }
                             let _ = attempt;
@@ -1761,13 +1823,29 @@ async fn run_node(
                         result: kad::QueryResult::GetProviders(Ok(kad::GetProvidersOk::FinishedWithNoAdditionalRecord { .. })),
                         ..
                     })) => {
-                        if let Some((offer, attempt)) = pending_offer_queries.remove(&id) {
+                        if let Some((offer, providers)) = pending_discovery_queries.remove(&id) {
+                            let count = providers.len();
+                            let _ = transfer_updates.send(transfer::TransferProgress {
+                                transfer_id: offer.transfer_id.clone(),
+                                filename: offer.filename.clone(),
+                                direction: transfer::TransferDirection::Incoming,
+                                phase: if count > 0 {
+                                    transfer::TransferPhase::Available
+                                } else {
+                                    transfer::TransferPhase::Unavailable
+                                },
+                                completed_bytes: 0,
+                                total_bytes: offer.total_bytes,
+                                provider_count: Some(count),
+                            });
+                        }
+                        if let Some((offer, attempt, manual)) = pending_offer_queries.remove(&id) {
                             if !downloads.contains_key(&offer.transfer_id) && attempt < MAX_LOOKUP_RETRIES {
                                 let _ = download_updates.send(format!("No provider found for {}; retrying discovery ({}/{})…", offer.filename, attempt + 1, MAX_LOOKUP_RETRIES));
                                 let sender = command_sender.clone();
                                 tokio::spawn(async move {
                                     tokio::time::sleep(LOOKUP_RETRY_DELAY).await;
-                                    let _ = sender.send(Command::DownloadOffer { offer, attempt: attempt + 1 }).await;
+                                    let _ = sender.send(Command::DownloadOffer { offer, attempt: attempt + 1, manual }).await;
                                 });
                             } else if !downloads.contains_key(&offer.transfer_id) {
                                 let _ = download_updates.send(format!("No provider found for {} after {} attempts.", offer.filename, MAX_LOOKUP_RETRIES));
@@ -1778,12 +1856,13 @@ async fn run_node(
                                     phase: transfer::TransferPhase::Failed,
                                     completed_bytes: 0,
                                     total_bytes: offer.total_bytes,
+                                    provider_count: Some(0),
                                 });
-                                if offer.total_bytes <= transfer::MATRIX_MAX_FILE_SIZE as u64 {
+                                if !manual && offer.total_bytes <= transfer::MATRIX_MAX_FILE_SIZE as u64 {
                                     let _ = command_sender.send(Command::RequestMatrixFallback {
                                         transfer_id: offer.transfer_id.clone(),
                                     }).await;
-                                } else {
+                                } else if !manual {
                                     let _ = download_updates.send(format!(
                                         "Matrix fallback is unavailable for {} because it exceeds the 512 MiB Matrix transfer limit.",
                                         offer.filename
@@ -1822,6 +1901,7 @@ async fn run_node(
                                                         phase: transfer::TransferPhase::Transferring,
                                                         completed_bytes,
                                                         total_bytes: state.offer.total_bytes,
+                                                        provider_count: None,
                                                     });
                                                 }
                                                 if complete {
@@ -1851,6 +1931,7 @@ async fn run_node(
                                                                     phase: transfer::TransferPhase::Complete,
                                                                     completed_bytes: finished.offer.total_bytes,
                                                                     total_bytes: finished.offer.total_bytes,
+                                                                    provider_count: None,
                                                                 });
                                                             }
                                                             Err(error) => {
@@ -1862,6 +1943,7 @@ async fn run_node(
                                                                     phase: transfer::TransferPhase::Failed,
                                                                     completed_bytes: completed_plaintext_bytes(&finished.offer, &finished.received_chunks),
                                                                     total_bytes: finished.offer.total_bytes,
+                                                                    provider_count: None,
                                                                 });
                                                             }
                                                         }
@@ -2209,9 +2291,11 @@ fn retry_provider(
                     phase: transfer::TransferPhase::Failed,
                     completed_bytes: completed_plaintext_bytes(&state.offer, &state.received_chunks),
                     total_bytes: state.offer.total_bytes,
+                    provider_count: None,
                 };
                 let name = state.offer.filename.clone();
-                let fallback_allowed = state.offer.total_bytes <= transfer::MATRIX_MAX_FILE_SIZE as u64;
+                let fallback_allowed = !state.manual
+                    && state.offer.total_bytes <= transfer::MATRIX_MAX_FILE_SIZE as u64;
                 downloads.remove(transfer_id);
                 let _ = updates.send(format!("All providers failed for {name}; verified partial chunks remain resumable."));
                 if fallback_allowed {
