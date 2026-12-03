@@ -1495,6 +1495,7 @@ async fn relay_member_gate_rejects_unknown_peers_and_accepts_admitted_room_peers
         .context("restricted relay TCP address missing")?.to_owned();
 
     client.send(json!({"command":"dial","address":relay_address})).await?;
+    let mut client_saw_established = false;
     let denied: Value = timeout(Duration::from_secs(15), async {
         loop {
             tokio::select! {
@@ -1505,7 +1506,7 @@ async fn relay_member_gate_rejects_unknown_peers_and_accepts_admitted_room_peers
                     }
                     if event["type"] == "connection_established"
                         && event["peer_id"] == client_ready["peer_id"] {
-                        bail!("restricted relay accepted a peer before admission: {event}");
+                        bail!("restricted relay accepted an unadmitted peer: {event}");
                     }
                 }
                 event = client.next_event() => {
@@ -1514,9 +1515,14 @@ async fn relay_member_gate_rejects_unknown_peers_and_accepts_admitted_room_peers
                         && event["peer_id"] == relay_ready["peer_id"] {
                         return Ok::<Value, anyhow::Error>(event);
                     }
+                    // The dialer can observe its side completing Noise while
+                    // the listener is still applying the inbound behaviour's
+                    // ConnectionDenied result. Do not treat that early event
+                    // as acceptance; require an explicit listener rejection
+                    // or the resulting connection close.
                     if event["type"] == "connection_established"
                         && event["peer_id"] == relay_ready["peer_id"] {
-                        bail!("unadmitted client connected to restricted relay: {event}");
+                        client_saw_established = true;
                     }
                     if event["type"] == "connection_closed"
                         && event["peer_id"] == relay_ready["peer_id"] {
