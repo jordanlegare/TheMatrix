@@ -520,15 +520,12 @@ async fn run_peer_process() -> Result<()> {
                     libp2p::swarm::SwarmEvent::Behaviour(
                         ProcessBehaviourEvent::Kademlia(kad::Event::OutboundQueryProgressed {
                             result: kad::QueryResult::GetProviders(Ok(
-                                kad::GetProvidersOk::FinishedWithNoAdditionalRecord { key, .. }
+                                kad::GetProvidersOk::FinishedWithNoAdditionalRecord { .. }
                             )),
                             ..
                         })
                     ) => {
-                        emit(json!({
-                            "type":"provider_lookup_finished",
-                            "key":String::from_utf8_lossy(key.as_ref()).to_string()
-                        }));
+                        emit(json!({"type":"provider_lookup_finished"}));
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(
                         ProcessBehaviourEvent::Kademlia(kad::Event::OutboundQueryProgressed {
