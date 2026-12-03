@@ -671,17 +671,16 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                     state.dht = Some(handle);
                     if state.dht_offline
                         && state.matrix.as_ref().is_some_and(|controller| controller.active_room_id().is_some())
+                        && let (Some(controller), Some(handle)) = (state.matrix.clone(), state.dht.clone())
                     {
-                        if let (Some(controller), Some(handle)) = (state.matrix.clone(), state.dht.clone()) {
-                            state.dht_attaching = true;
-                            return Task::perform(
-                                async move {
-                                    controller.attach_dht(&handle).await
-                                        .map_err(|error| format!("{error:#}"))
-                                },
-                                Message::DhtAttached,
-                            );
-                        }
+                        state.dht_attaching = true;
+                        return Task::perform(
+                            async move {
+                                controller.attach_dht(&handle).await
+                                    .map_err(|error| format!("{error:#}"))
+                            },
+                            Message::DhtAttached,
+                        );
                     }
                     state.set_status(if state.dht_offline {
                         "Offline P2P is running from cached peers and provider snapshots. Select a Matrix room to attach live discovery and enable Matrix fallback."
