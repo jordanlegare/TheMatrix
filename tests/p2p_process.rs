@@ -60,6 +60,7 @@ struct PeerProcess {
     child: Child,
     stdin: ChildStdin,
     output: Lines<BufReader<ChildStdout>>,
+    container_name: Option<String>,
 }
 
 impl PeerProcess {
@@ -84,6 +85,69 @@ impl PeerProcess {
             child,
             stdin,
             output: BufReader::new(stdout).lines(),
+            container_name: None,
+        })
+    }
+
+    async fn spawn_docker(
+        role: &str,
+        network: &str,
+        container_ip: &str,
+        default_gateway: Option<&str>,
+        reserve_at: Option<&str>,
+        advertise_ip: Option<&str>,
+    ) -> Result<Self> {
+        let image = std::env::var("THEMATRIX_P2P_TEST_DOCKER_IMAGE")
+            .context("Docker process-test image is not configured")?;
+        let name = format!("thematrix-p2p-{}", uuid::Uuid::new_v4().simple());
+        let mut command = Command::new("docker");
+        command
+            .arg("run")
+            .arg("--rm")
+            .arg("-i")
+            .arg("--name")
+            .arg(&name)
+            .arg("--network")
+            .arg(network)
+            .arg("--ip")
+            .arg(container_ip)
+            .arg("-e")
+            .arg(format!("THEMATRIX_P2P_TEST_ROLE={role}"))
+            .arg("-e")
+            .arg("THEMATRIX_P2P_TEST_BIND_IP=0.0.0.0");
+        if let Some(address) = reserve_at {
+            command.arg("-e").arg(format!("THEMATRIX_P2P_TEST_RESERVE_AT={address}"));
+        }
+        if let Some(ip) = advertise_ip {
+            command.arg("-e").arg(format!("THEMATRIX_P2P_TEST_ADVERTISE_IP={ip}"));
+        }
+        if let Some(gateway) = default_gateway {
+            command.arg("-e").arg(format!("THEMATRIX_P2P_TEST_GATEWAY={gateway}"));
+        }
+        let route_setup = if default_gateway.is_some() {
+            "ip route del default 2>/dev/null || true; ip route add default via \\$THEMATRIX_P2P_TEST_GATEWAY; exec /usr/local/bin/p2p_process --exact peer_child_process --ignored --nocapture"
+        } else {
+            "exec /usr/local/bin/p2p_process --exact peer_child_process --ignored --nocapture"
+        };
+        command
+            .arg("--entrypoint")
+            .arg("/bin/sh")
+            .arg(&image)
+            .arg("-c")
+            .arg(route_setup)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+
+        let mut child = command.spawn().context("spawn libp2p peer in isolated Docker network")?;
+        let stdin = child.stdin.take().context("open container stdin")?;
+        let stdout = child.stdout.take().context("open container stdout")?;
+        Ok(Self {
+            child,
+            stdin,
+            output: BufReader::new(stdout).lines(),
+            container_name: Some(name),
         })
     }
 
@@ -125,6 +189,13 @@ impl PeerProcess {
 
 impl Drop for PeerProcess {
     fn drop(&mut self) {
+        if let Some(name) = &self.container_name {
+            let _ = std::process::Command::new("docker")
+                .args(["rm", "-f", name])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
         let _ = self.child.start_kill();
     }
 }
@@ -180,7 +251,13 @@ async fn run_peer_process() -> Result<()> {
                 ..Default::default()
             };
             ProcessBehaviour {
-                autonat: autonat::Behaviour::new(id, autonat::Config::default()),
+                autonat: autonat::Behaviour::new(id, autonat::Config {
+                    boot_delay: Duration::from_secs(2),
+                    retry_interval: Duration::from_secs(3),
+                    timeout: Duration::from_secs(5),
+                    only_global_ips: false,
+                    ..Default::default()
+                }),
                 dcutr: dcutr::Behaviour::new(id),
                 identify: identify::Behaviour::new(identify::Config::new(
                     "/thematrix/integration-test/1.0.0".to_owned(),
@@ -202,8 +279,10 @@ async fn run_peer_process() -> Result<()> {
         })?
         .build();
 
-    swarm.listen_on("/ip4/127.0.0.1/tcp/0".parse()?)?;
-    swarm.listen_on("/ip4/127.0.0.1/udp/0/quic-v1".parse()?)?;
+    let bind_ip = std::env::var("THEMATRIX_P2P_TEST_BIND_IP")
+        .unwrap_or_else(|_| "127.0.0.1".to_owned());
+    swarm.listen_on(format!("/ip4/{bind_ip}/tcp/0").parse()?)?;
+    swarm.listen_on(format!("/ip4/{bind_ip}/udp/0/quic-v1").parse()?)?;
 
     if let Ok(relay_address) = std::env::var("THEMATRIX_P2P_TEST_RESERVE_AT") {
         let mut reservation_address = relay_address.parse::<Multiaddr>()?;
@@ -257,6 +336,18 @@ async fn run_peer_process() -> Result<()> {
                             chunk_count: 1,
                         });
                     }
+                    "add_autonat_server" => {
+                        let address = command["address"].as_str()
+                            .context("AutoNAT server command has no address")?
+                            .parse::<Multiaddr>()
+                            .context("AutoNAT server command has an invalid multiaddress")?;
+                        let mut transport_address = address;
+                        let server = match transport_address.pop() {
+                            Some(Protocol::P2p(peer_id)) => peer_id,
+                            _ => bail!("AutoNAT server address must end in /p2p/<peer-id>"),
+                        };
+                        swarm.behaviour_mut().autonat.add_server(server, Some(transport_address));
+                    }
                     "stop" => return Ok(()),
                     other => bail!("unknown child-process command: {other}"),
                 }
@@ -264,7 +355,10 @@ async fn run_peer_process() -> Result<()> {
             event = swarm.select_next_some() => {
                 match event {
                     libp2p::swarm::SwarmEvent::NewListenAddr { address, .. } => {
-                        let text = address.to_string();
+                        let mut text = address.to_string();
+                        if let Ok(advertise_ip) = std::env::var("THEMATRIX_P2P_TEST_ADVERTISE_IP") {
+                            text = text.replace("/ip4/0.0.0.0", &format!("/ip4/{advertise_ip}"));
+                        }
                         if !text.contains("/p2p-circuit") {
                             if text.contains("/tcp/") {
                                 tcp_address = Some(text);
@@ -355,6 +449,8 @@ async fn run_peer_process() -> Result<()> {
                     libp2p::swarm::SwarmEvent::Behaviour(
                         ProcessBehaviourEvent::Identify(identify::Event::Received { peer_id: remote, info, .. })
                     ) => {
+                        swarm.behaviour_mut().autonat.probe_address(info.observed_addr.clone());
+                        swarm.add_external_address(info.observed_addr.clone());
                         emit(json!({
                             "type":"identify_received",
                             "peer_id":remote.to_string(),
