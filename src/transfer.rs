@@ -15,12 +15,12 @@ use matrix_sdk::{
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::{broadcast, Mutex};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, sync::{broadcast, Mutex}};
 use tracing::{info, warn};
 
 use crate::{
     crypto::{
-        GCM_TAG_LEN, TransferKey, aad_for, aad_for_file, decrypt_chunk, decrypt_file_in_place,
+        GCM_TAG_LEN, TransferKey, aad_for, aad_for_file, aad_for_stream_chunk, decrypt_chunk, decrypt_file_in_place, encrypt_chunk,
         decode_key, encrypt_file_in_place, generate_file_nonce,
         generate_transfer_material, nonce_for, validate_size,
     },
@@ -28,6 +28,7 @@ use crate::{
 };
 
 pub const PACKET_PREFIX: &str = "THEMATRIX/2 ";
+pub const V3_PACKET_PREFIX: &str = "THEMATRIX/3 ";
 pub const LEGACY_PACKET_PREFIX: &str = "THEMATRIX/1 ";
 pub const CHUNK_SIZE: usize = 24 * 1024;
 pub const MATRIX_MAX_FILE_SIZE: usize = 512 * 1024 * 1024;
@@ -41,6 +42,8 @@ const MAX_P2P_CHUNKS: u64 = MAX_P2P_ENCRYPTED_FILE_SIZE.div_ceil(CHUNK_SIZE as u
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileOffer {
+    #[serde(default = "default_file_offer_version")]
+    pub protocol_version: u8,
     pub transfer_id: String,
     pub filename: String,
     /// Original plaintext size.
@@ -92,6 +95,8 @@ pub struct EncryptedChunk {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WirePacket {
     Manifest {
+        #[serde(default = "default_file_offer_version")]
+        protocol_version: u8,
         transfer_id: String,
         filename: String,
         total_bytes: u64,
@@ -104,6 +109,19 @@ pub enum WirePacket {
         p2p: bool,
         #[serde(default)]
         capability_b64: Option<String>,
+    },
+    ManifestV3 {
+        transfer_id: String,
+        filename: String,
+        total_bytes: u64,
+        encrypted_bytes: u64,
+        total_chunks: u32,
+        chunk_size: u32,
+        sha256: String,
+        key_b64: String,
+        nonce_prefix_b64: String,
+        p2p: bool,
+        capability_b64: String,
     },
     Chunk {
         transfer_id: String,
@@ -537,7 +555,27 @@ impl PacketReceiver {
     }
 }
 
+fn default_file_offer_version() -> u8 { 2 }
+
 pub fn parse_p2p_offer(body: &str) -> Option<FileOffer> {
+    if let Some(json) = body.strip_prefix(V3_PACKET_PREFIX) {
+        let packet = serde_json::from_str::<WirePacket>(json).ok()?;
+        let offer = match packet {
+            WirePacket::ManifestV3 {
+                transfer_id, filename, total_bytes, encrypted_bytes, total_chunks,
+                chunk_size, sha256, key_b64, nonce_prefix_b64, p2p: true,
+                capability_b64,
+            } if chunk_size as usize == CHUNK_SIZE => FileOffer {
+                protocol_version: 3,
+                transfer_id, filename, total_bytes, encrypted_bytes, total_chunks,
+                sha256, key_b64, nonce_b64: nonce_prefix_b64, capability_b64,
+            },
+            _ => return None,
+        };
+        validate_file_offer(&offer).ok()?;
+        return Some(offer);
+    }
+
     let json = body.strip_prefix(PACKET_PREFIX)?;
     let packet = serde_json::from_str::<WirePacket>(json).ok()?;
     let offer = match packet {
@@ -550,9 +588,11 @@ pub fn parse_p2p_offer(body: &str) -> Option<FileOffer> {
             sha256,
             key_b64,
             nonce_b64,
+            protocol_version,
             p2p: true,
             capability_b64: Some(capability_b64),
         } => FileOffer {
+            protocol_version,
             transfer_id,
             filename,
             total_bytes,
@@ -570,6 +610,12 @@ pub fn parse_p2p_offer(body: &str) -> Option<FileOffer> {
 }
 
 pub fn file_manifest(body: &str) -> Option<(String, u64)> {
+    if let Some(json) = body.strip_prefix(V3_PACKET_PREFIX)
+        && let WirePacket::ManifestV3 { filename, total_bytes, .. } =
+            serde_json::from_str::<WirePacket>(json).ok()?
+    {
+        return Some((filename, total_bytes));
+    }
     if let Some(json) = body.strip_prefix(PACKET_PREFIX)
         && let WirePacket::Manifest { filename, total_bytes, .. } =
             serde_json::from_str::<WirePacket>(json).ok()?
@@ -687,14 +733,19 @@ fn validate_p2p_size(size: u64) -> Result<()> {
 pub fn validate_file_offer(offer: &FileOffer) -> Result<()> {
     let _ = usize::try_from(offer.total_bytes)
         .context("P2P file size does not fit this platform")?;
-    validate_p2p_manifest(offer.total_bytes, offer.encrypted_bytes, offer.total_chunks)?;
+    match offer.protocol_version {
+        2 => validate_p2p_manifest(offer.total_bytes, offer.encrypted_bytes, offer.total_chunks)?,
+        3 => validate_p2p_manifest_v3(offer.total_bytes, offer.encrypted_bytes, offer.total_chunks)?,
+        version => bail!("unsupported P2P transfer protocol version {version}"),
+    }
     if offer.sha256.len() != 64 || !offer.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         bail!("file offer contains an invalid SHA-256 digest");
     }
     let _ = decode_key(&offer.key_b64)?;
     let nonce = STANDARD.decode(&offer.nonce_b64)?;
-    if nonce.len() != 12 {
-        bail!("file nonce must be exactly 12 bytes");
+    let expected_nonce_len = if offer.protocol_version == 3 { 4 } else { 12 };
+    if nonce.len() != expected_nonce_len {
+        bail!("P2P nonce material has an invalid length for its protocol version");
     }
     let capability = STANDARD.decode(&offer.capability_b64)?;
     if capability.len() != 32 {
@@ -703,8 +754,62 @@ pub fn validate_file_offer(offer: &FileOffer) -> Result<()> {
     Ok(())
 }
 
+fn validate_p2p_manifest_v3(total_bytes: u64, encrypted_bytes: u64, total_chunks: u32) -> Result<()> {
+    let expected_chunks = total_bytes.max(1).div_ceil(CHUNK_SIZE as u64);
+    let expected_encrypted = total_bytes
+        .checked_add(expected_chunks.checked_mul(GCM_TAG_LEN as u64)
+            .context("encrypted P2P size overflow")?)
+        .context("encrypted P2P size overflow")?;
+    if total_chunks == 0 || total_chunks as u64 != expected_chunks || encrypted_bytes != expected_encrypted {
+        bail!("invalid streaming P2P manifest lengths");
+    }
+    Ok(())
+}
+
+pub fn p2p_chunk_bounds(offer: &FileOffer, index: u32) -> Result<(u64, usize, usize)> {
+    if index >= offer.total_chunks {
+        bail!("P2P chunk index is outside the manifest");
+    }
+    if offer.protocol_version == 2 {
+        let offset = (index as u64).checked_mul(CHUNK_SIZE as u64)
+            .context("ciphertext offset overflow")?;
+        let encrypted_len = expected_chunk_len(offer.encrypted_bytes, index as usize)?;
+        return Ok((offset, encrypted_len, encrypted_len));
+    }
+    if offer.protocol_version != 3 {
+        bail!("unsupported P2P transfer protocol version {}", offer.protocol_version);
+    }
+    let plain_offset = (index as u64).checked_mul(CHUNK_SIZE as u64)
+        .context("plaintext offset overflow")?;
+    let plain_len = offer.total_bytes.saturating_sub(plain_offset)
+        .min(CHUNK_SIZE as u64) as usize;
+    let offset = (index as u64).checked_mul((CHUNK_SIZE + GCM_TAG_LEN) as u64)
+        .context("encrypted chunk offset overflow")?;
+    Ok((offset, plain_len + GCM_TAG_LEN, plain_len))
+}
+
+pub fn decrypt_p2p_chunk(offer: &FileOffer, index: u32, ciphertext: &[u8]) -> Result<Vec<u8>> {
+    if offer.protocol_version != 3 {
+        bail!("per-chunk decryption is only valid for P2P protocol v3");
+    }
+    let (_, expected_encrypted, plaintext_len) = p2p_chunk_bounds(offer, index)?;
+    if ciphertext.len() != expected_encrypted {
+        bail!("encrypted P2P chunk length does not match its manifest");
+    }
+    let prefix_bytes = STANDARD.decode(&offer.nonce_b64)?;
+    let prefix: [u8; 4] = prefix_bytes.try_into()
+        .map_err(|_| anyhow::anyhow!("P2P nonce prefix must be exactly four bytes"))?;
+    let key = decode_key(&offer.key_b64)?;
+    let nonce = nonce_for(prefix, index as u64);
+    let aad = aad_for_stream_chunk(
+        &offer.transfer_id, offer.total_bytes, offer.total_chunks, &offer.sha256,
+        index, plaintext_len,
+    );
+    decrypt_chunk(&key, &nonce, &aad, ciphertext)
+}
+
 /// Build a transport chunk from bytes that have already passed through the
-/// single whole-file AES-GCM operation.
+/// single whole-file AES-GCM operation, or from one independently authenticated v3 chunk.
 pub fn encrypted_offer_chunk(
     offer: &FileOffer,
     index: u32,
@@ -713,7 +818,7 @@ pub fn encrypted_offer_chunk(
     if index >= offer.total_chunks {
         bail!("requested ciphertext chunk is outside the file manifest");
     }
-    let expected = expected_chunk_len(offer.encrypted_bytes, index as usize)?;
+    let (_, expected, _) = p2p_chunk_bounds(offer, index)?;
     if ciphertext_slice.len() != expected {
         bail!("provider read an incomplete ciphertext slice");
     }
@@ -731,14 +836,14 @@ pub fn validate_offer_chunk(offer: &FileOffer, chunk: &EncryptedChunk) -> Result
         bail!("provider returned a chunk index outside the file manifest");
     }
     let ciphertext = STANDARD.decode(&chunk.ciphertext_b64)?;
-    let expected = expected_chunk_len(offer.encrypted_bytes, chunk.index as usize)?;
+    let (_, expected, _) = p2p_chunk_bounds(offer, chunk.index)?;
     if ciphertext.len() != expected {
         bail!("provider returned a ciphertext chunk with an invalid length");
     }
     Ok(ciphertext)
 }
 
-pub async fn send_file_p2p(
+pub async fn send_file_p2p_v2(
     client: &Client,
     room_id: &matrix_sdk::ruma::RoomId,
     file_path: &Path,
@@ -803,6 +908,7 @@ pub async fn send_file_p2p(
         .context("secure random source failed while creating P2P transfer capability")?;
 
     let offer = FileOffer {
+        protocol_version: 2,
         transfer_id: transfer_id.clone(),
         filename,
         total_bytes,
@@ -848,6 +954,154 @@ pub async fn send_file_p2p(
         total_bytes,
     });
     info!(digest = %digest, encrypted_bytes, "published whole-file encrypted P2P manifest to the Matrix room");
+    Ok(digest)
+}
+
+/// New P2P sends use independently authenticated 24 KiB chunks. Source
+/// hashing, encryption, and provider snapshot creation are streaming: memory
+/// use is bounded by a small number of chunks rather than file size.
+pub async fn send_file_p2p(
+    client: &Client,
+    room_id: &matrix_sdk::ruma::RoomId,
+    file_path: &Path,
+    data_dir: &Path,
+    dht: &DhtHandle,
+    updates: &broadcast::Sender<TransferProgress>,
+) -> Result<String> {
+    let metadata = tokio::fs::metadata(file_path).await
+        .with_context(|| format!("could not inspect {}", file_path.display()))?;
+    let total_bytes = metadata.len();
+    let total_chunks_u64 = total_bytes.max(1).div_ceil(CHUNK_SIZE as u64);
+    let total_chunks = u32::try_from(total_chunks_u64)
+        .context("file requires more chunks than the P2P protocol can represent")?;
+    let encrypted_bytes = total_bytes
+        .checked_add(total_chunks_u64.checked_mul(GCM_TAG_LEN as u64)
+            .context("encrypted file size overflow")?)
+        .context("encrypted file size overflow")?;
+    let room = client.get_room(room_id).context("selected Matrix room is not available")?;
+    room.enable_encryption().await.context("could not enable Matrix room encryption")?;
+    let filename = file_path.file_name().and_then(OsStr::to_str)
+        .unwrap_or("shared-file.bin").to_owned();
+    let transfer_id = uuid::Uuid::new_v4().to_string();
+    let _ = updates.send(TransferProgress {
+        transfer_id: transfer_id.clone(), filename: filename.clone(),
+        direction: TransferDirection::Outgoing, phase: TransferPhase::Preparing,
+        completed_bytes: 0, total_bytes,
+    });
+
+    // First pass computes the final plaintext digest without retaining the file.
+    let mut source = tokio::fs::File::open(file_path).await
+        .with_context(|| format!("could not open {}", file_path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; CHUNK_SIZE];
+    let mut hashed_bytes = 0_u64;
+    loop {
+        let count = source.read(&mut buffer).await
+            .with_context(|| format!("could not hash {}", file_path.display()))?;
+        if count == 0 { break; }
+        hashed_bytes = hashed_bytes.checked_add(count as u64)
+            .context("source file length overflow")?;
+        hasher.update(&buffer[..count]);
+    }
+    if hashed_bytes != total_bytes {
+        bail!("source file changed while it was being hashed");
+    }
+    let digest = hex::encode(hasher.finalize());
+
+    let (key, nonce_prefix) = generate_transfer_material()?;
+    let mut capability = [0_u8; 32];
+    rand::rngs::OsRng.try_fill_bytes(&mut capability)
+        .context("secure random source failed while creating P2P transfer capability")?;
+
+    let offer = FileOffer {
+        protocol_version: 3,
+        transfer_id: transfer_id.clone(),
+        filename: filename.clone(),
+        total_bytes,
+        encrypted_bytes,
+        total_chunks,
+        sha256: digest.clone(),
+        key_b64: STANDARD.encode(key.0),
+        nonce_b64: STANDARD.encode(nonce_prefix),
+        capability_b64: STANDARD.encode(capability),
+    };
+    validate_file_offer(&offer)?;
+
+    let shared_dir = data_dir.join("shared-files");
+    tokio::fs::create_dir_all(&shared_dir).await?;
+    let cache_path = shared_dir.join(format!("{}-{}.enc", offer.sha256, offer.transfer_id));
+    let mut input = tokio::fs::File::open(file_path).await
+        .with_context(|| format!("could not reopen {}", file_path.display()))?;
+    let mut output = tokio::fs::File::create(&cache_path).await
+        .context("could not create encrypted P2P snapshot")?;
+    let mut encrypt_hasher = Sha256::new();
+    let mut encrypted_total = 0_u64;
+    let mut plaintext_total = 0_u64;
+
+    for index in 0..total_chunks {
+        let mut filled = 0_usize;
+        while filled < CHUNK_SIZE {
+            let count = input.read(&mut buffer[filled..]).await
+                .with_context(|| format!("could not read {}", file_path.display()))?;
+            if count == 0 { break; }
+            filled += count;
+        }
+        if filled == 0 && !(total_bytes == 0 && index == 0) {
+            bail!("source file was truncated while it was being encrypted");
+        }
+        let plaintext = &buffer[..filled];
+        encrypt_hasher.update(plaintext);
+        plaintext_total = plaintext_total.checked_add(filled as u64)
+            .context("source file length overflow")?;
+        let nonce = nonce_for(nonce_prefix, index as u64);
+        let aad = aad_for_stream_chunk(
+            &offer.transfer_id, total_bytes, total_chunks, &digest, index, filled,
+        );
+        let ciphertext = encrypt_chunk(&key, &nonce, &aad, plaintext)?;
+        output.write_all(&ciphertext).await
+            .context("could not write encrypted P2P snapshot chunk")?;
+        encrypted_total = encrypted_total.checked_add(ciphertext.len() as u64)
+            .context("encrypted file length overflow")?;
+        let _ = updates.send(TransferProgress {
+            transfer_id: transfer_id.clone(), filename: filename.clone(),
+            direction: TransferDirection::Outgoing, phase: TransferPhase::Preparing,
+            completed_bytes: plaintext_total, total_bytes,
+        });
+    }
+    let extra = input.read(&mut buffer[..1]).await
+        .context("could not verify source file length after encryption")?;
+    if extra != 0 || plaintext_total != total_bytes || encrypted_total != encrypted_bytes
+        || hex::encode(encrypt_hasher.finalize()) != digest
+    {
+        let _ = tokio::fs::remove_file(&cache_path).await;
+        bail!("source file changed while the encrypted P2P snapshot was being created");
+    }
+    output.flush().await.context("could not flush encrypted P2P snapshot")?;
+    output.sync_all().await.context("could not sync encrypted P2P snapshot")?;
+    drop(output);
+    set_private_file_permissions(&cache_path)?;
+
+    dht.advertise_file(offer.clone(), cache_path.clone()).await?;
+    let manifest = WirePacket::ManifestV3 {
+        transfer_id: offer.transfer_id.clone(),
+        filename: offer.filename.clone(),
+        total_bytes: offer.total_bytes,
+        encrypted_bytes: offer.encrypted_bytes,
+        total_chunks: offer.total_chunks,
+        chunk_size: CHUNK_SIZE as u32,
+        sha256: offer.sha256.clone(),
+        key_b64: offer.key_b64.clone(),
+        nonce_prefix_b64: offer.nonce_b64.clone(),
+        p2p: true,
+        capability_b64: offer.capability_b64.clone(),
+    };
+    send_packet_v3(&room, &manifest).await?;
+    let _ = updates.send(TransferProgress {
+        transfer_id: offer.transfer_id.clone(), filename: offer.filename.clone(),
+        direction: TransferDirection::Outgoing, phase: TransferPhase::Offered,
+        completed_bytes: total_bytes, total_bytes,
+    });
+    info!(digest = %digest, total_bytes, encrypted_bytes, "published streaming P2P v3 manifest");
     Ok(digest)
 }
 
@@ -992,6 +1246,7 @@ pub async fn send_file(
     }
 
     let manifest = WirePacket::Manifest {
+        protocol_version: 2,
         transfer_id: transfer_id.clone(),
         filename: filename.clone(),
         total_bytes,
@@ -1042,6 +1297,16 @@ async fn send_packet(room: &matrix_sdk::room::Room, packet: &WirePacket) -> Resu
     room.send(RoomMessageEventContent::text_plain(body))
         .await
         .context("could not send encrypted Matrix packet")?;
+    Ok(())
+}
+
+
+async fn send_packet_v3(room: &matrix_sdk::room::Room, packet: &WirePacket) -> Result<()> {
+    let json = serde_json::to_string(packet)?;
+    let body = format!("{V3_PACKET_PREFIX}{json}");
+    room.send(RoomMessageEventContent::text_plain(body))
+        .await
+        .context("could not send encrypted Matrix P2P v3 manifest")?;
     Ok(())
 }
 
