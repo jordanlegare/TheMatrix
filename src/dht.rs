@@ -29,6 +29,7 @@ use crate::{
     discovery,
     peer_manager::{PeerDirectory, unix_time},
     provider_store::ProviderCatalog,
+    resume_store::{self, ResumeFiles},
     matrix::MatrixController,
     transfer::{self, EncryptedChunk, FileOffer},
 };
@@ -363,6 +364,8 @@ struct DownloadState {
     provider_index: usize,
     next_chunk: u32,
     ciphertext: Option<Vec<u8>>,
+    received_chunks: Vec<bool>,
+    resume_files: Option<ResumeFiles>,
 }
 
 struct PendingFileRequest {
