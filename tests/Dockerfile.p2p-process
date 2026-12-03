@@ -1,7 +1,25 @@
 FROM ubuntu:26.04
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates iproute2 \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        iproute2 \
+        libasound2t64 \
+        libdbus-1-3 \
+        libfontconfig1 \
+        libfreetype6 \
+        libglib2.0-0t64 \
+        libudev1 \
+        libvulkan1 \
+        libwayland-client0 \
+        libx11-6 \
+        libxcb1 \
+        libxcb-render0 \
+        libxcb-shape0 \
+        libxcb-xfixes0 \
+        libxcb-xkb1 \
+        libxkbcommon0 \
+        libxkbcommon-x11-0 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY p2p_process /usr/local/bin/p2p_process
