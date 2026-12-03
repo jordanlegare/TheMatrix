@@ -143,8 +143,9 @@ Enable public relay serving explicitly with **THEMATRIX_RELAY_SERVER=true**. Cap
 - **THEMATRIX_RELAY_MAX_CIRCUIT_BYTES** (default 68719476736; zero means unlimited)
 - **THEMATRIX_RELAY_RESERVATIONS_PER_MINUTE** (default 4 per peer)
 - **THEMATRIX_RELAY_CIRCUITS_PER_MINUTE** (default 12 per peer)
+- **THEMATRIX_RELAY_REQUIRE_ROOM_MEMBERS=true** to require a verified room announcement or an explicit operator-added bootstrap entry before accepting a libp2p connection to this relay node
 
-The rate limiters are keyed by the remote libp2p peer ID. Circuit Relay v2 still does **not** enforce Matrix room membership. Any libp2p peer that can reach an enabled public relay listener may request and consume the configured relay capacity. The byte budget is per circuit, not a global interface bandwidth cap. These are resource controls, not authentication or room-membership authorization.
+The rate limiters are keyed by remote libp2p Peer ID. Relay v2 does not expose a per-reservation Matrix-membership hook, so the optional room-member mode uses libp2p's connection admission behaviour. It restricts **all inbound and outbound P2P connections on that node**, not only relay reservations. Admitted peers come from authenticated, authorized room announcements, the persistent peer cache, or a multiaddress explicitly entered by the local operator. Withdrawn and locally blocked peers are removed from the allow-list. Keep relay serving disabled unless you intend to operate a relay for a known group. The byte budget is per circuit, not a global interface bandwidth cap.
 
 ### Peer announcements and history replay
 
