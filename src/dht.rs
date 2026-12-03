@@ -163,6 +163,8 @@ enum Command {
     AddBootstrap(String),
     RemoveBootstrap(String),
     SetPeerBlocked { peer_id: String, blocked: bool, completed: oneshot::Sender<Result<()>> },
+    RequestMatrixFallback { transfer_id: String },
+    FallbackRequested { transfer_id: String, sender: String },
     Shutdown { completed: oneshot::Sender<()> },
 }
 
@@ -249,7 +251,8 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
     let (transfer_updates, _) = broadcast::channel::<transfer::TransferProgress>(128);
     let (announcement_tx, mut announcement_rx) = mpsc::channel::<String>(64);
     let (offer_tx, mut offer_rx) = mpsc::channel::<FileOffer>(64);
-    matrix.subscribe_dht_announcements(announcement_tx, offer_tx);
+    let (fallback_tx, mut fallback_rx) = mpsc::channel::<(String, String)>(32);
+    matrix.subscribe_dht_announcements(announcement_tx, offer_tx, fallback_tx);
 
     let command_tx = tx.clone();
     tokio::spawn(async move {
@@ -272,6 +275,15 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
                 .await
                 .is_err()
             {
+                break;
+            }
+        }
+    });
+
+    let fallback_commands = tx.clone();
+    tokio::spawn(async move {
+        while let Some((transfer_id, sender)) = fallback_rx.recv().await {
+            if fallback_commands.send(Command::FallbackRequested { transfer_id, sender }).await.is_err() {
                 break;
             }
         }
