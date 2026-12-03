@@ -169,7 +169,7 @@ fn valid_cache_filename(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 255
         && name == Path::new(name).file_name().and_then(|s| s.to_str()).unwrap_or("")
-        && !name.contains(['/', '\\\\'])
+        && !name.contains('/') && !name.contains('\\\\')
         && name.ends_with(".enc")
 }
 
