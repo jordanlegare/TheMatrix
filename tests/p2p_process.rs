@@ -436,6 +436,7 @@ async fn run_peer_process() -> Result<()> {
                             "transfer_id":response.transfer_id,
                             "error":response.error,
                             "chunk_count":response.chunks.len(),
+                            "chunk_index":response.chunks.first().map(|chunk| chunk.index),
                             "ciphertext_b64":response.chunks.first().map(|chunk| chunk.ciphertext_b64.clone())
                         }));
                     }
@@ -756,6 +757,7 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
     }).await?;
     assert!(response["error"].is_null());
     assert_eq!(response["chunk_count"], 1);
+    assert_eq!(response["chunk_index"], 0);
     assert_eq!(response["ciphertext_b64"], "cHJvYmUtY2lwaGVydGV4dA==");
     Ok(())
 }
@@ -790,6 +792,7 @@ async fn independent_processes_establish_a_direct_quic_connection() -> Result<()
     }).await?;
     assert!(response["error"].is_null());
     assert_eq!(response["chunk_count"], 1);
+    assert_eq!(response["chunk_index"], 0);
     assert_eq!(response["ciphertext_b64"], "cHJvYmUtY2lwaGVydGV4dA==");
     Ok(())
 }
