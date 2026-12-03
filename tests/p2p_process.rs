@@ -15,7 +15,7 @@ use futures::StreamExt;
 use libp2p::{
     Multiaddr, StreamProtocol, SwarmBuilder, autonat, dcutr, identify, identity::Keypair, noise,
     relay, request_response, tcp, yamux, multiaddr::Protocol,
-    swarm::NetworkBehaviour,
+    swarm::{NetworkBehaviour, behaviour::toggle::Toggle},
     kad::{self, store::MemoryStore},
 };
 use serde_json::{Value, json};
@@ -121,6 +121,7 @@ struct ProcessBehaviour {
     kademlia: kad::Behaviour<MemoryStore>,
     relay_client: relay::client::Behaviour,
     relay_server: relay::Behaviour,
+    peer_admission: Toggle<libp2p::allow_block_list::Behaviour<libp2p::allow_block_list::AllowedPeers>>,
 }
 
 struct PeerProcess {
@@ -367,7 +368,8 @@ async fn run_peer_process() -> Result<()> {
     };
     let peer_id = identity.public().to_peer_id();
     let persistent_provider_key = std::env::var("THEMATRIX_P2P_TEST_PROVIDER_KEY").ok();
-    let relay_enabled = role == "relay";
+    let relay_enabled = role == "relay" || role == "restricted-relay";
+    let admission_enabled = role == "restricted-relay";
     let mut swarm = SwarmBuilder::with_existing_identity(identity.clone())
         .with_tokio()
         .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default)?
@@ -413,6 +415,9 @@ async fn run_peer_process() -> Result<()> {
                 },
                 relay_client,
                 relay_server: relay::Behaviour::new(id, relay_config),
+                peer_admission: Toggle::from(admission_enabled.then_some(
+                    libp2p::allow_block_list::Behaviour::<libp2p::allow_block_list::AllowedPeers>::default()
+                )),
             }
         })?
         .build();
@@ -483,6 +488,15 @@ async fn run_peer_process() -> Result<()> {
                             .parse::<Multiaddr>()
                             .context("dial command contains an invalid multiaddress")?;
                         swarm.dial(address).context("dial peer from child process")?;
+                    }
+                    "allow_peer" => {
+                        let peer = command["peer_id"].as_str()
+                            .context("allow_peer command has no Peer ID")?
+                            .parse::<libp2p::PeerId>()
+                            .context("allow_peer command contains an invalid Peer ID")?;
+                        let admission = swarm.behaviour_mut().peer_admission.as_mut()
+                            .context("allow_peer is supported only by restricted-relay child processes")?;
+                        admission.allow_peer(peer);
                     }
                     "request" | "request_many" => {
                         let remote = command["peer_id"].as_str()
@@ -1408,6 +1422,42 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
     assert_eq!(response["chunk_count"], 1);
     assert_eq!(response["chunk_index"], 0);
     assert_eq!(response["ciphertext_b64"], "cHJvYmUtY2lwaGVydGV4dA==");
+    Ok(())
+}
+
+fn client_peer_id(value: &Value) -> Value {
+    value.clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_member_gate_rejects_unknown_peers_and_accepts_admitted_room_peers() -> Result<()> {
+    let mut relay = PeerProcess::spawn("restricted-relay", None).await?;
+    let relay_ready = relay.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+
+    let mut client = PeerProcess::spawn("peer", None).await?;
+    let client_ready = client.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+    let relay_address = relay_ready["tcp_address"].as_str()
+        .context("restricted relay TCP address missing")?.to_owned();
+
+    client.send(json!({"command":"dial","address":relay_address})).await?;
+    let denied = client.wait_for(Duration::from_secs(15), |event| {
+        event["type"] == "dial_failed" && event["peer_id"] == client_peer_id(&relay_ready["peer_id"])
+    }).await.context("restricted relay should reject a peer that has not been admitted")?;
+    assert!(denied["error"].as_str().is_some_and(|error| error.contains("NotAllowed")));
+
+    relay.send(json!({
+        "command":"allow_peer",
+        "peer_id":client_ready["peer_id"]
+    })).await?;
+    client.send(json!({"command":"dial","address":relay_address})).await?;
+    let established = client.wait_for(Duration::from_secs(15), |event| {
+        event["type"] == "connection_established"
+            && event["peer_id"] == relay_ready["peer_id"]
+    }).await.context("restricted relay should accept a peer after operator/room admission")?;
+    assert_eq!(established["peer_id"], relay_ready["peer_id"]);
+
+    relay.send(json!({"command":"stop"})).await?;
+    client.send(json!({"command":"stop"})).await?;
     Ok(())
 }
 
