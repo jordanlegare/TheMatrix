@@ -16,7 +16,7 @@ use libp2p::{
     kad::{self, store::{MemoryStore, RecordStore}},
     multiaddr::Protocol,
     noise, relay, request_response, tcp, yamux,
-    swarm::NetworkBehaviour,
+    swarm::{NetworkBehaviour, behaviour::toggle::Toggle},
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -96,6 +96,7 @@ struct Behaviour {
     identify: identify::Behaviour,
     relay_client: relay::client::Behaviour,
     relay_server: relay::Behaviour,
+    peer_admission: Toggle<libp2p::allow_block_list::Behaviour<libp2p::allow_block_list::AllowedPeers>>,
 }
 
 #[derive(Debug)]
@@ -107,6 +108,7 @@ enum BehaviourEvent {
     Identify(Box<identify::Event>),
     RelayClient(relay::client::Event),
     RelayServer(relay::Event),
+    PeerAdmission(std::convert::Infallible),
 }
 
 impl From<kad::Event> for BehaviourEvent {
@@ -148,6 +150,12 @@ impl From<relay::client::Event> for BehaviourEvent {
 impl From<relay::Event> for BehaviourEvent {
     fn from(event: relay::Event) -> Self {
         Self::RelayServer(event)
+    }
+}
+
+impl From<std::convert::Infallible> for BehaviourEvent {
+    fn from(event: std::convert::Infallible) -> Self {
+        match event {}
     }
 }
 
@@ -732,6 +740,24 @@ struct WorkerChannels {
 }
 
 
+/// When enabled, only peers admitted through verified Matrix room discovery or
+/// explicit operator bootstrap entries may connect to this relay node. The gate
+/// applies to all libp2p connections because Relay v2 has no per-reservation
+/// Matrix-membership callback.
+fn relay_room_admission_required() -> bool {
+    fn enabled(name: &str) -> bool {
+        std::env::var(name)
+            .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false)
+    }
+    let relay_enabled = enabled("THEMATRIX_RELAY_SERVER");
+    let require_members = enabled("THEMATRIX_RELAY_REQUIRE_ROOM_MEMBERS");
+    if require_members && !relay_enabled {
+        warn!("THEMATRIX_RELAY_REQUIRE_ROOM_MEMBERS is set but relay serving is disabled; connection admission gate remains off");
+    }
+    relay_enabled && require_members
+}
+
 /// Relay service is opt-in because Circuit Relay v2 does not enforce Matrix
 /// room membership. Operators can tune capacity and the per-circuit byte budget
 /// without changing the relay-client behavior used by ordinary peers.
@@ -824,6 +850,21 @@ async fn run_node(
     let restored_providers = provider_catalog.restore().await;
     info!(count = restored_providers.len(), "restored persistent encrypted P2P provider snapshots");
     let _ = blocked_peer_ids_tx.send(peer_directory.blocked_peer_ids());
+    let relay_member_gate = relay_room_admission_required();
+    let initial_allowed_peers: Vec<libp2p::PeerId> = if relay_member_gate {
+        peer_directory.records()
+            .filter(|record| record.trust != crate::peer_manager::TrustLevel::Blocked)
+            .filter(|record| !record.addresses.is_empty())
+            .filter_map(|record| record.peer_id.parse().ok())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    info!(
+        relay_member_gate,
+        initial_allowed_peers = initial_allowed_peers.len(),
+        "configured relay connection admission"
+    );
     let cached_addresses: Vec<String> = peer_directory.records()
         .flat_map(|record| record.addresses.iter().cloned()).collect();
     // Queue cached peers asynchronously: filling the command channel before
@@ -885,6 +926,13 @@ async fn run_node(
                 )),
                 relay_client,
                 relay_server: relay::Behaviour::new(peer_id, relay_config),
+                peer_admission: {
+                    let mut admission = libp2p::allow_block_list::Behaviour::<libp2p::allow_block_list::AllowedPeers>::default();
+                    for peer in &initial_allowed_peers {
+                        admission.allow_peer(*peer);
+                    }
+                    Toggle::from(relay_member_gate.then_some(admission))
+                },
             }
         })?
         .build();
@@ -1228,6 +1276,9 @@ async fn run_node(
                                 {
                                     continue;
                                 }
+                                if let Some(admission) = swarm.behaviour_mut().peer_admission.as_mut() {
+                                    admission.allow_peer(peer_id);
+                                }
 
                                 if peer_directory.remember(&address, discovery::ANNOUNCEMENT_TTL_SECS)
                                     && let Err(error) = peer_directory.save().await
@@ -1318,6 +1369,9 @@ async fn run_node(
                                     anyhow::bail!("peer trust directory is full; remove old blocks before adding another");
                                 }
                                 bootstrap_ids.retain(|known| *known != peer_id);
+                                if let Some(admission) = swarm.behaviour_mut().peer_admission.as_mut() {
+                                    admission.disallow_peer(peer_id);
+                                }
                                 if let Some(addresses) = bootstrap_addresses.remove(&peer_id) {
                                     for address in addresses {
                                         swarm.behaviour_mut().kademlia.remove_address(&peer_id, &address);
@@ -1350,6 +1404,9 @@ async fn run_node(
                     Command::RemoveBootstrap(peer_id) => {
                         match peer_id.parse::<libp2p::PeerId>() {
                             Ok(peer_id) => {
+                                if let Some(admission) = swarm.behaviour_mut().peer_admission.as_mut() {
+                                    admission.disallow_peer(peer_id);
+                                }
                                 peer_directory.withdraw(&peer_id.to_string());
                                 if let Err(error) = peer_directory.save().await { warn!(%error, "could not persist peer withdrawal"); }
                                 bootstrap_ids.retain(|known| *known != peer_id);
