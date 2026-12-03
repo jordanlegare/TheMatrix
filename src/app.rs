@@ -1578,7 +1578,11 @@ fn network_view(state: &App) -> Element<'_, Message> {
     };
     container(column![
         row![
-            column![text("Network").size(25), text(network_status).size(12)].spacing(3),
+            column![
+                text("Network").size(25),
+                text(network_status).size(12),
+                text(relay_status).size(11),
+            ].spacing(3),
             space().width(Length::Fill),
             button("Close").on_press(Message::CloseNetwork),
         ],
