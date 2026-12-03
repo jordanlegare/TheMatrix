@@ -63,6 +63,14 @@ Receivers authenticate individual chunks before writing plaintext into a mode-06
 
 Provider discovery can return multiple providers. The scheduler maintains up to four concurrent request batches per transfer, with each active batch assigned to a different provider and containing at most four chunks. Requests are assigned only to missing, non-in-flight chunks. A failed provider is removed from that transfer's candidate list; outstanding requests to that peer are ignored and their chunks are reassigned to remaining providers. Already authenticated chunks remain on disk.
 
+## P2P-to-Matrix fallback
+
+When the receiver exhausts provider discovery retries or all providers fail, it posts a `THEMATRIX_P2P_FALLBACK/1 REQUEST <transfer-id>` control message to the encrypted Matrix room. The control message is accepted only from a locally authorized room member and is hidden from the ordinary chat timeline. Requests are replayed from room history so a sender that was offline can respond after reconnecting.
+
+A sender fulfills a request only when its local provider registry still contains that transfer ID and encrypted snapshot. The sender reconstructs plaintext into a temporary owner-only directory, authenticates each v3 chunk (or authenticates the legacy v2 whole-file ciphertext), verifies the complete plaintext SHA-256, and then re-encrypts it using the existing Matrix v2 transfer format. The Matrix manifest reuses the original transfer ID so the receiver's normal Matrix packet receiver can complete the fallback without creating a second logical transfer.
+
+Matrix v2 remains capped at 512 MiB. The receiver does not request Matrix fallback for larger files, and the sender checks the cap again before reconstruction. A fallback handoff is recorded locally so room-history replay does not restart the failed P2P attempt after a restart. The transfer can only be fulfilled while the sender retains the original provider snapshot; otherwise the sender reports a local fallback failure.
+
 ## Relay service resource policy
 
 Relay-client behavior is always available. Acting as a Circuit Relay v2 server is disabled by default because the protocol does not authenticate relayed peers against Matrix room membership. Set `THEMATRIX_RELAY_SERVER=true` to enable relay serving.
@@ -80,7 +88,7 @@ The byte budget applies per circuit, not to aggregate interface traffic. It is r
 
 ## Remaining transport verification
 
-The current tests cover provider-catalog persistence and tamper detection, v3 chunk authentication including empty files and tampering, disk resume and final digest verification, plus the existing peer-directory and protocol unit tests. They do not yet establish a complete three-process TCP/QUIC topology or exercise real NAT mappings, Circuit Relay reservations, or DCUtR. The manual three-node verification matrix below remains required before release.
+The current tests cover provider-catalog persistence and tamper detection, v3 chunk authentication including empty files and tampering, disk resume and final digest verification, and verification of P2P snapshot reconstruction for Matrix fallback. They do not yet establish a complete three-process TCP/QUIC topology or exercise real NAT mappings, Circuit Relay reservations, or DCUtR. The manual three-node verification matrix below remains required before release.
 
 ## Automated tests and multi-node verification
 
