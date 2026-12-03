@@ -1735,21 +1735,25 @@ async fn run_node(
                                 }
                             }
                             let count = found.len();
-                            let _ = transfer_updates.send(transfer::TransferProgress {
-                                transfer_id: offer.transfer_id.clone(),
-                                filename: offer.filename.clone(),
-                                direction: transfer::TransferDirection::Incoming,
-                                phase: if count > 0 {
-                                    transfer::TransferPhase::Available
-                                } else {
-                                    transfer::TransferPhase::Discovering
-                                },
-                                completed_bytes: 0,
-                                total_bytes: offer.total_bytes,
-                                provider_count: Some(count),
-                            });
+                            let download_in_progress = downloads.contains_key(&offer.transfer_id)
+                                || pending_offer_queries.values().any(|(pending, _, _)| pending.transfer_id == offer.transfer_id);
+                            if !download_in_progress {
+                                let _ = transfer_updates.send(transfer::TransferProgress {
+                                    transfer_id: offer.transfer_id.clone(),
+                                    filename: offer.filename.clone(),
+                                    direction: transfer::TransferDirection::Incoming,
+                                    phase: if count > 0 {
+                                        transfer::TransferPhase::Available
+                                    } else {
+                                        transfer::TransferPhase::Discovering
+                                    },
+                                    completed_bytes: 0,
+                                    total_bytes: offer.total_bytes,
+                                    provider_count: Some(count),
+                                });
+                            }
                         }
-                        if let Some((offer, attempt, _manual)) = pending_offer_queries.get_mut(&id) {
+                        if let Some((offer, attempt, manual)) = pending_offer_queries.get_mut(&id) {
                             let records = swarm.behaviour_mut().kademlia.store_mut().providers(&provider_key(&offer.sha256, offer.protocol_version));
                             let address_map: HashMap<libp2p::PeerId, Vec<Multiaddr>> = records
                                 .into_iter()
@@ -1782,7 +1786,7 @@ async fn run_node(
                                     received_chunks,
                                     in_flight_chunks: HashSet::new(),
                                     resume_files,
-                                    manual,
+                                    manual: *manual,
                                 });
                             }
                             let Some(entry) = downloads.get_mut(&offer.transfer_id) else {
@@ -1825,19 +1829,21 @@ async fn run_node(
                     })) => {
                         if let Some((offer, providers)) = pending_discovery_queries.remove(&id) {
                             let count = providers.len();
-                            let _ = transfer_updates.send(transfer::TransferProgress {
-                                transfer_id: offer.transfer_id.clone(),
-                                filename: offer.filename.clone(),
-                                direction: transfer::TransferDirection::Incoming,
-                                phase: if count > 0 {
-                                    transfer::TransferPhase::Available
-                                } else {
-                                    transfer::TransferPhase::Unavailable
-                                },
-                                completed_bytes: 0,
-                                total_bytes: offer.total_bytes,
-                                provider_count: Some(count),
-                            });
+                            if !downloads.contains_key(&offer.transfer_id) {
+                                let _ = transfer_updates.send(transfer::TransferProgress {
+                                    transfer_id: offer.transfer_id.clone(),
+                                    filename: offer.filename.clone(),
+                                    direction: transfer::TransferDirection::Incoming,
+                                    phase: if count > 0 {
+                                        transfer::TransferPhase::Available
+                                    } else {
+                                        transfer::TransferPhase::Unavailable
+                                    },
+                                    completed_bytes: 0,
+                                    total_bytes: offer.total_bytes,
+                                    provider_count: Some(count),
+                                });
+                            }
                         }
                         if let Some((offer, attempt, manual)) = pending_offer_queries.remove(&id) {
                             if !downloads.contains_key(&offer.transfer_id) && attempt < MAX_LOOKUP_RETRIES {
@@ -1901,7 +1907,7 @@ async fn run_node(
                                                         phase: transfer::TransferPhase::Transferring,
                                                         completed_bytes,
                                                         total_bytes: state.offer.total_bytes,
-                                                        provider_count: None,
+                                                        provider_count: Some(state.providers.len()),
                                                     });
                                                 }
                                                 if complete {
@@ -2291,7 +2297,7 @@ fn retry_provider(
                     phase: transfer::TransferPhase::Failed,
                     completed_bytes: completed_plaintext_bytes(&state.offer, &state.received_chunks),
                     total_bytes: state.offer.total_bytes,
-                    provider_count: None,
+                    provider_count: Some(state.providers.len()),
                 };
                 let name = state.offer.filename.clone();
                 let fallback_allowed = !state.manual
@@ -2304,7 +2310,7 @@ fn retry_provider(
                     tokio::spawn(async move {
                         let _ = sender.send(Command::RequestMatrixFallback { transfer_id }).await;
                     });
-                } else {
+                } else if !state.manual {
                     let _ = updates.send(format!("Matrix fallback is unavailable for {name} because it exceeds the 512 MiB limit."));
                 }
                 let _ = transfer_updates.send(failed);
@@ -2540,6 +2546,7 @@ mod tests {
             received_chunks: vec![false; total_chunks as usize],
             in_flight_chunks: HashSet::from([0, 1]),
             resume_files: Some(resume_files),
+            manual: false,
         };
 
         let result = accept_download_batch(&mut state, &pending, &chunks).await;
