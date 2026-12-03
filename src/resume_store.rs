@@ -82,6 +82,8 @@ pub async fn write_chunk(path: &Path, offset: u64, bytes: &[u8]) -> Result<()> {
     file.write_all(bytes).await
         .context("could not write authenticated transfer chunk")?;
     file.flush().await.context("could not flush authenticated transfer chunk")?;
+    // Data must reach stable storage before its completion bit is committed.
+    file.sync_data().await.context("could not sync authenticated transfer chunk")?;
     Ok(())
 }
 
@@ -98,6 +100,9 @@ pub async fn save_progress(offer: &FileOffer, files: &ResumeFiles) -> Result<()>
     let temporary = files.metadata_path.with_extension(format!("resume.{}.tmp", uuid::Uuid::new_v4()));
     tokio::fs::write(&temporary, bytes).await.context("could not write resume state")?;
     restrict_file_permissions(&temporary)?;
+    let metadata_file = tokio::fs::OpenOptions::new().write(true).open(&temporary).await
+        .context("could not open temporary resume state for syncing")?;
+    metadata_file.sync_all().await.context("could not sync temporary resume state")?;
     #[cfg(windows)]
     if tokio::fs::try_exists(&files.metadata_path).await.unwrap_or(false) {
         tokio::fs::remove_file(&files.metadata_path).await
@@ -112,7 +117,7 @@ pub async fn save_progress(offer: &FileOffer, files: &ResumeFiles) -> Result<()>
 
 /// Verify the final plaintext digest from disk, then atomically move the
 /// completed file into Downloads. No complete-file Vec is ever allocated.
-pub async fn finalize(downloads_dir: &Path, offer: &FileOffer, files: &ResumeFiles) -> Result<PathBuf> {
+pub async fn finalize(downloads_dir: &Path, offer: &FileOffer, files: &mut ResumeFiles) -> Result<PathBuf> {
     if files.received_chunks.iter().any(|received| !received) {
         bail!("cannot finalize a transfer with missing chunks");
     }
@@ -123,7 +128,16 @@ pub async fn finalize(downloads_dir: &Path, offer: &FileOffer, files: &ResumeFil
     }
     let digest = hash_file(&files.partial_path).await?;
     if digest != offer.sha256 {
-        bail!("completed transfer SHA-256 does not match its manifest");
+        // Never keep a completion bitmap that points at corrupt or non-durable
+        // bytes. Reset the partial file so a replay downloads every chunk again.
+        let mut partial = tokio::fs::OpenOptions::new().write(true).open(&files.partial_path).await
+            .context("could not reopen corrupt partial download")?;
+        partial.set_len(0).await.context("could not reset corrupt partial download")?;
+        partial.set_len(offer.total_bytes).await.context("could not resize reset partial download")?;
+        partial.sync_all().await.context("could not sync reset partial download")?;
+        files.received_chunks.fill(false);
+        save_progress(offer, files).await?;
+        bail!("completed transfer SHA-256 does not match its manifest; partial download was reset for retry");
     }
 
     let safe_name = Path::new(&offer.filename)
