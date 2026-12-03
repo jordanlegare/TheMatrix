@@ -882,7 +882,6 @@ pub async fn send_file_p2p_v2(
         .to_owned();
     let total_bytes = bytes.len() as u64;
     let digest = hex::encode(Sha256::digest(&bytes));
-    let transfer_id = uuid::Uuid::new_v4().to_string();
     let _ = updates.send(TransferProgress {
         transfer_id: transfer_id.clone(),
         filename: filename.clone(),
@@ -1111,6 +1110,108 @@ pub async fn send_file_p2p(
     Ok(digest)
 }
 
+/// Reconstruct an immutable P2P v2/v3 encrypted snapshot as a verified
+/// plaintext temporary file for Matrix fallback. Matrix currently has a 512 MiB
+/// cap, so larger P2P offers must stay on the P2P data plane.
+pub async fn materialize_p2p_snapshot(
+    data_dir: &Path,
+    offer: &FileOffer,
+    snapshot: &Path,
+) -> Result<PathBuf> {
+    validate_file_offer(offer)?;
+    if offer.total_bytes > MATRIX_MAX_FILE_SIZE as u64 {
+        bail!("Matrix fallback supports files up to 512 MiB; this P2P offer is larger");
+    }
+    let metadata = tokio::fs::metadata(snapshot).await
+        .context("could not inspect encrypted P2P snapshot for Matrix fallback")?;
+    if metadata.len() != offer.encrypted_bytes {
+        bail!("encrypted P2P snapshot length does not match its manifest");
+    }
+
+    let fallback_dir = data_dir.join("fallback-tmp")
+        .join(uuid::Uuid::new_v4().to_string());
+    tokio::fs::create_dir_all(&fallback_dir).await
+        .context("could not create temporary Matrix fallback directory")?;
+    let safe_name = Path::new(&offer.filename)
+        .file_name().and_then(OsStr::to_str)
+        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+        .unwrap_or("fallback.bin");
+    let plaintext_path = fallback_dir.join(safe_name);
+
+    let result: Result<()> = async {
+        let mut output = tokio::fs::File::create(&plaintext_path).await
+            .context("could not create temporary Matrix fallback plaintext")?;
+        let mut hasher = Sha256::new();
+        let mut written = 0_u64;
+
+        if offer.protocol_version == 3 {
+            let mut input = tokio::fs::File::open(snapshot).await
+                .context("could not open encrypted P2P v3 snapshot")?;
+            for index in 0..offer.total_chunks {
+                let (_, encrypted_len, plaintext_len) = p2p_chunk_bounds(offer, index)?;
+                let mut ciphertext = vec![0_u8; encrypted_len];
+                input.read_exact(&mut ciphertext).await
+                    .context("encrypted P2P v3 snapshot is truncated")?;
+                let plaintext = decrypt_p2p_chunk(offer, index, &ciphertext)?;
+                if plaintext.len() != plaintext_len {
+                    bail!("decrypted P2P v3 chunk length does not match its manifest");
+                }
+                output.write_all(&plaintext).await
+                    .context("could not write temporary Matrix fallback chunk")?;
+                hasher.update(&plaintext);
+                written = written.checked_add(plaintext.len() as u64)
+                    .context("Matrix fallback plaintext length overflow")?;
+            }
+            let mut extra = [0_u8; 1];
+            if input.read(&mut extra).await? != 0 {
+                bail!("encrypted P2P v3 snapshot contains trailing data");
+            }
+        } else {
+            let mut ciphertext = tokio::fs::read(snapshot).await
+                .context("could not read encrypted P2P v2 snapshot")?;
+            if ciphertext.len() as u64 != offer.encrypted_bytes {
+                bail!("encrypted P2P v2 snapshot length does not match its manifest");
+            }
+            let key = decode_key(&offer.key_b64)?;
+            let nonce_bytes = STANDARD.decode(&offer.nonce_b64)?;
+            let nonce: [u8; 12] = nonce_bytes.try_into()
+                .map_err(|_| anyhow::anyhow!("P2P v2 file nonce must be 12 bytes"))?;
+            let aad = aad_for_file(
+                &offer.transfer_id, offer.total_bytes, offer.encrypted_bytes,
+                offer.total_chunks, &offer.sha256,
+            );
+            decrypt_file_in_place(&key, &nonce, &aad, &mut ciphertext)?;
+            if ciphertext.len() as u64 != offer.total_bytes {
+                bail!("decrypted P2P v2 snapshot length does not match its manifest");
+            }
+            hasher.update(&ciphertext);
+            written = ciphertext.len() as u64;
+            output.write_all(&ciphertext).await
+                .context("could not write temporary Matrix fallback plaintext")?;
+        }
+
+        output.flush().await.context("could not flush temporary Matrix fallback plaintext")?;
+        output.sync_all().await.context("could not sync temporary Matrix fallback plaintext")?;
+        if written != offer.total_bytes || hex::encode(hasher.finalize()) != offer.sha256 {
+            bail!("P2P snapshot failed plaintext length or SHA-256 verification");
+        }
+        set_private_file_permissions(&plaintext_path)?;
+        Ok(())
+    }.await;
+
+    if let Err(error) = result {
+        let _ = tokio::fs::remove_dir_all(&fallback_dir).await;
+        return Err(error);
+    }
+    Ok(plaintext_path)
+}
+
+pub async fn remove_materialized_fallback(path: &Path) {
+    if let Some(parent) = path.parent() {
+        let _ = tokio::fs::remove_dir_all(parent).await;
+    }
+}
+
 pub async fn save_verified_offer(
     downloads_dir: &Path,
     offer: &FileOffer,
@@ -1207,6 +1308,22 @@ pub async fn send_file(
     client: &Client,
     room_id: &matrix_sdk::ruma::RoomId,
     file_path: &Path,
+    updates: &broadcast::Sender<TransferProgress>,
+) -> Result<String> {
+    send_file_with_transfer_id(
+        client,
+        room_id,
+        file_path,
+        uuid::Uuid::new_v4().to_string(),
+        updates,
+    ).await
+}
+
+pub async fn send_file_with_transfer_id(
+    client: &Client,
+    room_id: &matrix_sdk::ruma::RoomId,
+    file_path: &Path,
+    transfer_id: String,
     updates: &broadcast::Sender<TransferProgress>,
 ) -> Result<String> {
     let mut bytes = tokio::fs::read(file_path)
