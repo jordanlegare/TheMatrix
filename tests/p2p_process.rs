@@ -4,6 +4,10 @@ use std::{
     time::Duration,
 };
 
+use aes_gcm::{
+    Aes256Gcm, Nonce,
+    aead::{Aead, KeyInit, Payload},
+};
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
@@ -26,6 +30,62 @@ const EVENT_PREFIX: &str = "THEMATRIX_P2P_TEST_EVENT ";
 const FILE_TRANSFER_V3: &str = "/thematrix/file-transfer/3";
 const PROBE_CHUNK_SIZE: usize = 24 * 1024;
 const PROBE_MULTI_CHUNK_BYTES: usize = PROBE_CHUNK_SIZE * 2 + 137;
+const PROBE_TRANSFER_KEY: [u8; 32] = [0x4B; 32];
+const PROBE_NONCE_PREFIX: [u8; 4] = [0xA7; 4];
+const PROBE_GCM_TAG_LEN: usize = 16;
+
+fn probe_nonce(index: u32) -> [u8; 12] {
+    let mut nonce = [0_u8; 12];
+    nonce[..4].copy_from_slice(&PROBE_NONCE_PREFIX);
+    nonce[4..].copy_from_slice(&(index as u64).to_be_bytes());
+    nonce
+}
+
+fn probe_aad(
+    transfer_id: &str,
+    total_bytes: usize,
+    total_chunks: u32,
+    sha256: &str,
+    index: u32,
+    plaintext_len: usize,
+) -> Vec<u8> {
+    format!(
+        "thematrix:file:v3:{transfer_id}:{total_bytes}:{total_chunks}:{sha256}:{index}:{plaintext_len}"
+    ).into_bytes()
+}
+
+fn encrypt_probe_chunk(
+    transfer_id: &str,
+    total_bytes: usize,
+    total_chunks: u32,
+    sha256: &str,
+    index: u32,
+    plaintext: &[u8],
+) -> Result<Vec<u8>> {
+    let cipher = Aes256Gcm::new_from_slice(&PROBE_TRANSFER_KEY)
+        .map_err(|_| anyhow::anyhow!("invalid test transfer key"))?;
+    let nonce = probe_nonce(index);
+    let aad = probe_aad(transfer_id, total_bytes, total_chunks, sha256, index, plaintext.len());
+    cipher.encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext, aad: &aad })
+        .map_err(|_| anyhow::anyhow!("could not encrypt process-test chunk"))
+}
+
+fn decrypt_probe_chunk(
+    transfer_id: &str,
+    total_bytes: usize,
+    total_chunks: u32,
+    sha256: &str,
+    index: u32,
+    ciphertext: &[u8],
+    plaintext_len: usize,
+) -> Result<Vec<u8>> {
+    let cipher = Aes256Gcm::new_from_slice(&PROBE_TRANSFER_KEY)
+        .map_err(|_| anyhow::anyhow!("invalid test transfer key"))?;
+    let nonce = probe_nonce(index);
+    let aad = probe_aad(transfer_id, total_bytes, total_chunks, sha256, index, plaintext_len);
+    cipher.decrypt(Nonce::from_slice(&nonce), Payload { msg: ciphertext, aad: &aad })
+        .map_err(|_| anyhow::anyhow!("process-test chunk authentication failed"))
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct ProbeFileRequest {
@@ -588,9 +648,18 @@ async fn run_peer_process() -> Result<()> {
                                 .filter_map(|index| {
                                     let start = index as usize * PROBE_CHUNK_SIZE;
                                     let end = (start + PROBE_CHUNK_SIZE).min(payload.len());
-                                    payload.get(start..end).map(|bytes| ProbeChunk {
-                                        index,
-                                        ciphertext_b64: STANDARD.encode(bytes),
+                                    payload.get(start..end).and_then(|bytes| {
+                                        encrypt_probe_chunk(
+                                            &request.transfer_id,
+                                            payload.len(),
+                                            3,
+                                            &digest,
+                                            index,
+                                            bytes,
+                                        ).ok().map(|ciphertext| ProbeChunk {
+                                            index,
+                                            ciphertext_b64: STANDARD.encode(ciphertext),
+                                        })
                                     })
                                 })
                                 .collect::<Vec<_>>();
@@ -635,7 +704,8 @@ async fn run_peer_process() -> Result<()> {
                             "ciphertext_b64":response.chunks.first().map(|chunk| chunk.ciphertext_b64.clone()),
                             "chunk_indices":response.chunks.iter().map(|chunk| chunk.index).collect::<Vec<_>>(),
                             "sha256":response.sha256,
-                            "chunk_lengths":response.chunks.iter().map(|chunk| STANDARD.decode(&chunk.ciphertext_b64).map(|bytes| bytes.len()).unwrap_or_default()).collect::<Vec<_>>()
+                            "chunk_lengths":response.chunks.iter().map(|chunk| STANDARD.decode(&chunk.ciphertext_b64).map(|bytes| bytes.len()).unwrap_or_default()).collect::<Vec<_>>(),
+                            "chunks":response.chunks
                         }));
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(
@@ -1451,11 +1521,33 @@ async fn independent_processes_establish_a_direct_quic_connection() -> Result<()
     assert_eq!(multi["chunk_count"], 3);
     assert_eq!(multi["chunk_indices"], json!([0, 1, 2]));
     assert_eq!(multi["chunk_lengths"], json!([
-        PROBE_CHUNK_SIZE,
-        PROBE_CHUNK_SIZE,
-        PROBE_MULTI_CHUNK_BYTES - 2 * PROBE_CHUNK_SIZE
+        PROBE_CHUNK_SIZE + PROBE_GCM_TAG_LEN,
+        PROBE_CHUNK_SIZE + PROBE_GCM_TAG_LEN,
+        PROBE_MULTI_CHUNK_BYTES - 2 * PROBE_CHUNK_SIZE + PROBE_GCM_TAG_LEN
     ]));
-    assert_eq!(multi["sha256"], hex::encode(Sha256::digest(&payload)));
+    let expected_digest = hex::encode(Sha256::digest(&payload));
+    assert_eq!(multi["sha256"], expected_digest);
+    let mut reconstructed = Vec::new();
+    for chunk in multi["chunks"].as_array().context("encrypted QUIC chunk list missing")? {
+        let index = chunk["index"].as_u64().context("chunk index missing")? as u32;
+        let ciphertext = STANDARD.decode(
+            chunk["ciphertext_b64"].as_str().context("chunk ciphertext missing")?
+        )?;
+        let start = index as usize * PROBE_CHUNK_SIZE;
+        let plaintext_len = PROBE_CHUNK_SIZE.min(PROBE_MULTI_CHUNK_BYTES - start);
+        let plaintext = decrypt_probe_chunk(
+            "quic-multi-chunk-probe",
+            PROBE_MULTI_CHUNK_BYTES,
+            3,
+            &expected_digest,
+            index,
+            &ciphertext,
+            plaintext_len,
+        )?;
+        reconstructed.extend_from_slice(&plaintext);
+    }
+    assert_eq!(reconstructed, payload, "authenticated QUIC chunks must reconstruct the original plaintext");
+    assert_eq!(hex::encode(Sha256::digest(&reconstructed)), expected_digest);
     Ok(())
 }
 
