@@ -2300,7 +2300,8 @@ fn retry_provider(
                     provider_count: Some(state.providers.len()),
                 };
                 let name = state.offer.filename.clone();
-                let fallback_allowed = !state.manual
+                let automatic_fallback = !state.manual;
+                let fallback_allowed = automatic_fallback
                     && state.offer.total_bytes <= transfer::MATRIX_MAX_FILE_SIZE as u64;
                 downloads.remove(transfer_id);
                 let _ = updates.send(format!("All providers failed for {name}; verified partial chunks remain resumable."));
@@ -2310,7 +2311,7 @@ fn retry_provider(
                     tokio::spawn(async move {
                         let _ = sender.send(Command::RequestMatrixFallback { transfer_id }).await;
                     });
-                } else if !state.manual {
+                } else if automatic_fallback {
                     let _ = updates.send(format!("Matrix fallback is unavailable for {name} because it exceeds the 512 MiB limit."));
                 }
                 let _ = transfer_updates.send(failed);
