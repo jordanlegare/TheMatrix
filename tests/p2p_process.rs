@@ -931,6 +931,92 @@ impl Drop for DockerNatTopology {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn restrictive_nat_without_inbound_mappings_keeps_relay_connectivity() -> Result<()> {
+    if std::env::var_os("THEMATRIX_P2P_TEST_DOCKER_IMAGE").is_none()
+        || std::env::var_os("THEMATRIX_NAT_ROUTER_IMAGE").is_none()
+    {
+        eprintln!("skipping Docker NAT integration: CI container images are not configured");
+        return Ok(());
+    }
+
+    let topology = DockerNatTopology::create()?;
+    let mut relay_peer = PeerProcess::spawn_docker(
+        "relay", &topology.networks[0], topology.relay_ip, None, None,
+        Some(topology.relay_ip), &[],
+    ).await?;
+    let relay_ready = relay_peer.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await?;
+    let relay_address = relay_ready["tcp_address"].as_str().context("relay address missing")?.to_owned();
+
+    let mut peer_a = PeerProcess::spawn_docker(
+        "peer", &topology.networks[1], "172.29.11.10",
+        Some(topology.router_a_lan), Some(&relay_address), None, &[],
+    ).await?;
+    let ready_a = peer_a.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await?;
+    peer_a.wait_for(Duration::from_secs(30), |event| event["type"] == "reservation_accepted").await?;
+
+    let mut peer_b = PeerProcess::spawn_docker(
+        "peer", &topology.networks[2], "172.29.12.10",
+        Some(topology.router_b_lan), Some(&relay_address), None, &[],
+    ).await?;
+    let ready_b = peer_b.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await?;
+    peer_b.wait_for(Duration::from_secs(30), |event| event["type"] == "reservation_accepted").await?;
+
+    let circuit_address = format!(
+        "{}/p2p-circuit/p2p/{}",
+        relay_address,
+        ready_a["peer_id"].as_str().context("peer A Peer ID missing")?
+    );
+    peer_b.send(json!({"command":"dial","address":circuit_address})).await?;
+    let relayed = peer_b.wait_for(Duration::from_secs(30), |event| {
+        event["type"] == "connection_established"
+            && event["peer_id"] == ready_a["peer_id"]
+            && event["endpoint"].as_str().is_some_and(|endpoint| endpoint.contains("p2p-circuit"))
+    }).await.context("restricted-NAT peers could not establish relay connectivity")?;
+    assert!(relayed["endpoint"].as_str().unwrap_or_default().contains("p2p-circuit"));
+
+    // No inbound DNAT mappings are installed on either router. This models a
+    // restrictive endpoint-dependent filter: direct hole punching may be tried,
+    // but the relayed path must remain usable when it cannot complete.
+    let probe = timeout(Duration::from_secs(12), async {
+        loop {
+            tokio::select! {
+                event = peer_a.next_event() => {
+                    let event = event?;
+                    if event["type"] == "connection_established"
+                        && event["peer_id"] == ready_b["peer_id"]
+                        && event["endpoint"].as_str().is_some_and(|endpoint| !endpoint.contains("p2p-circuit")) {
+                        bail!("direct connection unexpectedly succeeded without an inbound NAT mapping: {event}");
+                    }
+                    if event["type"] == "dcutr_result" && event["peer_id"] == ready_b["peer_id"] && event["success"] == true {
+                        bail!("DCUtR unexpectedly succeeded without an inbound NAT mapping: {event}");
+                    }
+                }
+                event = peer_b.next_event() => {
+                    let event = event?;
+                    if event["type"] == "connection_established"
+                        && event["peer_id"] == ready_a["peer_id"]
+                        && event["endpoint"].as_str().is_some_and(|endpoint| !endpoint.contains("p2p-circuit")) {
+                        bail!("direct connection unexpectedly succeeded without an inbound NAT mapping: {event}");
+                    }
+                    if event["type"] == "dcutr_result" && event["peer_id"] == ready_a["peer_id"] && event["success"] == true {
+                        bail!("DCUtR unexpectedly succeeded without an inbound NAT mapping: {event}");
+                    }
+                }
+            }
+        }
+    }).await;
+    assert!(probe.is_err(), "expected the direct-upgrade observation window to expire while relay remains active");
+
+    peer_b.send(json!({"command":"request","peer_id":ready_a["peer_id"]})).await?;
+    let response = peer_b.wait_for(Duration::from_secs(15), |event| {
+        event["type"] == "file_response_received" && event["transfer_id"] == "quic-protocol-probe"
+    }).await.context("relay fallback did not carry a file-transfer request after direct traversal failed")?;
+    assert!(response["error"].is_null());
+    assert_eq!(response["chunk_count"], 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct() -> Result<()> {
     if std::env::var_os("THEMATRIX_P2P_TEST_DOCKER_IMAGE").is_none()
         || std::env::var_os("THEMATRIX_NAT_ROUTER_IMAGE").is_none()
