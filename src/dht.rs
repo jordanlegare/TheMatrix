@@ -2043,9 +2043,191 @@ fn provider_key(digest: &str, protocol_version: u8) -> kad::RecordKey {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_completed_transfer_ids, load_or_create_identity, save_completed_transfer_ids};
-    use std::collections::HashSet;
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+    use std::time::Duration;
 
+    type TestFileTransfer = request_response::json::Behaviour<FileRequest, FileResponse>;
+
+    async fn test_file_swarm() -> Result<(libp2p::Swarm<TestFileTransfer>, Multiaddr)> {
+        let mut swarm = SwarmBuilder::with_new_identity()
+            .with_tokio()
+            .with_tcp(
+                tcp::Config::default(),
+                noise::Config::new,
+                yamux::Config::default,
+            )?
+            .with_behaviour(|_| {
+                TestFileTransfer::new(
+                    [(
+                        StreamProtocol::new(FILE_TRANSFER_PROTOCOL_V3),
+                        request_response::ProtocolSupport::Full,
+                    )],
+                    request_response::Config::default(),
+                )
+            })?
+            .build();
+        swarm.listen_on("/ip4/127.0.0.1/tcp/0".parse()?)?;
+        let address = loop {
+            if let libp2p::swarm::SwarmEvent::NewListenAddr { address, .. } =
+                swarm.select_next_some().await
+            {
+                break address;
+            }
+        };
+        Ok((swarm, address))
+    }
+
+
+    #[tokio::test]
+    async fn three_node_tcp_test_downloads_authenticated_chunks_from_two_providers() {
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-three-node-{}", uuid::Uuid::new_v4()));
+        let snapshot_b = directory.join("provider-b.enc");
+        let snapshot_c = directory.join("provider-c.enc");
+        tokio::fs::create_dir_all(&directory).await.expect("create test directory");
+
+        let plaintext = vec![0x5a_u8; transfer::CHUNK_SIZE + 7];
+        let digest = hex::encode(sha2::Sha256::digest(&plaintext));
+        let (key, nonce_prefix) = transfer::generate_transfer_material().expect("generate key");
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let total_chunks = 2;
+        let encrypted_bytes = plaintext.len() as u64 + (2 * transfer::GCM_TAG_LEN) as u64;
+        let offer = FileOffer {
+            protocol_version: 3,
+            transfer_id: transfer_id.clone(),
+            filename: "three-node.bin".to_owned(),
+            total_bytes: plaintext.len() as u64,
+            encrypted_bytes,
+            total_chunks,
+            sha256: digest.clone(),
+            key_b64: base64::engine::general_purpose::STANDARD.encode(key.0),
+            nonce_b64: base64::engine::general_purpose::STANDARD.encode(nonce_prefix),
+            capability_b64: base64::engine::general_purpose::STANDARD.encode([0x33_u8; 32]),
+        };
+
+        let mut encrypted_snapshot = Vec::new();
+        for (index, chunk) in plaintext.chunks(transfer::CHUNK_SIZE).enumerate() {
+            let aad = crate::crypto::aad_for_stream_chunk(
+                &transfer_id,
+                plaintext.len() as u64,
+                total_chunks,
+                &digest,
+                index as u32,
+                chunk.len(),
+            );
+            let nonce = crate::crypto::nonce_for(nonce_prefix, index as u64);
+            encrypted_snapshot.extend(
+                crate::crypto::encrypt_chunk(&key, &nonce, &aad, chunk)
+                    .expect("encrypt provider chunk"),
+            );
+        }
+        assert_eq!(encrypted_snapshot.len() as u64, offer.encrypted_bytes);
+        tokio::fs::write(&snapshot_b, &encrypted_snapshot).await.expect("write provider B snapshot");
+        tokio::fs::write(&snapshot_c, &encrypted_snapshot).await.expect("write provider C snapshot");
+
+        let (mut receiver, _) = test_file_swarm().await.expect("start receiver TCP swarm");
+        let (mut provider_b, address_b) = test_file_swarm().await.expect("start provider B TCP swarm");
+        let (mut provider_c, address_c) = test_file_swarm().await.expect("start provider C TCP swarm");
+        let peer_b = *provider_b.local_peer_id();
+        let peer_c = *provider_c.local_peer_id();
+
+        let files_b = HashMap::from([(
+            transfer_id.clone(),
+            SharedFile { offer: offer.clone(), path: snapshot_b },
+        )]);
+        let files_c = HashMap::from([(
+            transfer_id.clone(),
+            SharedFile { offer: offer.clone(), path: snapshot_c },
+        )]);
+
+        let request_b = FileRequest {
+            protocol_version: 3,
+            sha256: digest.clone(),
+            transfer_id: transfer_id.clone(),
+            capability_b64: offer.capability_b64.clone(),
+            first_chunk: 0,
+            chunk_count: 1,
+        };
+        let request_c = FileRequest {
+            protocol_version: 3,
+            sha256: digest,
+            transfer_id,
+            capability_b64: offer.capability_b64.clone(),
+            first_chunk: 1,
+            chunk_count: 1,
+        };
+        receiver.behaviour_mut().send_request_with_addresses(
+            &peer_b, request_b, vec![address_b],
+        );
+        receiver.behaviour_mut().send_request_with_addresses(
+            &peer_c, request_c, vec![address_c],
+        );
+
+        let mut returned_chunks = Vec::new();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while returned_chunks.len() < 2 {
+                tokio::select! {
+                    event = receiver.select_next_some() => {
+                        if let libp2p::swarm::SwarmEvent::Behaviour(
+                            request_response::Event::Message {
+                                peer,
+                                message: request_response::Message::Response { response, .. },
+                                ..
+                            }
+                        ) = event {
+                            assert!(response.error.is_none(), "provider returned an error: {:?}", response.error);
+                            assert_eq!(response.sha256, offer.sha256);
+                            returned_chunks.push((peer, response.chunks));
+                        }
+                    }
+                    event = provider_b.select_next_some() => {
+                        if let libp2p::swarm::SwarmEvent::Behaviour(
+                            request_response::Event::Message {
+                                peer,
+                                message: request_response::Message::Request { request, channel, .. },
+                                ..
+                            }
+                        ) = event {
+                            let response = serve_file_request(&files_b, peer, request).await;
+                            let _ = provider_b.behaviour_mut().send_response(channel, response);
+                        }
+                    }
+                    event = provider_c.select_next_some() => {
+                        if let libp2p::swarm::SwarmEvent::Behaviour(
+                            request_response::Event::Message {
+                                peer,
+                                message: request_response::Message::Request { request, channel, .. },
+                                ..
+                            }
+                        ) = event {
+                            let response = serve_file_request(&files_c, peer, request).await;
+                            let _ = provider_c.behaviour_mut().send_response(channel, response);
+                        }
+                    }
+                }
+            }
+        }).await.expect("three-node TCP transfer timed out");
+
+        assert!(returned_chunks.iter().any(|(peer, _)| *peer == peer_b));
+        assert!(returned_chunks.iter().any(|(peer, _)| *peer == peer_c));
+        let mut chunks = returned_chunks.into_iter()
+            .flat_map(|(_, chunks)| chunks)
+            .collect::<Vec<_>>();
+        chunks.sort_by_key(|chunk| chunk.index);
+        assert_eq!(chunks.len(), 2);
+        let mut reconstructed = Vec::new();
+        for chunk in chunks {
+            let ciphertext = transfer::validate_offer_chunk(&offer, &chunk)
+                .expect("validate provider response chunk");
+            reconstructed.extend(
+                transfer::decrypt_p2p_chunk(&offer, chunk.index, &ciphertext)
+                    .expect("authenticate provider response chunk"),
+            );
+        }
+        assert_eq!(reconstructed, plaintext);
+        tokio::fs::remove_dir_all(directory).await.expect("remove test directory");
+    }
 
     #[tokio::test]
     async fn libp2p_identity_is_persistent_across_worker_restarts() {
