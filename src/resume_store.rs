@@ -48,10 +48,10 @@ pub async fn prepare(downloads_dir: &Path, offer: &FileOffer) -> Result<ResumeFi
                     && record.total_chunks == offer.total_chunks
                     && record.received_chunks.len() == offer.total_chunks as usize =>
             {
-                if let Ok(metadata) = tokio::fs::metadata(&partial_path).await {
-                    if metadata.len() == offer.total_bytes {
-                        received_chunks = record.received_chunks;
-                    }
+                if let Ok(metadata) = tokio::fs::metadata(&partial_path).await
+                    && metadata.len() == offer.total_bytes
+                {
+                    received_chunks = record.received_chunks;
                 }
             }
             _ => {}
