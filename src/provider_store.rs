@@ -76,6 +76,11 @@ impl ProviderCatalog {
         for (transfer_id, entry) in &self.entries {
             let path = self.shared_dir.join(&entry.cache_file);
             let result = async {
+                crate::transfer::validate_file_offer(&entry.offer)
+                    .context("provider catalog contains an invalid transfer manifest")?;
+                if transfer_id != &entry.offer.transfer_id {
+                    bail!("provider catalog key does not match its transfer manifest");
+                }
                 let metadata = tokio::fs::metadata(&path).await
                     .context("snapshot is missing")?;
                 if metadata.len() != entry.offer.encrypted_bytes {
