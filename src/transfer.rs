@@ -31,6 +31,8 @@ pub const PACKET_PREFIX: &str = "THEMATRIX/2 ";
 pub const V3_PACKET_PREFIX: &str = "THEMATRIX/3 ";
 pub const LEGACY_PACKET_PREFIX: &str = "THEMATRIX/1 ";
 pub const CHUNK_SIZE: usize = 24 * 1024;
+/// Bound resume bitmap and per-transfer metadata memory to a few MiB.
+pub const MAX_P2P_V3_CHUNKS: u32 = 4_194_304;
 pub const MATRIX_MAX_FILE_SIZE: usize = 512 * 1024 * 1024;
 /// NIST SP 800-38D limits one AES-GCM invocation to 2^39 - 256 plaintext bits.
 pub const MAX_P2P_FILE_SIZE: u64 = (1_u64 << 36) - 32;
@@ -765,7 +767,11 @@ fn validate_p2p_manifest_v3(total_bytes: u64, encrypted_bytes: u64, total_chunks
         .checked_add(expected_chunks.checked_mul(GCM_TAG_LEN as u64)
             .context("encrypted P2P size overflow")?)
         .context("encrypted P2P size overflow")?;
-    if total_chunks == 0 || total_chunks as u64 != expected_chunks || encrypted_bytes != expected_encrypted {
+    if total_chunks == 0
+        || total_chunks > MAX_P2P_V3_CHUNKS
+        || total_chunks as u64 != expected_chunks
+        || encrypted_bytes != expected_encrypted
+    {
         bail!("invalid streaming P2P manifest lengths");
     }
     Ok(())
@@ -981,6 +987,9 @@ pub async fn send_file_p2p(
     let total_chunks_u64 = total_bytes.max(1).div_ceil(CHUNK_SIZE as u64);
     let total_chunks = u32::try_from(total_chunks_u64)
         .context("file requires more chunks than the P2P protocol can represent")?;
+    if total_chunks > MAX_P2P_V3_CHUNKS {
+        bail!("P2P v3 transfer exceeds the configured {}-chunk safety limit (~96 GiB)", MAX_P2P_V3_CHUNKS);
+    }
     let encrypted_bytes = total_bytes
         .checked_add(total_chunks_u64.checked_mul(GCM_TAG_LEN as u64)
             .context("encrypted file size overflow")?)
@@ -1537,6 +1546,14 @@ mod tests {
             p2p_chunk_bounds(&parsed, 1).expect("last chunk bounds"),
             ((CHUNK_SIZE + GCM_TAG_LEN) as u64, 3 + GCM_TAG_LEN, 3),
         );
+    }
+
+    #[test]
+    fn streaming_v3_manifest_rejects_excessive_chunk_count_before_resume_allocation() {
+        let total_chunks = MAX_P2P_V3_CHUNKS + 1;
+        let total_bytes = (total_chunks as u64 - 1) * CHUNK_SIZE as u64 + 1;
+        let encrypted_bytes = total_bytes + total_chunks as u64 * GCM_TAG_LEN as u64;
+        assert!(validate_p2p_manifest_v3(total_bytes, encrypted_bytes, total_chunks).is_err());
     }
 
     #[test]
