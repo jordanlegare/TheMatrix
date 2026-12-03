@@ -674,7 +674,7 @@ impl DockerNatTopology {
             "-p".to_owned(),
             "tcp".to_owned(),
             "--dport".to_owned(),
-            port,
+            port.clone(),
             "-j".to_owned(),
             "DNAT".to_owned(),
             "--to-destination".to_owned(),
