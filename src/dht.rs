@@ -179,6 +179,10 @@ enum Command {
     SetPeerBlocked { peer_id: String, blocked: bool, completed: oneshot::Sender<Result<()>> },
     RequestMatrixFallback { transfer_id: String },
     FallbackRequested { transfer_id: String, sender: String },
+    AttachMatrix {
+        matrix: MatrixController,
+        completed: oneshot::Sender<Result<()>>,
+    },
     Shutdown { completed: oneshot::Sender<()> },
 }
 
@@ -226,6 +230,13 @@ impl DhtHandle {
         self.commands.send(Command::SetPeerBlocked { peer_id, blocked, completed }).await
             .context("DHT worker is not running while changing peer trust")?;
         result.await.context("DHT worker stopped before applying peer trust")?
+    }
+
+    pub async fn attach_matrix(&self, matrix: MatrixController) -> Result<()> {
+        let (completed, result) = oneshot::channel();
+        self.commands.send(Command::AttachMatrix { matrix, completed }).await
+            .context("DHT worker is not running while attaching Matrix")?;
+        result.await.context("DHT worker stopped before attaching Matrix")?
     }
 
     pub async fn shutdown(&self) -> Result<()> {
@@ -291,41 +302,7 @@ async fn start_worker(
     let (transfer_updates, _) = broadcast::channel::<transfer::TransferProgress>(128);
 
     if let Some(controller) = matrix.as_ref() {
-        let (announcement_tx, mut announcement_rx) = mpsc::channel::<String>(64);
-        let (offer_tx, mut offer_rx) = mpsc::channel::<FileOffer>(64);
-        let (fallback_tx, mut fallback_rx) = mpsc::channel::<(String, String)>(32);
-        controller.subscribe_dht_announcements(announcement_tx, offer_tx, fallback_tx);
-
-        let command_tx = tx.clone();
-        tokio::spawn(async move {
-            while let Some(address) = announcement_rx.recv().await {
-                if let Some(peer_id) = address.strip_prefix("OFFLINE ") {
-                    if command_tx.send(Command::RemoveBootstrap(peer_id.to_owned())).await.is_err() {
-                        break;
-                    }
-                } else if command_tx.send(Command::AddBootstrap(address)).await.is_err() {
-                    break;
-                }
-            }
-        });
-
-        let offer_commands = tx.clone();
-        tokio::spawn(async move {
-            while let Some(offer) = offer_rx.recv().await {
-                if offer_commands.send(Command::DownloadOffer { offer, attempt: 0 }).await.is_err() {
-                    break;
-                }
-            }
-        });
-
-        let fallback_commands = tx.clone();
-        tokio::spawn(async move {
-            while let Some((transfer_id, sender)) = fallback_rx.recv().await {
-                if fallback_commands.send(Command::FallbackRequested { transfer_id, sender }).await.is_err() {
-                    break;
-                }
-            }
-        });
+        spawn_matrix_bridges(controller.clone(), tx.clone());
     }
 
     let worker_errors = errors_tx.clone();
@@ -371,6 +348,38 @@ async fn start_worker(
         download_updates,
         transfer_updates,
     })
+}
+
+fn spawn_matrix_bridges(controller: MatrixController, command_sender: mpsc::Sender<Command>) {
+    let (announcement_tx, mut announcement_rx) = mpsc::channel::<String>(64);
+    let (offer_tx, mut offer_rx) = mpsc::channel::<FileOffer>(64);
+    let (fallback_tx, mut fallback_rx) = mpsc::channel::<(String, String)>(32);
+    controller.subscribe_dht_announcements(announcement_tx, offer_tx, fallback_tx);
+
+    let commands = command_sender.clone();
+    tokio::spawn(async move {
+        while let Some(address) = announcement_rx.recv().await {
+            let command = if let Some(peer_id) = address.strip_prefix("OFFLINE ") {
+                Command::RemoveBootstrap(peer_id.to_owned())
+            } else {
+                Command::AddBootstrap(address)
+            };
+            if commands.send(command).await.is_err() { break; }
+        }
+    });
+
+    let commands = command_sender.clone();
+    tokio::spawn(async move {
+        while let Some(offer) = offer_rx.recv().await {
+            if commands.send(Command::DownloadOffer { offer, attempt: 0 }).await.is_err() { break; }
+        }
+    });
+
+    tokio::spawn(async move {
+        while let Some((transfer_id, sender)) = fallback_rx.recv().await {
+            if command_sender.send(Command::FallbackRequested { transfer_id, sender }).await.is_err() { break; }
+        }
+    });
 }
 
 async fn discover_external_address(listen_port: u16) -> Result<Multiaddr> {
@@ -787,7 +796,7 @@ fn relay_server_config() -> relay::Config {
 
 async fn run_node(
     listen_port: u16,
-    matrix: Option<MatrixController>,
+    mut matrix: Option<MatrixController>,
     data_dir: PathBuf,
     downloads_dir: PathBuf,
     offline_auto_download: bool,
@@ -1357,6 +1366,40 @@ async fn run_node(
                             }
                             Err(error) => warn!(%error, peer_id, "ignored invalid Matrix peer withdrawal"),
                         }
+                    }
+                    Command::AttachMatrix { matrix: controller, completed } => {
+                        let result: Result<()> = async {
+                            if matrix.is_some() {
+                                bail!("Matrix is already attached to this P2P worker");
+                            }
+                            let addresses = current_announcement_addresses.clone();
+                            spawn_matrix_bridges(controller.clone(), command_sender.clone());
+                            matrix = Some(controller.clone());
+                            if !addresses.is_empty() {
+                                publish_peer_announcement(
+                                    &controller,
+                                    &identity,
+                                    "announce",
+                                    addresses.clone(),
+                                ).await?;
+                                announced_any_address = true;
+                                candidate_address_announced = !nat_is_public && active_relay_address.is_none();
+                                public_address_announced = nat_is_public;
+                                let _ = bootstrap_address_tx.send(addresses.first().cloned());
+                            }
+                            if server_mode {
+                                publish_pending_providers(
+                                    &mut swarm,
+                                    &mut pending_providers,
+                                    &mut pending_provider_queries,
+                                );
+                            }
+                            Ok(())
+                        }.await;
+                        if let Err(error) = &result {
+                            warn!(%error, "could not attach Matrix discovery to the running P2P worker");
+                        }
+                        let _ = completed.send(result);
                     }
                     Command::Shutdown { completed } => {
                         if announced_any_address
