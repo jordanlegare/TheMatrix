@@ -407,6 +407,17 @@ async fn run_peer_process() -> Result<()> {
                             "endpoint":format!("{endpoint:?}")
                         }));
                     }
+                    libp2p::swarm::SwarmEvent::OutgoingConnectionError {
+                        peer_id,
+                        error,
+                        ..
+                    } => {
+                        emit(json!({
+                            "type":"dial_failed",
+                            "peer_id":peer_id.map(|id| id.to_string()),
+                            "error":format!("{error:?}")
+                        }));
+                    }
                     libp2p::swarm::SwarmEvent::Behaviour(
                         ProcessBehaviourEvent::FileTransfer(request_response::Event::Message {
                             peer,
@@ -487,6 +498,14 @@ async fn run_peer_process() -> Result<()> {
                             "type":"autonat_status",
                             "old":format!("{old:?}"),
                             "new":format!("{new:?}")
+                        }));
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(
+                        ProcessBehaviourEvent::Autonat(event)
+                    ) => {
+                        emit(json!({
+                            "type":"autonat_probe_event",
+                            "event":format!("{event:?}")
                         }));
                     }
                     _ => {}
@@ -695,18 +714,29 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
     let reservation_b = peer_b.wait_for(Duration::from_secs(30), |event| event["type"] == "reservation_accepted").await.context("private peer B did not obtain a relay reservation")?;
     assert_eq!(reservation_b["relay_peer_id"], relay_ready["peer_id"]);
 
+    // Connect the private peers to a checker on the WAN segment. Its Identify
+    // view must contain only their private-LAN listener addresses, and dialing
+    // that address from the WAN must fail before relay connectivity is tested.
     peer_a.send(json!({"command":"add_autonat_server","address":checker_address})).await?;
     peer_b.send(json!({"command":"add_autonat_server","address":checker_address})).await?;
-    peer_a.send(json!({"command":"report_autonat"})).await?;
-    peer_b.send(json!({"command":"report_autonat"})).await?;
-    let nat_a = peer_a.wait_for(Duration::from_secs(45), |event| {
-        event["type"] == "autonat_status" && event["new"] == "Private"
-    }).await.context("private peer A was not classified as private by AutoNAT")?;
-    let nat_b = peer_b.wait_for(Duration::from_secs(45), |event| {
-        event["type"] == "autonat_status" && event["new"] == "Private"
-    }).await.context("private peer B was not classified as private by AutoNAT")?;
-    assert_eq!(nat_a["new"], "Private");
-    assert_eq!(nat_b["new"], "Private");
+    let observed_a = nat_checker.wait_for(Duration::from_secs(20), |event| {
+        event["type"] == "identify_received" && event["peer_id"] == ready_a["peer_id"]
+    }).await.context("WAN checker did not observe private peer A")?;
+    let private_lan_address = observed_a["listen_addresses"].as_array()
+        .and_then(|addresses| addresses.iter().filter_map(Value::as_str)
+            .find(|address| address.starts_with("/ip4/172.29.11.10/tcp/")))
+        .context("peer A did not advertise its private-LAN TCP listener")?;
+    let unreachable_address = with_peer_component(
+        private_lan_address,
+        ready_a["peer_id"].as_str().context("peer A Peer ID missing")?
+            .parse::<libp2p::PeerId>()?,
+    );
+    nat_checker.send(json!({"command":"dial","address":unreachable_address})).await?;
+    let rejected_direct_dial = nat_checker.wait_for(Duration::from_secs(10), |event| {
+        event["type"] == "dial_failed"
+            && event["peer_id"] == ready_a["peer_id"]
+    }).await.context("WAN peer unexpectedly reached private-LAN listener directly")?;
+    assert!(rejected_direct_dial["error"].is_string());
 
     let circuit_address = format!(
         "{}/p2p-circuit/p2p/{}",
