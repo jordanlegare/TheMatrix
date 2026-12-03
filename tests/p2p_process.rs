@@ -1556,11 +1556,13 @@ async fn persistent_provider_is_reannounced_after_process_restart() -> Result<()
     let first_ready = provider.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
     assert_eq!(first_announce["key"], provider_key);
 
-    provider.send(json!({"command":"stop"})).await?;
-    provider.stdin.shutdown().await.context("close provider stdin after stop command")?;
+    // Kill the provider process to model an unclean shutdown. The restart
+    // must recover its persisted identity and provider record independently
+    // of any graceful worker-shutdown path.
+    provider.child.start_kill().context("terminate provider process before restart")?;
     let exit = timeout(Duration::from_secs(5), provider.child.wait())
         .await
-        .context("provider child did not exit after the stop command")??;
+        .context("provider child did not exit after termination")??;
     assert!(exit.success(), "provider child process exited unsuccessfully: {exit}");
     drop(provider);
 
