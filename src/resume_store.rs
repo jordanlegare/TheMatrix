@@ -130,7 +130,7 @@ pub async fn finalize(downloads_dir: &Path, offer: &FileOffer, files: &mut Resum
     if digest != offer.sha256 {
         // Never keep a completion bitmap that points at corrupt or non-durable
         // bytes. Reset the partial file so a replay downloads every chunk again.
-        let mut partial = tokio::fs::OpenOptions::new().write(true).open(&files.partial_path).await
+        let partial = tokio::fs::OpenOptions::new().write(true).open(&files.partial_path).await
             .context("could not reopen corrupt partial download")?;
         partial.set_len(0).await.context("could not reset corrupt partial download")?;
         partial.set_len(offer.total_bytes).await.context("could not resize reset partial download")?;
@@ -220,9 +220,9 @@ mod tests {
         files.received_chunks[0] = true;
         save_progress(&offer, &files).await.expect("persist bitmap");
 
-        let resumed = prepare(&dir, &offer).await.expect("reopen resume state");
+        let mut resumed = prepare(&dir, &offer).await.expect("reopen resume state");
         assert_eq!(resumed.received_chunks, vec![true]);
-        let saved = finalize(&dir, &offer, &resumed).await.expect("finalize verified file");
+        let saved = finalize(&dir, &offer, &mut resumed).await.expect("finalize verified file");
         assert_eq!(tokio::fs::read(&saved).await.expect("read result"), bytes);
 
         tokio::fs::remove_dir_all(&dir).await.expect("remove test directory");
