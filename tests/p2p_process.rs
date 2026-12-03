@@ -217,8 +217,12 @@ async fn run_peer_process() -> Result<()> {
         let mut lines = BufReader::new(tokio::io::stdin()).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             match serde_json::from_str::<Value>(&line) {
-                Ok(command) if command_tx.send(command).is_ok() => {}
-                _ => break,
+                Ok(command) => {
+                    if command_tx.send(command).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
             }
         }
     });
