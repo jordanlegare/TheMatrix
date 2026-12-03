@@ -2061,7 +2061,6 @@ fn open_window(kind: WindowKind, close_after: Option<window::Id>) -> Task<Messag
     let (id, open) = window::open(window::Settings {
         size,
         min_size: (kind == WindowKind::Downloads).then_some(iced::Size::new(640.0, 480.0)),
-        resizable: kind == WindowKind::Downloads,
         ..window::Settings::default()
     });
     open.map(move |_| Message::WindowOpened {
