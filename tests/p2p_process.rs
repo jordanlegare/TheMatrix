@@ -1548,6 +1548,23 @@ async fn independent_processes_establish_a_direct_quic_connection() -> Result<()
     }
     assert_eq!(reconstructed, payload, "authenticated QUIC chunks must reconstruct the original plaintext");
     assert_eq!(hex::encode(Sha256::digest(&reconstructed)), expected_digest);
+
+    let mut tampered = STANDARD.decode(
+        multi["chunks"][0]["ciphertext_b64"].as_str().context("first ciphertext missing")?
+    )?;
+    tampered[0] ^= 0x01;
+    assert!(
+        decrypt_probe_chunk(
+            "quic-multi-chunk-probe",
+            PROBE_MULTI_CHUNK_BYTES,
+            3,
+            &expected_digest,
+            0,
+            &tampered,
+            PROBE_CHUNK_SIZE,
+        ).is_err(),
+        "modified ciphertext must fail AES-256-GCM authentication"
+    );
     Ok(())
 }
 
