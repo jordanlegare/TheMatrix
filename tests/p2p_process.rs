@@ -502,6 +502,10 @@ async fn run_peer_process() -> Result<()> {
                         }));
                     }
                     libp2p::swarm::SwarmEvent::NewExternalAddrCandidate { address } => {
+                        // The Swarm has already delivered this candidate to DCUtR.
+                        // It is now safe to confirm it for the other behaviours without
+                        // suppressing the candidate before DCUtR can collect it.
+                        swarm.add_external_address(address.clone());
                         emit(json!({
                             "type":"external_addr_candidate",
                             "address":address.to_string()
