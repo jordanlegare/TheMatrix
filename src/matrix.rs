@@ -36,6 +36,7 @@ use crate::{
 const DHT_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_BOOTSTRAP/1 ";
 const DHT_RELAY_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_RELAY/1 ";
 const DHT_CANDIDATE_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_CANDIDATE/1 ";
+const P2P_FALLBACK_REQUEST_PREFIX: &str = "THEMATRIX_P2P_FALLBACK/1 REQUEST ";
 const MAX_ROOM_HISTORY_REPLAY_PAGES: usize = 25;
 const ROOM_HISTORY_REPLAY_PAGE_SIZE: u32 = 100;
 
@@ -603,6 +604,40 @@ impl MatrixController {
         Ok(())
     }
 
+    pub async fn request_matrix_fallback(&self, transfer_id: &str) -> Result<()> {
+        if uuid::Uuid::parse_str(transfer_id).is_err() {
+            bail!("invalid transfer ID in Matrix fallback request");
+        }
+        let body = format!("{P2P_FALLBACK_REQUEST_PREFIX}{transfer_id}");
+        self.send_dht_announcement(&body).await
+    }
+
+    pub async fn send_p2p_matrix_fallback(
+        &self,
+        offer: &transfer::FileOffer,
+        encrypted_snapshot: &Path,
+    ) -> Result<()> {
+        if offer.total_bytes > transfer::MATRIX_MAX_FILE_SIZE as u64 {
+            bail!("Matrix fallback is limited to 512 MiB; this P2P transfer is too large");
+        }
+        let room_id = self.current_room_id()?;
+        self.ensure_all_members_authorized(&room_id).await?;
+        let plaintext = transfer::materialize_p2p_snapshot(
+            &self.data_dir,
+            offer,
+            encrypted_snapshot,
+        ).await?;
+        let result = transfer::send_file_with_transfer_id(
+            &self.client,
+            &room_id,
+            &plaintext,
+            offer.transfer_id.clone(),
+            &self.transfer_updates,
+        ).await;
+        transfer::remove_materialized_fallback(&plaintext).await;
+        result.map(|_| ())
+    }
+
     pub async fn leave_room_with_notice(&self) -> Result<()> {
         let room_id = self.room_id
             .read()
@@ -653,6 +688,7 @@ impl MatrixController {
         &self,
         sender: mpsc::Sender<String>,
         offers: mpsc::Sender<transfer::FileOffer>,
+        fallback_requests: mpsc::Sender<(String, String)>,
     ) {
         let allowed_users = self.authorized_users.clone();
         let active_room = self.room_id.clone();
@@ -660,12 +696,14 @@ impl MatrixController {
         let replay_self_user_id = self_user_id.clone();
         let history_sender = sender.clone();
         let replay_offers = offers.clone();
+        let replay_fallback_requests = fallback_requests.clone();
         let replay_packet_receiver = self.packet_receiver.clone();
         let room_updates = self.room_updates.clone();
         let packet_receiver = self.packet_receiver.clone();
         self.client.add_event_handler(move |event: SyncRoomMessageEvent, room: matrix_sdk::room::Room| {
             let sender = sender.clone();
             let offers = offers.clone();
+            let fallback_requests = fallback_requests.clone();
             let allowed_users = allowed_users.clone();
             let active_room = active_room.clone();
             let packet_receiver = packet_receiver.clone();
@@ -699,6 +737,10 @@ impl MatrixController {
                         } else {
                             let _ = sender.send(format!("OFFLINE {peer_id}")).await;
                         }
+                    } else if self_user_id.as_deref() != Some(user_id.as_str())
+                        && let Some(transfer_id) = parse_p2p_fallback_request(body)
+                    {
+                        let _ = fallback_requests.send((transfer_id, user_id)).await;
                     } else if self_user_id.as_deref() != Some(user_id.as_str())
                         && packet_receiver.auto_download_enabled()
                         && let Some(offer) = transfer::parse_p2p_offer(body)
@@ -774,13 +816,21 @@ impl MatrixController {
                                 }
                             }
                         } else if replay_self_user_id.as_deref() != Some(user_id.as_str())
+                            && let Some(transfer_id) = parse_p2p_fallback_request(body)
+                        {
+                            // Fallback requests are replayed so a sender that was
+                            // offline when the request was posted can still respond.
+                            if replay_fallback_requests.send((transfer_id, user_id)).await.is_err() {
+                                break;
+                            }
+                        } else if replay_self_user_id.as_deref() != Some(user_id.as_str())
                             && replay_packet_receiver.auto_download_enabled()
                             && let Some(offer) = transfer::parse_p2p_offer(body)
                             && seen_transfers.insert(offer.transfer_id.clone())
                         {
                             // Matrix room history is the durable offer log. Replay
-                            // only authorized senders' v2 P2P manifests; the DHT
-                            // worker filters IDs already completed on this device.
+                            // only authorized P2P manifests; the DHT worker filters
+                            // IDs already completed or handed off on this device.
                             if replay_offer_sender.send(offer).await.is_err() {
                                 break;
                             }
@@ -844,6 +894,11 @@ impl MatrixController {
             .clone()
             .context("create or join an encrypted Matrix room first")
     }
+}
+
+fn parse_p2p_fallback_request(body: &str) -> Option<String> {
+    let transfer_id = body.strip_prefix(P2P_FALLBACK_REQUEST_PREFIX)?.trim();
+    uuid::Uuid::parse_str(transfer_id).ok().map(|id| id.to_string())
 }
 
 fn parse_dht_room_event(body: &str, matrix_sender: &str) -> Option<(String, Option<String>)> {
