@@ -581,9 +581,13 @@ fn candidate_tcp_ports(
     if let Some(port) = tcp_port_for_ip(observed_address, router_wan_ip) {
         ports.push(port);
     }
-    if let Some(port) = tcp_port_for_ip(private_listener, &private_listener
-        .split('/').nth(2).unwrap_or_default()) {
-        ports.push(port);
+    if let Some(internal_ip) = private_listener
+        .strip_prefix("/ip4/")
+        .and_then(|address| address.split('/').next())
+    {
+        if let Some(port) = tcp_port_for_ip(private_listener, internal_ip) {
+            ports.push(port);
+        }
     }
     ports.sort_unstable();
     ports.dedup();
@@ -697,6 +701,10 @@ impl DockerNatTopology {
             "conntrack".to_owned(),
             "--ctstate".to_owned(),
             "NEW".to_owned(),
+            "--ctorigdst".to_owned(),
+            router_wan_ip.to_owned(),
+            "--ctorigdstport".to_owned(),
+            port.clone(),
             "-j".to_owned(),
             "ACCEPT".to_owned(),
         ])?;
