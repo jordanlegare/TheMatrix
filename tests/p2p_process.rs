@@ -1043,6 +1043,7 @@ impl Drop for DockerNatTopology {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn restrictive_nat_without_inbound_mappings_keeps_relay_connectivity() -> Result<()> {
+    eprintln!("[p2p] restrictive-NAT relay-fallback scenario: starting");
     if std::env::var_os("THEMATRIX_P2P_TEST_DOCKER_IMAGE").is_none()
         || std::env::var_os("THEMATRIX_NAT_ROUTER_IMAGE").is_none()
     {
@@ -1051,11 +1052,13 @@ async fn restrictive_nat_without_inbound_mappings_keeps_relay_connectivity() -> 
     }
 
     let topology = DockerNatTopology::create()?;
+    eprintln!("[p2p] restrictive-NAT router topology is ready");
     let mut relay_peer = PeerProcess::spawn_docker(
         "relay", &topology.networks[0], topology.relay_ip, None, None,
         Some(topology.relay_ip), &[],
     ).await?;
     let relay_ready = relay_peer.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await?;
+    eprintln!("[p2p] restrictive-NAT relay process ready");
     let relay_address = relay_ready["tcp_address"].as_str().context("relay address missing")?.to_owned();
 
     let mut peer_a = PeerProcess::spawn_docker(
@@ -1071,6 +1074,7 @@ async fn restrictive_nat_without_inbound_mappings_keeps_relay_connectivity() -> 
     ).await?;
     let ready_b = peer_b.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await?;
     peer_b.wait_for(Duration::from_secs(30), |event| event["type"] == "reservation_accepted").await?;
+    eprintln!("[p2p] restrictive-NAT peers have relay reservations");
 
     let circuit_address = format!(
         "{}/p2p-circuit/p2p/{}",
@@ -1084,6 +1088,7 @@ async fn restrictive_nat_without_inbound_mappings_keeps_relay_connectivity() -> 
             && event["endpoint"].as_str().is_some_and(|endpoint| endpoint.contains("p2p-circuit"))
     }).await.context("restricted-NAT peers could not establish relay connectivity")?;
     assert!(relayed["endpoint"].as_str().unwrap_or_default().contains("p2p-circuit"));
+    eprintln!("[p2p] restrictive-NAT relay circuit established");
 
     // No inbound DNAT mappings are installed on either router. This models a
     // restrictive endpoint-dependent filter: direct hole punching may be tried,
@@ -1118,6 +1123,7 @@ async fn restrictive_nat_without_inbound_mappings_keeps_relay_connectivity() -> 
         }
     }).await;
     assert!(probe.is_err(), "expected the direct-upgrade observation window to expire while relay remains active");
+    eprintln!("[p2p] restrictive-NAT direct-upgrade window expired; validating relay data path");
 
     peer_b.send(json!({"command":"request","peer_id":ready_a["peer_id"]})).await?;
     let response = peer_b.wait_for(Duration::from_secs(15), |event| {
@@ -1125,11 +1131,13 @@ async fn restrictive_nat_without_inbound_mappings_keeps_relay_connectivity() -> 
     }).await.context("relay fallback did not carry a file-transfer request after direct traversal failed")?;
     assert!(response["error"].is_null());
     assert_eq!(response["chunk_count"], 1);
+    eprintln!("[p2p] restrictive-NAT relay request/response passed");
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct() -> Result<()> {
+    eprintln!("[p2p] dual-LAN cone-NAT/DCUtR scenario: starting");
     if std::env::var_os("THEMATRIX_P2P_TEST_DOCKER_IMAGE").is_none()
         || std::env::var_os("THEMATRIX_NAT_ROUTER_IMAGE").is_none()
     {
@@ -1138,6 +1146,7 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
     }
 
     let topology = DockerNatTopology::create()?;
+    eprintln!("[p2p] dual-LAN router topology is ready");
     let mut relay_peer = PeerProcess::spawn_docker(
         "relay",
         &topology.networks[0],
@@ -1150,6 +1159,7 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
     let relay_ready = relay_peer.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await.context("relay process did not become ready")?;
     let relay_address = relay_ready["tcp_address"]
         .as_str().context("relay address missing")?.to_owned();
+    eprintln!("[p2p] dual-LAN relay process ready");
 
     let mut nat_checker = PeerProcess::spawn_docker(
         "peer",
@@ -1189,6 +1199,7 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
     let ready_b = peer_b.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await.context("private peer B did not become ready")?;
     let reservation_b = peer_b.wait_for(Duration::from_secs(30), |event| event["type"] == "reservation_accepted").await.context("private peer B did not obtain a relay reservation")?;
     assert_eq!(reservation_b["relay_peer_id"], relay_ready["peer_id"]);
+    eprintln!("[p2p] both isolated-LAN peers have relay reservations");
 
     // Establish outbound sessions from both private LANs to the WAN checker.
     // Its Identify view must contain their private listener addresses. Use a
@@ -1315,6 +1326,7 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
             && event["endpoint"].as_str().is_some_and(|endpoint| endpoint.contains("p2p-circuit"))
     }).await.context("private peer B could not establish the relay circuit to peer A")?;
     assert!(relayed["endpoint"].as_str().unwrap_or_default().contains("p2p-circuit"));
+    eprintln!("[p2p] dual-LAN relay circuit established; probing DCUtR");
 
     let mut peer_a_recent_events = Vec::<Value>::new();
     let mut peer_b_recent_events = Vec::<Value>::new();
@@ -1405,7 +1417,7 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
         }
     }).await;
     match dcutr_attempt {
-        Ok(result) => result?,
+        Ok(result) => { result?; eprintln!("[p2p] dual-LAN DCUtR upgraded relay connection to direct"); },
         Err(_) => bail!(
             "DCUtR did not upgrade the connection across isolated NATs within 60s; peer_a_recent_events={:?}; peer_b_recent_events={:?}; peer_a_candidates={:?}; peer_b_candidates={:?}; peer_a_dial_failures={:?}; peer_b_dial_failures={:?}; peer_a_identify={:?}; peer_b_identify={:?}; dcutr_results={:?}",
             peer_a_recent_events,
@@ -1428,11 +1440,13 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
     assert_eq!(response["chunk_count"], 1);
     assert_eq!(response["chunk_index"], 0);
     assert_eq!(response["ciphertext_b64"], "cHJvYmUtY2lwaGVydGV4dA==");
+    eprintln!("[p2p] dual-LAN transfer over upgraded connection passed");
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn relay_member_gate_rejects_unknown_peers_and_accepts_admitted_room_peers() -> Result<()> {
+    eprintln!("[p2p] room-member relay admission scenario: starting");
     let mut relay = PeerProcess::spawn("restricted-relay", None).await?;
     let relay_ready = relay.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
 
@@ -1446,6 +1460,7 @@ async fn relay_member_gate_rejects_unknown_peers_and_accepts_admitted_room_peers
         event["type"] == "dial_failed" && event["peer_id"] == relay_ready["peer_id"]
     }).await.context("restricted relay should reject a peer that has not been admitted")?;
     assert!(denied["error"].is_string(), "denied dial should report its connection error");
+    eprintln!("[p2p] unadmitted peer was denied");
 
     relay.send(json!({
         "command":"allow_peer",
@@ -1457,6 +1472,7 @@ async fn relay_member_gate_rejects_unknown_peers_and_accepts_admitted_room_peers
             && event["peer_id"] == relay_ready["peer_id"]
     }).await.context("restricted relay should accept a peer after operator/room admission")?;
     assert_eq!(established["peer_id"], relay_ready["peer_id"]);
+    eprintln!("[p2p] admitted room peer connected to restricted relay");
 
     relay.send(json!({"command":"stop"})).await?;
     client.send(json!({"command":"stop"})).await?;
@@ -1465,6 +1481,7 @@ async fn relay_member_gate_rejects_unknown_peers_and_accepts_admitted_room_peers
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn persistent_provider_is_reannounced_after_process_restart() -> Result<()> {
+    eprintln!("[p2p] Kademlia provider restart scenario: starting");
     let data_dir = std::env::temp_dir().join(format!("thematrix-provider-restart-{}", uuid::Uuid::new_v4()));
     tokio::fs::create_dir_all(&data_dir).await?;
     let identity_path = data_dir.join("provider-identity.key");
@@ -1502,6 +1519,7 @@ async fn persistent_provider_is_reannounced_after_process_restart() -> Result<()
     let restarted_ready = restarted.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
     assert_eq!(restarted_ready["peer_id"], first_ready["peer_id"], "persisted identity must retain its Peer ID");
     assert_eq!(reannounce["key"], provider_key);
+    eprintln!("[p2p] provider restarted with the same Peer ID and reannounced");
 
     let mut consumer = PeerProcess::spawn("peer", None).await?;
     consumer.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
@@ -1520,6 +1538,7 @@ async fn persistent_provider_is_reannounced_after_process_restart() -> Result<()
     assert!(found["providers"].as_array().is_some_and(|providers| {
         providers.iter().any(|provider| provider == &restarted_ready["peer_id"])
     }));
+    eprintln!("[p2p] fresh process rediscovered the restarted provider");
 
     restarted.send(json!({"command":"stop"})).await?;
     consumer.send(json!({"command":"stop"})).await?;
