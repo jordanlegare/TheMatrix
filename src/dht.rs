@@ -2121,6 +2121,94 @@ mod tests {
 
 
     #[tokio::test]
+    async fn valid_chunks_from_rejected_batch_are_persisted_for_resume() {
+        use base64::engine::general_purpose::STANDARD;
+
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-partial-batch-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.expect("create test directory");
+
+        let plaintext = vec![0x6b_u8; transfer::CHUNK_SIZE + 5];
+        let digest = hex::encode(sha2::Sha256::digest(&plaintext));
+        let (key, nonce_prefix) = crate::crypto::generate_transfer_material().expect("generate key");
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let total_chunks = 2;
+        let offer = FileOffer {
+            protocol_version: 3,
+            transfer_id: transfer_id.clone(),
+            filename: "partial-batch.bin".to_owned(),
+            total_bytes: plaintext.len() as u64,
+            encrypted_bytes: plaintext.len() as u64 + (2 * crate::crypto::GCM_TAG_LEN) as u64,
+            total_chunks,
+            sha256: digest.clone(),
+            key_b64: STANDARD.encode(key.0),
+            nonce_b64: STANDARD.encode(nonce_prefix),
+            capability_b64: STANDARD.encode([0x41_u8; 32]),
+        };
+
+        let mut chunks = Vec::new();
+        for (index, plaintext_chunk) in plaintext.chunks(transfer::CHUNK_SIZE).enumerate() {
+            let aad = crate::crypto::aad_for_stream_chunk(
+                &transfer_id,
+                plaintext.len() as u64,
+                total_chunks,
+                &digest,
+                index as u32,
+                plaintext_chunk.len(),
+            );
+            let nonce = crate::crypto::nonce_for(nonce_prefix, index as u64);
+            let mut ciphertext = crate::crypto::encrypt_chunk(
+                &key,
+                &nonce,
+                &aad,
+                plaintext_chunk,
+            ).expect("encrypt test chunk");
+            if index == 1 {
+                ciphertext[0] ^= 0x80;
+            }
+            chunks.push(EncryptedChunk {
+                index: index as u32,
+                ciphertext_b64: STANDARD.encode(ciphertext),
+            });
+        }
+
+        let resume_files = resume_store::prepare(&directory, &offer)
+            .await.expect("prepare partial download");
+        let provider = libp2p::PeerId::random();
+        let pending = PendingFileRequest {
+            transfer_id: transfer_id.clone(),
+            provider,
+            first_chunk: 0,
+            chunk_count: 2,
+        };
+        let mut state = DownloadState {
+            offer: offer.clone(),
+            providers: vec![provider],
+            provider_addresses: HashMap::new(),
+            provider_index: 0,
+            next_chunk: 0,
+            ciphertext: None,
+            received_chunks: vec![false; total_chunks as usize],
+            in_flight_chunks: HashSet::from([0, 1]),
+            resume_files: Some(resume_files),
+        };
+
+        let result = accept_download_batch(&mut state, &pending, &chunks).await;
+        assert!(result.is_err(), "tampered second chunk must reject the batch");
+        assert_eq!(state.received_chunks, vec![true, false]);
+        assert_eq!(state.next_chunk, 1);
+
+        let resumed = resume_store::prepare(&directory, &offer)
+            .await.expect("reload partially accepted batch");
+        assert_eq!(resumed.received_chunks, vec![true, false]);
+        let partial = tokio::fs::read(&resumed.partial_path).await
+            .expect("read partial plaintext file");
+        assert_eq!(&partial[..transfer::CHUNK_SIZE], &plaintext[..transfer::CHUNK_SIZE]);
+
+        tokio::fs::remove_dir_all(&directory).await.expect("remove test directory");
+    }
+
+    #[tokio::test]
     async fn three_node_tcp_test_downloads_authenticated_chunks_from_two_providers() {
         let directory = std::env::temp_dir()
             .join(format!("thematrix-three-node-{}", uuid::Uuid::new_v4()));
