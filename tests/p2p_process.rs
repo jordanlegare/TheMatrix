@@ -410,18 +410,18 @@ async fn run_peer_process() -> Result<()> {
                                 quic_address = Some(text);
                             }
                         }
-                        if !ready_emitted {
-                            if let (Some(tcp), Some(quic)) = (&tcp_address, &quic_address) {
-                                emit(json!({
-                                    "type":"ready",
-                                    "role":role,
-                                    "peer_id":peer_id.to_string(),
-                                    "pid":std::process::id(),
-                                    "tcp_address":with_peer_component(tcp, peer_id),
-                                    "quic_address":with_peer_component(quic, peer_id)
-                                }));
-                                ready_emitted = true;
-                            }
+                        if let (false, Some(tcp), Some(quic)) =
+                            (ready_emitted, &tcp_address, &quic_address)
+                        {
+                            emit(json!({
+                                "type":"ready",
+                                "role":role,
+                                "peer_id":peer_id.to_string(),
+                                "pid":std::process::id(),
+                                "tcp_address":with_peer_component(tcp, peer_id),
+                                "quic_address":with_peer_component(quic, peer_id)
+                            }));
+                            ready_emitted = true;
                         }
                     }
                     libp2p::swarm::SwarmEvent::ConnectionEstablished {
@@ -581,13 +581,12 @@ fn candidate_tcp_ports(
     if let Some(port) = tcp_port_for_ip(observed_address, router_wan_ip) {
         ports.push(port);
     }
-    if let Some(internal_ip) = private_listener
+    if let Some(port) = private_listener
         .strip_prefix("/ip4/")
         .and_then(|address| address.split('/').next())
+        .and_then(|internal_ip| tcp_port_for_ip(private_listener, internal_ip))
     {
-        if let Some(port) = tcp_port_for_ip(private_listener, internal_ip) {
-            ports.push(port);
-        }
+        ports.push(port);
     }
     ports.sort_unstable();
     ports.dedup();
