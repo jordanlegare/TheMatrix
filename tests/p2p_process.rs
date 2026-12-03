@@ -359,7 +359,7 @@ async fn run_peer_process() -> Result<()> {
 
     if let Some(key) = persistent_provider_key.as_deref() {
         let query = swarm.behaviour_mut().kademlia
-            .start_providing(kad::RecordKey::new(key.as_bytes()))
+            .start_providing(kad::RecordKey::new(key))
             .context("restore provider announcement in process-level Kademlia fixture")?;
         emit(json!({
             "type":"provider_announce_started",
@@ -466,7 +466,7 @@ async fn run_peer_process() -> Result<()> {
                         swarm.behaviour_mut().kademlia.add_address(&remote, transport);
                         swarm.dial(address).context("dial provider for Kademlia lookup")?;
                         let query = swarm.behaviour_mut().kademlia
-                            .get_providers(kad::RecordKey::new(key.as_bytes()));
+                            .get_providers(kad::RecordKey::new(key));
                         emit(json!({
                             "type":"provider_lookup_started",
                             "peer_id":remote.to_string(),
@@ -998,7 +998,8 @@ async fn restrictive_nat_without_inbound_mappings_keeps_relay_connectivity() -> 
     // No inbound DNAT mappings are installed on either router. This models a
     // restrictive endpoint-dependent filter: direct hole punching may be tried,
     // but the relayed path must remain usable when it cannot complete.
-    let probe = timeout(Duration::from_secs(12), async {
+    let probe: std::result::Result<Result<(), anyhow::Error>, tokio::time::error::Elapsed> =
+        timeout(Duration::from_secs(12), async {
         loop {
             tokio::select! {
                 event = peer_a.next_event() => {
