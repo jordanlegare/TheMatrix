@@ -139,6 +139,20 @@ pub fn aad_for_file(
     .into_bytes()
 }
 
+pub fn aad_for_stream_chunk(
+    transfer_id: &str,
+    total_bytes: u64,
+    total_chunks: u32,
+    sha256: &str,
+    index: u32,
+    plaintext_len: usize,
+) -> Vec<u8> {
+    format!(
+        "thematrix:file:v3:{transfer_id}:{total_bytes}:{total_chunks}:{sha256}:{index}:{plaintext_len}"
+    )
+    .into_bytes()
+}
+
 pub fn validate_size(size: usize, max_size: usize) -> Result<()> {
     if size > max_size {
         bail!("file is {size} bytes; configured maximum is {max_size} bytes");
