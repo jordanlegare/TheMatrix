@@ -580,6 +580,26 @@ impl DockerNatTopology {
                 lan_network.clone(), router.clone(),
             ])?;
         }
+
+        for router in &self.routers {
+            let mut ready = false;
+            for _ in 0..100 {
+                let status = std::process::Command::new("docker")
+                    .args(["exec", router, "test", "-f", "/tmp/thematrix-nat-ready"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .context("check NAT router initialization")?;
+                if status.success() {
+                    ready = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if !ready {
+                bail!("NAT router {router} did not initialize its forwarding rules");
+            }
+        }
         Ok(())
     }
 }
