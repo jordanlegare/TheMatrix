@@ -1513,7 +1513,7 @@ async fn run_node(
                                             }
                                         }
                                     } else {
-                                        retry_provider(&mut swarm, &mut downloads, &mut pending_requests, &pending.transfer_id, &download_updates, &transfer_updates);
+                                        retry_provider(&mut swarm, &mut downloads, &mut pending_requests, &pending.transfer_id, pending.provider, &download_updates, &transfer_updates);
                                     }
                                 }
                             }
@@ -1761,11 +1761,11 @@ fn retry_provider(
         state.providers.retain(|provider| *provider != failed_provider);
         state.provider_addresses.remove(&failed_provider);
 
-        let cancelled: Vec<(request_response::OutboundRequestId, u32, u32)> = pending.iter()
-            .filter(|(_, request)| request.transfer_id == transfer_id && request.provider == failed_provider)
-            .map(|(id, request)| (*id, request.first_chunk, request.chunk_count))
+        let cancelled: Vec<(u32, u32)> = pending.values()
+            .filter(|request| request.transfer_id == transfer_id && request.provider == failed_provider)
+            .map(|request| (request.first_chunk, request.chunk_count))
             .collect();
-        for (_, first_chunk, chunk_count) in &cancelled {
+        for (first_chunk, chunk_count) in &cancelled {
             for index in *first_chunk..first_chunk.saturating_add(*chunk_count) {
                 state.in_flight_chunks.remove(&index);
             }
