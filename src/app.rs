@@ -2226,7 +2226,7 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                     .width(Length::Fill)
                     .style(container::rounded_box),
                 container(column![
-                    text("AVAILABLE").size(9),
+                    text("PEER SHARES").size(9),
                     text(offers.len().to_string()).size(23),
                     text("Peer-shared files").size(10),
                 ].spacing(3))
@@ -2239,7 +2239,7 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                 column![
                     section_title("In progress", active_count),
                     active_content,
-                    section_title("Available from peers", offers.len()),
+                    section_title("Peer-shared files", offers.len()),
                     offer_content,
                     failed_content,
                     section_title("Completed", completed_count),
@@ -2324,6 +2324,7 @@ fn open_window(kind: WindowKind, close_after: Option<window::Id>) -> Task<Messag
     let (id, open) = window::open(window::Settings {
         size,
         min_size: (kind == WindowKind::Downloads).then_some(iced::Size::new(640.0, 480.0)),
+        resizable: true,
         ..window::Settings::default()
     });
     open.map(move |_| Message::WindowOpened {
