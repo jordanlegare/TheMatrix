@@ -1335,6 +1335,52 @@ mod tests {
     use sha2::Digest;
 
     #[test]
+    fn v3_offer_manifest_round_trips_and_uses_authenticated_chunk_offsets() {
+        let total_bytes = (CHUNK_SIZE + 3) as u64;
+        let total_chunks = 2;
+        let encrypted_bytes = total_bytes + (2 * GCM_TAG_LEN) as u64;
+        let offer = FileOffer {
+            protocol_version: 3,
+            transfer_id: "v3-manifest-roundtrip".to_owned(),
+            filename: "two-chunks.bin".to_owned(),
+            total_bytes,
+            encrypted_bytes,
+            total_chunks,
+            sha256: "a".repeat(64),
+            key_b64: STANDARD.encode([4_u8; 32]),
+            nonce_b64: STANDARD.encode([5_u8; 4]),
+            capability_b64: STANDARD.encode([6_u8; 32]),
+        };
+        let packet = WirePacket::ManifestV3 {
+            transfer_id: offer.transfer_id.clone(),
+            filename: offer.filename.clone(),
+            total_bytes: offer.total_bytes,
+            encrypted_bytes: offer.encrypted_bytes,
+            total_chunks: offer.total_chunks,
+            chunk_size: CHUNK_SIZE as u32,
+            sha256: offer.sha256.clone(),
+            key_b64: offer.key_b64.clone(),
+            nonce_prefix_b64: offer.nonce_b64.clone(),
+            p2p: true,
+            capability_b64: offer.capability_b64.clone(),
+        };
+        let body = format!("{V3_PACKET_PREFIX}{}", serde_json::to_string(&packet).expect("serialize v3 offer"));
+        let parsed = parse_p2p_offer(&body).expect("parse v3 offer");
+        assert_eq!(parsed.protocol_version, 3);
+        assert_eq!(parsed.transfer_id, offer.transfer_id);
+        assert_eq!(parsed.total_bytes, total_bytes);
+
+        assert_eq!(
+            p2p_chunk_bounds(&parsed, 0).expect("first chunk bounds"),
+            (0, CHUNK_SIZE + GCM_TAG_LEN, CHUNK_SIZE),
+        );
+        assert_eq!(
+            p2p_chunk_bounds(&parsed, 1).expect("last chunk bounds"),
+            ((CHUNK_SIZE + GCM_TAG_LEN) as u64, 3 + GCM_TAG_LEN, 3),
+        );
+    }
+
+    #[test]
     fn streaming_v3_chunks_are_independently_authenticated() {
         let (key, prefix) = generate_transfer_material().expect("generate key and nonce prefix");
         let plaintext = b"a streaming chunk";
