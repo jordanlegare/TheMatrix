@@ -812,13 +812,26 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
     }).await.context("private peer B could not establish the relay circuit to peer A")?;
     assert!(relayed["endpoint"].as_str().unwrap_or_default().contains("p2p-circuit"));
 
-    timeout(Duration::from_secs(60), async {
+    let mut peer_a_recent_events = Vec::<Value>::new();
+    let mut peer_b_recent_events = Vec::<Value>::new();
+    let mut dcutr_results = Vec::<Value>::new();
+    let dcutr_attempt = timeout(Duration::from_secs(60), async {
         let mut dcutr_succeeded = false;
         let mut direct_connection = false;
         loop {
             tokio::select! {
                 event = peer_a.next_event() => {
                     let event = event?;
+                    if event["type"] == "dcutr_result" {
+                        dcutr_results.push(json!({"peer":"a","event":event.clone()}));
+                        if dcutr_results.len() > 12 {
+                            dcutr_results.remove(0);
+                        }
+                    }
+                    if peer_a_recent_events.len() == 12 {
+                        peer_a_recent_events.remove(0);
+                    }
+                    peer_a_recent_events.push(event.clone());
                     if event["type"] == "dcutr_result"
                         && event["peer_id"] == ready_b["peer_id"]
                         && event["success"] == true {
@@ -832,6 +845,16 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
                 }
                 event = peer_b.next_event() => {
                     let event = event?;
+                    if event["type"] == "dcutr_result" {
+                        dcutr_results.push(json!({"peer":"b","event":event.clone()}));
+                        if dcutr_results.len() > 12 {
+                            dcutr_results.remove(0);
+                        }
+                    }
+                    if peer_b_recent_events.len() == 12 {
+                        peer_b_recent_events.remove(0);
+                    }
+                    peer_b_recent_events.push(event.clone());
                     if event["type"] == "dcutr_result"
                         && event["peer_id"] == ready_a["peer_id"]
                         && event["success"] == true {
@@ -848,7 +871,13 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
                 return Ok::<(), anyhow::Error>(());
             }
         }
-    }).await.context("DCUtR did not upgrade the connection across isolated NATs")??;
+    }).await;
+    match dcutr_attempt {
+        Ok(result) => result?,
+        Err(_) => bail!(
+            "DCUtR did not upgrade the connection across isolated NATs within 60s;              peer_a_recent_events={peer_a_recent_events:?};              peer_b_recent_events={peer_b_recent_events:?};              dcutr_results={dcutr_results:?}"
+        ),
+    }
     peer_b.send(json!({"command":"request","peer_id":ready_a["peer_id"]})).await?;
     let response = peer_b.wait_for(Duration::from_secs(20), |event| {
         event["type"] == "file_response_received"
