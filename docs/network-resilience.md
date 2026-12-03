@@ -96,7 +96,7 @@ The suite currently verifies:
 
 - **Direct QUIC:** one process dials another process using its UDP `/quic-v1` listener and verifies the established connection used the QUIC multiaddress.
 - **IPv6 QUIC:** independent processes bind `::1` and establish a direct QUIC session over IPv6.
-- **Multi-chunk request/response:** the QUIC process test exchanges a three-chunk payload and validates per-chunk indices, lengths, and the complete payload SHA-256. Production AES-GCM v3 chunk cryptography and disk-resume routines remain covered by their own unit tests; this process probe is transport/wire-path coverage rather than a full production encrypted-file transfer.
+- **Multi-chunk authenticated request/response:** the QUIC process test exchanges three AES-256-GCM chunks using the v3 nonce and associated-data layout, decrypts them in the receiving process, checks the complete plaintext SHA-256, and verifies that modified ciphertext is rejected. The process fixture validates the v3 wire/crypto contract but does not invoke the desktop application's production file-offer and disk-resume orchestration end to end.
 - **Provider restart:** a separate provider process is stopped and restarted with the same persisted test identity; a new process discovers the re-announced Kademlia provider record.
 - **Relay reservations:** a separate relay-server process accepts a Circuit Relay v2 reservation from a private peer process.
 - **Relayed connectivity:** a third process dials the reserved peer through the relay address and verifies the established connection is relayed.
