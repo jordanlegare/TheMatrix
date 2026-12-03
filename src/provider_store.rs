@@ -209,6 +209,7 @@ mod tests {
     fn offer(bytes: &[u8]) -> FileOffer {
         let digest = hex::encode(Sha256::digest(bytes));
         FileOffer {
+            protocol_version: 2,
             transfer_id: "provider-test-transfer".to_owned(),
             filename: "test.bin".to_owned(),
             total_bytes: bytes.len() as u64,
