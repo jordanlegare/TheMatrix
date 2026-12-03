@@ -420,7 +420,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             if let Some(id) = state.downloads_window {
                 state.downloads_fullscreen = !state.downloads_fullscreen;
                 let mode = if state.downloads_fullscreen { window::Mode::Fullscreen } else { window::Mode::Windowed };
-                return window::change_mode(id, mode);
+                return window::set_mode(id, mode);
             }
         }
         Message::SearchProviders(transfer_id) => {
