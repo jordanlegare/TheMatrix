@@ -158,7 +158,7 @@ impl fmt::Debug for DhtHandle {
 
 #[derive(Debug)]
 enum Command {
-    ProvideFile { offer: FileOffer, path: PathBuf },
+    ProvideFile { offer: FileOffer, path: PathBuf, completed: oneshot::Sender<Result<()>> },
     DownloadOffer { offer: FileOffer, attempt: u8 },
     AddBootstrap(String),
     RemoveBootstrap(String),
@@ -227,10 +227,12 @@ impl DhtHandle {
     }
 
     pub async fn advertise_file(&self, offer: FileOffer, path: PathBuf) -> Result<()> {
+        let (completed, result) = oneshot::channel();
         self.commands
-            .send(Command::ProvideFile { offer, path })
+            .send(Command::ProvideFile { offer, path, completed })
             .await
-            .context("DHT worker is not running")
+            .context("DHT worker is not running")?;
+        result.await.context("DHT worker stopped before persisting the P2P provider snapshot")?
     }
 
 }
@@ -967,24 +969,29 @@ async fn run_node(
             command = commands.recv() => {
                 let Some(command) = command else { break; };
                 match command {
-                    Command::ProvideFile { offer, path } => {
-                        let digest = offer.sha256.clone();
-                        let protocol_version = offer.protocol_version;
-                        let transfer_id = offer.transfer_id.clone();
-                        if let Err(error) = provider_catalog.register(offer.clone(), &path).await {
-                            warn!(%error, transfer_id = %offer.transfer_id, "could not persist P2P provider snapshot; it will not be advertised");
-                            continue;
-                        }
-                        provided_files.insert(transfer_id, SharedFile { offer, path });
-                        if server_mode && (nat_is_public || active_relay_address.is_some()) {
-                            match swarm.behaviour_mut().kademlia.start_providing(provider_key(&digest, protocol_version)) {
-                                Ok(query) => info!(?query, %digest, protocol_version, "announced P2P file provider in Kademlia"),
-                                Err(error) => warn!(%error, %digest, protocol_version, "could not announce P2P file provider"),
+                    Command::ProvideFile { offer, path, completed } => {
+                        let result: Result<()> = async {
+                            let digest = offer.sha256.clone();
+                            let protocol_version = offer.protocol_version;
+                            let transfer_id = offer.transfer_id.clone();
+                            provider_catalog.register(offer.clone(), &path).await
+                                .context("could not persist encrypted P2P provider snapshot")?;
+                            provided_files.insert(transfer_id, SharedFile { offer, path });
+                            if server_mode && (nat_is_public || active_relay_address.is_some()) {
+                                match swarm.behaviour_mut().kademlia.start_providing(provider_key(&digest, protocol_version)) {
+                                    Ok(query) => info!(?query, %digest, protocol_version, "announced P2P file provider in Kademlia"),
+                                    Err(error) => warn!(%error, %digest, protocol_version, "could not announce P2P file provider; durable snapshot will be retried after restart"),
+                                }
+                            } else if !pending_providers.contains(&(digest.clone(), protocol_version)) {
+                                pending_providers.push((digest.clone(), protocol_version));
+                                info!(%digest, protocol_version, "queued file provider until this node becomes a Kademlia server");
                             }
-                        } else if !pending_providers.contains(&(digest.clone(), protocol_version)) {
-                            pending_providers.push((digest.clone(), protocol_version));
-                            info!(%digest, protocol_version, "queued file provider until this node becomes a Kademlia server");
+                            Ok(())
+                        }.await;
+                        if let Err(error) = &result {
+                            warn!(%error, "could not register P2P file provider");
                         }
+                        let _ = completed.send(result);
                     }
                     Command::RequestMatrixFallback { transfer_id } => {
                         if completed_transfer_ids.contains(&transfer_id) || !matrix.auto_download_enabled() {
