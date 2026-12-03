@@ -6,6 +6,7 @@ mod dht;
 mod discovery;
 mod matrix;
 pub mod peer_manager;
+mod provider_store;
 mod transfer;
 
 use tracing_subscriber::EnvFilter;
