@@ -692,7 +692,7 @@ fn relay_server_config() -> relay::Config {
     let max_circuits = env_value("THEMATRIX_RELAY_MAX_CIRCUITS", 8_u32);
     let max_circuits_per_peer = env_value("THEMATRIX_RELAY_MAX_CIRCUITS_PER_PEER", 2_u32);
     let max_circuit_seconds = env_value("THEMATRIX_RELAY_MAX_CIRCUIT_SECONDS", 3600_u64);
-    let max_circuit_bytes = env_value("THEMATRIX_RELAY_MAX_CIRCUIT_BYTES", 0_u64);
+    let max_circuit_bytes = env_value("THEMATRIX_RELAY_MAX_CIRCUIT_BYTES", 64_u64 * 1024 * 1024 * 1024);
 
     info!(
         enabled,
