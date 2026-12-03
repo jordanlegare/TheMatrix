@@ -54,7 +54,7 @@ P2P offers are replayed from the encrypted Matrix room history when a client sta
 - Matrix message transfers remain capped at **512 MiB** and use v2 whole-file AES-256-GCM. They retain the Matrix message packetization and current memory-buffered receive path.
 - New P2P transfers use v3 with **24 KiB plaintext chunks**, each independently authenticated by AES-256-GCM and carrying its own 16-byte tag.
 - The per-file AES key is generated randomly. A random four-byte nonce prefix is combined with the 64-bit chunk index to produce each 12-byte GCM nonce; the index is also bound into the chunk's associated data.
-- P2P manifests use a 32-bit chunk count. The practical file limit is therefore bounded by the protocol's representable chunk count, available disk space, and storage/filesystem limits rather than the single-invocation GCM limit.
+- P2P manifests use a bounded chunk count of 4,194,304 (roughly 96 GiB at 24 KiB per chunk). This keeps the in-memory resume bitmap bounded to a few MiB while exceeding the old single-invocation GCM size limit. Available disk space and filesystem limits also apply.
 - P2P v3 source hashing and encryption are streamed to disk. Receiving peers authenticate each chunk before writing plaintext at its final offset. Finalization verifies the entire plaintext SHA-256 digest from disk before renaming the temporary file into Downloads.
 - Up to four batch requests can be active per transfer, assigned to distinct providers; each batch contains at most four chunks. Provider failure triggers reassignment while preserving authenticated chunks.
 - Existing P2P v2 offers remain supported by the v2 receive path. That legacy path still buffers the full ciphertext and uses one AES-GCM operation for the file.
