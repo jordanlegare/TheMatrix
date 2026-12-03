@@ -28,6 +28,8 @@ use tracing::{info, warn};
 use crate::{
     discovery,
     peer_manager::{PeerDirectory, unix_time},
+    provider_store::ProviderCatalog,
+    resume_store::{self, ResumeFiles},
     matrix::MatrixController,
     transfer::{self, EncryptedChunk, FileOffer},
 };
@@ -45,10 +47,15 @@ const MAX_UPNP_MAPPING_ENTRIES: u32 = 1024;
 const IDENTIFY_PROTOCOL: &str = "/thematrix/1.0.0";
 const MAX_LOOKUP_RETRIES: u8 = 20;
 const MAX_BATCH_CHUNKS: u32 = 4;
-const FILE_TRANSFER_PROTOCOL: &str = "/thematrix/file-transfer/2";
+const MAX_PARALLEL_BATCHES: usize = 4;
+const FILE_TRANSFER_PROTOCOL_V2: &str = "/thematrix/file-transfer/2";
+const FILE_TRANSFER_PROTOCOL_V3: &str = "/thematrix/file-transfer/3";
+fn default_file_protocol_version() -> u8 { 2 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct FileRequest {
+    #[serde(default = "default_file_protocol_version")]
+    protocol_version: u8,
     sha256: String,
     transfer_id: String,
     capability_b64: String,
@@ -151,11 +158,13 @@ impl fmt::Debug for DhtHandle {
 
 #[derive(Debug)]
 enum Command {
-    ProvideFile { offer: FileOffer, path: PathBuf },
+    ProvideFile { offer: FileOffer, path: PathBuf, completed: oneshot::Sender<Result<()>> },
     DownloadOffer { offer: FileOffer, attempt: u8 },
     AddBootstrap(String),
     RemoveBootstrap(String),
     SetPeerBlocked { peer_id: String, blocked: bool, completed: oneshot::Sender<Result<()>> },
+    RequestMatrixFallback { transfer_id: String },
+    FallbackRequested { transfer_id: String, sender: String },
     Shutdown { completed: oneshot::Sender<()> },
 }
 
@@ -218,10 +227,12 @@ impl DhtHandle {
     }
 
     pub async fn advertise_file(&self, offer: FileOffer, path: PathBuf) -> Result<()> {
+        let (completed, result) = oneshot::channel();
         self.commands
-            .send(Command::ProvideFile { offer, path })
+            .send(Command::ProvideFile { offer, path, completed })
             .await
-            .context("DHT worker is not running")
+            .context("DHT worker is not running")?;
+        result.await.context("DHT worker stopped before persisting the P2P provider snapshot")?
     }
 
 }
@@ -242,7 +253,8 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
     let (transfer_updates, _) = broadcast::channel::<transfer::TransferProgress>(128);
     let (announcement_tx, mut announcement_rx) = mpsc::channel::<String>(64);
     let (offer_tx, mut offer_rx) = mpsc::channel::<FileOffer>(64);
-    matrix.subscribe_dht_announcements(announcement_tx, offer_tx);
+    let (fallback_tx, mut fallback_rx) = mpsc::channel::<(String, String)>(32);
+    matrix.subscribe_dht_announcements(announcement_tx, offer_tx, fallback_tx);
 
     let command_tx = tx.clone();
     tokio::spawn(async move {
@@ -265,6 +277,15 @@ pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHand
                 .await
                 .is_err()
             {
+                break;
+            }
+        }
+    });
+
+    let fallback_commands = tx.clone();
+    tokio::spawn(async move {
+        while let Some((transfer_id, sender)) = fallback_rx.recv().await {
+            if fallback_commands.send(Command::FallbackRequested { transfer_id, sender }).await.is_err() {
                 break;
             }
         }
@@ -358,6 +379,9 @@ struct DownloadState {
     provider_index: usize,
     next_chunk: u32,
     ciphertext: Option<Vec<u8>>,
+    received_chunks: Vec<bool>,
+    in_flight_chunks: HashSet<u32>,
+    resume_files: Option<ResumeFiles>,
 }
 
 struct PendingFileRequest {
@@ -658,6 +682,52 @@ struct WorkerChannels {
     transfer_updates: broadcast::Sender<transfer::TransferProgress>,
 }
 
+
+/// Relay service is opt-in because Circuit Relay v2 does not enforce Matrix
+/// room membership. Operators can tune capacity and the per-circuit byte budget
+/// without changing the relay-client behavior used by ordinary peers.
+fn relay_server_config() -> relay::Config {
+    fn env_value<T: std::str::FromStr>(name: &str, default: T) -> T {
+        match std::env::var(name) {
+            Ok(value) => match value.parse::<T>() {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    warn!(variable = name, "invalid relay setting; using default");
+                    default
+                }
+            },
+            Err(_) => default,
+        }
+    }
+
+    let enabled = env_value("THEMATRIX_RELAY_SERVER", false);
+    let max_reservations = env_value("THEMATRIX_RELAY_MAX_RESERVATIONS", 32_usize);
+    let max_reservations_per_peer = env_value("THEMATRIX_RELAY_MAX_RESERVATIONS_PER_PEER", 1_usize);
+    let max_circuits = env_value("THEMATRIX_RELAY_MAX_CIRCUITS", 8_usize);
+    let max_circuits_per_peer = env_value("THEMATRIX_RELAY_MAX_CIRCUITS_PER_PEER", 2_usize);
+    let max_circuit_seconds = env_value("THEMATRIX_RELAY_MAX_CIRCUIT_SECONDS", 3600_u64);
+    let max_circuit_bytes = env_value("THEMATRIX_RELAY_MAX_CIRCUIT_BYTES", 64_u64 * 1024 * 1024 * 1024);
+
+    info!(
+        enabled,
+        max_reservations,
+        max_circuits,
+        max_circuit_seconds,
+        max_circuit_bytes,
+        "configured Circuit Relay v2 server resource policy"
+    );
+
+    relay::Config {
+        max_reservations: if enabled { max_reservations } else { 0 },
+        max_reservations_per_peer: if enabled { max_reservations_per_peer } else { 0 },
+        max_circuits: if enabled { max_circuits } else { 0 },
+        max_circuits_per_peer: if enabled { max_circuits_per_peer } else { 0 },
+        max_circuit_duration: Duration::from_secs(max_circuit_seconds.max(1)),
+        max_circuit_bytes,
+        ..Default::default()
+    }
+}
+
 async fn run_node(
     listen_port: u16,
     matrix: MatrixController,
@@ -680,6 +750,10 @@ async fn run_node(
     let identity = load_or_create_identity(&matrix.data_dir()).await?;
     let mut peer_directory = PeerDirectory::load(&matrix.data_dir()).await
         .context("could not load peer discovery cache")?;
+    let mut provider_catalog = ProviderCatalog::load(&matrix.data_dir()).await
+        .context("could not load persistent P2P provider catalog")?;
+    let restored_providers = provider_catalog.restore().await;
+    info!(count = restored_providers.len(), "restored persistent encrypted P2P provider snapshots");
     let _ = blocked_peer_ids_tx.send(peer_directory.blocked_peer_ids());
     let cached_addresses: Vec<String> = peer_directory.records()
         .flat_map(|record| record.addresses.iter().cloned()).collect();
@@ -717,25 +791,21 @@ async fn run_node(
         .with_behaviour(|key, relay_client| {
             let peer_id = key.public().to_peer_id();
             // Keep the publicly exposed relay service bounded.
-            let relay_config = relay::Config {
-                max_reservations: 32,
-                max_reservations_per_peer: 1,
-                max_circuits: 8,
-                max_circuits_per_peer: 2,
-                max_circuit_duration: Duration::from_secs(60 * 60),
-                // Zero disables the per-circuit byte counter; keep the separate
-                // one-hour circuit lifetime and concurrency limits as safeguards.
-                max_circuit_bytes: 0,
-                ..Default::default()
-            };
+            let relay_config = relay_server_config();
 
             Behaviour {
                 kademlia: kad::Behaviour::new(peer_id, MemoryStore::new(peer_id)),
                 file_transfer: request_response::json::Behaviour::<FileRequest, FileResponse>::new(
-                    [(
-                        StreamProtocol::new(FILE_TRANSFER_PROTOCOL),
-                        request_response::ProtocolSupport::Full,
-                    )],
+                    [
+                        (
+                            StreamProtocol::new(FILE_TRANSFER_PROTOCOL_V3),
+                            request_response::ProtocolSupport::Full,
+                        ),
+                        (
+                            StreamProtocol::new(FILE_TRANSFER_PROTOCOL_V2),
+                            request_response::ProtocolSupport::Full,
+                        ),
+                    ],
                     request_response::Config::default(),
                 ),
                 autonat: autonat::Behaviour::new(peer_id, autonat::Config::default()),
@@ -782,8 +852,17 @@ async fn run_node(
     info!(peer_id = %swarm.local_peer_id(), port = listen_port, "DHT TCP and QUIC listeners started");
     let mut connected_to_bootstrap = false;
     let mut server_mode = false;
-    let mut pending_providers: Vec<String> = Vec::new();
-    let mut provided_files: HashMap<String, SharedFile> = HashMap::new();
+    let mut pending_providers: Vec<(String, u8)> = restored_providers
+        .iter()
+        .map(|(offer, _)| (offer.sha256.clone(), offer.protocol_version))
+        .collect();
+    let mut provided_files: HashMap<String, SharedFile> = restored_providers
+        .into_iter()
+        .map(|(offer, path)| (
+            offer.transfer_id.clone(),
+            SharedFile { offer, path },
+        ))
+        .collect();
     let mut pending_offer_queries: HashMap<kad::QueryId, (FileOffer, u8)> = HashMap::new();
     let mut downloads: HashMap<String, DownloadState> = HashMap::new();
     let mut pending_requests: HashMap<request_response::OutboundRequestId, PendingFileRequest> =
@@ -797,6 +876,7 @@ async fn run_node(
             HashSet::new()
         }
     };
+    let mut fallback_served_ids = HashSet::<String>::new();
     let fallback_timer = tokio::time::sleep(FALLBACK_AFTER);
     tokio::pin!(fallback_timer);
     let mut fallback_attempted = false;
@@ -889,17 +969,80 @@ async fn run_node(
             command = commands.recv() => {
                 let Some(command) = command else { break; };
                 match command {
-                    Command::ProvideFile { offer, path } => {
-                        let digest = offer.sha256.clone();
-                        provided_files.insert(offer.transfer_id.clone(), SharedFile { offer, path });
-                        if server_mode && (nat_is_public || active_relay_address.is_some()) {
-                            match swarm.behaviour_mut().kademlia.start_providing(provider_key(&digest)) {
-                                Ok(query) => info!(?query, %digest, "announced P2P file provider in Kademlia"),
-                                Err(error) => warn!(%error, %digest, "could not announce P2P file provider"),
+                    Command::ProvideFile { offer, path, completed } => {
+                        let result: Result<()> = async {
+                            let digest = offer.sha256.clone();
+                            let protocol_version = offer.protocol_version;
+                            let transfer_id = offer.transfer_id.clone();
+                            provider_catalog.register(offer.clone(), &path).await
+                                .context("could not persist encrypted P2P provider snapshot")?;
+                            provided_files.insert(transfer_id, SharedFile { offer, path });
+                            if server_mode && (nat_is_public || active_relay_address.is_some()) {
+                                match swarm.behaviour_mut().kademlia.start_providing(provider_key(&digest, protocol_version)) {
+                                    Ok(query) => info!(?query, %digest, protocol_version, "announced P2P file provider in Kademlia"),
+                                    Err(error) => warn!(%error, %digest, protocol_version, "could not announce P2P file provider; durable snapshot will be retried after restart"),
+                                }
+                            } else if !pending_providers.contains(&(digest.clone(), protocol_version)) {
+                                pending_providers.push((digest.clone(), protocol_version));
+                                info!(%digest, protocol_version, "queued file provider until this node becomes a Kademlia server");
                             }
-                        } else if !pending_providers.contains(&digest) {
-                            pending_providers.push(digest.clone());
-                            info!(%digest, "queued file provider until this node becomes a Kademlia server");
+                            Ok(())
+                        }.await;
+                        if let Err(error) = &result {
+                            warn!(%error, "could not register P2P file provider");
+                        }
+                        let _ = completed.send(result);
+                    }
+                    Command::RequestMatrixFallback { transfer_id } => {
+                        if completed_transfer_ids.contains(&transfer_id) || !matrix.auto_download_enabled() {
+                            continue;
+                        }
+                        match matrix.request_matrix_fallback(&transfer_id).await {
+                            Ok(()) => {
+                                // Treat this offer as handed off so room-history replay
+                                // does not restart the failed P2P attempt after a reboot.
+                                completed_transfer_ids.insert(transfer_id.clone());
+                                if let Err(error) = save_completed_transfer_ids(
+                                    &completed_transfer_ids_path,
+                                    &completed_transfer_ids,
+                                ).await {
+                                    warn!(%error, %transfer_id, "could not persist Matrix fallback handoff receipt");
+                                }
+                                let _ = download_updates.send(format!(
+                                    "No P2P provider completed transfer {transfer_id}; requested encrypted Matrix fallback."
+                                ));
+                                info!(%transfer_id, "requested Matrix fallback for failed P2P transfer");
+                            }
+                            Err(error) => warn!(%error, %transfer_id, "could not request Matrix fallback"),
+                        }
+                    }
+                    Command::FallbackRequested { transfer_id, sender } => {
+                        if fallback_served_ids.contains(&transfer_id) {
+                            continue;
+                        }
+                        if let Some(shared) = provided_files.get(&transfer_id) {
+                            fallback_served_ids.insert(transfer_id.clone());
+                            let offer = shared.offer.clone();
+                            let path = shared.path.clone();
+                            let matrix = matrix.clone();
+                            let updates = download_updates.clone();
+                            tokio::spawn(async move {
+                                match matrix.send_p2p_matrix_fallback(&offer, &path).await {
+                                    Ok(()) => info!(%transfer_id, %sender, "fulfilled P2P fallback request through encrypted Matrix transfer"),
+                                    Err(error) => {
+                                        let _ = updates.send(format!(
+                                            "Matrix fallback for {} requested by {} could not be sent: {error:#}",
+                                            offer.filename, sender
+                                        ));
+                                        warn!(%error, %transfer_id, %sender, "could not fulfill P2P fallback request");
+                                    }
+                                }
+                            });
+                        } else {
+                            let _ = download_updates.send(format!(
+                                "Cannot fulfill Matrix fallback for {transfer_id} requested by {sender}: the encrypted provider snapshot is not available on this device."
+                            ));
+                            warn!(%transfer_id, %sender, "received Matrix fallback request but the encrypted P2P snapshot is not available locally");
                         }
                     }
                     Command::DownloadOffer { offer, attempt } => {
@@ -909,6 +1052,40 @@ async fn run_node(
                         if completed_transfer_ids.contains(&offer.transfer_id) {
                             info!(transfer_id = %offer.transfer_id, filename = %offer.filename, "ignored replayed P2P offer for an already completed transfer");
                             continue;
+                        }
+                        // A process may exit after persisting the final chunk bitmap
+                        // but before renaming the partial file. Finalize that fully
+                        // received transfer directly on replay without requiring a
+                        // fresh provider response.
+                        if offer.protocol_version == 3 {
+                            match resume_store::prepare(&downloads_dir, &offer).await {
+                                Ok(mut files) if files.received_chunks.iter().all(|received| *received) => {
+                                    match resume_store::finalize(&downloads_dir, &offer, &mut files).await {
+                                        Ok(path) => {
+                                            completed_transfer_ids.insert(offer.transfer_id.clone());
+                                            if let Err(error) = save_completed_transfer_ids(
+                                                &completed_transfer_ids_path,
+                                                &completed_transfer_ids,
+                                            ).await {
+                                                warn!(%error, transfer_id = %offer.transfer_id, "finalized replayed download but could not persist completion receipt");
+                                            }
+                                            let _ = download_updates.send(format!("Finalized resumed download {} to {}", offer.filename, path.display()));
+                                            let _ = transfer_updates.send(transfer::TransferProgress {
+                                                transfer_id: offer.transfer_id.clone(),
+                                                filename: offer.filename.clone(),
+                                                direction: transfer::TransferDirection::Incoming,
+                                                phase: transfer::TransferPhase::Complete,
+                                                completed_bytes: offer.total_bytes,
+                                                total_bytes: offer.total_bytes,
+                                            });
+                                            continue;
+                                        }
+                                        Err(error) => warn!(%error, transfer_id = %offer.transfer_id, "fully marked P2P partial could not be finalized; retrying missing chunks"),
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(error) => warn!(%error, transfer_id = %offer.transfer_id, "could not inspect existing P2P resume state; starting a fresh receive state"),
+                            }
                         }
                         if !server_mode && bootstrap_ids.is_empty() && attempt == 0 {
                             // A client may still search for providers. Its lookup below
@@ -926,7 +1103,7 @@ async fn run_node(
                             completed_bytes: 0,
                             total_bytes: offer.total_bytes,
                         });
-                        let query = swarm.behaviour_mut().kademlia.get_providers(provider_key(&offer.sha256));
+                        let query = swarm.behaviour_mut().kademlia.get_providers(provider_key(&offer.sha256, offer.protocol_version));
                         pending_offer_queries.insert(query, (offer, attempt));
                     }
                     Command::AddBootstrap(address) => {
@@ -1268,19 +1445,43 @@ async fn run_node(
                         ..
                     })) => {
                         if let Some((offer, attempt)) = pending_offer_queries.get_mut(&id) {
-                            let records = swarm.behaviour_mut().kademlia.store_mut().providers(&provider_key(&offer.sha256));
+                            let records = swarm.behaviour_mut().kademlia.store_mut().providers(&provider_key(&offer.sha256, offer.protocol_version));
                             let address_map: HashMap<libp2p::PeerId, Vec<Multiaddr>> = records
                                 .into_iter()
                                 .map(|record| (record.provider, record.addresses))
                                 .collect();
-                            let entry = downloads.entry(offer.transfer_id.clone()).or_insert_with(|| DownloadState {
-                                offer: offer.clone(),
-                                providers: Vec::new(),
-                                provider_addresses: HashMap::new(),
-                                provider_index: 0,
-                                next_chunk: 0,
-                                ciphertext: None,
-                            });
+                            if !downloads.contains_key(&offer.transfer_id) {
+                                let resume_files = if offer.protocol_version == 3 {
+                                    match resume_store::prepare(&downloads_dir, offer).await {
+                                        Ok(files) => Some(files),
+                                        Err(error) => {
+                                            warn!(%error, transfer_id = %offer.transfer_id, "could not prepare disk-backed P2P resume state");
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
+                                let received_chunks = resume_files.as_ref()
+                                    .map(|files| files.received_chunks.clone())
+                                    .unwrap_or_else(|| vec![false; offer.total_chunks as usize]);
+                                let next_chunk = received_chunks.iter().position(|received| !received)
+                                    .unwrap_or(offer.total_chunks as usize) as u32;
+                                downloads.insert(offer.transfer_id.clone(), DownloadState {
+                                    offer: offer.clone(),
+                                    providers: Vec::new(),
+                                    provider_addresses: HashMap::new(),
+                                    provider_index: 0,
+                                    next_chunk,
+                                    ciphertext: None,
+                                    received_chunks,
+                                    in_flight_chunks: HashSet::new(),
+                                    resume_files,
+                                });
+                            }
+                            let Some(entry) = downloads.get_mut(&offer.transfer_id) else {
+                                continue;
+                            };
                             for provider in providers {
                                 if provider != *swarm.local_peer_id() && !entry.providers.contains(&provider) {
                                     entry.providers.push(provider);
@@ -1289,15 +1490,21 @@ async fn run_node(
                                     entry.provider_addresses.insert(provider, addresses.clone());
                                 }
                             }
-                            if entry.next_chunk == 0 && !entry.providers.is_empty() && pending_requests.values().all(|request| request.transfer_id != offer.transfer_id) {
+                            if !entry.providers.is_empty()
+                                && pending_requests.values().all(|request| request.transfer_id != offer.transfer_id)
+                            {
                                 start_next_batch(&mut swarm, entry, &mut pending_requests);
-                                let _ = download_updates.send(format!("Found {} provider(s) for {}; starting direct download…", entry.providers.len(), offer.filename));
+                                let completed_bytes = completed_plaintext_bytes(&entry.offer, &entry.received_chunks);
+                                let _ = download_updates.send(format!(
+                                    "Found {} provider(s) for {}; resuming direct download…",
+                                    entry.providers.len(), offer.filename
+                                ));
                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
                                     filename: offer.filename.clone(),
                                     direction: transfer::TransferDirection::Incoming,
                                     phase: transfer::TransferPhase::Transferring,
-                                    completed_bytes: 0,
+                                    completed_bytes,
                                     total_bytes: offer.total_bytes,
                                 });
                             }
@@ -1327,6 +1534,16 @@ async fn run_node(
                                     completed_bytes: 0,
                                     total_bytes: offer.total_bytes,
                                 });
+                                if offer.total_bytes <= transfer::MATRIX_MAX_FILE_SIZE as u64 {
+                                    let _ = command_sender.send(Command::RequestMatrixFallback {
+                                        transfer_id: offer.transfer_id.clone(),
+                                    }).await;
+                                } else {
+                                    let _ = download_updates.send(format!(
+                                        "Matrix fallback is unavailable for {} because it exceeds the 512 MiB Matrix transfer limit.",
+                                        offer.filename
+                                    ));
+                                }
                             }
                         }
                     }
@@ -1344,73 +1561,41 @@ async fn run_node(
                                         && response.first_chunk == pending.first_chunk
                                         && response.chunks.len() == pending.chunk_count as usize;
                                     if valid {
-                                        if let Some(state) = downloads.get_mut(&pending.transfer_id) {
-                                            let mut batch_ok = true;
-                                            for (offset, chunk) in response.chunks.iter().enumerate() {
-                                                if chunk.index != pending.first_chunk + offset as u32 {
-                                                    batch_ok = false;
-                                                    break;
+                                        let accepted = if let Some(state) = downloads.get_mut(&pending.transfer_id) {
+                                            accept_download_batch(state, &pending, &response.chunks).await
+                                        } else {
+                                            Err(anyhow::anyhow!("download state disappeared while a request was in flight"))
+                                        };
+                                        match accepted {
+                                            Ok(complete) => {
+                                                if let Some(state) = downloads.get_mut(&pending.transfer_id) {
+                                                    let completed_bytes = completed_plaintext_bytes(&state.offer, &state.received_chunks);
+                                                    let _ = transfer_updates.send(transfer::TransferProgress {
+                                                        transfer_id: state.offer.transfer_id.clone(),
+                                                        filename: state.offer.filename.clone(),
+                                                        direction: transfer::TransferDirection::Incoming,
+                                                        phase: transfer::TransferPhase::Transferring,
+                                                        completed_bytes,
+                                                        total_bytes: state.offer.total_bytes,
+                                                    });
                                                 }
-                                                match transfer::validate_offer_chunk(&state.offer, chunk) {
-                                                    Ok(ciphertext) => {
-                                                        if state.ciphertext.is_none() {
-                                                            let capacity = match usize::try_from(state.offer.encrypted_bytes) {
-                                                                Ok(capacity) => capacity,
-                                                                Err(_) => {
-                                                                    batch_ok = false;
-                                                                    break;
-                                                                }
-                                                            };
-                                                            state.ciphertext = Some(vec![0_u8; capacity]);
-                                                        }
-                                                        let offset = chunk.index as usize * transfer::CHUNK_SIZE;
-                                                        let end = offset + ciphertext.len();
-                                                        let Some(destination) = state
-                                                            .ciphertext
-                                                            .as_mut()
-                                                            .and_then(|buffer| buffer.get_mut(offset..end))
-                                                        else {
-                                                            batch_ok = false;
-                                                            break;
+                                                if complete {
+                                                    if let Some(mut finished) = downloads.remove(&pending.transfer_id) {
+                                                        let result = if finished.offer.protocol_version == 3 {
+                                                            match finished.resume_files.as_mut() {
+                                                                Some(files) => resume_store::finalize(&downloads_dir, &finished.offer, files).await,
+                                                                None => Err(anyhow::anyhow!("streaming download has no resume metadata")),
+                                                            }
+                                                        } else {
+                                                            match finished.ciphertext {
+                                                                Some(ciphertext) => transfer::save_verified_offer(&downloads_dir, &finished.offer, ciphertext).await,
+                                                                None => Err(anyhow::anyhow!("completed v2 download has no ciphertext buffer")),
+                                                            }
                                                         };
-                                                        destination.copy_from_slice(&ciphertext);
-                                                    }
-                                                    Err(error) => {
-                                                        warn!(%error, "provider returned an invalid encrypted chunk");
-                                                        batch_ok = false;
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                            if batch_ok {
-                                                state.next_chunk = pending.first_chunk + pending.chunk_count;
-                                                let completed_bytes = (state.next_chunk as u64)
-                                                    .saturating_mul(transfer::CHUNK_SIZE as u64)
-                                                    .min(state.offer.total_bytes);
-                                                let _ = transfer_updates.send(transfer::TransferProgress {
-                                                    transfer_id: state.offer.transfer_id.clone(),
-                                                    filename: state.offer.filename.clone(),
-                                                    direction: transfer::TransferDirection::Incoming,
-                                                    phase: transfer::TransferPhase::Transferring,
-                                                    completed_bytes,
-                                                    total_bytes: state.offer.total_bytes,
-                                                });
-                                                if state.next_chunk < state.offer.total_chunks {
-                                                    start_next_batch(&mut swarm, state, &mut pending_requests);
-                                                } else if let Some(ciphertext) = state.ciphertext.take() {
-                                                    let finished = downloads.remove(&pending.transfer_id).expect("download state exists");
-                                                    let result = transfer::save_verified_offer(
-                                                        &downloads_dir,
-                                                        &finished.offer,
-                                                        ciphertext,
-                                                    ).await;
                                                         match result {
                                                             Ok(path) => {
                                                                 completed_transfer_ids.insert(finished.offer.transfer_id.clone());
-                                                                if let Err(error) = save_completed_transfer_ids(
-                                                                    &completed_transfer_ids_path,
-                                                                    &completed_transfer_ids,
-                                                                ).await {
+                                                                if let Err(error) = save_completed_transfer_ids(&completed_transfer_ids_path, &completed_transfer_ids).await {
                                                                     warn!(%error, transfer_id = %finished.offer.transfer_id, "download succeeded but completed-transfer journal could not be saved; the offer may replay after restart");
                                                                 }
                                                                 let _ = download_updates.send(format!("Downloaded {} from {} to {}", finished.offer.filename, pending.provider, path.display()));
@@ -1430,32 +1615,23 @@ async fn run_node(
                                                                     filename: finished.offer.filename.clone(),
                                                                     direction: transfer::TransferDirection::Incoming,
                                                                     phase: transfer::TransferPhase::Failed,
-                                                                    completed_bytes: finished.offer.total_bytes,
+                                                                    completed_bytes: completed_plaintext_bytes(&finished.offer, &finished.received_chunks),
                                                                     total_bytes: finished.offer.total_bytes,
                                                                 });
                                                             }
                                                         }
                                                     }
-                                            } else {
-                                                retry_provider(
-                                                    &mut swarm,
-                                                    &mut downloads,
-                                                    &mut pending_requests,
-                                                    &pending.transfer_id,
-                                                    &download_updates,
-                                                    &transfer_updates,
-                                                );
+                                                } else if let Some(state) = downloads.get_mut(&pending.transfer_id) {
+                                                    start_next_batch(&mut swarm, state, &mut pending_requests);
+                                                }
+                                            }
+                                            Err(error) => {
+                                                warn!(%error, provider = %pending.provider, "provider response failed validation or disk write");
+                                                retry_provider(&mut swarm, &mut downloads, &mut pending_requests, pending, &download_updates, &transfer_updates, &command_sender);
                                             }
                                         }
                                     } else {
-                                        retry_provider(
-                                            &mut swarm,
-                                            &mut downloads,
-                                            &mut pending_requests,
-                                            &pending.transfer_id,
-                                            &download_updates,
-                                            &transfer_updates,
-                                        );
+                                        retry_provider(&mut swarm, &mut downloads, &mut pending_requests, pending, &download_updates, &transfer_updates, &command_sender);
                                     }
                                 }
                             }
@@ -1472,9 +1648,10 @@ async fn run_node(
                                 &mut swarm,
                                 &mut downloads,
                                 &mut pending_requests,
-                                &pending.transfer_id,
+                                pending,
                                 &download_updates,
                                 &transfer_updates,
+                                &command_sender,
                             );
                         }
                     }
@@ -1545,12 +1722,12 @@ fn promote_to_server(swarm: &mut libp2p::Swarm<Behaviour>) {
 
 fn publish_pending_providers(
     swarm: &mut libp2p::Swarm<Behaviour>,
-    pending_providers: &mut Vec<String>,
+    pending_providers: &mut Vec<(String, u8)>,
 ) {
-    for digest in pending_providers.drain(..) {
-        match swarm.behaviour_mut().kademlia.start_providing(provider_key(&digest)) {
-            Ok(query) => info!(?query, %digest, "announced queued file provider in Kademlia"),
-            Err(error) => warn!(%error, %digest, "could not announce queued file provider in Kademlia"),
+    for (digest, protocol_version) in pending_providers.drain(..) {
+        match swarm.behaviour_mut().kademlia.start_providing(provider_key(&digest, protocol_version)) {
+            Ok(query) => info!(?query, %digest, protocol_version, "announced queued file provider in Kademlia"),
+            Err(error) => warn!(%error, protocol_version, "could not announce queued file provider in Kademlia"),
         }
     }
 }
@@ -1560,60 +1737,229 @@ fn start_next_batch(
     state: &mut DownloadState,
     pending: &mut HashMap<request_response::OutboundRequestId, PendingFileRequest>,
 ) {
-    if state.providers.is_empty() || state.provider_index >= state.providers.len() {
+    if state.providers.is_empty() {
         return;
     }
-    let first_chunk = state.next_chunk;
-    let chunk_count = MAX_BATCH_CHUNKS.min(state.offer.total_chunks - first_chunk);
-    let request = FileRequest {
-        sha256: state.offer.sha256.clone(),
-        transfer_id: state.offer.transfer_id.clone(),
-        capability_b64: state.offer.capability_b64.clone(),
-        first_chunk,
-        chunk_count,
-    };
-    let provider = state.providers[state.provider_index];
-    let addresses = state.provider_addresses.get(&provider).cloned().unwrap_or_default();
-    let request_id = swarm.behaviour_mut().file_transfer.send_request_with_addresses(&provider, request, addresses);
-    pending.insert(request_id, PendingFileRequest {
-        transfer_id: state.offer.transfer_id.clone(),
-        provider,
-        first_chunk,
-        chunk_count,
-    });
+
+    loop {
+        let active_for_transfer = pending.values()
+            .filter(|request| request.transfer_id == state.offer.transfer_id)
+            .count();
+        if active_for_transfer >= MAX_PARALLEL_BATCHES {
+            break;
+        }
+
+        let active_peers: HashSet<libp2p::PeerId> = pending.values()
+            .filter(|request| request.transfer_id == state.offer.transfer_id)
+            .map(|request| request.provider)
+            .collect();
+        let Some(provider_offset) = (0..state.providers.len())
+            .map(|offset| (state.provider_index + offset) % state.providers.len())
+            .find(|index| !active_peers.contains(&state.providers[*index]))
+        else {
+            break;
+        };
+        let provider = state.providers[provider_offset];
+
+        let Some(first_chunk) = (state.next_chunk..state.offer.total_chunks)
+            .chain(0..state.next_chunk)
+            .find(|index| !state.received_chunks[*index as usize] && !state.in_flight_chunks.contains(index))
+        else {
+            break;
+        };
+        let mut chunk_count = 0_u32;
+        while chunk_count < MAX_BATCH_CHUNKS
+            && first_chunk + chunk_count < state.offer.total_chunks
+            && !state.received_chunks[(first_chunk + chunk_count) as usize]
+            && !state.in_flight_chunks.contains(&(first_chunk + chunk_count))
+        {
+            chunk_count += 1;
+        }
+        if chunk_count == 0 {
+            break;
+        }
+
+        let request = FileRequest {
+            protocol_version: state.offer.protocol_version,
+            sha256: state.offer.sha256.clone(),
+            transfer_id: state.offer.transfer_id.clone(),
+            capability_b64: state.offer.capability_b64.clone(),
+            first_chunk,
+            chunk_count,
+        };
+        let addresses = state.provider_addresses.get(&provider).cloned().unwrap_or_default();
+        let request_id = swarm.behaviour_mut().file_transfer
+            .send_request_with_addresses(&provider, request, addresses);
+        pending.insert(request_id, PendingFileRequest {
+            transfer_id: state.offer.transfer_id.clone(),
+            provider,
+            first_chunk,
+            chunk_count,
+        });
+        for index in first_chunk..first_chunk + chunk_count {
+            state.in_flight_chunks.insert(index);
+        }
+        state.provider_index = (provider_offset + 1) % state.providers.len();
+        state.next_chunk = first_chunk + chunk_count;
+    }
+}
+
+
+fn completed_plaintext_bytes(offer: &FileOffer, received: &[bool]) -> u64 {
+    received.iter().enumerate().filter(|(_, done)| **done).fold(0_u64, |total, (index, _)| {
+        let offset = (index as u64).saturating_mul(transfer::CHUNK_SIZE as u64);
+        total.saturating_add(offer.total_bytes.saturating_sub(offset).min(transfer::CHUNK_SIZE as u64))
+    })
+}
+
+async fn accept_download_batch(
+    state: &mut DownloadState,
+    pending: &PendingFileRequest,
+    chunks: &[EncryptedChunk],
+) -> Result<bool> {
+    if chunks.len() != pending.chunk_count as usize {
+        bail!("provider returned an incomplete chunk batch");
+    }
+
+    let mut newly_received = Vec::<usize>::new();
+    let mut processing_error = None;
+
+    for (offset, chunk) in chunks.iter().enumerate() {
+        let result: Result<()> = async {
+            let expected_index = pending.first_chunk + offset as u32;
+            if chunk.index != expected_index {
+                bail!("provider returned chunks out of order");
+            }
+            let index = chunk.index as usize;
+            let ciphertext = transfer::validate_offer_chunk(&state.offer, chunk)?;
+
+            if state.offer.protocol_version == 3 {
+                let plaintext = transfer::decrypt_p2p_chunk(&state.offer, chunk.index, &ciphertext)?;
+                let plaintext_offset = (chunk.index as u64)
+                    .checked_mul(transfer::CHUNK_SIZE as u64)
+                    .context("plaintext chunk offset overflow")?;
+                let resume = state.resume_files.as_mut()
+                    .context("streaming transfer has no disk-backed resume state")?;
+                resume_store::write_chunk(&resume.partial_path, plaintext_offset, &plaintext).await?;
+                if !state.received_chunks[index] {
+                    state.received_chunks[index] = true;
+                    resume.received_chunks[index] = true;
+                    newly_received.push(index);
+                }
+            } else {
+                if state.ciphertext.is_none() {
+                    let capacity = usize::try_from(state.offer.encrypted_bytes)
+                        .context("encrypted P2P file size does not fit this platform")?;
+                    state.ciphertext = Some(vec![0_u8; capacity]);
+                }
+                if !state.received_chunks[index] {
+                    let buffer_offset = index.checked_mul(transfer::CHUNK_SIZE)
+                        .context("ciphertext chunk offset overflow")?;
+                    let end = buffer_offset.checked_add(ciphertext.len())
+                        .context("ciphertext chunk end overflow")?;
+                    let destination = state.ciphertext.as_mut()
+                        .and_then(|buffer| buffer.get_mut(buffer_offset..end))
+                        .context("provider chunk exceeds the v2 ciphertext buffer")?;
+                    destination.copy_from_slice(&ciphertext);
+                    state.received_chunks[index] = true;
+                    newly_received.push(index);
+                }
+            }
+            state.in_flight_chunks.remove(&chunk.index);
+            Ok(())
+        }.await;
+
+        if let Err(error) = result {
+            processing_error = Some(error);
+            break;
+        }
+    }
+
+    if let Some(resume) = state.resume_files.as_mut()
+        && let Err(error) = resume_store::save_progress(&state.offer, resume).await
+    {
+        // Do not claim a chunk is resumably complete unless the updated bitmap
+        // was durably committed. Its bytes can safely be requested again.
+        for index in newly_received {
+            state.received_chunks[index] = false;
+            resume.received_chunks[index] = false;
+        }
+        state.next_chunk = state.received_chunks.iter().position(|received| !received)
+            .unwrap_or(state.offer.total_chunks as usize) as u32;
+        return Err(error);
+    }
+
+    state.next_chunk = state.received_chunks.iter().position(|received| !received)
+        .unwrap_or(state.offer.total_chunks as usize) as u32;
+
+    if let Some(error) = processing_error {
+        return Err(error);
+    }
+    Ok(state.received_chunks.iter().all(|received| *received))
 }
 
 fn retry_provider(
     swarm: &mut libp2p::Swarm<Behaviour>,
     downloads: &mut HashMap<String, DownloadState>,
     pending: &mut HashMap<request_response::OutboundRequestId, PendingFileRequest>,
-    transfer_id: &str,
+    failed_request: PendingFileRequest,
     updates: &broadcast::Sender<String>,
     transfer_updates: &broadcast::Sender<transfer::TransferProgress>,
+    command_sender: &mpsc::Sender<Command>,
 ) {
+    let transfer_id = failed_request.transfer_id.as_str();
+    let failed_provider = failed_request.provider;
     if let Some(state) = downloads.get_mut(transfer_id) {
-        state.provider_index += 1;
+        for index in failed_request.first_chunk..failed_request.first_chunk.saturating_add(failed_request.chunk_count) {
+            state.in_flight_chunks.remove(&index);
+        }
+        state.providers.retain(|provider| *provider != failed_provider);
+        state.provider_addresses.remove(&failed_provider);
+
+        let cancelled: Vec<(u32, u32)> = pending.values()
+            .filter(|request| request.transfer_id == transfer_id && request.provider == failed_provider)
+            .map(|request| (request.first_chunk, request.chunk_count))
+            .collect();
+        for (first_chunk, chunk_count) in &cancelled {
+            for index in *first_chunk..first_chunk.saturating_add(*chunk_count) {
+                state.in_flight_chunks.remove(&index);
+            }
+        }
+        pending.retain(|_, request| !(request.transfer_id == transfer_id && request.provider == failed_provider));
         state.next_chunk = 0;
-        state.ciphertext = None;
-        pending.retain(|_, request| request.transfer_id != transfer_id);
-        if state.provider_index < state.providers.len() {
-            let _ = updates.send(format!("Retrying {} from another provider…", state.offer.filename));
+
+        if !state.providers.is_empty() {
+            let _ = updates.send(format!(
+                "Provider {failed_provider} failed; continuing {} across remaining providers…",
+                state.offer.filename
+            ));
             start_next_batch(swarm, state, pending);
         } else {
-            let failed = transfer::TransferProgress {
-                transfer_id: state.offer.transfer_id.clone(),
-                filename: state.offer.filename.clone(),
-                direction: transfer::TransferDirection::Incoming,
-                phase: transfer::TransferPhase::Failed,
-                completed_bytes: (state.next_chunk as u64)
-                    .saturating_mul(transfer::CHUNK_SIZE as u64)
-                    .min(state.offer.total_bytes),
-                total_bytes: state.offer.total_bytes,
-            };
-            let name = state.offer.filename.clone();
-            downloads.remove(transfer_id);
-            let _ = updates.send(format!("All providers failed for {name}."));
-            let _ = transfer_updates.send(failed);
+            let active_requests = pending.values().any(|request| request.transfer_id == transfer_id);
+            if !active_requests {
+                let failed = transfer::TransferProgress {
+                    transfer_id: state.offer.transfer_id.clone(),
+                    filename: state.offer.filename.clone(),
+                    direction: transfer::TransferDirection::Incoming,
+                    phase: transfer::TransferPhase::Failed,
+                    completed_bytes: completed_plaintext_bytes(&state.offer, &state.received_chunks),
+                    total_bytes: state.offer.total_bytes,
+                };
+                let name = state.offer.filename.clone();
+                let fallback_allowed = state.offer.total_bytes <= transfer::MATRIX_MAX_FILE_SIZE as u64;
+                downloads.remove(transfer_id);
+                let _ = updates.send(format!("All providers failed for {name}; verified partial chunks remain resumable."));
+                if fallback_allowed {
+                    let sender = command_sender.clone();
+                    let transfer_id = transfer_id.to_owned();
+                    tokio::spawn(async move {
+                        let _ = sender.send(Command::RequestMatrixFallback { transfer_id }).await;
+                    });
+                } else {
+                    let _ = updates.send(format!("Matrix fallback is unavailable for {name} because it exceeds the 512 MiB limit."));
+                }
+                let _ = transfer_updates.send(failed);
+            }
         }
     }
 }
@@ -1633,7 +1979,8 @@ async fn serve_file_request(
     let Some(shared) = files.get(&request.transfer_id) else {
         return fail("transfer is not available on this provider".to_owned());
     };
-    if request.sha256 != shared.offer.sha256
+    if request.protocol_version != shared.offer.protocol_version
+        || request.sha256 != shared.offer.sha256
         || request.capability_b64 != shared.offer.capability_b64
         || request.chunk_count == 0
         || request.chunk_count > MAX_BATCH_CHUNKS
@@ -1650,9 +1997,10 @@ async fn serve_file_request(
     };
     let mut chunks = Vec::with_capacity(request.chunk_count as usize);
     for index in request.first_chunk..request.first_chunk + request.chunk_count {
-        let offset = index as u64 * transfer::CHUNK_SIZE as u64;
-        let length = shared.offer.encrypted_bytes.saturating_sub(offset)
-            .min(transfer::CHUNK_SIZE as u64) as usize;
+        let (offset, length, _) = match transfer::p2p_chunk_bounds(&shared.offer, index) {
+            Ok(bounds) => bounds,
+            Err(error) => return fail(format!("invalid requested chunk: {error:#}")),
+        };
         let mut ciphertext = vec![0; length];
         if file.seek(std::io::SeekFrom::Start(offset)).await.is_err()
             || file.read_exact(&mut ciphertext).await.is_err()
@@ -1726,17 +2074,289 @@ async fn save_completed_transfer_ids(path: &Path, ids: &HashSet<String>) -> Resu
     Ok(())
 }
 
-fn provider_key(digest: &str) -> kad::RecordKey {
-    let key = format!("thematrix:file:v2:{digest}");
+fn provider_key(digest: &str, protocol_version: u8) -> kad::RecordKey {
+    let key = format!("thematrix:file:v{protocol_version}:{digest}");
     kad::RecordKey::new(&key)
 }
 
 
 #[cfg(test)]
 mod tests {
-    use super::{load_completed_transfer_ids, load_or_create_identity, save_completed_transfer_ids};
-    use std::collections::HashSet;
+    use super::*;
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    use std::collections::{HashMap, HashSet};
+    use std::time::Duration;
 
+    type TestFileTransfer = request_response::json::Behaviour<FileRequest, FileResponse>;
+
+    async fn test_file_swarm() -> Result<(libp2p::Swarm<TestFileTransfer>, Multiaddr)> {
+        let mut swarm = SwarmBuilder::with_new_identity()
+            .with_tokio()
+            .with_tcp(
+                tcp::Config::default(),
+                noise::Config::new,
+                yamux::Config::default,
+            )?
+            .with_behaviour(|_| {
+                TestFileTransfer::new(
+                    [(
+                        StreamProtocol::new(FILE_TRANSFER_PROTOCOL_V3),
+                        request_response::ProtocolSupport::Full,
+                    )],
+                    request_response::Config::default(),
+                )
+            })?
+            .build();
+        swarm.listen_on("/ip4/127.0.0.1/tcp/0".parse()?)?;
+        let address = loop {
+            if let libp2p::swarm::SwarmEvent::NewListenAddr { address, .. } =
+                swarm.select_next_some().await
+            {
+                break address;
+            }
+        };
+        Ok((swarm, address))
+    }
+
+
+    #[tokio::test]
+    async fn valid_chunks_from_rejected_batch_are_persisted_for_resume() {
+        use base64::engine::general_purpose::STANDARD;
+
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-partial-batch-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.expect("create test directory");
+
+        let plaintext = vec![0x6b_u8; transfer::CHUNK_SIZE + 5];
+        let digest = hex::encode(sha2::Sha256::digest(&plaintext));
+        let (key, nonce_prefix) = crate::crypto::generate_transfer_material().expect("generate key");
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let total_chunks = 2;
+        let offer = FileOffer {
+            protocol_version: 3,
+            transfer_id: transfer_id.clone(),
+            filename: "partial-batch.bin".to_owned(),
+            total_bytes: plaintext.len() as u64,
+            encrypted_bytes: plaintext.len() as u64 + (2 * crate::crypto::GCM_TAG_LEN) as u64,
+            total_chunks,
+            sha256: digest.clone(),
+            key_b64: STANDARD.encode(key.0),
+            nonce_b64: STANDARD.encode(nonce_prefix),
+            capability_b64: STANDARD.encode([0x41_u8; 32]),
+        };
+
+        let mut chunks = Vec::new();
+        for (index, plaintext_chunk) in plaintext.chunks(transfer::CHUNK_SIZE).enumerate() {
+            let aad = crate::crypto::aad_for_stream_chunk(
+                &transfer_id,
+                plaintext.len() as u64,
+                total_chunks,
+                &digest,
+                index as u32,
+                plaintext_chunk.len(),
+            );
+            let nonce = crate::crypto::nonce_for(nonce_prefix, index as u64);
+            let mut ciphertext = crate::crypto::encrypt_chunk(
+                &key,
+                &nonce,
+                &aad,
+                plaintext_chunk,
+            ).expect("encrypt test chunk");
+            if index == 1 {
+                ciphertext[0] ^= 0x80;
+            }
+            chunks.push(EncryptedChunk {
+                index: index as u32,
+                ciphertext_b64: STANDARD.encode(ciphertext),
+            });
+        }
+
+        let resume_files = resume_store::prepare(&directory, &offer)
+            .await.expect("prepare partial download");
+        let provider = libp2p::PeerId::random();
+        let pending = PendingFileRequest {
+            transfer_id: transfer_id.clone(),
+            provider,
+            first_chunk: 0,
+            chunk_count: 2,
+        };
+        let mut state = DownloadState {
+            offer: offer.clone(),
+            providers: vec![provider],
+            provider_addresses: HashMap::new(),
+            provider_index: 0,
+            next_chunk: 0,
+            ciphertext: None,
+            received_chunks: vec![false; total_chunks as usize],
+            in_flight_chunks: HashSet::from([0, 1]),
+            resume_files: Some(resume_files),
+        };
+
+        let result = accept_download_batch(&mut state, &pending, &chunks).await;
+        assert!(result.is_err(), "tampered second chunk must reject the batch");
+        assert_eq!(state.received_chunks, vec![true, false]);
+        assert_eq!(state.next_chunk, 1);
+
+        let resumed = resume_store::prepare(&directory, &offer)
+            .await.expect("reload partially accepted batch");
+        assert_eq!(resumed.received_chunks, vec![true, false]);
+        let partial = tokio::fs::read(&resumed.partial_path).await
+            .expect("read partial plaintext file");
+        assert_eq!(&partial[..transfer::CHUNK_SIZE], &plaintext[..transfer::CHUNK_SIZE]);
+
+        tokio::fs::remove_dir_all(&directory).await.expect("remove test directory");
+    }
+
+    #[tokio::test]
+    async fn three_node_tcp_test_downloads_authenticated_chunks_from_two_providers() {
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-three-node-{}", uuid::Uuid::new_v4()));
+        let snapshot_b = directory.join("provider-b.enc");
+        let snapshot_c = directory.join("provider-c.enc");
+        tokio::fs::create_dir_all(&directory).await.expect("create test directory");
+
+        let plaintext = vec![0x5a_u8; transfer::CHUNK_SIZE + 7];
+        let digest = hex::encode(sha2::Sha256::digest(&plaintext));
+        let (key, nonce_prefix) = crate::crypto::generate_transfer_material().expect("generate key");
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let total_chunks = 2;
+        let encrypted_bytes = plaintext.len() as u64 + (2 * crate::crypto::GCM_TAG_LEN) as u64;
+        let offer = FileOffer {
+            protocol_version: 3,
+            transfer_id: transfer_id.clone(),
+            filename: "three-node.bin".to_owned(),
+            total_bytes: plaintext.len() as u64,
+            encrypted_bytes,
+            total_chunks,
+            sha256: digest.clone(),
+            key_b64: base64::engine::general_purpose::STANDARD.encode(key.0),
+            nonce_b64: base64::engine::general_purpose::STANDARD.encode(nonce_prefix),
+            capability_b64: base64::engine::general_purpose::STANDARD.encode([0x33_u8; 32]),
+        };
+
+        let mut encrypted_snapshot = Vec::new();
+        for (index, chunk) in plaintext.chunks(transfer::CHUNK_SIZE).enumerate() {
+            let aad = crate::crypto::aad_for_stream_chunk(
+                &transfer_id,
+                plaintext.len() as u64,
+                total_chunks,
+                &digest,
+                index as u32,
+                chunk.len(),
+            );
+            let nonce = crate::crypto::nonce_for(nonce_prefix, index as u64);
+            encrypted_snapshot.extend(
+                crate::crypto::encrypt_chunk(&key, &nonce, &aad, chunk)
+                    .expect("encrypt provider chunk"),
+            );
+        }
+        assert_eq!(encrypted_snapshot.len() as u64, offer.encrypted_bytes);
+        tokio::fs::write(&snapshot_b, &encrypted_snapshot).await.expect("write provider B snapshot");
+        tokio::fs::write(&snapshot_c, &encrypted_snapshot).await.expect("write provider C snapshot");
+
+        let (mut receiver, _) = test_file_swarm().await.expect("start receiver TCP swarm");
+        let (mut provider_b, address_b) = test_file_swarm().await.expect("start provider B TCP swarm");
+        let (mut provider_c, address_c) = test_file_swarm().await.expect("start provider C TCP swarm");
+        let peer_b = *provider_b.local_peer_id();
+        let peer_c = *provider_c.local_peer_id();
+
+        let files_b = HashMap::from([(
+            transfer_id.clone(),
+            SharedFile { offer: offer.clone(), path: snapshot_b },
+        )]);
+        let files_c = HashMap::from([(
+            transfer_id.clone(),
+            SharedFile { offer: offer.clone(), path: snapshot_c },
+        )]);
+
+        let request_b = FileRequest {
+            protocol_version: 3,
+            sha256: digest.clone(),
+            transfer_id: transfer_id.clone(),
+            capability_b64: offer.capability_b64.clone(),
+            first_chunk: 0,
+            chunk_count: 1,
+        };
+        let request_c = FileRequest {
+            protocol_version: 3,
+            sha256: digest,
+            transfer_id,
+            capability_b64: offer.capability_b64.clone(),
+            first_chunk: 1,
+            chunk_count: 1,
+        };
+        receiver.behaviour_mut().send_request_with_addresses(
+            &peer_b, request_b, vec![address_b],
+        );
+        receiver.behaviour_mut().send_request_with_addresses(
+            &peer_c, request_c, vec![address_c],
+        );
+
+        let mut returned_chunks = Vec::new();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while returned_chunks.len() < 2 {
+                tokio::select! {
+                    event = receiver.select_next_some() => {
+                        if let libp2p::swarm::SwarmEvent::Behaviour(
+                            request_response::Event::Message {
+                                peer,
+                                message: request_response::Message::Response { response, .. },
+                                ..
+                            }
+                        ) = event {
+                            assert!(response.error.is_none(), "provider returned an error: {:?}", response.error);
+                            assert_eq!(response.sha256, offer.sha256);
+                            returned_chunks.push((peer, response.chunks));
+                        }
+                    }
+                    event = provider_b.select_next_some() => {
+                        if let libp2p::swarm::SwarmEvent::Behaviour(
+                            request_response::Event::Message {
+                                peer,
+                                message: request_response::Message::Request { request, channel, .. },
+                                ..
+                            }
+                        ) = event {
+                            let response = serve_file_request(&files_b, peer, request).await;
+                            let _ = provider_b.behaviour_mut().send_response(channel, response);
+                        }
+                    }
+                    event = provider_c.select_next_some() => {
+                        if let libp2p::swarm::SwarmEvent::Behaviour(
+                            request_response::Event::Message {
+                                peer,
+                                message: request_response::Message::Request { request, channel, .. },
+                                ..
+                            }
+                        ) = event {
+                            let response = serve_file_request(&files_c, peer, request).await;
+                            let _ = provider_c.behaviour_mut().send_response(channel, response);
+                        }
+                    }
+                }
+            }
+        }).await.expect("three-node TCP transfer timed out");
+
+        assert!(returned_chunks.iter().any(|(peer, _)| *peer == peer_b));
+        assert!(returned_chunks.iter().any(|(peer, _)| *peer == peer_c));
+        let mut chunks = returned_chunks.into_iter()
+            .flat_map(|(_, chunks)| chunks)
+            .collect::<Vec<_>>();
+        chunks.sort_by_key(|chunk| chunk.index);
+        assert_eq!(chunks.len(), 2);
+        let mut reconstructed = Vec::new();
+        for chunk in chunks {
+            let ciphertext = transfer::validate_offer_chunk(&offer, &chunk)
+                .expect("validate provider response chunk");
+            reconstructed.extend(
+                transfer::decrypt_p2p_chunk(&offer, chunk.index, &ciphertext)
+                    .expect("authenticate provider response chunk"),
+            );
+        }
+        assert_eq!(reconstructed, plaintext);
+        tokio::fs::remove_dir_all(directory).await.expect("remove test directory");
+    }
 
     #[tokio::test]
     async fn libp2p_identity_is_persistent_across_worker_restarts() {

@@ -51,6 +51,45 @@ The Activity log offers an explicit diagnostics export. The report contains the 
 
 The report may still contain identifying metadata such as Matrix IDs, Peer IDs, IP addresses, and room-related log messages. Review it before sharing.
 
+## Persistent file providers and transfer v3
+
+The DHT worker maintains a local `provider-catalog.json` alongside the immutable encrypted files in `shared-files/`. Each catalog entry stores the P2P offer, a safe snapshot filename, and the SHA-256 digest of the encrypted snapshot. Catalog writes use a temporary file and rename; Unix permissions are restricted to owner read/write because the offer contains transfer key material and a provider capability.
+
+At worker startup, the catalog is loaded and each snapshot is checked against both the manifest's encrypted length and its recorded ciphertext digest. Missing or modified snapshots are pruned from the catalog and are not re-advertised. Valid entries are restored into the provider registry and queued for Kademlia re-advertisement when the node enters server mode. Kademlia's own provider record store remains in-memory; the local catalog is the durable source used to republish those records after restart.
+
+New P2P shares use transfer protocol v3. The sender computes the plaintext SHA-256 in a streaming pass, then encrypts the source in bounded 24 KiB chunks to an immutable encrypted snapshot. Every chunk uses AES-256-GCM with a unique nonce formed from a random per-file four-byte prefix and the chunk index. Authenticated additional data binds the chunk to the transfer ID, total plaintext length, chunk count, whole-file SHA-256, chunk index, and chunk plaintext length. Each ciphertext chunk includes its own 16-byte authentication tag.
+
+Receivers authenticate individual chunks before writing plaintext into a mode-0600 partial download. A sidecar resume record stores the transfer identity and completed-chunk bitmap. After restart, matching resume state is reloaded and only missing chunks are requested. After all chunks arrive, the client computes the full SHA-256 from disk, verifies the expected digest and length, then renames the partial file into Downloads. A corrupt or mismatched resume record is not trusted. The v2 P2P receive path remains available for older offers and retains its whole-file buffering behavior; new Matrix-message transfers remain v2.
+
+Provider discovery can return multiple providers. The scheduler maintains up to four concurrent request batches per transfer, with each active batch assigned to a different provider and containing at most four chunks. Requests are assigned only to missing, non-in-flight chunks. A failed provider is removed from that transfer's candidate list; outstanding requests to that peer are ignored and their chunks are reassigned to remaining providers. Already authenticated chunks remain on disk.
+
+## P2P-to-Matrix fallback
+
+When the receiver exhausts provider discovery retries or all providers fail, it posts a `THEMATRIX_P2P_FALLBACK/1 REQUEST <transfer-id>` control message to the encrypted Matrix room. The control message is accepted only from a locally authorized room member and is hidden from the ordinary chat timeline. Requests are replayed from room history so a sender that was offline can respond after reconnecting.
+
+A sender fulfills a request only when its local provider registry still contains that transfer ID and encrypted snapshot. The sender reconstructs plaintext into a temporary owner-only directory, authenticates each v3 chunk (or authenticates the legacy v2 whole-file ciphertext), verifies the complete plaintext SHA-256, and then re-encrypts it using the existing Matrix v2 transfer format. The Matrix manifest reuses the original transfer ID so the receiver's normal Matrix packet receiver can complete the fallback without creating a second logical transfer.
+
+Matrix v2 remains capped at 512 MiB. The receiver does not request Matrix fallback for larger files, and the sender checks the cap again before reconstruction. A fallback handoff is recorded locally so room-history replay does not restart the failed P2P attempt after a restart. The transfer can only be fulfilled while the sender retains the original provider snapshot; otherwise the sender reports a local fallback failure.
+
+## Relay service resource policy
+
+Relay-client behavior is always available. Acting as a Circuit Relay v2 server is disabled by default because the protocol does not authenticate relayed peers against Matrix room membership. Set `THEMATRIX_RELAY_SERVER=true` to enable relay serving.
+
+Default relay-server settings are 32 reservations total, one reservation per peer, eight concurrent circuits total, two circuits per peer, a one-hour maximum circuit duration, and a 64 GiB per-circuit byte budget. The following environment variables configure those limits:
+
+- `THEMATRIX_RELAY_MAX_RESERVATIONS`
+- `THEMATRIX_RELAY_MAX_RESERVATIONS_PER_PEER`
+- `THEMATRIX_RELAY_MAX_CIRCUITS`
+- `THEMATRIX_RELAY_MAX_CIRCUITS_PER_PEER`
+- `THEMATRIX_RELAY_MAX_CIRCUIT_SECONDS`
+- `THEMATRIX_RELAY_MAX_CIRCUIT_BYTES` (zero disables the byte counter)
+
+The byte budget applies per circuit, not to aggregate interface traffic. It is resource management, not peer authentication or a global bandwidth quota.
+
+## Remaining transport verification
+
+The automated tests cover provider-catalog persistence and tamper detection, v3 chunk authentication including empty files and tampering, disk resume and final digest verification, P2P snapshot reconstruction for Matrix fallback, and a three-swarm localhost TCP test that downloads different authenticated chunks from two providers concurrently. The three swarms run as test instances in one process; they do not establish separate-process interoperability, Kademlia provider-record propagation, QUIC, real NAT mappings, Circuit Relay reservations, or DCUtR. The manual topology verification matrix below remains required before release.
+
 ## Automated tests and multi-node verification
 
 The unit tests cover:

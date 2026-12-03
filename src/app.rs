@@ -1561,9 +1561,28 @@ fn network_view(state: &App) -> Element<'_, Message> {
     let network_status = if state.dht.is_none() { "DHT worker not running" }
         else if network_connected { "At least one libp2p connection is active" }
         else { "DHT worker running · waiting for peers" };
+    let relay_enabled = std::env::var("THEMATRIX_RELAY_SERVER")
+        .map(|value| value.eq_ignore_ascii_case("true") || value == "1")
+        .unwrap_or(false);
+    let relay_bytes = std::env::var("THEMATRIX_RELAY_MAX_CIRCUIT_BYTES")
+        .ok().and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(64_u64 * 1024 * 1024 * 1024);
+    let relay_status = if relay_enabled {
+        if relay_bytes == 0 {
+            "Relay server enabled · per-circuit byte budget unlimited".to_owned()
+        } else {
+            format!("Relay server enabled · per-circuit budget {}", format_bytes(relay_bytes))
+        }
+    } else {
+        "Relay server disabled · relay client remains available (THEMATRIX_RELAY_SERVER=true enables serving)".to_owned()
+    };
     container(column![
         row![
-            column![text("Network").size(25), text(network_status).size(12)].spacing(3),
+            column![
+                text("Network").size(25),
+                text(network_status).size(12),
+                text(relay_status).size(11),
+            ].spacing(3),
             space().width(Length::Fill),
             button("Close").on_press(Message::CloseNetwork),
         ],

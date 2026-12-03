@@ -42,7 +42,6 @@ pub fn nonce_for(prefix: [u8; NONCE_PREFIX_LEN], index: u64) -> [u8; NONCE_LEN] 
 
 // Legacy per-packet AEAD helpers remain available for receiving protocol v1
 // transfers. New transfers use one AEAD operation over the complete file.
-#[cfg(test)]
 pub fn encrypt_chunk(
     key: &TransferKey,
     nonce: &[u8; NONCE_LEN],
@@ -135,6 +134,20 @@ pub fn aad_for_file(
 ) -> Vec<u8> {
     format!(
         "thematrix:file:v2:{transfer_id}:{total_bytes}:{encrypted_bytes}:{chunks}:{sha256}"
+    )
+    .into_bytes()
+}
+
+pub fn aad_for_stream_chunk(
+    transfer_id: &str,
+    total_bytes: u64,
+    total_chunks: u32,
+    sha256: &str,
+    index: u32,
+    plaintext_len: usize,
+) -> Vec<u8> {
+    format!(
+        "thematrix:file:v3:{transfer_id}:{total_bytes}:{total_chunks}:{sha256}:{index}:{plaintext_len}"
     )
     .into_bytes()
 }

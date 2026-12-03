@@ -2,7 +2,7 @@
 
 TheMatrix is an experimental Rust desktop application for sharing files through end-to-end encrypted Matrix rooms. Its Iced desktop UI uses the Matrix Rust SDK for login, room membership, chat, synchronization, and room encryption. A libp2p overlay provides peer discovery and an optional peer-to-peer file-data path.
 
-> **Project status: alpha prototype.** The application and its network protocol are still evolving. The repository has unit tests, but there is no automated multi-device interoperability suite or independent security audit. Do not rely on it for high-value or highly sensitive data.
+> **Project status: alpha prototype.** The application and its network protocol are still evolving. The repository has unit tests and a three-swarm localhost TCP transfer test, but there is no separate-process NAT/relay interoperability suite or independent security audit. Do not rely on it for high-value or highly sensitive data.
 
 ## What is implemented
 
@@ -15,6 +15,9 @@ TheMatrix is an experimental Rust desktop application for sharing files through 
 - An opt-in automatic-download setting. It is off on a fresh installation and the preference is saved locally.
 - Automatic startup of the libp2p discovery worker after a room is selected.
 - Kademlia provider discovery, TCP and QUIC transports, AutoNAT reachability checks, Circuit Relay v2, and DCUtR hole punching.
+- Streaming P2P protocol v3 with independently authenticated 24 KiB chunks, disk-backed receive state, restart resume, and parallel provider requests.
+- Persistent encrypted provider snapshots with integrity-checked restoration and automatic Kademlia re-advertisement after restart.
+- Opt-in Circuit Relay v2 server mode with configurable reservation, circuit-duration, and per-circuit byte budgets.
 - A selectable Matrix room ID field and a selectable field showing the current libp2p bootstrap address.
 
 The application presents one active Matrix room at a time. A restored Matrix session does not restore the selected room; select or join a room after signing in. Previous room memberships remain joined when the active room changes.
@@ -29,30 +32,36 @@ When the sender's DHT worker is unavailable or has no connected libp2p peer at t
 
 ### Peer-to-peer file transfer
 
-When the sender's DHT worker has a libp2p peer connection at the time of sharing, the sender:
+When the sender has a running DHT worker, new P2P shares use protocol v3:
 
-1. Reads and validates the source file and computes its plaintext SHA-256 digest.
-2. Encrypts the complete file in one AES-256-GCM operation. The 12-byte nonce is unique to the file; one 16-byte authentication tag is appended to the ciphertext.
-3. Writes the immutable ciphertext stream into the local **shared-files** directory.
-4. Advertises the plaintext digest as a Kademlia provider and posts a v2 transfer manifest to the encrypted Matrix room. The manifest carries the transfer ID, filename, plaintext and ciphertext byte counts, ciphertext chunk count, plaintext digest, AES key, file nonce, and random transfer capability.
+1. The sender hashes the source file in a streaming first pass.
+2. A second pass reads one 24 KiB plaintext chunk at a time, encrypts it with AES-256-GCM using a per-file key and a per-file random four-byte nonce prefix combined with the chunk index, and writes the authenticated ciphertext chunk to an immutable snapshot in **shared-files/**.
+3. The sender rechecks the source digest and length to detect a file changed during snapshot creation.
+4. The sender advertises the SHA-256 provider key and posts a v3 manifest inside the encrypted Matrix room. The manifest contains the transfer ID, file lengths, chunk count and size, plaintext digest, key, nonce prefix, and random transfer capability.
 
-A receiving client processes the P2P offer only when automatic downloads are enabled and the Matrix sender is authorized locally. It looks up the digest in Kademlia, then requests 24 KiB slices of the already-encrypted file from a provider over an authenticated, encrypted libp2p connection. TCP connections use Noise; QUIC uses its transport security. These transport slices are reassembled before a single AES-256-GCM authentication/decryption operation. The receiver then checks the plaintext length and SHA-256 digest, and only then saves the verified result to the operating-system Downloads directory under **TheMatrix**. The libp2p file-transfer protocol and Kademlia provider namespace are versioned for v2 so old peers cannot interpret ciphertext slices as independently encrypted chunks.
+Each v3 chunk has its own 16-byte AES-GCM authentication tag. Associated data binds the protocol version, transfer ID, total plaintext length, chunk count, whole-file digest, chunk index, and chunk plaintext length. A receiver authenticates a chunk before writing its plaintext to a restricted temporary file. The receiver persists a chunk-completion bitmap and can resume missing chunks after restart. After all chunks arrive, it hashes the partial file from disk and only then renames it into Downloads. The receive path does not allocate a full-file ciphertext or plaintext buffer.
 
-**Important routing limitation:** the choice is made when the sender shares the file. If a P2P offer is sent, TheMatrix does not automatically retransmit the file through Matrix when provider discovery or P2P delivery later fails. Provider discovery is retried when no provider is found, and the worker can try another discovered provider, but there is no P2P-to-Matrix fallback for that offer. The Matrix chunk path is used when the sender has no connected libp2p peer at share time or the DHT worker could not start.
+The receiver searches Kademlia for providers and requests batches concurrently from up to four distinct peers. If a provider fails, outstanding batches assigned to that peer are retried against remaining providers; already authenticated chunks are retained. Providers serve slices from the immutable encrypted snapshot. TCP uses Noise and QUIC uses its transport security. The file-transfer protocol and provider namespace are versioned so v2 and v3 peers do not interpret each other's chunk formats.
 
-P2P offers are replayed from the encrypted Matrix room history when a client starts its DHT worker. The client scans the most recent 25 history pages (up to 2,500 room events), accepts only v2 offers from locally authorized senders, and queues each transfer ID once per replay. Automatic downloads must be enabled for replay and processing. After a file has been authenticated and saved successfully, its transfer ID is recorded in **completed-p2p-transfers.json** in the local application-data directory; replayed offers already in that journal are skipped. The journal contains transfer IDs only, not file keys or file contents. If the app is terminated during a download, the next launch retries the offer from the beginning; partial byte-level progress is not resumed. Offers older than the scanned history window are not rediscovered.
+Existing v2 P2P offers remain readable by upgraded clients, but v2 retains its whole-file AES-GCM and memory-buffering behavior. New Matrix message transfers remain protocol v2 and retain the 512 MiB Matrix transfer limit. Existing protocol-v1 Matrix transfers in progress remain supported by the legacy receive path.
+
+**Transport fallback:** if provider discovery is exhausted or all discovered providers fail, the receiver posts a fallback request in the encrypted room. A sender that still has the immutable encrypted provider snapshot reconstructs and verifies the plaintext, then sends a Matrix v2 transfer using the original transfer ID. Matrix fallback is limited to **512 MiB** because Matrix message transfers retain their existing cap; larger files remain P2P-only. If the original sender is offline, the request is replayed from room history when that sender reconnects.
+
+P2P offers are replayed from the encrypted Matrix room history when a client starts its DHT worker. The client scans the most recent 25 history pages (up to 2,500 room events), accepts authorized senders, and queues each transfer ID once per replay. Automatic downloads must be enabled for replay and processing. After a P2P transfer is verified and saved, its transfer ID is recorded in **completed-p2p-transfers.json**; replayed IDs are skipped. V3 downloads also keep their partial data and bitmap in the Downloads directory so a restart can continue missing chunks. Offers older than the history replay window are not rediscovered.
 
 ### File format and limits
 
-- Maximum plaintext file size: **512 MiB**.
-- AES-256-GCM runs once over the complete plaintext file, producing one ciphertext stream and one 16-byte authentication tag.
-- Each file has one random 12-byte nonce. The transfer-specific authenticated additional data binds the protocol version, transfer ID, plaintext and ciphertext lengths, transport chunk count, and plaintext SHA-256 digest.
-- The resulting ciphertext (including its final authentication tag) is split into **24 KiB transport chunks**. Transport chunks are not separate AES-GCM messages and do not each carry a separate tag.
-- The receiver reassembles the full ciphertext, authenticates/decrypts it once, checks the plaintext byte count and SHA-256 digest, and only then atomically moves the verified temporary file into Downloads.
-- New Matrix and libp2p sends use protocol v2. The Matrix receive path still accepts in-flight protocol-v1 Matrix packets; new clients do not interpret old protocol-v1 P2P offers as v2 offers.
-- If the destination filename already exists, the receiver appends the first 12 characters of the file digest rather than overwriting the existing file.
+- Matrix message transfers remain capped at **512 MiB** and use v2 whole-file AES-256-GCM. They retain the Matrix message packetization and current memory-buffered receive path.
+- New P2P transfers use v3 with **24 KiB plaintext chunks**, each independently authenticated by AES-256-GCM and carrying its own 16-byte tag.
+- The per-file AES key is generated randomly. A random four-byte nonce prefix is combined with the 64-bit chunk index to produce each 12-byte GCM nonce; the index is also bound into the chunk's associated data.
+- P2P manifests use a bounded chunk count of 4,194,304 (roughly 96 GiB at 24 KiB per chunk). This keeps the in-memory resume bitmap bounded to a few MiB while exceeding the old single-invocation GCM size limit. Available disk space and filesystem limits also apply.
+- P2P v3 source hashing and encryption are streamed to disk. Receiving peers authenticate each chunk before writing plaintext at its final offset. Finalization verifies the entire plaintext SHA-256 digest from disk before renaming the temporary file into Downloads.
+- Up to four batch requests can be active per transfer, assigned to distinct providers; each batch contains at most four chunks. Provider failure triggers reassignment while preserving authenticated chunks.
+- Existing P2P v2 offers remain supported by the v2 receive path. That legacy path still buffers the full ciphertext and uses one AES-GCM operation for the file.
+- New Matrix sends remain v2; protocol-v1 Matrix packets already in progress remain supported by the legacy receive path.
+- If the destination filename already exists, the receiver appends a digest suffix rather than overwriting it.
 
-The sender reads the complete source file into memory and encrypts it in place before sending. A P2P provider serves ciphertext slices from the immutable encrypted disk snapshot. The receiver allocates one contiguous ciphertext buffer lazily on the first chunk and copies later transport slices directly to their final offsets; it does not retain a second vector of per-chunk buffers or flatten those buffers into another full-file allocation. Once complete, that same buffer is authenticated/decrypted in place and checked against the plaintext length and SHA-256 digest before saving. This avoids a separate AES-GCM operation for every 24 KiB transport chunk and avoids doubling receive-buffer memory, but it is not yet a streaming-to-disk pipeline: a maximum-size transfer still requires roughly one full-file receive buffer in memory. P2P transfers are requested in small sequential batches; transfers cannot currently resume after an interruption.
+The P2P v3 sender hashes the source in one pass and encrypts it in a second pass, then checks that the second-pass digest still matches. The encrypted provider snapshot is immutable and indexed in **provider-catalog.json**. V3 receive progress is stored as a partial plaintext file plus a JSON bitmap; completed chunks are independently authenticated, and the final digest is checked before the partial file is promoted into Downloads. Provider snapshots are revalidated on startup by checking their recorded ciphertext digest and length.
 
 ## Matrix rooms, members, and invitations
 
@@ -117,9 +126,19 @@ The built-in relay service has these configured limits:
 - 32 reservations per relay node, with at most one reservation per remote peer.
 - 8 concurrent circuits per relay node, with at most two circuits per remote peer.
 - A maximum circuit duration of one hour.
-- No per-circuit byte-count limit is configured. Circuits still expire after one hour.
+- Circuit lifetime defaults to one hour.
+- Relay serving is disabled by default. Relay-client behavior remains available so ordinary clients can request reservations through another node.
+- The default per-circuit byte budget is 64 GiB; setting **THEMATRIX_RELAY_MAX_CIRCUIT_BYTES=0** disables the byte counter and permits unlimited circuit bytes.
 
-Circuit Relay v2 does **not** enforce Matrix room membership. Any libp2p peer that can reach a public relay listener may request and consume its limited relay capacity. The relay has no per-circuit byte limit, so a connected peer may consume substantially more bandwidth than before. Matrix authorization controls which peers receive TheMatrix's room announcements and file offers; it is not an access-control list for the relay service. Operators should account for this public exposure and potentially unbounded bandwidth use before exposing a node.
+Enable public relay serving explicitly with **THEMATRIX_RELAY_SERVER=true**. Capacity and exposure can be adjusted with:
+- **THEMATRIX_RELAY_MAX_RESERVATIONS** (default 32)
+- **THEMATRIX_RELAY_MAX_RESERVATIONS_PER_PEER** (default 1)
+- **THEMATRIX_RELAY_MAX_CIRCUITS** (default 8)
+- **THEMATRIX_RELAY_MAX_CIRCUITS_PER_PEER** (default 2)
+- **THEMATRIX_RELAY_MAX_CIRCUIT_SECONDS** (default 3600)
+- **THEMATRIX_RELAY_MAX_CIRCUIT_BYTES** (default 68719476736; zero means unlimited)
+
+Circuit Relay v2 still does **not** enforce Matrix room membership. Any libp2p peer that can reach an enabled public relay listener may request and consume the configured relay capacity. The byte budget is per circuit, not a global interface bandwidth cap. It reduces individual-circuit exposure but does not constitute authentication or per-user rate limiting.
 
 ### Peer announcements and history replay
 
@@ -193,6 +212,8 @@ The directory can contain:
 - **libp2p-identity.key** — persistent libp2p node identity; back this file up securely if you need to retain the same Peer ID after reinstalling.
 - **peer-directory.json** — cached peer addresses, connection health, retry state, and local trust/block decisions.
 - **shared-files/** — immutable, encrypted P2P provider snapshots created when files are shared through libp2p.
+- **provider-catalog.json** — owner-only index of provider manifests, snapshot filenames, and ciphertext digests used to restore and re-advertise providers after restart.
+- **Downloads/.thematrix-*.part** and **Downloads/.thematrix-*.resume.json** — partial P2P v3 downloads and their authenticated-chunk completion bitmap.
 
 Verified downloads are saved to the operating-system Downloads directory under **TheMatrix**. If the platform does not provide a Downloads directory, the application uses a Downloads directory under its application-data directory.
 
@@ -209,9 +230,11 @@ On Unix, the application attempts to set mode 0600 on session, allow-list, autom
 - The libp2p Ed25519 identity is persisted in **libp2p-identity.key**. Deleting or losing this file creates a new Peer ID; back it up securely if identity continuity matters.
 - The local **peer-directory.json** cache stores previously announced peer addresses and retry health so an already-running DHT worker can redial known peers after transient disconnects. Signed Matrix announcements refresh the cache and signed withdrawals remove unblocked peers. Expired peer records are pruned; explicit blocks persist until manually unblocked.
 - The Network window shows room-announced Peer IDs, their authenticated advertised capabilities, current connection status, local bootstrap address, and peer block controls. The selected Peer ID and multiaddress fields are selectable for copy/paste. The Activity log can export a diagnostics report; it includes peer and Matrix identifiers and should be reviewed before sharing.
-- Kademlia provider records are held in an in-memory store and are not durable across worker restarts.
-- P2P offers are replayed from the most recent 2,500 Matrix room-history events, and successfully completed transfer IDs are recorded locally to prevent repeat downloads. A transfer interrupted before successful verification is retried from the beginning when its offer is replayed; chunk-level resume is not implemented. An offer older than the replay window cannot be rediscovered. A P2P offer that cannot be completed does not automatically switch to Matrix chunk delivery.
-- P2P no longer has the former 512 MiB application cap or 1 GiB relay-circuit byte cap. Its current whole-file AES-256-GCM format is still bounded to 2^39 − 256 plaintext bits (just under 64 GiB) per transfer, as required by GCM, and the current sender/receiver buffer the complete file in memory. Actual usable file size therefore depends on available RAM; this is not yet a streaming, literally unlimited-size transfer. Removing those remaining practical limits requires a chunk-authenticated streaming format and disk-backed receive state. P2P offers survive offline periods through Matrix history replay, but an interrupted transfer restarts from the beginning rather than resuming individual chunks. The in-app transfer queue reports byte progress for Matrix chunk sends and receives and incoming P2P downloads; outgoing P2P entries only report successful offer publication, not the remote recipient's download progress. Transfer cancellation and chunk-level resume are not implemented.
+- Kademlia's provider record store remains in-memory, but **provider-catalog.json** persists the encrypted snapshots and their manifests. The DHT worker verifies snapshots on startup and re-advertises their provider keys when the node becomes a Kademlia server.
+- P2P offers are replayed from the most recent 2,500 Matrix room-history events. Completed transfer IDs are recorded locally. V3 partial chunks survive restarts through the disk-backed resume bitmap; old v2 P2P downloads still restart from the beginning if interrupted. Offers older than the history replay window cannot be rediscovered.
+- New P2P shares use streaming protocol v3 and do not use the old whole-file 512 MiB or single-invocation AES-GCM limits. They are bounded by the 32-bit chunk-count representation, disk capacity, and filesystem limits. Legacy v2 P2P offers still use whole-file AES-GCM and full-file buffering.
+- P2P downloads can request batches from up to four providers concurrently and retain authenticated chunks when one provider fails. If discovery or all providers fail, the receiver requests Matrix fallback. The sender must still have the encrypted provider snapshot available; it verifies and reconstructs the file before sending a Matrix v2 transfer under the original transfer ID. Matrix fallback is limited to 512 MiB; larger files remain P2P-only. Transport cancellation and remote recipient progress for outgoing offers are not implemented.
+- Relay serving is opt-in. When enabled, it is not restricted to Matrix room members; configured circuit limits and the per-circuit byte budget reduce resource exposure but are not access control.
 - The listeners are IPv4-only and use TCP and UDP port 4001; there is no IPv6 listener or port configuration UI. On startup, the client attempts UPnP IGD port mappings for both protocols when a compatible router is discoverable. Application-created mappings use a one-hour lease, are refreshed every 30 minutes, and are removed on clean shutdown. Existing router rules are left unchanged. UPnP is best-effort: disabled or unsupported routers, host firewalls, double NAT/CGNAT, and ISP filtering can still prevent inbound connections; relay and Matrix connectivity remain available as fallbacks.
 - The relay service is not restricted to Matrix room members. Its limits reduce resource exposure but do not make it a private relay.
 - Drag-and-drop file selection uses native window file-drop events. Iced does not expose those events on Wayland, so use **Browse…** on Wayland desktops.
