@@ -1450,6 +1450,47 @@ mod tests {
     use crate::crypto::{encrypt_file_in_place, generate_file_nonce};
     use sha2::Digest;
 
+    #[tokio::test]
+    async fn materialize_v3_provider_snapshot_verifies_before_matrix_fallback() {
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-fallback-test-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.expect("create test directory");
+        let plaintext = b"verified fallback payload";
+        let digest = hex::encode(Sha256::digest(plaintext));
+        let (key, prefix) = generate_transfer_material().expect("generate key and nonce prefix");
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let total_chunks = 1;
+        let aad = aad_for_stream_chunk(
+            &transfer_id, plaintext.len() as u64, total_chunks, &digest, 0, plaintext.len(),
+        );
+        let ciphertext = encrypt_chunk(
+            &key, &nonce_for(prefix, 0), &aad, plaintext,
+        ).expect("encrypt P2P chunk");
+        let offer = FileOffer {
+            protocol_version: 3,
+            transfer_id,
+            filename: "fallback-payload.bin".to_owned(),
+            total_bytes: plaintext.len() as u64,
+            encrypted_bytes: ciphertext.len() as u64,
+            total_chunks,
+            sha256: digest,
+            key_b64: STANDARD.encode(key.0),
+            nonce_b64: STANDARD.encode(prefix),
+            capability_b64: STANDARD.encode([7_u8; 32]),
+        };
+        let snapshot = directory.join("snapshot.enc");
+        tokio::fs::write(&snapshot, ciphertext).await.expect("write encrypted snapshot");
+
+        let materialized = materialize_p2p_snapshot(&directory, &offer, &snapshot)
+            .await.expect("verify and materialize fallback");
+        assert_eq!(
+            tokio::fs::read(&materialized).await.expect("read materialized fallback"),
+            plaintext,
+        );
+        remove_materialized_fallback(&materialized).await;
+        tokio::fs::remove_dir_all(&directory).await.expect("remove test directory");
+    }
+
     #[test]
     fn v3_offer_manifest_round_trips_and_uses_authenticated_chunk_offsets() {
         let total_bytes = (CHUNK_SIZE + 3) as u64;
