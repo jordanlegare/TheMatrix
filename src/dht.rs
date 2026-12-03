@@ -874,7 +874,6 @@ async fn run_node(
             HashSet::new()
         }
     };
-    let mut fallback_requested_ids = HashSet::<String>::new();
     let mut fallback_served_ids = HashSet::<String>::new();
     let fallback_timer = tokio::time::sleep(FALLBACK_AFTER);
     tokio::pin!(fallback_timer);
@@ -986,12 +985,20 @@ async fn run_node(
                         }
                     }
                     Command::RequestMatrixFallback { transfer_id } => {
-                        if fallback_requested_ids.contains(&transfer_id) || !matrix.auto_download_enabled() {
+                        if completed_transfer_ids.contains(&transfer_id) || !matrix.auto_download_enabled() {
                             continue;
                         }
                         match matrix.request_matrix_fallback(&transfer_id).await {
                             Ok(()) => {
-                                fallback_requested_ids.insert(transfer_id.clone());
+                                // Treat this offer as handed off so room-history replay
+                                // does not restart the failed P2P attempt after a reboot.
+                                completed_transfer_ids.insert(transfer_id.clone());
+                                if let Err(error) = save_completed_transfer_ids(
+                                    &completed_transfer_ids_path,
+                                    &completed_transfer_ids,
+                                ).await {
+                                    warn!(%error, %transfer_id, "could not persist Matrix fallback handoff receipt");
+                                }
                                 let _ = download_updates.send(format!(
                                     "No P2P provider completed transfer {transfer_id}; requested encrypted Matrix fallback."
                                 ));
@@ -1001,10 +1008,11 @@ async fn run_node(
                         }
                     }
                     Command::FallbackRequested { transfer_id, sender } => {
-                        if !fallback_served_ids.insert(transfer_id.clone()) {
+                        if fallback_served_ids.contains(&transfer_id) {
                             continue;
                         }
                         if let Some(shared) = provided_files.get(&transfer_id) {
+                            fallback_served_ids.insert(transfer_id.clone());
                             let offer = shared.offer.clone();
                             let path = shared.path.clone();
                             let matrix = matrix.clone();
