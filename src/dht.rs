@@ -1679,7 +1679,8 @@ fn start_next_batch(
         };
         let provider = state.providers[provider_offset];
 
-        let Some(first_chunk) = (0..state.offer.total_chunks)
+        let Some(first_chunk) = (state.next_chunk..state.offer.total_chunks)
+            .chain(0..state.next_chunk)
             .find(|index| !state.received_chunks[*index as usize] && !state.in_flight_chunks.contains(index))
         else {
             break;
