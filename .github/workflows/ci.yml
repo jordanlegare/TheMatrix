@@ -20,7 +20,19 @@ jobs:
         run: cargo check --all-targets
       - name: Unit tests
         run: cargo test --bins
+      - name: Build process and NAT integration images
+        run: |
+          cargo test --test p2p_process --no-run
+          test_binary="$(find target/debug/deps -maxdepth 1 -type f -executable -name 'p2p_process-*' | head -n 1)"
+          test -n "$test_binary"
+          mkdir -p target/p2p-process
+          install -m 0755 "$test_binary" target/p2p-process/p2p_process
+          docker build -f tests/Dockerfile.p2p-process -t thematrix-p2p-process:ci target/p2p-process
+          docker build -f tests/nat-router/Dockerfile -t thematrix-nat-router:ci tests/nat-router
       - name: Multi-process network integration
+        env:
+          THEMATRIX_P2P_TEST_DOCKER_IMAGE: thematrix-p2p-process:ci
+          THEMATRIX_NAT_ROUTER_IMAGE: thematrix-nat-router:ci
         run: cargo test --test p2p_process -- --test-threads=1
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
