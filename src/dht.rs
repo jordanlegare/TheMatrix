@@ -979,6 +979,40 @@ async fn run_node(
                             info!(transfer_id = %offer.transfer_id, filename = %offer.filename, "ignored replayed P2P offer for an already completed transfer");
                             continue;
                         }
+                        // A process may exit after persisting the final chunk bitmap
+                        // but before renaming the partial file. Finalize that fully
+                        // received transfer directly on replay without requiring a
+                        // fresh provider response.
+                        if offer.protocol_version == 3 {
+                            match resume_store::prepare(&downloads_dir, &offer).await {
+                                Ok(mut files) if files.received_chunks.iter().all(|received| *received) => {
+                                    match resume_store::finalize(&downloads_dir, &offer, &mut files).await {
+                                        Ok(path) => {
+                                            completed_transfer_ids.insert(offer.transfer_id.clone());
+                                            if let Err(error) = save_completed_transfer_ids(
+                                                &completed_transfer_ids_path,
+                                                &completed_transfer_ids,
+                                            ).await {
+                                                warn!(%error, transfer_id = %offer.transfer_id, "finalized replayed download but could not persist completion receipt");
+                                            }
+                                            let _ = download_updates.send(format!("Finalized resumed download {} to {}", offer.filename, path.display()));
+                                            let _ = transfer_updates.send(transfer::TransferProgress {
+                                                transfer_id: offer.transfer_id.clone(),
+                                                filename: offer.filename.clone(),
+                                                direction: transfer::TransferDirection::Incoming,
+                                                phase: transfer::TransferPhase::Complete,
+                                                completed_bytes: offer.total_bytes,
+                                                total_bytes: offer.total_bytes,
+                                            });
+                                            continue;
+                                        }
+                                        Err(error) => warn!(%error, transfer_id = %offer.transfer_id, "fully marked P2P partial could not be finalized; retrying missing chunks"),
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(error) => warn!(%error, transfer_id = %offer.transfer_id, "could not inspect existing P2P resume state; starting a fresh receive state"),
+                            }
+                        }
                         if !server_mode && bootstrap_ids.is_empty() && attempt == 0 {
                             // A client may still search for providers. Its lookup below
                             // uses the DHT routing information learned via Matrix peers.
@@ -1462,9 +1496,9 @@ async fn run_node(
                                                     });
                                                 }
                                                 if complete {
-                                                    if let Some(finished) = downloads.remove(&pending.transfer_id) {
+                                                    if let Some(mut finished) = downloads.remove(&pending.transfer_id) {
                                                         let result = if finished.offer.protocol_version == 3 {
-                                                            match finished.resume_files.as_ref() {
+                                                            match finished.resume_files.as_mut() {
                                                                 Some(files) => resume_store::finalize(&downloads_dir, &finished.offer, files).await,
                                                                 None => Err(anyhow::anyhow!("streaming download has no resume metadata")),
                                                             }
