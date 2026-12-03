@@ -23,7 +23,7 @@ jobs:
       - name: Build process and NAT integration images
         run: |
           cargo test --test p2p_process --no-run
-          test_binary="$(find target/debug/deps -maxdepth 1 -type f -executable -name 'p2p_process-*' | head -n 1)"
+          test_binary="$(find target/debug -type f -executable -name 'p2p_process-*' -print -quit)"
           test -n "$test_binary"
           mkdir -p target/p2p-process
           install -m 0755 "$test_binary" target/p2p-process/p2p_process
