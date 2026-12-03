@@ -1342,7 +1342,6 @@ pub async fn send_file_with_transfer_id(
         .to_owned();
     let total_bytes = bytes.len() as u64;
     let digest = hex::encode(Sha256::digest(&bytes));
-    let transfer_id = uuid::Uuid::new_v4().to_string();
     let _ = updates.send(TransferProgress {
         transfer_id: transfer_id.clone(),
         filename: filename.clone(),
