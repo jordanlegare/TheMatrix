@@ -2050,6 +2050,7 @@ fn provider_key(digest: &str, protocol_version: u8) -> kad::RecordKey {
 mod tests {
     use super::*;
     use base64::Engine as _;
+    use sha2::Digest as _;
     use std::collections::{HashMap, HashSet};
     use std::time::Duration;
 
