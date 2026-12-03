@@ -67,6 +67,8 @@ The P2P v3 sender hashes the source in one pass and encrypts it in a second pass
 
 The sign-in window defaults to **https://matrix.org**, but the homeserver URL can be changed. After signing in, create an encrypted room or enter a room ID or alias to join an existing room. The chat window shows the active room ID, active and invited members, chat messages, and file-share summaries. The searchable, sortable client panel distinguishes Matrix membership (joined/invited), Matrix presence (online/unavailable/offline/unknown), local sender authorization, and libp2p peer connectivity. Matrix presence is shown as unknown until the server supplies presence data; it is not inferred from room membership. The P2P indicator is based on a peer address announced by that Matrix user and an active libp2p connection to that peer. The timeline loads the latest 50 room messages initially and retains up to 500 entries in the running UI.
 
+The sign-in window also provides **Start offline P2P**. This starts the saved libp2p identity, restores cached peer addresses and verified provider snapshots, and attempts to reconnect without Matrix login. Use the Network window to add a known bootstrap multiaddress. Offline mode cannot discover new room members or use Matrix chat, new file offers, or Matrix fallback. Signing in and selecting an encrypted room attaches Matrix discovery and fallback to the existing P2P swarm without restarting it.
+
 The room-access controls have two actions:
 
 - **Allow as sender (local)** adds a Matrix user ID to this installation's local sender allow-list. It does not invite the user to the room.
@@ -142,7 +144,7 @@ Enable public relay serving explicitly with **THEMATRIX_RELAY_SERVER=true**. Cap
 - **THEMATRIX_RELAY_RESERVATIONS_PER_MINUTE** (default 4 per peer)
 - **THEMATRIX_RELAY_CIRCUITS_PER_MINUTE** (default 12 per peer)
 
-Circuit Relay v2 still does **not** enforce Matrix room membership. Any libp2p peer that can reach an enabled public relay listener may request and consume the configured relay capacity. The byte budget is per circuit, not a global interface bandwidth cap. It reduces individual-circuit exposure but does not constitute authentication or per-user rate limiting.
+The rate limiters are keyed by the remote libp2p peer ID. Circuit Relay v2 still does **not** enforce Matrix room membership. Any libp2p peer that can reach an enabled public relay listener may request and consume the configured relay capacity. The byte budget is per circuit, not a global interface bandwidth cap. These are resource controls, not authentication or room-membership authorization.
 
 ### Peer announcements and history replay
 
@@ -239,7 +241,7 @@ On Unix, the application attempts to set mode 0600 on session, allow-list, autom
 - P2P offers are replayed from the most recent 2,500 Matrix room-history events. Completed transfer IDs are recorded locally. V3 partial chunks survive restarts through the disk-backed resume bitmap; old v2 P2P downloads still restart from the beginning if interrupted. Offers older than the history replay window cannot be rediscovered.
 - New P2P shares use streaming protocol v3 and do not use the old whole-file 512 MiB or single-invocation AES-GCM limits. They are bounded by the 32-bit chunk-count representation, disk capacity, and filesystem limits. Legacy v2 P2P offers still use whole-file AES-GCM and full-file buffering.
 - P2P downloads can request batches from up to four providers concurrently and retain authenticated chunks when one provider fails. If discovery or all providers fail, the receiver requests Matrix fallback. The sender must still have the encrypted provider snapshot available; it verifies and reconstructs the file before sending a Matrix v2 transfer under the original transfer ID. Matrix fallback is limited to 512 MiB; larger files remain P2P-only. Transport cancellation and remote recipient progress for outgoing offers are not implemented.
-- Relay serving is opt-in. When enabled, it is not restricted to Matrix room members; configured circuit limits and the per-circuit byte budget reduce resource exposure but are not access control.
+- Relay serving is opt-in. When enabled, it is not restricted to Matrix room members; capacity, duration, per-circuit byte limits and per-peer request-rate limits reduce resource exposure but are not access control.
 - IPv4 TCP/QUIC and best-effort IPv6 TCP/QUIC listeners use the configured port (default 4001). Set **THEMATRIX_LISTEN_PORT** to change it and **THEMATRIX_ENABLE_IPV6=false** to disable IPv6. On startup, the client attempts UPnP IGD port mappings for both IPv4 protocols when a compatible router is discoverable. Application-created mappings use a one-hour lease, are refreshed every 30 minutes, and are removed on clean shutdown. Existing router rules are left unchanged. UPnP is best-effort: disabled or unsupported routers, host firewalls, double NAT/CGNAT, and ISP filtering can still prevent inbound connections; relay and Matrix connectivity remain available as fallbacks.
 - The relay service is not restricted to Matrix room members. Its limits reduce resource exposure but do not make it a private relay.
 - Drag-and-drop file selection uses native window file-drop events. Iced does not expose those events on Wayland, so use **Browse…** on Wayland desktops.
