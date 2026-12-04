@@ -2480,6 +2480,9 @@ mod downloads_tests {
 
         let disabled = network_relay_status(Some(false), true, false, 1024);
         assert!(disabled.starts_with("Relay server disabled"), "{disabled}");
+
+        let unlimited = network_relay_status(Some(true), false, false, 0);
+        assert!(unlimited.contains("byte budget unlimited"), "{unlimited}");
     }
 
     #[test]
