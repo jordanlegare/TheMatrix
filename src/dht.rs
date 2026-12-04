@@ -1086,10 +1086,12 @@ async fn run_node(
         current_announcement_addresses = vec![advertised.to_string()];
         let _ = bootstrap_address_tx.send(Some(advertised.to_string()));
         if let Err(error) = publish_peer_announcement_if_online(
-
-            matrix.as_ref(), &identity, "announce", current_announcement_addresses.clone(),
-            relay_server_enabled
-                ).await {
+     matrix.as_ref(),
+     &identity,
+     "announce",
+     current_announcement_addresses.clone(),
+     relay_server_enabled,
+ ).await {
             warn!(%error, "could not publish the candidate peer address");
         } else {
             announced_any_address = matrix.is_some();
@@ -1143,10 +1145,12 @@ async fn run_node(
             }
             _ = announcement_timer.tick(), if matrix.is_some() && !current_announcement_addresses.is_empty() => {
                 match publish_peer_announcement_if_online(
-
-                    matrix.as_ref(), &identity, "announce", current_announcement_addresses.clone(),
-                    relay_server_enabled
-                ).await {
+     matrix.as_ref(),
+     &identity,
+     "announce",
+     current_announcement_addresses.clone(),
+     relay_server_enabled,
+ ).await {
                     Ok(()) => {
                         announced_any_address = true;
                         public_address_announced = nat_is_public;
@@ -1578,10 +1582,12 @@ async fn run_node(
                     Command::Shutdown { completed } => {
                         if announced_any_address
                             && let Err(error) = publish_peer_announcement_if_online(
-
-                                matrix.as_ref(), &identity, "withdraw", Vec::new(),
-                                relay_server_enabled
-                ).await
+     matrix.as_ref(),
+     &identity,
+     "withdraw",
+     Vec::new(),
+     relay_server_enabled,
+ ).await
                         {
                             warn!(%error, "could not publish signed peer withdrawal");
                         }
@@ -1679,10 +1685,12 @@ async fn run_node(
                                 }
                                 current_announcement_addresses = vec![advertised.to_string()];
                                 match publish_peer_announcement_if_online(
-
-                                    matrix.as_ref(), &identity, "announce", current_announcement_addresses.clone(),
-                                    relay_server_enabled
-                ).await {
+     matrix.as_ref(),
+     &identity,
+     "announce",
+     current_announcement_addresses.clone(),
+     relay_server_enabled,
+ ).await {
                                     Ok(()) => {
                                         public_address_announced = true;
                                         candidate_address_announced = false;
@@ -1703,10 +1711,12 @@ async fn run_node(
                                 if public_address_announced || candidate_address_announced {
                                     current_announcement_addresses.clear();
                                     if let Err(error) = publish_peer_announcement_if_online(
-
-                                        matrix.as_ref(), &identity, "withdraw", Vec::new(),
-                                        relay_server_enabled
-                ).await {
+     matrix.as_ref(),
+     &identity,
+     "withdraw",
+     Vec::new(),
+     relay_server_enabled,
+ ).await {
                                         warn!(%error, "could not withdraw a stale direct address");
                                     }
                                     public_address_announced = false;
@@ -1715,10 +1725,12 @@ async fn run_node(
                                     if let Some(relayed) = active_relay_address.as_ref() {
                                         current_announcement_addresses = vec![relayed.to_string()];
                                         if let Err(error) = publish_peer_announcement_if_online(
-
-                                            matrix.as_ref(), &identity, "announce", current_announcement_addresses.clone(),
-                                            relay_server_enabled
-                ).await {
+     matrix.as_ref(),
+     &identity,
+     "announce",
+     current_announcement_addresses.clone(),
+     relay_server_enabled,
+ ).await {
                                             warn!(%error, "could not publish the relay fallback address");
                                         } else {
                                             announced_any_address = true;
@@ -1746,10 +1758,12 @@ async fn run_node(
                             if !nat_is_public {
                                 current_announcement_addresses = vec![relayed.to_string()];
                                 match publish_peer_announcement_if_online(
-
-                                    matrix.as_ref(), &identity, "announce", current_announcement_addresses.clone(),
-                                    relay_server_enabled
-                ).await {
+     matrix.as_ref(),
+     &identity,
+     "announce",
+     current_announcement_addresses.clone(),
+     relay_server_enabled,
+ ).await {
                                     Ok(()) => {
                                         announced_any_address = true;
                                         let _ = bootstrap_address_tx.send(Some(relayed.to_string()));
