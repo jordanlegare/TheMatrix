@@ -2387,7 +2387,10 @@ fn show_alert(state: &mut App, title: &str, error: &str) -> Task<Message> {
 
 fn open_window(kind: WindowKind, close_after: Option<window::Id>) -> Task<Message> {
     let size = match kind {
-        WindowKind::Login => iced::Size::new(560.0, 520.0),
+        // The login view now includes account fields, relay configuration,
+        // offline P2P controls, network access, and status text. Start tall
+        // enough to display every control without requiring the user to resize.
+        WindowKind::Login => iced::Size::new(640.0, 740.0),
         WindowKind::RoomPicker => iced::Size::new(700.0, 540.0),
         WindowKind::Chat => iced::Size::new(1280.0, 900.0),
         WindowKind::Alert => iced::Size::new(900.0, 700.0),
