@@ -43,7 +43,11 @@ const ROOM_HISTORY_REPLAY_PAGE_SIZE: u32 = 100;
 #[derive(Debug, Clone)]
 pub enum RoomTimelineContent {
     Chat { body: String },
-    FileShared { filename: String, total_bytes: u64 },
+    FileShared {
+        filename: String,
+        total_bytes: u64,
+        p2p_offer: Option<transfer::FileOffer>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -935,10 +939,17 @@ fn parse_dht_room_event(body: &str, matrix_sender: &str) -> Option<(String, Opti
 
 fn timeline_entry(event_id: String, sender: String, body: &str) -> Option<RoomTimelineEntry> {
     if let Some((filename, total_bytes)) = transfer::file_manifest(body) {
+        // Retain the validated P2P offer for explicit downloads from the UI.
+        // Matrix-only file shares remain visible, without claiming P2P availability.
+        let p2p_offer = transfer::parse_p2p_offer(body);
         return Some(RoomTimelineEntry {
             event_id,
             sender,
-            content: RoomTimelineContent::FileShared { filename, total_bytes },
+            content: RoomTimelineContent::FileShared {
+                filename,
+                total_bytes,
+                p2p_offer,
+            },
         });
     }
     if body.starts_with(transfer::PACKET_PREFIX)
