@@ -196,6 +196,7 @@ enum Command {
         matrix: MatrixController,
         completed: oneshot::Sender<Result<()>>,
     },
+    AnnouncePeer { completed: oneshot::Sender<Result<()>> },
     Shutdown { completed: oneshot::Sender<()> },
 }
 
@@ -269,6 +270,14 @@ impl DhtHandle {
         }).await.context("DHT worker is not running while starting a download")
     }
 
+    /// Publish a fresh signed peer record after a Matrix room invitation.
+    pub async fn announce_peer(&self) -> Result<()> {
+        let (completed, result) = oneshot::channel();
+        self.commands.send(Command::AnnouncePeer { completed }).await
+            .context("DHT worker is not running while refreshing the peer announcement")?;
+        result.await.context("DHT worker stopped before refreshing the peer announcement")?
+    }
+
     pub async fn shutdown(&self) -> Result<()> {
         let (completed_tx, completed_rx) = oneshot::channel();
         self.commands
@@ -292,20 +301,42 @@ impl DhtHandle {
 
 }
 
-pub async fn start(listen_port: u16, matrix: MatrixController) -> Result<DhtHandle> {
+pub async fn start(
+    listen_port: u16,
+    matrix: MatrixController,
+    relay_server_enabled: bool,
+) -> Result<DhtHandle> {
     let data_dir = matrix.data_dir();
     let downloads_dir = matrix.downloads_dir();
-    start_worker(listen_port, Some(matrix), data_dir, downloads_dir, false).await
+    start_worker(
+        listen_port,
+        Some(matrix),
+        data_dir,
+        downloads_dir,
+        false,
+        relay_server_enabled,
+    ).await
 }
 
 /// Start the cached P2P node without logging in to Matrix. This mode restores
 /// the persistent identity, peer directory, and encrypted provider snapshots;
 /// it does not publish room announcements or perform Matrix fallback.
-pub async fn start_offline(listen_port: u16, data_dir: PathBuf) -> Result<DhtHandle> {
+pub async fn start_offline(
+    listen_port: u16,
+    data_dir: PathBuf,
+    relay_server_enabled: bool,
+) -> Result<DhtHandle> {
     let downloads_dir = dirs::download_dir()
         .unwrap_or_else(|| data_dir.join("Downloads"))
         .join("TheMatrix");
-    start_worker(listen_port, None, data_dir, downloads_dir, false).await
+    start_worker(
+        listen_port,
+        None,
+        data_dir,
+        downloads_dir,
+        false,
+        relay_server_enabled,
+    ).await
 }
 
 async fn start_worker(
@@ -314,10 +345,16 @@ async fn start_worker(
     data_dir: PathBuf,
     downloads_dir: PathBuf,
     offline_auto_download: bool,
+    relay_server_enabled: bool,
 ) -> Result<DhtHandle> {
     if listen_port == 0 {
         bail!("DHT listen port must be between 1 and 65535");
     }
+    // Keep the environment variable as an advanced opt-in for headless deployments.
+    let relay_server_enabled = relay_server_enabled
+        || std::env::var("THEMATRIX_RELAY_SERVER")
+            .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false);
     tokio::fs::create_dir_all(&data_dir).await
         .context("could not create P2P application data directory")?;
 
@@ -348,6 +385,7 @@ async fn start_worker(
             offline_auto_download,
             rx,
             WorkerChannels {
+                relay_server_enabled,
                 command_sender: worker_command_sender,
                 bootstrap_address_tx: bootstrap_tx,
                 network_available_tx: network_tx,
@@ -752,6 +790,7 @@ async fn discover_upnp_port_mappings(
 }
 
 struct WorkerChannels {
+    relay_server_enabled: bool,
     command_sender: mpsc::Sender<Command>,
     bootstrap_address_tx: watch::Sender<Option<String>>,
     network_available_tx: watch::Sender<bool>,
@@ -767,24 +806,20 @@ struct WorkerChannels {
 /// explicit operator bootstrap entries may connect to this relay node. The gate
 /// applies to all libp2p connections because Relay v2 has no per-reservation
 /// Matrix-membership callback.
-fn relay_room_admission_required() -> bool {
-    fn enabled(name: &str) -> bool {
-        std::env::var(name)
-            .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-            .unwrap_or(false)
-    }
-    let relay_enabled = enabled("THEMATRIX_RELAY_SERVER");
-    let require_members = enabled("THEMATRIX_RELAY_REQUIRE_ROOM_MEMBERS");
-    if require_members && !relay_enabled {
+fn relay_room_admission_required(relay_server_enabled: bool) -> bool {
+    let require_members = std::env::var("THEMATRIX_RELAY_REQUIRE_ROOM_MEMBERS")
+        .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(relay_server_enabled);
+    if require_members && !relay_server_enabled {
         warn!("THEMATRIX_RELAY_REQUIRE_ROOM_MEMBERS is set but relay serving is disabled; connection admission gate remains off");
     }
-    relay_enabled && require_members
+    relay_server_enabled && require_members
 }
 
 /// Relay service is opt-in because Circuit Relay v2 does not enforce Matrix
 /// room membership. Operators can tune capacity and the per-circuit byte budget
 /// without changing the relay-client behavior used by ordinary peers.
-fn relay_server_config() -> relay::Config {
+fn relay_server_config(relay_server_enabled: bool) -> relay::Config {
     fn env_value<T: std::str::FromStr>(name: &str, default: T) -> T {
         match std::env::var(name) {
             Ok(value) => match value.parse::<T>() {
@@ -798,7 +833,7 @@ fn relay_server_config() -> relay::Config {
         }
     }
 
-    let enabled = env_value("THEMATRIX_RELAY_SERVER", false);
+    let enabled = relay_server_enabled;
     let max_reservations = env_value("THEMATRIX_RELAY_MAX_RESERVATIONS", 32_usize);
     let max_reservations_per_peer = env_value("THEMATRIX_RELAY_MAX_RESERVATIONS_PER_PEER", 1_usize);
     let max_circuits = env_value("THEMATRIX_RELAY_MAX_CIRCUITS", 8_usize);
@@ -861,6 +896,7 @@ async fn run_node(
         peer_connection_details_tx,
         download_updates,
         transfer_updates,
+        relay_server_enabled,
     } = channels;
 
     // Reuse a stable libp2p identity so Matrix announcements remain bound to
@@ -873,7 +909,7 @@ async fn run_node(
     let restored_providers = provider_catalog.restore().await;
     info!(count = restored_providers.len(), "restored persistent encrypted P2P provider snapshots");
     let _ = blocked_peer_ids_tx.send(peer_directory.blocked_peer_ids());
-    let relay_member_gate = relay_room_admission_required();
+    let relay_member_gate = relay_room_admission_required(relay_server_enabled);
     let initial_allowed_peers: Vec<libp2p::PeerId> = if relay_member_gate {
         peer_directory.records()
             .filter(|record| record.trust != crate::peer_manager::TrustLevel::Blocked)
@@ -924,7 +960,7 @@ async fn run_node(
         .with_behaviour(|key, relay_client| {
             let peer_id = key.public().to_peer_id();
             // Keep the publicly exposed relay service bounded.
-            let relay_config = relay_server_config();
+            let relay_config = relay_server_config(relay_server_enabled);
 
             Behaviour {
                 kademlia: kad::Behaviour::new(peer_id, MemoryStore::new(peer_id)),
@@ -1051,8 +1087,12 @@ async fn run_node(
         current_announcement_addresses = vec![advertised.to_string()];
         let _ = bootstrap_address_tx.send(Some(advertised.to_string()));
         if let Err(error) = publish_peer_announcement_if_online(
-            matrix.as_ref(), &identity, "announce", current_announcement_addresses.clone(),
-        ).await {
+     matrix.as_ref(),
+     &identity,
+     "announce",
+     current_announcement_addresses.clone(),
+     relay_server_enabled,
+ ).await {
             warn!(%error, "could not publish the candidate peer address");
         } else {
             announced_any_address = matrix.is_some();
@@ -1106,8 +1146,12 @@ async fn run_node(
             }
             _ = announcement_timer.tick(), if matrix.is_some() && !current_announcement_addresses.is_empty() => {
                 match publish_peer_announcement_if_online(
-                    matrix.as_ref(), &identity, "announce", current_announcement_addresses.clone(),
-                ).await {
+     matrix.as_ref(),
+     &identity,
+     "announce",
+     current_announcement_addresses.clone(),
+     relay_server_enabled,
+ ).await {
                     Ok(()) => {
                         announced_any_address = true;
                         public_address_announced = nat_is_public;
@@ -1493,6 +1537,7 @@ async fn run_node(
                                     &identity,
                                     "announce",
                                     addresses.clone(),
+                                    relay_server_enabled,
                                 ).await?;
                                 announced_any_address = true;
                                 candidate_address_announced = !nat_is_public && active_relay_address.is_none();
@@ -1515,11 +1560,35 @@ async fn run_node(
                         }
                         let _ = completed.send(result);
                     }
+                    Command::AnnouncePeer { completed } => {
+                        let result: Result<()> = async {
+                            let controller = matrix.as_ref()
+                                .context("Matrix is not attached to the P2P worker")?;
+                            if current_announcement_addresses.is_empty() {
+                                bail!("no current P2P address is available to announce yet");
+                            }
+                            publish_peer_announcement(
+                                controller,
+                                &identity,
+                                "announce",
+                                current_announcement_addresses.clone(),
+                                relay_server_enabled,
+                            ).await
+                        }.await;
+                        if let Err(error) = &result {
+                            warn!(%error, "could not refresh the signed peer announcement after an invitation");
+                        }
+                        let _ = completed.send(result);
+                    }
                     Command::Shutdown { completed } => {
                         if announced_any_address
                             && let Err(error) = publish_peer_announcement_if_online(
-                                matrix.as_ref(), &identity, "withdraw", Vec::new(),
-                            ).await
+     matrix.as_ref(),
+     &identity,
+     "withdraw",
+     Vec::new(),
+     relay_server_enabled,
+ ).await
                         {
                             warn!(%error, "could not publish signed peer withdrawal");
                         }
@@ -1617,8 +1686,12 @@ async fn run_node(
                                 }
                                 current_announcement_addresses = vec![advertised.to_string()];
                                 match publish_peer_announcement_if_online(
-                                    matrix.as_ref(), &identity, "announce", current_announcement_addresses.clone(),
-                                ).await {
+     matrix.as_ref(),
+     &identity,
+     "announce",
+     current_announcement_addresses.clone(),
+     relay_server_enabled,
+ ).await {
                                     Ok(()) => {
                                         public_address_announced = true;
                                         candidate_address_announced = false;
@@ -1639,8 +1712,12 @@ async fn run_node(
                                 if public_address_announced || candidate_address_announced {
                                     current_announcement_addresses.clear();
                                     if let Err(error) = publish_peer_announcement_if_online(
-                                        matrix.as_ref(), &identity, "withdraw", Vec::new(),
-                                    ).await {
+     matrix.as_ref(),
+     &identity,
+     "withdraw",
+     Vec::new(),
+     relay_server_enabled,
+ ).await {
                                         warn!(%error, "could not withdraw a stale direct address");
                                     }
                                     public_address_announced = false;
@@ -1649,8 +1726,12 @@ async fn run_node(
                                     if let Some(relayed) = active_relay_address.as_ref() {
                                         current_announcement_addresses = vec![relayed.to_string()];
                                         if let Err(error) = publish_peer_announcement_if_online(
-                                            matrix.as_ref(), &identity, "announce", current_announcement_addresses.clone(),
-                                        ).await {
+     matrix.as_ref(),
+     &identity,
+     "announce",
+     current_announcement_addresses.clone(),
+     relay_server_enabled,
+ ).await {
                                             warn!(%error, "could not publish the relay fallback address");
                                         } else {
                                             announced_any_address = true;
@@ -1678,8 +1759,12 @@ async fn run_node(
                             if !nat_is_public {
                                 current_announcement_addresses = vec![relayed.to_string()];
                                 match publish_peer_announcement_if_online(
-                                    matrix.as_ref(), &identity, "announce", current_announcement_addresses.clone(),
-                                ).await {
+     matrix.as_ref(),
+     &identity,
+     "announce",
+     current_announcement_addresses.clone(),
+     relay_server_enabled,
+ ).await {
                                     Ok(()) => {
                                         announced_any_address = true;
                                         let _ = bootstrap_address_tx.send(Some(relayed.to_string()));
@@ -2054,9 +2139,16 @@ async fn publish_peer_announcement_if_online(
     identity: &Keypair,
     kind: &str,
     addresses: Vec<String>,
+    relay_server_enabled: bool,
 ) -> Result<()> {
     match matrix {
-        Some(matrix) => publish_peer_announcement(matrix, identity, kind, addresses).await,
+        Some(matrix) => publish_peer_announcement(
+            matrix,
+            identity,
+            kind,
+            addresses,
+            relay_server_enabled,
+        ).await,
         None => Ok(()),
     }
 }
@@ -2066,8 +2158,15 @@ async fn publish_peer_announcement(
     identity: &Keypair,
     kind: &str,
     addresses: Vec<String>,
+    relay_server_enabled: bool,
 ) -> Result<()> {
-    let message = discovery::create_announcement(identity, &matrix.user_id(), kind, addresses)?;
+    let message = discovery::create_announcement(
+        identity,
+        &matrix.user_id(),
+        kind,
+        addresses,
+        relay_server_enabled,
+    )?;
     matrix.send_dht_announcement(&message).await
 }
 

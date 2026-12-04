@@ -591,10 +591,14 @@ impl MatrixController {
         self.data_dir.clone()
     }
 
-    pub async fn start_dht(&self, listen_port: u16) -> Result<DhtHandle> {
+    pub async fn start_dht(
+        &self,
+        listen_port: u16,
+        relay_server_enabled: bool,
+    ) -> Result<DhtHandle> {
         let room_id = self.current_room_id()?;
         self.ensure_all_members_authorized(&room_id).await?;
-        dht::start(listen_port, self.clone()).await
+        dht::start(listen_port, self.clone(), relay_server_enabled).await
     }
 
     /// Attach an authenticated room session to a previously offline P2P worker.

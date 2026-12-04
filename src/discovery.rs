@@ -39,10 +39,19 @@ pub fn create_announcement(
     matrix_user_id: &str,
     kind: &str,
     addresses: Vec<String>,
+    relay_server_enabled: bool,
 ) -> Result<String> {
     let now = unix_time()?;
     let public_key = identity.public();
     let peer_id = public_key.to_peer_id();
+    let mut capabilities = vec![
+        "kad".to_owned(),
+        "file-transfer".to_owned(),
+        "quic".to_owned(),
+    ];
+    if relay_server_enabled {
+        capabilities.push("relay".to_owned());
+    }
     let payload = AnnouncementPayload {
         protocol: PROTOCOL.to_owned(),
         version: VERSION,
@@ -51,12 +60,7 @@ pub fn create_announcement(
         public_key: STANDARD.encode(public_key.encode_protobuf()),
         matrix_user_id: matrix_user_id.to_owned(),
         addresses,
-        capabilities: vec![
-            "kad".to_owned(),
-            "file-transfer".to_owned(),
-            "relay".to_owned(),
-            "quic".to_owned(),
-        ],
+        capabilities,
         issued_at: now,
         expires_at: now.saturating_add(ANNOUNCEMENT_TTL_SECS),
     };
@@ -172,7 +176,7 @@ mod tests {
         let peer_id = identity.public().to_peer_id();
         let address = format!("/ip4/203.0.113.10/tcp/4001/p2p/{peer_id}");
         let message = create_announcement(
-            &identity, "@alice:example.org", "announce", vec![address],
+            &identity, "@alice:example.org", "announce", vec![address], true,
         ).expect("create announcement");
         let mut envelope: SignedAnnouncement = serde_json::from_str(
             message.strip_prefix(ANNOUNCEMENT_PREFIX).expect("prefix"),
@@ -194,6 +198,28 @@ mod tests {
     }
 
     #[test]
+    fn relay_capability_is_advertised_only_when_relay_server_is_enabled() {
+        let identity = Keypair::generate_ed25519();
+        let peer_id = identity.public().to_peer_id();
+        let address = format!("/ip4/203.0.113.10/tcp/4001/p2p/{peer_id}");
+        for enabled in [false, true] {
+            let message = create_announcement(
+                &identity,
+                "@alice:example.org",
+                "announce",
+                vec![address.clone()],
+                enabled,
+            ).expect("create announcement");
+            let capabilities = negotiated_capabilities(&message, "@alice:example.org")
+                .expect("verify signed announcement");
+            assert_eq!(
+                capabilities.iter().any(|capability| capability == "relay"),
+                enabled,
+            );
+        }
+    }
+
+    #[test]
     fn signed_announcement_is_bound_to_matrix_sender_and_peer_identity() {
         let identity = Keypair::generate_ed25519();
         let peer_id = identity.public().to_peer_id();
@@ -203,6 +229,7 @@ mod tests {
             "@alice:example.org",
             "announce",
             vec![address.clone()],
+            true,
         )
         .expect("create signed announcement");
 
@@ -222,6 +249,7 @@ mod tests {
             "@alice:example.org",
             "withdraw",
             Vec::new(),
+            true,
         )
         .expect("create signed withdrawal");
 
@@ -241,6 +269,7 @@ mod tests {
             "@alice:example.org",
             "announce",
             vec![address],
+            true,
         )
         .expect("create signed announcement");
         let tampered = message.replace("203.0.113.10", "203.0.113.11");
