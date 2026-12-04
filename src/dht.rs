@@ -166,6 +166,7 @@ impl From<std::convert::Infallible> for BehaviourEvent {
 #[derive(Clone)]
 pub struct DhtHandle {
     commands: mpsc::Sender<Command>,
+    relay_server_enabled: bool,
     errors: watch::Receiver<Option<String>>,
     bootstrap_address: watch::Receiver<Option<String>>,
     network_available: watch::Receiver<bool>,
@@ -207,6 +208,10 @@ impl DhtHandle {
 
     pub fn subscribe_bootstrap_address(&self) -> watch::Receiver<Option<String>> {
         self.bootstrap_address.clone()
+    }
+
+    pub fn is_relay_server_enabled(&self) -> bool {
+        self.relay_server_enabled
     }
 
     pub fn blocked_peer_ids(&self) -> HashSet<String> { self.blocked_peer_ids.borrow().clone() }
@@ -407,6 +412,7 @@ async fn start_worker(
 
     Ok(DhtHandle {
         commands: tx,
+        relay_server_enabled,
         errors: errors_rx,
         bootstrap_address: bootstrap_rx,
         network_available: network_rx,

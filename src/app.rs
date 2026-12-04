@@ -1798,21 +1798,20 @@ fn network_view(state: &App) -> Element<'_, Message> {
     let network_status = if state.dht.is_none() { "DHT worker not running" }
         else if network_connected { "At least one libp2p connection is active" }
         else { "DHT worker running · waiting for peers" };
-    let relay_enabled = std::env::var("THEMATRIX_RELAY_SERVER")
-        .map(|value| value.eq_ignore_ascii_case("true") || value == "1")
-        .unwrap_or(false);
+    let relay_selected = state.relay_mode
+        || std::env::var("THEMATRIX_RELAY_SERVER")
+            .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false);
     let relay_bytes = std::env::var("THEMATRIX_RELAY_MAX_CIRCUIT_BYTES")
         .ok().and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(64_u64 * 1024 * 1024 * 1024);
-    let relay_status = if relay_enabled {
-        if relay_bytes == 0 {
-            "Relay server enabled · per-circuit byte budget unlimited".to_owned()
-        } else {
-            format!("Relay server enabled · per-circuit budget {}", format_bytes(relay_bytes))
-        }
-    } else {
-        "Relay server disabled · relay client remains available (THEMATRIX_RELAY_SERVER=true enables serving)".to_owned()
-    };
+    let active_relay_server = state.dht.as_ref().map(DhtHandle::is_relay_server_enabled);
+    let relay_status = network_relay_status(
+        active_relay_server,
+        relay_selected,
+        state.dht_starting,
+        relay_bytes,
+    );
     container(column![
         row![
             column![
@@ -1841,6 +1840,35 @@ fn network_view(state: &App) -> Element<'_, Message> {
     ].spacing(12).padding(20).width(Length::Fill).height(Length::Fill))
         .width(Length::Fill).height(Length::Fill).into()
 }
+fn network_relay_status(
+    active_relay_server: Option<bool>,
+    relay_selected: bool,
+    relay_starting: bool,
+    relay_bytes: u64,
+) -> String {
+    match active_relay_server {
+        Some(enabled) => relay_server_status(enabled, relay_bytes),
+        None if relay_starting && relay_selected => {
+            "Relay server selected · starting with the P2P worker".to_owned()
+        }
+        None if relay_selected => {
+            "Relay server selected · will be enabled when P2P networking starts".to_owned()
+        }
+        None => relay_server_status(false, relay_bytes),
+    }
+}
+
+fn relay_server_status(enabled: bool, relay_bytes: u64) -> String {
+    if !enabled {
+        return "Relay server disabled · relay client remains available".to_owned();
+    }
+    if relay_bytes == 0 {
+        "Relay server enabled · per-circuit byte budget unlimited".to_owned()
+    } else {
+        format!("Relay server enabled · per-circuit budget {}", format_bytes(relay_bytes))
+    }
+}
+
 fn peers_count(peers: &HashMap<String, HashSet<String>>) -> usize {
     peers.values().map(HashSet::len).sum()
 }
@@ -2443,6 +2471,27 @@ mod downloads_tests {
         let eta = transfer_eta_label(&state, &progress);
         assert!(eta.starts_with("ETA less than a minute"), "{eta}");
         assert!(eta.contains("/s"), "{eta}");
+    }
+
+    #[test]
+    fn network_window_uses_the_running_workers_relay_setting() {
+        let status = network_relay_status(Some(true), false, false, 1024);
+        assert!(status.starts_with("Relay server enabled"), "{status}");
+
+        let disabled = network_relay_status(Some(false), true, false, 1024);
+        assert!(disabled.starts_with("Relay server disabled"), "{disabled}");
+
+        let unlimited = network_relay_status(Some(true), false, false, 0);
+        assert!(unlimited.contains("byte budget unlimited"), "{unlimited}");
+    }
+
+    #[test]
+    fn network_window_reports_selected_relay_mode_before_worker_startup() {
+        let status = network_relay_status(None, true, false, 1024);
+        assert!(status.contains("will be enabled"), "{status}");
+
+        let starting = network_relay_status(None, true, true, 1024);
+        assert!(starting.contains("starting"), "{starting}");
     }
 
     #[test]
