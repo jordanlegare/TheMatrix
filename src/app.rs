@@ -2402,8 +2402,10 @@ mod downloads_tests {
 
     #[test]
     fn inventory_deduplicates_peer_offers_and_hides_local_shares() {
-        let mut state = App::default();
-        state.user_id = "@local:example.org".to_owned();
+        let mut state = App {
+            user_id: "@local:example.org".to_owned(),
+            ..App::default()
+        };
         let offer = test_offer("remote-transfer");
         state.room_timeline = vec![
             RoomTimelineEntry {

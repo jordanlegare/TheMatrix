@@ -1743,7 +1743,7 @@ async fn run_node(
                         if let Some((offer, found)) = pending_discovery_queries.get_mut(&id) {
                             for provider in &providers {
                                 if provider != swarm.local_peer_id() {
-                                    found.insert(provider.clone());
+                                    found.insert(*provider);
                                 }
                             }
                             let count = found.len();
