@@ -383,9 +383,9 @@ async fn start_worker(
             data_dir,
             downloads_dir,
             offline_auto_download,
-            relay_server_enabled,
             rx,
             WorkerChannels {
+                relay_server_enabled,
                 command_sender: worker_command_sender,
                 bootstrap_address_tx: bootstrap_tx,
                 network_available_tx: network_tx,
@@ -790,6 +790,7 @@ async fn discover_upnp_port_mappings(
 }
 
 struct WorkerChannels {
+    relay_server_enabled: bool,
     command_sender: mpsc::Sender<Command>,
     bootstrap_address_tx: watch::Sender<Option<String>>,
     network_available_tx: watch::Sender<bool>,
@@ -883,7 +884,6 @@ async fn run_node(
     data_dir: PathBuf,
     downloads_dir: PathBuf,
     offline_auto_download: bool,
-    relay_server_enabled: bool,
     mut commands: mpsc::Receiver<Command>,
     channels: WorkerChannels,
 ) -> Result<()> {
@@ -896,6 +896,7 @@ async fn run_node(
         peer_connection_details_tx,
         download_updates,
         transfer_updates,
+        relay_server_enabled,
     } = channels;
 
     // Reuse a stable libp2p identity so Matrix announcements remain bound to
