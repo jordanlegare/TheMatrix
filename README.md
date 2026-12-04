@@ -17,7 +17,8 @@ TheMatrix is an experimental Rust desktop application for sharing files through 
 - Kademlia provider discovery, TCP and QUIC transports, AutoNAT reachability checks, Circuit Relay v2, and DCUtR hole punching.
 - Streaming P2P protocol v3 with independently authenticated 24 KiB chunks, disk-backed receive state, restart resume, and parallel provider requests.
 - Persistent encrypted provider snapshots with integrity-checked restoration and automatic Kademlia re-advertisement after restart.
-- Opt-in Circuit Relay v2 server mode with configurable reservation, circuit-duration, and per-circuit byte budgets.
+- Opt-in Circuit Relay v2 server mode from the login-screen checkbox, with bounded reservation/circuit budgets and room-discovery admission enabled by default.
+- Signed peer announcements advertise relay capability only when relay serving is enabled; the announcement is refreshed after room invitations so new members can discover the relay.
 - A selectable Matrix room ID field and a selectable field showing the current libp2p bootstrap address.
 
 The application presents one active Matrix room at a time. A restored Matrix session does not restore the selected room; select or join a room after signing in. Previous room memberships remain joined when the active room changes.
@@ -107,6 +108,10 @@ The NAT strategy uses several libp2p behaviours:
 2. **Identify and AutoNAT:** Identify supplies observed-address information. The worker asks AutoNAT to probe candidate addresses. Only an AutoNAT result of public reachability is announced as a verified direct address. A private result withdraws the direct announcement and allows an accepted relay address to be advertised instead.
 3. **Circuit Relay v2:** each node includes relay client and relay server behaviours. A node that is reachable on its listener can accept relay reservations; a private node can request a reservation through a directly reachable room peer. Once a reservation is accepted, the client publishes its relayed multiaddress to the encrypted room.
 4. **DCUtR:** after peers connect through a relay, libp2p attempts a coordinated hole punch to establish a direct connection. If that attempt fails, the relay connection remains the fallback path for that peer connection.
+
+Relay server mode can be enabled from the login screen before connecting or starting offline P2P. When enabled, the worker advertises the relay capability in its signed discovery record. By default, the relay admission gate accepts peers learned through the active Matrix room or explicitly added bootstrap entries. Set THEMATRIX_RELAY_REQUIRE_ROOM_MEMBERS=false only when intentionally allowing unrecognized peers to access the relay. The THEMATRIX_RELAY_SERVER=true environment setting remains available for headless or operator-managed deployments.
+
+After sending a Matrix invitation, the client publishes a fresh signed peer announcement as a new encrypted room event. This allows the newly invited member to discover the current peer address and relay capability after joining, without relying on access to pre-invitation encrypted history.
 
 A direct address may use either TCP or QUIC. Example IPv4 multiaddresses:
 

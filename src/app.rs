@@ -111,6 +111,7 @@ pub enum Message {
     ChatSent(Result<(), String>),
     AutoDownloadChanged(bool),
     AutoDownloadSaved(Result<bool, String>),
+    RelayModeChanged(bool),
     AuthorizeOnly,
     Authorized(Result<String, String>),
     InviteClicked,
@@ -158,6 +159,7 @@ pub struct App {
     drag_drop_hovered: bool,
     dht_error_reported: bool,
     auto_download: bool,
+    relay_mode: bool,
     modal: Modal,
     composer_popup: ComposerPopup,
     event_log: Vec<String>,
@@ -214,6 +216,7 @@ impl Default for App {
             drag_drop_hovered: false,
             dht_error_reported: false,
             auto_download: false,
+            relay_mode: false,
             modal: Modal::None,
             composer_popup: ComposerPopup::None,
             event_log: vec!["Application started. Sign in to connect to Matrix.".to_owned()],
@@ -537,6 +540,14 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         Message::CloseComposerPopup => state.composer_popup = ComposerPopup::None,
         Message::MemberSearchChanged(value) => state.member_search = value,
         Message::MemberSortChanged(sort) => state.member_sort = sort,
+        Message::RelayModeChanged(enabled) => {
+            state.relay_mode = enabled;
+            state.set_status(if enabled {
+                "Relay mode selected. It will start with P2P networking when you open a room.".to_owned()
+            } else {
+                "Relay mode disabled. This device will not accept Circuit Relay reservations.".to_owned()
+            });
+        }
         Message::HomeserverChanged(value) => state.homeserver = value,
         Message::UsernameChanged(value) => state.username = value,
         Message::PasswordChanged(value) => state.password = value,
@@ -554,9 +565,14 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             state.dht_offline = true;
             state.set_status("Starting cached P2P networking without Matrix…".to_owned());
             let data_dir = app_data_dir();
+            let relay_server_enabled = state.relay_mode;
             return Task::perform(
                 async move {
-                    crate::dht::start_offline(crate::dht::configured_listen_port(), data_dir)
+                    crate::dht::start_offline(
+                        crate::dht::configured_listen_port(),
+                        data_dir,
+                        relay_server_enabled,
+                    )
                         .await
                         .map_err(|error| format!("{error:#}"))
                 },
@@ -708,13 +724,14 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 if state.dht.is_none() && !state.dht_starting
                     && let Some(controller) = state.matrix.clone()
                 {
+                    let relay_server_enabled = state.relay_mode;
                     state.dht_offline = false;
                     state.dht_starting = true;
                     state.set_status("Starting automatic Kademlia discovery; encrypted Matrix file transfer remains available.".to_owned());
                     tasks.push(Task::perform(
                         async move {
                             controller
-                                .start_dht(crate::dht::configured_listen_port())
+                                .start_dht(crate::dht::configured_listen_port(), relay_server_enabled)
                                 .await
                                 .map_err(|error| format!("{error:#}"))
                         },
@@ -1017,25 +1034,42 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 return Task::none();
             };
             let user_id = state.user_id.clone();
+            let dht = state.dht.clone();
+            let relay_mode = state.relay_mode;
             state.busy = true;
             state.set_status(format!("Inviting {user_id}…"));
             return Task::perform(
                 async move {
-                    controller
+                    let status = controller
                         .authorize_and_invite(&user_id)
                         .await
-                        .map(|status| match status {
-                            InviteStatus::Invited => format!(
-                                "Invited {user_id}. They can receive new encrypted room messages; pre-invitation history is not shared automatically."
-                            ),
-                            InviteStatus::AlreadyInvited => format!(
-                                "{user_id} already has a pending invitation. Local sender authorization is enabled."
-                            ),
-                            InviteStatus::AlreadyJoined => format!(
-                                "{user_id} is already a joined room member. Local sender authorization is enabled."
-                            ),
-                        })
-                        .map_err(|e| format!("{e:#}"))
+                        .map_err(|error| format!("{error:#}"))?;
+                    let message = match status {
+                        InviteStatus::Invited => format!(
+                            "Invited {user_id}. They can receive new encrypted room messages; pre-invitation history is not shared automatically."
+                        ),
+                        InviteStatus::AlreadyInvited => format!(
+                            "{user_id} already has a pending invitation. Local sender authorization is enabled."
+                        ),
+                        InviteStatus::AlreadyJoined => format!(
+                            "{user_id} is already a joined room member. Local sender authorization is enabled."
+                        ),
+                    };
+                    if let Some(dht) = dht {
+                        match dht.announce_peer().await {
+                            Ok(()) if relay_mode => Ok(format!(
+                                "{message} A fresh signed relay announcement was posted to the encrypted room for the invitee."
+                            )),
+                            Ok(()) => Ok(format!(
+                                "{message} Peer discovery was refreshed in the encrypted room for the invitee."
+                            )),
+                            Err(error) => Ok(format!(
+                                "{message} The invitation succeeded, but the peer announcement could not be refreshed yet: {error:#}"
+                            )),
+                        }
+                    } else {
+                        Ok(message)
+                    }
                 },
                 Message::InviteFinished,
             );
@@ -1202,6 +1236,17 @@ fn login_view(state: &App) -> Element<'_, Message> {
             text_input("Matrix password", &state.password)
                 .on_input(Message::PasswordChanged)
                 .secure(true),
+            checkbox(state.relay_mode)
+                .label("Enable Circuit Relay mode")
+                .on_toggle_maybe(
+                    (state.dht.is_none() && !state.dht_starting)
+                        .then_some(Message::RelayModeChanged as fn(bool) -> Message),
+                ),
+            text(if state.dht.is_some() || state.dht_starting {
+                "Relay mode is fixed while the P2P worker is running. Restart P2P to change it."
+            } else {
+                "When enabled, this device can relay peer connections for other room members. By default, relay access is restricted to peers discovered through this room."
+            }).size(12),
             button(if state.busy { "Connecting…" } else { "Sign in to Matrix" })
                 .on_press_maybe((!state.busy).then_some(Message::Connect)),
             text("Your Matrix session is saved locally after a successful login.")
