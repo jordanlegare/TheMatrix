@@ -5156,6 +5156,56 @@ mod tests {
     }
 
     #[test]
+    fn fallback_send_attempts_stop_at_the_durable_retry_budget() {
+        let mut journal = FallbackSendAttemptJournal::default();
+        let key = (
+            uuid::Uuid::new_v4().to_string(),
+            "@alice:example.org".to_owned(),
+            "!room:example.org".to_owned(),
+        );
+
+        assert_eq!(journal.attempts_for(&key), 0);
+        assert_eq!(journal.record_attempt(key.clone()), 1);
+        assert_eq!(journal.record_attempt(key.clone()), 2);
+        assert_eq!(journal.record_attempt(key.clone()), MAX_FALLBACK_SEND_ATTEMPTS);
+        assert_eq!(journal.attempts_for(&key), MAX_FALLBACK_SEND_ATTEMPTS);
+
+        // A caller must check the limit before starting another send; recording
+        // again remains capped rather than wrapping or growing the count.
+        assert_eq!(journal.record_attempt(key.clone()), MAX_FALLBACK_SEND_ATTEMPTS);
+        assert_eq!(journal.attempts_for(&key), MAX_FALLBACK_SEND_ATTEMPTS);
+        assert!(journal.remove(&key));
+        assert_eq!(journal.attempts_for(&key), 0);
+    }
+
+    #[tokio::test]
+    async fn fallback_send_attempt_budget_survives_restart() {
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-fallback-attempts-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.expect("create test directory");
+        let path = directory.join("matrix-fallback-send-attempts.json");
+        let key = (
+            uuid::Uuid::new_v4().to_string(),
+            "@alice:example.org".to_owned(),
+            "!room:example.org".to_owned(),
+        );
+        let mut journal = FallbackSendAttemptJournal::default();
+        journal.record_attempt(key.clone());
+        journal.record_attempt(key.clone());
+
+        save_fallback_send_attempts(&path, &journal).await.expect("persist attempt journal");
+        let restored = load_fallback_send_attempts(&path).await.expect("restore attempt journal");
+        assert_eq!(restored.attempts_for(&key), 2);
+
+        restored_not_mutated(&restored, &key);
+        tokio::fs::remove_dir_all(directory).await.expect("remove test directory");
+    }
+
+    fn restored_not_mutated(journal: &FallbackSendAttemptJournal, key: &(String, String, String)) {
+        assert_eq!(journal.attempts_for(key), 2);
+    }
+
+    #[test]
     fn fallback_sender_cooldown_prevents_duplicate_sends_until_retry_window() {
         let now = Instant::now();
         let key = (
