@@ -572,7 +572,7 @@ impl PacketReceiver {
                             completed_bytes: state.received_bytes,
                             total_bytes: state.total_bytes,
                             provider_count: None,
-                            origin_room_id: None,
+                            origin_room_id: state.origin_room_id.clone(),
                             sha256: None,
                         });
                         if complete {
@@ -706,7 +706,7 @@ impl PacketReceiver {
                                 completed_bytes: state.received_bytes,
                                 total_bytes: state.total_bytes,
                                 provider_count: None,
-                                origin_room_id: None,
+                                origin_room_id: state.origin_room_id.clone(),
                                 sha256: None,
                             });
                             if complete {
