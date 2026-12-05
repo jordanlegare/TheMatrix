@@ -1909,7 +1909,6 @@ async fn run_node(
                         let transfer_id = offer.transfer_id.clone();
                         if completed_transfer_ids.contains(&transfer_id)
                             || fallback_pending_ids.contains_key(&transfer_id)
-                            || offer.origin_room_id.is_none()
                             || !matrix.as_ref().map(|controller| controller.auto_download_enabled()).unwrap_or(offline_auto_download)
                         {
                             continue;
@@ -1926,6 +1925,10 @@ async fn run_node(
                         };
                         let Some(origin_room_id) = offer.origin_room_id.as_deref() else {
                             warn!(%transfer_id, "cannot request Matrix fallback because the originating room ID is unknown");
+                            let _ = download_updates.send(format!(
+                                "Cannot request Matrix fallback for {} because its originating room is unknown; retry P2P manually.",
+                                offer.filename
+                            ));
                             continue;
                         };
                         fallback_pending_ids.insert(
