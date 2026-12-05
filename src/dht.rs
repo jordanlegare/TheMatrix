@@ -568,6 +568,10 @@ struct PendingFileRequest {
     chunk_count: u32,
 }
 
+fn peer_admission_enabled(matrix_attached: bool, relay_member_gate: bool) -> bool {
+    matrix_attached || relay_member_gate
+}
+
 fn peer_is_allowed_in_active_overlay(
     peer_id: &libp2p::PeerId,
     matrix_attached: bool,
@@ -1220,9 +1224,13 @@ async fn run_node(
     info!(count = restored_providers.len(), "restored persistent encrypted P2P provider snapshots");
     let _ = blocked_peer_ids_tx.send(peer_directory.blocked_peer_ids());
     let relay_member_gate = relay_room_admission_required(relay_server_enabled);
-    let initial_allowed_peers: Vec<libp2p::PeerId> = if relay_member_gate {
+    // Matrix-attached swarms always enforce the selected room's allow-list,
+    // even when this node is not serving as a relay. The optional relay setting
+    // extends that policy to offline relay-server mode.
+    let peer_admission_enabled = matrix.is_some() || relay_member_gate;
+    let initial_allowed_peers: Vec<libp2p::PeerId> = if peer_admission_enabled {
         peer_directory.records()
-            .filter(|record| record.trust == crate::peer_manager::TrustLevel::Trusted)
+            .filter(|record| record.explicit_bootstrap)
             .filter(|record| !record.addresses.is_empty())
             .filter_map(|record| record.peer_id.parse().ok())
             .collect()
@@ -1231,8 +1239,9 @@ async fn run_node(
     };
     info!(
         relay_member_gate,
+        peer_admission_enabled,
         initial_allowed_peers = initial_allowed_peers.len(),
-        "configured relay connection admission"
+        "configured libp2p connection admission"
     );
     let cached_addresses: Vec<String> = peer_directory.records()
         .filter(|record| matrix.is_none()
@@ -1302,7 +1311,7 @@ async fn run_node(
                     for peer in &initial_allowed_peers {
                         admission.allow_peer(*peer);
                     }
-                    Toggle::from(relay_member_gate.then_some(admission))
+                    Toggle::from(peer_admission_enabled.then_some(admission))
                 },
             }
         })?
@@ -3475,6 +3484,14 @@ mod tests {
             &peer_id, true, &active_room, &directory,
         ));
         let _ = tokio::fs::remove_dir_all(directory_path).await;
+    }
+
+    #[test]
+    fn matrix_attachment_enables_connection_admission_without_relay_server_mode() {
+        assert!(peer_admission_enabled(true, false));
+        assert!(peer_admission_enabled(true, true));
+        assert!(peer_admission_enabled(false, true));
+        assert!(!peer_admission_enabled(false, false));
     }
 
     type TestFileTransfer = request_response::json::Behaviour<FileRequest, FileResponse>;
