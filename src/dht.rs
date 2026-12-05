@@ -536,7 +536,7 @@ fn should_defer_to_matrix_fallback(
     pending_fallback_ids: &HashSet<String>,
     manual: bool,
 ) -> bool {
-    !manual && pending_fallback_ids.contains(transfer_id)
+    !manual && pending_fallback_ids.contains_key(transfer_id)
 }
 
 fn is_terminal_matrix_receive(update: &transfer::TransferProgress) -> bool {
@@ -1534,11 +1534,11 @@ async fn run_node(
         Ok(ids) => ids,
         Err(error) => {
             warn!(%error, "could not load pending Matrix fallback journal; automatic P2P discovery may resume");
-            HashSet::new()
+            HashMap::new()
         }
     };
     // A completed receipt takes precedence if a crash happened between journal updates.
-    fallback_pending_ids.retain(|transfer_id| !completed_transfer_ids.contains(transfer_id));
+    fallback_pending_ids.retain(|transfer_id, _| !completed_transfer_ids.contains(transfer_id));
     let mut fallback_served_ids = HashSet::<String>::new();
     let fallback_timer = tokio::time::sleep(FALLBACK_AFTER);
     tokio::pin!(fallback_timer);
@@ -1773,7 +1773,10 @@ async fn run_node(
                             let _ = download_updates.send(format!("P2P transfer {transfer_id} failed; Matrix fallback is unavailable in offline mode."));
                             continue;
                         };
-                        fallback_pending_ids.insert(transfer_id.clone());
+                        fallback_pending_ids.insert(
+                            transfer_id.clone(),
+                            PendingMatrixFallback::from_offer(&offer),
+                        );
                         if let Err(error) = save_pending_matrix_fallback_ids(
                             &fallback_pending_ids_path,
                             &fallback_pending_ids,
@@ -1812,7 +1815,15 @@ async fn run_node(
                         }
                     }
                     Command::MatrixTransferUpdate(update) => {
-                        if !fallback_pending_ids.contains(&update.transfer_id) {
+                        let Some(expected) = fallback_pending_ids.get(&update.transfer_id) else {
+                            continue;
+                        };
+                        if !fallback_update_matches(expected, &update) {
+                            warn!(
+                                transfer_id = %update.transfer_id,
+                                filename = %update.filename,
+                                "ignored Matrix transfer status that did not match the pending P2P fallback manifest"
+                            );
                             continue;
                         }
                         match update.phase {
@@ -3977,28 +3988,78 @@ async fn load_completed_transfer_ids(path: &Path) -> Result<CompletedTransferJou
     Ok(journal)
 }
 
-async fn load_pending_matrix_fallback_ids(path: &Path) -> Result<HashSet<String>> {
-    let bytes = match tokio::fs::read(path).await {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(HashSet::new()),
-        Err(error) => return Err(error).context("could not read pending Matrix fallback journal"),
-    };
-    let ids: Vec<String> = serde_json::from_slice(&bytes)
-        .context("pending Matrix fallback journal is not valid JSON")?;
-    Ok(ids.into_iter()
-        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
-        .take(MAX_PENDING_MATRIX_FALLBACKS)
-        .collect())
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct PendingMatrixFallback {
+    transfer_id: String,
+    filename: String,
+    total_bytes: u64,
+    sha256: String,
 }
 
-async fn save_pending_matrix_fallback_ids(path: &Path, ids: &HashSet<String>) -> Result<()> {
+impl PendingMatrixFallback {
+    fn from_offer(offer: &FileOffer) -> Self {
+        Self {
+            transfer_id: offer.transfer_id.clone(),
+            filename: offer.filename.clone(),
+            total_bytes: offer.total_bytes,
+            sha256: offer.sha256.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum StoredPendingMatrixFallback {
+    Detailed(PendingMatrixFallback),
+    LegacyId(String),
+}
+
+fn fallback_update_matches(
+    expected: &PendingMatrixFallback,
+    update: &transfer::TransferProgress,
+) -> bool {
+    update.transfer_id == expected.transfer_id
+        && update.direction == transfer::TransferDirection::Incoming
+        && update.filename == expected.filename
+        && update.total_bytes == expected.total_bytes
+        && update.sha256.as_deref() == Some(expected.sha256.as_str())
+}
+
+async fn load_pending_matrix_fallback_ids(path: &Path) -> Result<HashMap<String, PendingMatrixFallback>> {
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(error) => return Err(error).context("could not read pending Matrix fallback journal"),
+    };
+    let entries: Vec<StoredPendingMatrixFallback> = serde_json::from_slice(&bytes)
+        .context("pending Matrix fallback journal is not valid JSON")?;
+    let mut pending = HashMap::new();
+    for entry in entries {
+        if let StoredPendingMatrixFallback::Detailed(entry) = entry
+            && uuid::Uuid::parse_str(&entry.transfer_id).is_ok()
+            && entry.sha256.len() == 64
+            && entry.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            pending.insert(entry.transfer_id.clone(), entry);
+            if pending.len() >= MAX_PENDING_MATRIX_FALLBACKS {
+                break;
+            }
+        }
+    }
+    Ok(pending)
+}
+
+async fn save_pending_matrix_fallback_ids(
+    path: &Path,
+    ids: &HashMap<String, PendingMatrixFallback>,
+) -> Result<()> {
     if ids.len() > MAX_PENDING_MATRIX_FALLBACKS {
         bail!("pending Matrix fallback journal exceeds its configured capacity");
     }
-    let mut ordered_ids = ids.iter().cloned().collect::<Vec<_>>();
-    ordered_ids.sort_unstable();
-    let bytes = serde_json::to_vec_pretty(&ordered_ids)
-        .context("could not serialize pending Matrix fallback IDs")?;
+    let mut ordered_entries = ids.values().cloned().collect::<Vec<_>>();
+    ordered_entries.sort_by(|left, right| left.transfer_id.cmp(&right.transfer_id));
+    let bytes = serde_json::to_vec_pretty(&ordered_entries)
+        .context("could not serialize pending Matrix fallback entries")?;
     let temporary = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
     tokio::fs::write(&temporary, bytes).await
         .context("could not write pending Matrix fallback journal")?;
