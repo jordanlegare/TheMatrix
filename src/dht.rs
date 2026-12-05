@@ -1575,6 +1575,22 @@ async fn run_node(
     };
     // A completed receipt takes precedence if a crash happened between journal updates.
     fallback_pending_ids.retain(|transfer_id, _| !completed_transfer_ids.contains(transfer_id));
+    match recover_installed_matrix_fallbacks(
+        &downloads_dir,
+        &completed_transfer_ids_path,
+        &fallback_pending_ids_path,
+        &mut completed_transfer_ids,
+        &mut fallback_pending_ids,
+    ).await {
+        Ok(recovered) if !recovered.is_empty() => {
+            info!(
+                recovered = recovered.len(),
+                "reconciled Matrix fallback files installed before the previous shutdown"
+            );
+        }
+        Ok(_) => {}
+        Err(error) => warn!(%error, "could not reconcile installed Matrix fallback files on startup"),
+    }
     if let Some(controller) = matrix.as_ref() {
         replay_pending_matrix_fallbacks(
             controller.clone(),
@@ -4073,6 +4089,137 @@ fn fallback_update_matches(
         && update.sha256.as_deref() == Some(expected.sha256.as_str())
 }
 
+fn installed_fallback_filename_matches(filename: &str, expected: &PendingMatrixFallback) -> bool {
+    let safe_name = Path::new(&expected.filename)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+        .unwrap_or("received-file.bin");
+    if filename == safe_name {
+        return true;
+    }
+
+    let name_path = Path::new(safe_name);
+    let stem = name_path.file_stem().and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty())
+        .unwrap_or("received-file");
+    let extension = name_path.extension().and_then(|value| value.to_str());
+    let digest_suffix: String = expected.sha256.chars().take(12).collect();
+    let deterministic_name = match extension {
+        Some(extension) => format!("{stem}-{digest_suffix}.{extension}"),
+        None => format!("{stem}-{digest_suffix}"),
+    };
+    if filename == deterministic_name {
+        return true;
+    }
+
+    let unique_prefix = format!("{stem}-{digest_suffix}-");
+    let Some(unique_name) = filename.strip_prefix(&unique_prefix) else {
+        return false;
+    };
+    let unique_id = match extension {
+        Some(extension) => {
+            let suffix = format!(".{extension}");
+            let Some(value) = unique_name.strip_suffix(&suffix) else {
+                return false;
+            };
+            value
+        }
+        None => unique_name,
+    };
+    uuid::Uuid::parse_str(unique_id).is_ok()
+}
+
+async fn recover_installed_matrix_fallbacks(
+    downloads_dir: &Path,
+    completed_path: &Path,
+    pending_path: &Path,
+    completed: &mut CompletedTransferJournal,
+    pending: &mut HashMap<String, PendingMatrixFallback>,
+) -> Result<Vec<String>> {
+    if pending.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut directory = match tokio::fs::read_dir(downloads_dir).await {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).context("could not scan Downloads for completed Matrix fallbacks"),
+    };
+    let mut candidates = Vec::new();
+    while let Some(entry) = directory.next_entry().await
+        .context("could not enumerate Downloads while reconciling Matrix fallbacks")?
+    {
+        let is_file = match entry.file_type().await {
+            Ok(file_type) => file_type.is_file(),
+            Err(_) => false,
+        };
+        if !is_file {
+            continue;
+        }
+        let metadata = match entry.metadata().await {
+            Ok(metadata) => metadata,
+            Err(_) => continue,
+        };
+        candidates.push((
+            entry.file_name().to_string_lossy().into_owned(),
+            entry.path(),
+            metadata.len(),
+        ));
+    }
+
+    let mut recovered = Vec::new();
+    for (transfer_id, expected) in pending.iter() {
+        for (filename, path, file_size) in &candidates {
+            if *file_size != expected.total_bytes
+                || !installed_fallback_filename_matches(filename, expected)
+            {
+                continue;
+            }
+            match crate::provider_store::hash_file(path).await {
+                Ok(digest) if digest.eq_ignore_ascii_case(&expected.sha256) => {
+                    recovered.push(transfer_id.clone());
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) => warn!(
+                    %error,
+                    path = %path.display(),
+                    transfer_id = %transfer_id,
+                    "could not verify candidate installed Matrix fallback"
+                ),
+            }
+        }
+    }
+
+    if recovered.is_empty() {
+        return Ok(recovered);
+    }
+
+    let mut newly_completed = Vec::new();
+    for transfer_id in &recovered {
+        if completed.insert(transfer_id.clone()) {
+            newly_completed.push(transfer_id.clone());
+        }
+    }
+    if let Err(error) = save_completed_transfer_ids(completed_path, completed).await {
+        for transfer_id in newly_completed {
+            completed.ids.remove(&transfer_id);
+            completed.insertion_order.retain(|id| id != &transfer_id);
+        }
+        return Err(error).context("could not persist recovered Matrix fallback receipts");
+    }
+
+    for transfer_id in &recovered {
+        pending.remove(transfer_id);
+    }
+    if let Err(error) = save_pending_matrix_fallback_ids(pending_path, pending).await {
+        warn!(%error, "could not prune recovered Matrix fallback entries from the pending journal");
+    }
+
+    Ok(recovered)
+}
+
 async fn load_pending_matrix_fallback_ids(path: &Path) -> Result<HashMap<String, PendingMatrixFallback>> {
     let bytes = match tokio::fs::read(path).await {
         Ok(bytes) => bytes,
@@ -4251,6 +4398,106 @@ mod tests {
         update.direction = transfer::TransferDirection::Incoming;
         update.phase = transfer::TransferPhase::Failed;
         assert!(is_terminal_matrix_receive(&update));
+    }
+
+    #[test]
+    fn fallback_filename_recovery_matches_only_installer_name_variants() {
+        let expected = PendingMatrixFallback {
+            transfer_id: "fallback-transfer".to_owned(),
+            filename: "archive.tar.gz".to_owned(),
+            total_bytes: 20,
+            sha256: "0123456789abcdef".repeat(4),
+        };
+        assert!(installed_fallback_filename_matches("archive.tar.gz", &expected));
+        assert!(installed_fallback_filename_matches("archive.tar-0123456789ab.gz", &expected));
+        assert!(installed_fallback_filename_matches(
+            "archive.tar-0123456789ab-550e8400-e29b-41d4-a716-446655440000.gz",
+            &expected,
+        ));
+        assert!(!installed_fallback_filename_matches(
+            "archive.tar-0123456789ab-not-a-uuid.gz", &expected,
+        ));
+        assert!(!installed_fallback_filename_matches(
+            "archive.tar-ffffffffffff.gz", &expected,
+        ));
+        assert!(!installed_fallback_filename_matches("unrelated.bin", &expected));
+    }
+
+    #[tokio::test]
+    async fn startup_reconciles_an_installed_fallback_after_a_crash_before_receipt_save() {
+        use sha2::Digest as _;
+
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-fallback-recovery-{}", uuid::Uuid::new_v4()));
+        let downloads = directory.join("Downloads");
+        tokio::fs::create_dir_all(&downloads).await.expect("create test Downloads");
+        let bytes = b"verified fallback bytes";
+        let digest = hex::encode(sha2::Sha256::digest(bytes));
+        let expected = PendingMatrixFallback {
+            transfer_id: uuid::Uuid::new_v4().to_string(),
+            filename: "archive.bin".to_owned(),
+            total_bytes: bytes.len() as u64,
+            sha256: digest.clone(),
+        };
+        let installed_name = format!("archive-{digest}-550e8400-e29b-41d4-a716-446655440000.bin");
+        tokio::fs::write(downloads.join(&installed_name), bytes)
+            .await.expect("write already-installed fallback");
+
+        let completed_path = directory.join("completed-p2p-transfers.json");
+        let pending_path = directory.join("pending-matrix-fallbacks.json");
+        let mut completed = CompletedTransferJournal::default();
+        let mut pending = HashMap::from([(expected.transfer_id.clone(), expected.clone())]);
+
+        let recovered = recover_installed_matrix_fallbacks(
+            &downloads, &completed_path, &pending_path, &mut completed, &mut pending,
+        ).await.expect("reconcile installed fallback");
+
+        assert_eq!(recovered, vec![expected.transfer_id.clone()]);
+        assert!(completed.contains(&expected.transfer_id));
+        assert!(!pending.contains_key(&expected.transfer_id));
+        let reloaded_completed = load_completed_transfer_ids(&completed_path)
+            .await.expect("reload completed receipt");
+        let reloaded_pending = load_pending_matrix_fallback_ids(&pending_path)
+            .await.expect("reload pending journal");
+        assert!(reloaded_completed.contains(&expected.transfer_id));
+        assert!(!reloaded_pending.contains_key(&expected.transfer_id));
+
+        tokio::fs::remove_dir_all(directory).await.expect("remove recovery test directory");
+    }
+
+    #[tokio::test]
+    async fn startup_reconciliation_rejects_same_name_and_size_with_wrong_digest() {
+        use sha2::Digest as _;
+
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-fallback-recovery-mismatch-{}", uuid::Uuid::new_v4()));
+        let downloads = directory.join("Downloads");
+        tokio::fs::create_dir_all(&downloads).await.expect("create test Downloads");
+        let expected_bytes = b"expected-payload";
+        let wrong_bytes = b"XXXXXXXXXXXXXXXX";
+        assert_eq!(expected_bytes.len(), wrong_bytes.len());
+        let digest = hex::encode(sha2::Sha256::digest(expected_bytes));
+        let expected = PendingMatrixFallback {
+            transfer_id: uuid::Uuid::new_v4().to_string(),
+            filename: "archive.bin".to_owned(),
+            total_bytes: expected_bytes.len() as u64,
+            sha256: digest,
+        };
+        tokio::fs::write(downloads.join("archive.bin"), wrong_bytes)
+            .await.expect("write mismatched file");
+
+        let completed_path = directory.join("completed-p2p-transfers.json");
+        let pending_path = directory.join("pending-matrix-fallbacks.json");
+        let mut completed = CompletedTransferJournal::default();
+        let mut pending = HashMap::from([(expected.transfer_id.clone(), expected.clone())]);
+        let recovered = recover_installed_matrix_fallbacks(
+            &downloads, &completed_path, &pending_path, &mut completed, &mut pending,
+        ).await.expect("reconcile mismatched fallback");
+
+        assert!(recovered.is_empty());
+        assert!(!completed.contains(&expected.transfer_id));
+        assert!(pending.contains_key(&expected.transfer_id));
+        tokio::fs::remove_dir_all(directory).await.expect("remove mismatch test directory");
     }
 
     #[test]
