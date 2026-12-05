@@ -1512,10 +1512,17 @@ async fn run_node(
             CompletedTransferJournal::default()
         }
     };
+    let fallback_pending_ids_path = data_dir.join("pending-matrix-fallbacks.json");
+    let mut fallback_pending_ids = match load_pending_matrix_fallback_ids(&fallback_pending_ids_path).await {
+        Ok(ids) => ids,
+        Err(error) => {
+            warn!(%error, "could not load pending Matrix fallback journal; automatic P2P discovery may resume");
+            HashSet::new()
+        }
+    };
+    // A completed receipt takes precedence if a crash happened between journal updates.
+    fallback_pending_ids.retain(|transfer_id| !completed_transfer_ids.contains(transfer_id));
     let mut fallback_served_ids = HashSet::<String>::new();
-    // A fallback request is not a completed download. Keep it separate until
-    // Matrix confirms the incoming transfer's terminal state.
-    let mut fallback_pending_ids = HashSet::<String>::new();
     let fallback_timer = tokio::time::sleep(FALLBACK_AFTER);
     tokio::pin!(fallback_timer);
     let mut fallback_attempted = false;
@@ -1749,9 +1756,17 @@ async fn run_node(
                             let _ = download_updates.send(format!("P2P transfer {transfer_id} failed; Matrix fallback is unavailable in offline mode."));
                             continue;
                         };
+                        fallback_pending_ids.insert(transfer_id.clone());
+                        if let Err(error) = save_pending_matrix_fallback_ids(
+                            &fallback_pending_ids_path,
+                            &fallback_pending_ids,
+                        ).await {
+                            fallback_pending_ids.remove(&transfer_id);
+                            warn!(%error, %transfer_id, "could not persist pending Matrix fallback state");
+                            continue;
+                        }
                         match matrix_controller.request_matrix_fallback(&transfer_id).await {
                             Ok(()) => {
-                                fallback_pending_ids.insert(transfer_id.clone());
                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: transfer_id.clone(),
                                     filename: offer.filename.clone(),
@@ -1766,11 +1781,20 @@ async fn run_node(
                                 ));
                                 info!(%transfer_id, "requested Matrix fallback for failed P2P transfer");
                             }
-                            Err(error) => warn!(%error, %transfer_id, "could not request Matrix fallback"),
+                            Err(error) => {
+                                fallback_pending_ids.remove(&transfer_id);
+                                if let Err(save_error) = save_pending_matrix_fallback_ids(
+                                    &fallback_pending_ids_path,
+                                    &fallback_pending_ids,
+                                ).await {
+                                    warn!(%save_error, %transfer_id, "could not roll back failed Matrix fallback request state");
+                                }
+                                warn!(%error, %transfer_id, "could not request Matrix fallback");
+                            }
                         }
                     }
                     Command::MatrixTransferUpdate(update) => {
-                        if !fallback_pending_ids.remove(&update.transfer_id) {
+                        if !fallback_pending_ids.contains(&update.transfer_id) {
                             continue;
                         }
                         match update.phase {
@@ -1780,7 +1804,17 @@ async fn run_node(
                                     &completed_transfer_ids_path,
                                     &completed_transfer_ids,
                                 ).await {
+                                    completed_transfer_ids.ids.remove(&update.transfer_id);
+                                    completed_transfer_ids.insertion_order.retain(|id| id != &update.transfer_id);
                                     warn!(%error, transfer_id = %update.transfer_id, "could not persist completed Matrix fallback receipt");
+                                    continue;
+                                }
+                                fallback_pending_ids.remove(&update.transfer_id);
+                                if let Err(error) = save_pending_matrix_fallback_ids(
+                                    &fallback_pending_ids_path,
+                                    &fallback_pending_ids,
+                                ).await {
+                                    warn!(%error, transfer_id = %update.transfer_id, "could not persist Matrix fallback completion state");
                                 }
                                 let _ = download_updates.send(format!(
                                     "Matrix fallback for {} was received, authenticated, and saved.",
@@ -1789,6 +1823,13 @@ async fn run_node(
                                 let _ = transfer_updates.send(update);
                             }
                             transfer::TransferPhase::Failed => {
+                                fallback_pending_ids.remove(&update.transfer_id);
+                                if let Err(error) = save_pending_matrix_fallback_ids(
+                                    &fallback_pending_ids_path,
+                                    &fallback_pending_ids,
+                                ).await {
+                                    warn!(%error, transfer_id = %update.transfer_id, "could not clear failed Matrix fallback state");
+                                }
                                 let _ = download_updates.send(format!(
                                     "Matrix fallback for {} failed; retry with P2P or request fallback again.",
                                     update.filename
@@ -1938,6 +1979,12 @@ async fn run_node(
                         if fallback_pending_ids.contains(&offer.transfer_id) {
                             if manual {
                                 fallback_pending_ids.remove(&offer.transfer_id);
+                                if let Err(error) = save_pending_matrix_fallback_ids(
+                                    &fallback_pending_ids_path,
+                                    &fallback_pending_ids,
+                                ).await {
+                                    warn!(%error, transfer_id = %offer.transfer_id, "could not persist manual P2P override");
+                                }
                             } else {
                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
