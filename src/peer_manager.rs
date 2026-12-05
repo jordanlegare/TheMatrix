@@ -223,7 +223,7 @@ pub fn retry_delay(failures:u32)->Duration{let e=failures.saturating_sub(1).min(
  let key=libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string();
  let address=format!("/ip4/203.0.113.3/tcp/4001/p2p/{key}");
  let now=unix_time();
- assert!(d.replace_addresses(&key,&[address.clone()],10));
+ assert!(d.replace_addresses(&key,std::slice::from_ref(&address),10));
  assert_eq!(d.expired_untrusted_peer_ids(now+11),vec![key.clone()]);
  assert_eq!(d.expire(now+11),1);
  assert_eq!(d.records().count(),0);
