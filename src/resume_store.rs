@@ -256,7 +256,7 @@ mod tests {
         let bits = vec![true, false, true, true, false, false, true, false, true, true, false];
         let encoded = encode_received_chunks(&bits);
         assert_eq!(decode_received_chunks(&encoded, bits.len()), Some(bits));
-        assert!(decode_received_chunks(&STANDARD.encode([0b1000_0000_u8, 0]), 9).is_none());
+        assert!(decode_received_chunks(&STANDARD.encode([0_u8, 0b0000_0010]), 9).is_none());
     }
 
     #[tokio::test]
@@ -283,8 +283,8 @@ mod tests {
         partial.set_len(offer.total_bytes).await.expect("size partial file");
         let old_record = serde_json::json!({
             "version": 1,
-            "transfer_id": offer.transfer_id,
-            "sha256": offer.sha256,
+            "transfer_id": offer.transfer_id.clone(),
+            "sha256": offer.sha256.clone(),
             "total_bytes": offer.total_bytes,
             "total_chunks": offer.total_chunks,
             "received_chunks": [true]
@@ -309,9 +309,9 @@ mod tests {
             encrypted_bytes: 20,
             total_chunks: 1,
             sha256: "a".repeat(64),
-            key_b64: String::new(),
-            nonce_b64: String::new(),
-            capability_b64: String::new(),
+            key_b64: STANDARD.encode([0_u8; 32]),
+            nonce_b64: STANDARD.encode([0_u8; 4]),
+            capability_b64: STANDARD.encode([1_u8; 32]),
         };
         let files = prepare(&dir, &offer).await.expect("create first resume state");
         let changed = FileOffer { sha256: "b".repeat(64), ..offer.clone() };
