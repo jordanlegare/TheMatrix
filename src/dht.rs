@@ -43,6 +43,7 @@ const MAX_MATRIX_FALLBACK_SENDS_IN_FLIGHT: usize = 2;
 const MAX_QUEUED_MATRIX_FALLBACK_SENDS: usize = 128;
 const MAX_FALLBACK_SEND_HISTORY: usize = 1_000;
 const FALLBACK_SEND_COOLDOWN: Duration = Duration::from_secs(30);
+const FALLBACK_ACK_RETRY_DELAY: Duration = Duration::from_secs(10);
 const MAX_FALLBACK_ACKNOWLEDGEMENTS: usize = 10_000;
 const MAX_PROVIDER_DISCOVERY_QUERIES: usize = 32;
 
@@ -206,6 +207,7 @@ enum Command {
     FallbackCompleted { transfer_id: String, sender: String },
     FallbackRetryReady { transfer_id: String, sender: String },
     FallbackAcknowledgementSent { transfer_id: String, success: bool },
+    RetryFallbackAcknowledgement { transfer_id: String },
     FallbackSendFinished { transfer_id: String, sender: String, success: bool },
     AttachMatrix {
         matrix: MatrixController,
@@ -591,6 +593,23 @@ fn replay_pending_matrix_fallbacks(
                 );
             }
         }
+    });
+}
+
+fn schedule_fallback_ack_retry(
+    commands: &mpsc::Sender<Command>,
+    scheduled: &mut HashSet<String>,
+    transfer_id: String,
+) {
+    if scheduled.len() >= MAX_PENDING_MATRIX_FALLBACKS
+        || !scheduled.insert(transfer_id.clone())
+    {
+        return;
+    }
+    let commands = commands.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(FALLBACK_ACK_RETRY_DELAY).await;
+        let _ = commands.send(Command::RetryFallbackAcknowledgement { transfer_id }).await;
     });
 }
 
@@ -1628,6 +1647,7 @@ async fn run_node(
     let mut fallback_queued_ids = HashSet::<(String, String)>::new();
     let mut pending_fallback_sends = VecDeque::<(String, String)>::new();
     let mut fallback_retry_scheduled = HashSet::<(String, String)>::new();
+    let mut fallback_ack_retry_scheduled = HashSet::<String>::new();
     let mut fallback_last_sent = HashMap::<(String, String), Instant>::new();
     if let Some(controller) = matrix.as_ref() {
         replay_pending_matrix_fallbacks(
@@ -1937,21 +1957,22 @@ async fn run_node(
                                     warn!(%error, transfer_id = %update.transfer_id, "could not persist completed Matrix fallback receipt");
                                     continue;
                                 }
-                                fallback_pending_ids.remove(&update.transfer_id);
-                                if let Err(error) = save_pending_matrix_fallback_ids(
-                                    &fallback_pending_ids_path,
-                                    &fallback_pending_ids,
-                                ).await {
-                                    warn!(%error, transfer_id = %update.transfer_id, "could not persist Matrix fallback completion state");
-                                }
-                                if let Some(controller) = matrix.as_ref()
-                                    && let Err(error) = controller.acknowledge_matrix_fallback(&update.transfer_id).await
-                                {
-                                    warn!(
-                                        %error,
-                                        transfer_id = %update.transfer_id,
-                                        "could not acknowledge received Matrix fallback to the original sender"
-                                    );
+                                if let Some(controller) = matrix.as_ref() {
+                                    let success = match controller.acknowledge_matrix_fallback(&update.transfer_id).await {
+                                        Ok(()) => true,
+                                        Err(error) => {
+                                            warn!(
+                                                %error,
+                                                transfer_id = %update.transfer_id,
+                                                "could not acknowledge received Matrix fallback to the original sender"
+                                            );
+                                            false
+                                        }
+                                    };
+                                    let _ = command_sender.send(Command::FallbackAcknowledgementSent {
+                                        transfer_id: update.transfer_id.clone(),
+                                        success,
+                                    }).await;
                                 }
                                 let _ = download_updates.send(format!(
                                     "Matrix fallback for {} was received, authenticated, and saved.",
@@ -1975,6 +1996,56 @@ async fn run_node(
                             }
                             _ => {}
                         }
+                    }
+                    Command::FallbackAcknowledgementSent { transfer_id, success } => {
+                        fallback_ack_retry_scheduled.remove(&transfer_id);
+                        if !success {
+                            schedule_fallback_ack_retry(
+                                &command_sender,
+                                &mut fallback_ack_retry_scheduled,
+                                transfer_id,
+                            );
+                            continue;
+                        }
+                        let Some(expected) = fallback_pending_ids.remove(&transfer_id) else {
+                            continue;
+                        };
+                        if let Err(error) = save_pending_matrix_fallback_ids(
+                            &fallback_pending_ids_path,
+                            &fallback_pending_ids,
+                        ).await {
+                            fallback_pending_ids.insert(transfer_id.clone(), expected);
+                            warn!(%error, %transfer_id, "could not persist completed Matrix fallback acknowledgement outbox");
+                            schedule_fallback_ack_retry(
+                                &command_sender,
+                                &mut fallback_ack_retry_scheduled,
+                                transfer_id,
+                            );
+                        } else {
+                            info!(%transfer_id, "cleared pending Matrix fallback after its completion acknowledgement was sent");
+                        }
+                    }
+                    Command::RetryFallbackAcknowledgement { transfer_id } => {
+                        fallback_ack_retry_scheduled.remove(&transfer_id);
+                        if !completed_transfer_ids.contains(&transfer_id)
+                            || !fallback_pending_ids.contains_key(&transfer_id)
+                        {
+                            continue;
+                        }
+                        let Some(controller) = matrix.as_ref() else {
+                            continue;
+                        };
+                        let success = match controller.acknowledge_matrix_fallback(&transfer_id).await {
+                            Ok(()) => true,
+                            Err(error) => {
+                                warn!(%error, %transfer_id, "retrying Matrix fallback completion acknowledgement failed");
+                                false
+                            }
+                        };
+                        let _ = command_sender.send(Command::FallbackAcknowledgementSent {
+                            transfer_id,
+                            success,
+                        }).await;
                     }
                     Command::FallbackCompleted { transfer_id, sender } => {
                         if fallback_acknowledgements.insert(transfer_id.clone(), sender.clone()) {
@@ -4316,13 +4387,10 @@ async fn recover_installed_matrix_fallbacks(
         return Err(error).context("could not persist recovered Matrix fallback receipts");
     }
 
-    for transfer_id in &recovered {
-        pending.remove(transfer_id);
-    }
-    if let Err(error) = save_pending_matrix_fallback_ids(pending_path, pending).await {
-        warn!(%error, "could not prune recovered Matrix fallback entries from the pending journal");
-    }
-
+    // Keep recovered entries in the pending journal as a durable ACK outbox.
+    // The sender-side completion acknowledgement is the final transition; if
+    // the process exits before that post succeeds, startup will retry it.
+    let _ = pending_path;
     Ok(recovered)
 }
 
