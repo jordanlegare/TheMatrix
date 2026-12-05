@@ -230,6 +230,7 @@ mod tests {
         FileOffer {
             protocol_version: 2,
             transfer_id: "provider-test-transfer".to_owned(),
+            origin_room_id: None,
             filename: "test.bin".to_owned(),
             total_bytes: bytes.len().saturating_sub(16) as u64,
             encrypted_bytes: bytes.len() as u64,
