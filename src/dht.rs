@@ -38,6 +38,7 @@ use crate::{
 
 pub const DEFAULT_LISTEN_PORT: u16 = 4001;
 const MAX_ACTIVE_P2P_DOWNLOADS: usize = 4;
+const MAX_PENDING_MATRIX_FALLBACKS: usize = 1_000;
 const MAX_PROVIDER_DISCOVERY_QUERIES: usize = 32;
 
 /// Resolve the configured TCP/UDP listener port once at startup.
@@ -195,7 +196,9 @@ enum Command {
     RoomPeerUpdate(discovery::RoomPeerUpdate),
     SetPeerBlocked { peer_id: String, blocked: bool, completed: oneshot::Sender<Result<()>> },
     RequestMatrixFallback { transfer_id: String },
+    MatrixTransferUpdate(transfer::TransferProgress),
     FallbackRequested { transfer_id: String, sender: String },
+    FallbackSendFinished { transfer_id: String, success: bool },
     AttachMatrix {
         matrix: MatrixController,
         completed: oneshot::Sender<Result<()>>,
@@ -490,6 +493,41 @@ fn spawn_matrix_bridges(controller: MatrixController, command_sender: mpsc::Send
             if command_sender.send(Command::FallbackRequested { transfer_id, sender }).await.is_err() { break; }
         }
     });
+
+    let mut transfer_updates = controller.subscribe_transfer_updates();
+    let snapshot_controller = controller.clone();
+    let commands = command_sender.clone();
+    tokio::spawn(async move {
+        loop {
+            match transfer_updates.recv().await {
+                Ok(update) => {
+                    if is_terminal_matrix_receive(&update)
+                        && commands.send(Command::MatrixTransferUpdate(update)).await.is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    for (_, update) in snapshot_controller.transfer_status_snapshot() {
+                        if is_terminal_matrix_receive(&update)
+                            && commands.send(Command::MatrixTransferUpdate(update)).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
+fn is_terminal_matrix_receive(update: &transfer::TransferProgress) -> bool {
+    update.direction == transfer::TransferDirection::Incoming
+        && matches!(
+            update.phase,
+            transfer::TransferPhase::Complete | transfer::TransferPhase::Failed
+        )
 }
 
 async fn discover_external_address(listen_port: u16) -> Result<Multiaddr> {
@@ -1475,6 +1513,9 @@ async fn run_node(
         }
     };
     let mut fallback_served_ids = HashSet::<String>::new();
+    // A fallback request is not a completed download. Keep it separate until
+    // Matrix confirms the incoming transfer's terminal state.
+    let mut fallback_pending_ids = HashSet::<String>::new();
     let fallback_timer = tokio::time::sleep(FALLBACK_AFTER);
     tokio::pin!(fallback_timer);
     let mut fallback_attempted = false;
@@ -1692,8 +1733,15 @@ async fn run_node(
                     }
                     Command::RequestMatrixFallback { transfer_id } => {
                         if completed_transfer_ids.contains(&transfer_id)
+                            || fallback_pending_ids.contains(&transfer_id)
                             || !matrix.as_ref().map(|controller| controller.auto_download_enabled()).unwrap_or(offline_auto_download)
                         {
+                            continue;
+                        }
+                        if fallback_pending_ids.len() >= MAX_PENDING_MATRIX_FALLBACKS {
+                            let _ = download_updates.send(format!(
+                                "Pending Matrix fallback limit reached; cannot queue fallback for {transfer_id} yet."
+                            ));
                             continue;
                         }
                         let Some(matrix_controller) = matrix.as_ref() else {
@@ -1702,21 +1750,64 @@ async fn run_node(
                         };
                         match matrix_controller.request_matrix_fallback(&transfer_id).await {
                             Ok(()) => {
-                                // Treat this offer as handed off so room-history replay
-                                // does not restart the failed P2P attempt after a reboot.
-                                completed_transfer_ids.insert(transfer_id.clone());
-                                if let Err(error) = save_completed_transfer_ids(
-                                    &completed_transfer_ids_path,
-                                    &completed_transfer_ids,
-                                ).await {
-                                    warn!(%error, %transfer_id, "could not persist Matrix fallback handoff receipt");
+                                fallback_pending_ids.insert(transfer_id.clone());
+                                if let Some(offer) = find_offer_for_transfer(
+                                    &downloads,
+                                    &pending_offer_queries,
+                                    &pending_room_offers,
+                                    &transfer_id,
+                                ) {
+                                    let _ = transfer_updates.send(transfer::TransferProgress {
+                                        transfer_id: transfer_id.clone(),
+                                        filename: offer.filename,
+                                        direction: transfer::TransferDirection::Incoming,
+                                        phase: transfer::TransferPhase::FallbackPending,
+                                        completed_bytes: 0,
+                                        total_bytes: offer.total_bytes,
+                                        provider_count: None,
+                                    });
                                 }
                                 let _ = download_updates.send(format!(
-                                    "No P2P provider completed transfer {transfer_id}; requested encrypted Matrix fallback."
+                                    "No P2P provider completed transfer {transfer_id}; requested encrypted Matrix fallback. Waiting for the encrypted fallback to arrive."
                                 ));
                                 info!(%transfer_id, "requested Matrix fallback for failed P2P transfer");
                             }
                             Err(error) => warn!(%error, %transfer_id, "could not request Matrix fallback"),
+                        }
+                    }
+                    Command::MatrixTransferUpdate(update) => {
+                        if !fallback_pending_ids.remove(&update.transfer_id) {
+                            continue;
+                        }
+                        match update.phase {
+                            transfer::TransferPhase::Complete => {
+                                completed_transfer_ids.insert(update.transfer_id.clone());
+                                if let Err(error) = save_completed_transfer_ids(
+                                    &completed_transfer_ids_path,
+                                    &completed_transfer_ids,
+                                ).await {
+                                    warn!(%error, transfer_id = %update.transfer_id, "could not persist completed Matrix fallback receipt");
+                                }
+                                let _ = download_updates.send(format!(
+                                    "Matrix fallback for {} was received, authenticated, and saved.",
+                                    update.filename
+                                ));
+                                let _ = transfer_updates.send(update);
+                            }
+                            transfer::TransferPhase::Failed => {
+                                let _ = download_updates.send(format!(
+                                    "Matrix fallback for {} failed; retry with P2P or request fallback again.",
+                                    update.filename
+                                ));
+                                let _ = transfer_updates.send(update);
+                            }
+                            _ => {}
+                        }
+                    }
+                    Command::FallbackSendFinished { transfer_id, success } => {
+                        if !success {
+                            // Permit a later room request to retry a failed Matrix send.
+                            fallback_served_ids.remove(&transfer_id);
                         }
                     }
                     Command::FallbackRequested { transfer_id, sender } => {
@@ -1724,22 +1815,31 @@ async fn run_node(
                             continue;
                         }
                         if let Some(shared) = provided_files.get(&transfer_id) {
-                            fallback_served_ids.insert(transfer_id.clone());
                             let offer = shared.offer.clone();
                             let path = shared.path.clone();
                             if let Some(matrix_controller) = matrix.clone() {
+                                fallback_served_ids.insert(transfer_id.clone());
                                 let updates = download_updates.clone();
+                                let commands = command_sender.clone();
                                 tokio::spawn(async move {
-                                    match matrix_controller.send_p2p_matrix_fallback(&offer, &path).await {
-                                    Ok(()) => info!(%transfer_id, %sender, "fulfilled P2P fallback request through encrypted Matrix transfer"),
-                                    Err(error) => {
-                                        let _ = updates.send(format!(
-                                            "Matrix fallback for {} requested by {} could not be sent: {error:#}",
-                                            offer.filename, sender
-                                        ));
-                                        warn!(%error, %transfer_id, %sender, "could not fulfill P2P fallback request");
-                                    }
-                                    }
+                                    let success = match matrix_controller.send_p2p_matrix_fallback(&offer, &path).await {
+                                        Ok(()) => {
+                                            info!(%transfer_id, %sender, "fulfilled P2P fallback request through encrypted Matrix transfer");
+                                            true
+                                        }
+                                        Err(error) => {
+                                            let _ = updates.send(format!(
+                                                "Matrix fallback for {} requested by {} could not be sent: {error:#}",
+                                                offer.filename, sender
+                                            ));
+                                            warn!(%error, %transfer_id, %sender, "could not fulfill P2P fallback request");
+                                            false
+                                        }
+                                    };
+                                    let _ = commands.send(Command::FallbackSendFinished {
+                                        transfer_id,
+                                        success,
+                                    }).await;
                                 });
                             } else {
                                 let _ = download_updates.send(format!("Cannot fulfill Matrix fallback for {transfer_id} while running offline."));
