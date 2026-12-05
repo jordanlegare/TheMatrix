@@ -502,8 +502,7 @@ impl MatrixController {
     pub async fn room_snapshot(&self) -> Result<RoomSnapshot> {
         let room_id = self.current_room_id()?;
         let room = self.client.get_room(&room_id).context("selected room is not available")?;
-        let members = self.refresh_room_members(&room).await?;
-        self.replay_dht_announcements().await?;
+        let members = self.replay_dht_announcements().await?;
 
         // Matrix returns a backwards-paginated chunk newest-first. Reverse it for
         // normal top-to-bottom conversation order in the desktop window.
@@ -841,23 +840,22 @@ impl MatrixController {
         });
     }
 
-    async fn replay_dht_announcements(&self) -> Result<()> {
+    async fn replay_dht_announcements(&self) -> Result<Vec<RoomMemberInfo>> {
         let _guard = self.tracker_update_lock.lock().await;
-        let targets = self.dht_announcement_targets
-            .read()
-            .map_err(|_| anyhow::anyhow!("DHT announcement target lock poisoned"))?
-            .clone();
-        let Some(targets) = targets else {
-            return Ok(());
-        };
-
         let room_id = self.current_room_id()?;
         let room = self.client.get_room(&room_id)
             .context("selected Matrix room is not available for peer tracker replay")?;
         // Refreshing membership also withdraws peers owned by users who left or
         // were removed since the last sync. It seeds the current joined-user set
         // before any historical message can be considered authoritative.
-        let _ = self.refresh_room_members(&room).await?;
+        let members = self.refresh_room_members(&room).await?;
+        let targets = self.dht_announcement_targets
+            .read()
+            .map_err(|_| anyhow::anyhow!("DHT announcement target lock poisoned"))?
+            .clone();
+        let Some(targets) = targets else {
+            return Ok(members);
+        };
         let joined_users = self.room_peer_tracker
             .read()
             .map_err(|_| anyhow::anyhow!("room peer tracker lock poisoned"))?
@@ -969,7 +967,7 @@ impl MatrixController {
                 break;
             }
         }
-        Ok(())
+        Ok(members)
     }
 
     async fn refresh_room_members(
