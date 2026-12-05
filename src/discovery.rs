@@ -114,6 +114,7 @@ pub enum RoomPeerUpdate {
     Event {
         room_id: String,
         announcement: VerifiedAnnouncement,
+        completed: tokio::sync::oneshot::Sender<()>,
     },
 }
 
