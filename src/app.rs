@@ -913,15 +913,23 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             let mut updates = Vec::new();
             let mut auto_discover_offers = Vec::new();
             let mut auto_discovered_ids = HashSet::new();
+            let mut room_updates_lagged = false;
             if let Some(receiver) = state.room_events.as_mut() {
                 loop {
                     match receiver.try_recv() {
                         Ok(update) => updates.push(update),
-                        Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                            room_updates_lagged = true;
+                            break;
+                        }
                         Err(broadcast::error::TryRecvError::Empty)
                         | Err(broadcast::error::TryRecvError::Closed) => break,
                     }
                 }
+            }
+            if room_updates_lagged {
+                state.set_status("Matrix room updates were missed; reconciling the selected room history and peer snapshot.".to_owned());
+                return load_room_snapshot(state);
             }
 
             for update in updates {
