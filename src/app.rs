@@ -1721,6 +1721,7 @@ fn chat_view(state: &App) -> Element<'_, Message> {
                 TransferPhase::Transferring => "Transferring",
                 TransferPhase::Available => "Available from peers",
                 TransferPhase::Unavailable => "No P2P providers",
+                TransferPhase::FallbackPending => "Waiting for Matrix fallback",
                 TransferPhase::Offered => "Offer published",
                 TransferPhase::Complete => "Complete",
                 TransferPhase::Failed => "Failed",
@@ -2312,6 +2313,7 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
         let provider_count = progress.and_then(|item| item.provider_count);
         let phase = progress.map(|item| item.phase);
         let is_complete = phase == Some(TransferPhase::Complete);
+        let is_fallback_pending = phase == Some(TransferPhase::FallbackPending);
         let is_discovering = phase == Some(TransferPhase::Discovering);
         let is_search_failed = phase == Some(TransferPhase::DiscoveryFailed);
         let is_downloading = phase.is_some_and(is_active_transfer_phase);
@@ -2319,6 +2321,8 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
             "DOWNLOADED".to_owned()
         } else if is_downloading {
             "DOWNLOADING".to_owned()
+        } else if is_fallback_pending {
+            "MATRIX FALLBACK REQUESTED".to_owned()
         } else if is_discovering {
             match provider_count {
                 Some(count) if count > 0 => format!("SEARCHING · {count} FOUND"),
@@ -2342,6 +2346,8 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
             } else {
                 "A transfer is running, but this path does not expose a Kademlia provider count.".to_owned()
             }
+        } else if is_fallback_pending {
+            "The P2P attempt failed and an encrypted Matrix fallback was requested. It is not marked downloaded until the fallback is received and verified.".to_owned()
         } else if is_discovering {
             match provider_count {
                 Some(0) => "Searching Kademlia. No providers have been reported yet.".to_owned(),
@@ -2368,6 +2374,10 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
             container(text("Downloading").size(11))
                 .padding([7, 10])
                 .style(container::rounded_box)
+                .into()
+        } else if is_fallback_pending {
+            button("Try P2P instead")
+                .on_press(Message::RequestDownload(offer.transfer_id.clone()))
                 .into()
         } else if is_discovering {
             container(text("Searching…").size(11))
