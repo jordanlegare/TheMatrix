@@ -1990,15 +1990,17 @@ fn format_duration(seconds: u64) -> String {
     }
 }
 
+fn is_active_transfer_phase(phase: TransferPhase) -> bool {
+    matches!(phase, TransferPhase::Preparing | TransferPhase::Transferring)
+}
+
 fn downloads_view(state: &App) -> Element<'_, Message> {
     // Provider discovery is activity, but it is not yet a file transfer. Keep
     // the transfer counter and progress list reserved for bytes being prepared
     // or moved; the offer card reports its own live search state.
-    let is_active = |phase: TransferPhase| matches!(
-        phase,
-        TransferPhase::Preparing | TransferPhase::Transferring
-    );
-    let active_count = state.transfer_queue.iter().filter(|item| is_active(item.phase)).count();
+    let active_count = state.transfer_queue.iter()
+        .filter(|item| is_active_transfer_phase(item.phase))
+        .count();
     let completed_count = state.transfer_queue.iter()
         .filter(|item| item.phase == TransferPhase::Complete).count();
     let failed_count = state.transfer_queue.iter()
@@ -2039,7 +2041,7 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
     };
 
     let active_rows = state.transfer_queue.iter()
-        .filter(|item| is_active(item.phase))
+        .filter(|item| is_active_transfer_phase(item.phase))
         .rev()
         .fold(column![], |list, item| {
             let ratio = if item.total_bytes == 0 {
@@ -2127,13 +2129,16 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
         let phase = progress.map(|item| item.phase);
         let is_complete = phase == Some(TransferPhase::Complete);
         let is_discovering = phase == Some(TransferPhase::Discovering);
-        let is_downloading = phase.is_some_and(is_active);
+        let is_downloading = phase.is_some_and(is_active_transfer_phase);
         let status = if is_complete {
             "DOWNLOADED".to_owned()
         } else if is_downloading {
             "DOWNLOADING".to_owned()
         } else if is_discovering {
-            "SEARCHING FOR PEERS".to_owned()
+            match provider_count {
+                Some(count) if count > 0 => format!("SEARCHING · {count} FOUND"),
+                _ => "SEARCHING FOR PEERS".to_owned(),
+            }
         } else {
             match provider_count {
                 Some(0) => "NO PEERS FOUND".to_owned(),
@@ -2147,7 +2152,12 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
         } else if is_downloading {
             "A file transfer is running. Newly discovered providers will be added to the live count.".to_owned()
         } else if is_discovering {
-            "Searching Kademlia for peers advertising this file.".to_owned()
+            match provider_count {
+                Some(0) => "Searching Kademlia. No providers have been reported yet.".to_owned(),
+                Some(1) => "Searching Kademlia. One provider found so far; more may still be discovered.".to_owned(),
+                Some(count) => format!("Searching Kademlia. {count} providers found so far; more may still be discovered."),
+                None => "Searching Kademlia for peers advertising this file.".to_owned(),
+            }
         } else {
             match provider_count {
                 Some(0) => "No peers are advertising this file right now. Search again to refresh availability.".to_owned(),
@@ -2489,6 +2499,38 @@ mod downloads_tests {
             nonce_b64: String::new(),
             capability_b64: String::new(),
         }
+    }
+
+    #[test]
+    fn provider_discovery_is_not_counted_as_a_running_download() {
+        assert!(!is_active_transfer_phase(TransferPhase::Discovering));
+        assert!(is_active_transfer_phase(TransferPhase::Preparing));
+        assert!(is_active_transfer_phase(TransferPhase::Transferring));
+        assert!(!is_active_transfer_phase(TransferPhase::Available));
+    }
+
+    #[test]
+    fn transfer_queue_uses_the_latest_provider_count_for_each_transfer() {
+        let mut state = App::default();
+        let mut progress = TransferProgress {
+            transfer_id: "live-provider-count".to_owned(),
+            filename: "sample.bin".to_owned(),
+            direction: TransferDirection::Incoming,
+            phase: TransferPhase::Discovering,
+            completed_bytes: 0,
+            total_bytes: 5_000,
+            provider_count: None,
+        };
+        upsert_transfer_progress(&mut state, vec![progress.clone()]);
+        progress.provider_count = Some(1);
+        upsert_transfer_progress(&mut state, vec![progress.clone()]);
+        progress.phase = TransferPhase::Transferring;
+        progress.provider_count = Some(3);
+        upsert_transfer_progress(&mut state, vec![progress]);
+
+        assert_eq!(state.transfer_queue.len(), 1);
+        assert_eq!(state.transfer_queue[0].phase, TransferPhase::Transferring);
+        assert_eq!(state.transfer_queue[0].provider_count, Some(3));
     }
 
     #[test]
