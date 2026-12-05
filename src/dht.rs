@@ -2281,6 +2281,15 @@ async fn run_node(
                         ..
                     })) => {
                         let blocked_provider_ids = peer_directory.blocked_peer_ids();
+                        let providers: Vec<libp2p::PeerId> = providers.into_iter()
+                            .filter(|provider| {
+                                provider != swarm.local_peer_id()
+                                    && !blocked_provider_ids.contains(&provider.to_string())
+                                    && (matrix.is_none()
+                                        || active_room_peer_ids.contains(provider)
+                                        || peer_directory.is_trusted(&provider.to_string()))
+                            })
+                            .collect();
                         if let Some((offer, found)) = pending_discovery_queries.get_mut(&id) {
                             for provider in &providers {
                                 if provider != swarm.local_peer_id()
