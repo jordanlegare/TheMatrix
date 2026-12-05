@@ -584,6 +584,16 @@ fn peer_is_allowed_in_active_overlay(
             || peer_directory.is_trusted(&peer_id.to_string()))
 }
 
+fn remember_active_room_announcement(
+    peer_id: libp2p::PeerId,
+    announcement: &discovery::VerifiedAnnouncement,
+    owners: &mut HashMap<libp2p::PeerId, String>,
+    announcements: &mut HashMap<libp2p::PeerId, discovery::VerifiedAnnouncement>,
+) {
+    owners.insert(peer_id, announcement.matrix_user_id.clone());
+    announcements.insert(peer_id, announcement.clone());
+}
+
 fn pending_requests_for_peer(
     peer_id: libp2p::PeerId,
     downloads: &HashMap<String, DownloadState>,
@@ -1978,6 +1988,16 @@ async fn run_node(
 
                                 match announcement.kind {
                                     discovery::AnnouncementKind::Announce => {
+                                        // Keep the latest signed room state even when
+                                        // local policy currently blocks its route. An
+                                        // explicit unblock can restore this exact record
+                                        // without waiting for another remote announcement.
+                                        remember_active_room_announcement(
+                                            peer_id,
+                                            &announcement,
+                                            &mut active_room_peer_owners,
+                                            &mut active_room_announcements,
+                                        );
                                         let applied = (BootstrapRouting {
                                             swarm: &mut swarm,
                                             peer_directory: &mut peer_directory,
@@ -1988,8 +2008,6 @@ async fn run_node(
                                         }).replace_room_announcement(&announcement, unix_time());
                                         if let Some(peer_id) = applied.ok().flatten() {
                                             active_room_peer_ids.insert(peer_id);
-                                            active_room_peer_owners.insert(peer_id, announcement.matrix_user_id.clone());
-                                            active_room_announcements.insert(peer_id, announcement);
                                             if let Err(error) = peer_directory.save().await {
                                                 warn!(%error, "could not persist a live Matrix peer announcement");
                                             }
@@ -3484,6 +3502,34 @@ mod tests {
             &peer_id, true, &active_room, &directory,
         ));
         let _ = tokio::fs::remove_dir_all(directory_path).await;
+    }
+
+    #[test]
+    fn blocked_live_room_announcement_is_remembered_without_admitting_a_route() {
+        let peer_id = libp2p::identity::Keypair::generate_ed25519().public().to_peer_id();
+        let announcement = discovery::VerifiedAnnouncement {
+            matrix_user_id: "@peer:example.org".to_owned(),
+            peer_id: peer_id.to_string(),
+            kind: discovery::AnnouncementKind::Announce,
+            addresses: vec![format!("/ip4/203.0.113.30/tcp/4001/p2p/{peer_id}")],
+            capabilities: vec!["kad".to_owned()],
+            issued_at: 1,
+            expires_at: u64::MAX,
+        };
+        let mut owners = HashMap::new();
+        let mut announcements = HashMap::new();
+        let active_room_peer_ids = HashSet::new();
+
+        remember_active_room_announcement(
+            peer_id,
+            &announcement,
+            &mut owners,
+            &mut announcements,
+        );
+
+        assert_eq!(owners.get(&peer_id), Some(&announcement.matrix_user_id));
+        assert_eq!(announcements.get(&peer_id), Some(&announcement));
+        assert!(!active_room_peer_ids.contains(&peer_id));
     }
 
     #[test]
