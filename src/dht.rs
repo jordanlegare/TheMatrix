@@ -3085,12 +3085,15 @@ mod tests {
         let local_peer = libp2p::PeerId::random();
         let first_peer = libp2p::PeerId::random();
         let second_peer = libp2p::PeerId::random();
+        let blocked_peer = libp2p::PeerId::random();
         let first_address = vec!["/ip4/127.0.0.1/tcp/4101".parse::<Multiaddr>().expect("valid first address")];
         let second_address = vec!["/ip4/127.0.0.1/tcp/4102".parse::<Multiaddr>().expect("valid second address")];
         let address_map = HashMap::from([
             (first_peer, first_address.clone()),
             (second_peer, second_address.clone()),
+            (blocked_peer, vec!["/ip4/127.0.0.1/tcp/4103".parse::<Multiaddr>().expect("valid blocked address")]),
         ]);
+        let blocked_peer_ids = HashSet::from([blocked_peer.to_string()]);
         let offer = FileOffer {
             protocol_version: 3,
             transfer_id: "provider-merge-test".to_owned(),
@@ -3116,16 +3119,29 @@ mod tests {
             manual: true,
         };
 
-        let incremental = HashSet::from([first_peer, second_peer, local_peer]);
-        assert!(merge_provider_results(&mut state, &incremental, &address_map, &local_peer));
-        assert_eq!(state.providers.len(), 2, "the repeated and local IDs must not inflate the count");
+        let incremental = HashSet::from([first_peer, second_peer, local_peer, blocked_peer]);
+        assert!(merge_provider_results(
+            &mut state,
+            &incremental,
+            &address_map,
+            &local_peer,
+            &blocked_peer_ids,
+        ));
+        assert_eq!(state.providers.len(), 2, "duplicate, local, and blocked IDs must not inflate the count");
         assert!(state.providers.contains(&first_peer));
         assert!(state.providers.contains(&second_peer));
         assert!(!state.providers.contains(&local_peer));
+        assert!(!state.providers.contains(&blocked_peer));
         assert_eq!(state.provider_addresses.get(&second_peer), Some(&second_address));
 
         assert!(
-            !merge_provider_results(&mut state, &incremental, &address_map, &local_peer),
+            !merge_provider_results(
+                &mut state,
+                &incremental,
+                &address_map,
+                &local_peer,
+                &blocked_peer_ids,
+            ),
             "replaying an identical Kademlia result must not emit a second count increase"
         );
         assert_eq!(state.providers.len(), 2);
