@@ -192,7 +192,7 @@ fn valid_cache_filename(name: &str) -> bool {
         && name.ends_with(".enc")
 }
 
-async fn hash_file(path: &Path) -> Result<String> {
+pub(crate) async fn hash_file(path: &Path) -> Result<String> {
     let mut file = tokio::fs::File::open(path).await
         .with_context(|| format!("could not open {}", path.display()))?;
     let mut hasher = Sha256::new();
