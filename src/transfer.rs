@@ -217,17 +217,32 @@ impl PacketReceiver {
     pub async fn set_auto_download(&self, enabled: bool) {
         self.auto_download.store(enabled, Ordering::Relaxed);
         if !enabled {
-            // Release the reserved memory budget along with any active manifests.
+            // Release the reserved memory budget along with any active manifests,
+            // and publish terminal progress so the UI cannot leave stale rows in
+            // the "downloading" state after the user disables automatic downloads.
             let mut transfers = self.transfers.lock().await;
             let released = transfers.values()
                 .map(|state| state.buffer_len as u64)
                 .fold(0_u64, u64::saturating_add);
+            let abandoned = transfers.values().map(|state| TransferProgress {
+                transfer_id: state.transfer_id.clone(),
+                filename: state.filename.clone(),
+                direction: TransferDirection::Incoming,
+                phase: TransferPhase::Failed,
+                completed_bytes: state.received_bytes.min(state.total_bytes),
+                total_bytes: state.total_bytes,
+                provider_count: None,
+            }).collect::<Vec<_>>();
             transfers.clear();
             let _ = self.reserved_bytes.fetch_update(
                 Ordering::Relaxed,
                 Ordering::Relaxed,
                 |current| Some(current.saturating_sub(released)),
             );
+            drop(transfers);
+            for update in abandoned {
+                let _ = self.transfer_updates.send(update);
+            }
         }
     }
 
@@ -1537,6 +1552,28 @@ mod tests {
         assert!(receiver.accept_body(&matrix_manifest_body("one-too-many", 0)).await.is_err());
 
         receiver.set_auto_download(false).await;
+        assert!(receiver.transfers.lock().await.is_empty());
+        assert_eq!(receiver.reserved_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn disabling_matrix_auto_download_marks_partial_transfers_failed() {
+        let (updates_tx, mut updates_rx) = broadcast::channel(16);
+        let receiver = PacketReceiver::new(
+            std::env::temp_dir().join(format!("thematrix-matrix-disable-{}", uuid::Uuid::new_v4())),
+            true,
+            updates_tx,
+        );
+        receiver.accept_body(&matrix_manifest_body("disable-test", 12))
+            .await.expect("register transfer");
+        let started = updates_rx.recv().await.expect("receive initial transfer update");
+        assert_eq!(started.phase, TransferPhase::Transferring);
+
+        receiver.set_auto_download(false).await;
+        let stopped = updates_rx.recv().await.expect("receive terminal transfer update");
+        assert_eq!(stopped.transfer_id, "disable-test");
+        assert_eq!(stopped.phase, TransferPhase::Failed);
+        assert_eq!(stopped.completed_bytes, 0);
         assert!(receiver.transfers.lock().await.is_empty());
         assert_eq!(receiver.reserved_bytes.load(Ordering::Relaxed), 0);
     }
