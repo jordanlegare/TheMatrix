@@ -39,11 +39,11 @@ impl PeerDirectory {
     };
     if cache.version!=VERSION{warn!(version=cache.version,"unsupported peer cache version");return Ok(out);}
     let now=unix_time();for mut r in cache.records.into_iter().take(MAX_PEERS){
-     // Earlier versions reused the trusted state for an unblock action. Only
-     // the new explicit_bootstrap marker represents a durable operator route.
+     // Older caches used Trusted for operator-added bootstrap routes
+     // before the explicit_bootstrap field existed. Preserve that durable
+     // operator decision when migrating the record to the new schema.
      if r.trust==TrustLevel::Trusted&&!r.explicit_bootstrap{
-      r.trust=TrustLevel::Unknown;
-      r.expires_at=now.saturating_add(discovery_ttl_secs());
+      r.explicit_bootstrap=true;
      }
      if (r.is_expired(now)&&!matches!(r.trust,TrustLevel::Blocked|TrustLevel::Trusted))||r.peer_id.parse::<libp2p::PeerId>().is_err(){continue;}
      r.addresses.retain(|a|valid_peer_address(a,&r.peer_id));r.addresses.truncate(MAX_ADDRESSES);
@@ -242,23 +242,23 @@ pub fn retry_delay(failures:u32)->Duration{let e=failures.saturating_sub(1).min(
  assert!(!d.replace_addresses(&key,&[address],900));
  assert!(d.is_blocked(&key));
 }
-#[tokio::test]async fn legacy_trusted_cache_record_is_not_treated_as_an_explicit_bootstrap(){
+#[tokio::test]async fn legacy_trusted_cache_record_preserves_operator_bootstrap_trust(){
  let dir=std::env::temp_dir().join(format!("thematrix-legacy-peer-cache-{}",uuid::Uuid::new_v4()));
  let key=libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string();
  let address=format!("/ip4/203.0.113.6/tcp/4001/p2p/{key}");
  let mut directory=PeerDirectory{path:dir.join("peer-directory.json"),records:HashMap::new()};
  let now=unix_time();
  directory.records.insert(key.clone(),PeerRecord{
-  peer_id:key.clone(),addresses:vec![address],first_seen:now,last_seen:now,
+  peer_id:key.clone(),addresses:vec![address.clone()],first_seen:now,last_seen:now,
   expires_at:u64::MAX,trust:TrustLevel::Trusted,explicit_bootstrap:false,
   last_connected:None,last_latency_ms:None,consecutive_failures:0,retry_after:None,
  });
  directory.save().await.expect("write legacy-style peer cache");
  let loaded=PeerDirectory::load(&dir).await.expect("load migrated peer cache");
  let record=loaded.records().find(|record|record.peer_id==key).expect("migrated record");
- assert_eq!(record.trust,TrustLevel::Unknown);
- assert!(!record.explicit_bootstrap);
- assert!(record.expires_at<=unix_time().saturating_add(discovery_ttl_secs()));
+ assert_eq!(record.trust,TrustLevel::Trusted);
+ assert!(record.explicit_bootstrap);
+ assert_eq!(loaded.retry_candidates(unix_time()),vec![address]);
  let _=fs::remove_dir_all(dir).await;
 }
 
