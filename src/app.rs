@@ -949,11 +949,16 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
 
             let bootstrap_address = state.bootstrap_address_updates.as_ref()
                 .and_then(|receiver| receiver.borrow().clone());
-            if let Some(address) = bootstrap_address
-                && address != state.bootstrap_address_copy_field
-            {
-                state.bootstrap_address_copy_field = address.clone();
-                state.set_status(format!("Kademlia bootstrap address updated: {address}"));
+            match bootstrap_address {
+                Some(address) if address != state.bootstrap_address_copy_field => {
+                    state.bootstrap_address_copy_field = address.clone();
+                    state.set_status(format!("Kademlia bootstrap address updated: {address}"));
+                }
+                None if !state.bootstrap_address_copy_field.is_empty() => {
+                    state.bootstrap_address_copy_field.clear();
+                    state.set_status("Kademlia bootstrap address is no longer advertised.".to_owned());
+                }
+                _ => {}
             }
             let mut download_updates = Vec::new();
             if let Some(receiver) = state.dht_download_updates.as_mut() {
@@ -994,6 +999,15 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 && !state.dht_error_reported
             {
                 state.dht_error_reported = true;
+                // The worker has already cleared its live watch snapshots. Drop
+                // the dead handle so the Network window cannot present it as a
+                // running worker or keep offering commands to a stopped task.
+                state.dht = None;
+                state.dht_starting = false;
+                state.dht_offline = false;
+                state.connected_peer_ids.clear();
+                state.peer_connection_details.clear();
+                state.bootstrap_address_copy_field.clear();
                 return show_alert(state, "Kademlia worker stopped", &error);
             }
             if state.downloads_window.is_some()
