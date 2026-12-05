@@ -1792,6 +1792,7 @@ async fn run_node(
                                     completed_bytes: 0,
                                     total_bytes: offer.total_bytes,
                                     provider_count: None,
+                                    sha256: None,
                                 });
                                 let _ = download_updates.send(format!(
                                     "No P2P provider completed transfer {transfer_id}; requested encrypted Matrix fallback. Waiting for the encrypted fallback to arrive."
@@ -1915,6 +1916,7 @@ async fn run_node(
                                 completed_bytes: offer.total_bytes,
                                 total_bytes: offer.total_bytes,
                                 provider_count: None,
+                                sha256: None,
                             });
                             continue;
                         }
@@ -1931,6 +1933,7 @@ async fn run_node(
                                 completed_bytes: 0,
                                 total_bytes: offer.total_bytes,
                                 provider_count: None,
+                                sha256: None,
                             });
                             continue;
                         }
@@ -1951,6 +1954,7 @@ async fn run_node(
                                     completed_bytes: 0,
                                     total_bytes: offer.total_bytes,
                                     provider_count: None,
+                                    sha256: None,
                                 });
                                 let _ = download_updates.send(
                                     "Too many provider searches are queued while the Matrix room is changing.".to_owned()
@@ -1969,6 +1973,7 @@ async fn run_node(
                                 completed_bytes: 0,
                                 total_bytes: offer.total_bytes,
                                 provider_count: None,
+                                sha256: None,
                             });
                             let _ = download_updates.send(
                                 "Provider-search limit reached; wait for a lookup to finish before searching again.".to_owned()
@@ -1983,6 +1988,7 @@ async fn run_node(
                             completed_bytes: 0,
                             total_bytes: offer.total_bytes,
                             provider_count: None,
+                            sha256: None,
                         });
                         let query = swarm.behaviour_mut().kademlia.get_providers(
                             provider_key(&offer.sha256, offer.protocol_version),
@@ -2012,6 +2018,7 @@ async fn run_node(
                                     completed_bytes: 0,
                                     total_bytes: offer.total_bytes,
                                     provider_count: None,
+                                    sha256: None,
                                 });
                             continue;
                         }
@@ -2040,6 +2047,7 @@ async fn run_node(
                                 completed_bytes: 0,
                                 total_bytes: offer.total_bytes,
                                 provider_count: None,
+                                sha256: None,
                             });
                             let _ = download_updates.send(format!(
                                 "Download limit reached ({MAX_ACTIVE_P2P_DOWNLOADS} active); retry {} when another transfer finishes.",
@@ -2064,6 +2072,7 @@ async fn run_node(
                                     completed_bytes: 0,
                                     total_bytes: offer.total_bytes,
                                     provider_count: None,
+                                    sha256: None,
                                 });
                                 let _ = download_updates.send(format!(
                                     "Legacy P2P v2 memory budget is full; retry {} after another legacy transfer finishes.",
@@ -2101,6 +2110,7 @@ async fn run_node(
                                                 completed_bytes: offer.total_bytes,
                                                 total_bytes: offer.total_bytes,
                                                 provider_count: None,
+                                                sha256: None,
                                             });
                                             continue;
                                         }
@@ -2130,6 +2140,7 @@ async fn run_node(
                             completed_bytes: 0,
                             total_bytes: offer.total_bytes,
                             provider_count: None,
+                            sha256: None,
                         });
                         let query = swarm.behaviour_mut().kademlia.get_providers(provider_key(&offer.sha256, offer.protocol_version));
                         pending_offer_queries.insert(query, (offer, attempt, manual));
@@ -3132,6 +3143,7 @@ async fn run_node(
                                     completed_bytes: 0,
                                     total_bytes: offer.total_bytes,
                                     provider_count: Some(count),
+                                    sha256: None,
                                 });
                             }
                         }
@@ -3215,6 +3227,7 @@ async fn run_node(
                                     completed_bytes,
                                     total_bytes: offer.total_bytes,
                                     provider_count: Some(provider_count),
+                                    sha256: None,
                                 });
                             }
                             let _ = attempt;
@@ -3240,6 +3253,7 @@ async fn run_node(
                                     completed_bytes: 0,
                                     total_bytes: offer.total_bytes,
                                     provider_count: Some(count),
+                                    sha256: None,
                                 });
                             }
                         }
@@ -3266,6 +3280,7 @@ async fn run_node(
                                     completed_bytes: 0,
                                     total_bytes: offer.total_bytes,
                                     provider_count: Some(0),
+                                    sha256: None,
                                 });
                                 if !manual && offer.total_bytes <= transfer::MATRIX_MAX_FILE_SIZE as u64 {
                                     let _ = command_sender.send(Command::RequestMatrixFallback {
@@ -3300,6 +3315,7 @@ async fn run_node(
                                 completed_bytes: 0,
                                 total_bytes: offer.total_bytes,
                                 provider_count: None,
+                                sha256: None,
                             });
                         }
                         if let Some((offer, attempt, manual)) = pending_offer_queries.remove(&id) {
@@ -3323,6 +3339,7 @@ async fn run_node(
                                     completed_bytes: 0,
                                     total_bytes: offer.total_bytes,
                                     provider_count: None,
+                                    sha256: None,
                                 });
                                 let sender = command_sender.clone();
                                 tokio::spawn(async move {
@@ -3347,6 +3364,7 @@ async fn run_node(
                                     completed_bytes: 0,
                                     total_bytes: offer.total_bytes,
                                     provider_count: None,
+                                    sha256: None,
                                 });
                                 if !manual && offer.total_bytes <= transfer::MATRIX_MAX_FILE_SIZE as u64 {
                                     let _ = command_sender.send(Command::RequestMatrixFallback {
@@ -3392,6 +3410,7 @@ async fn run_node(
                                                         completed_bytes,
                                                         total_bytes: state.offer.total_bytes,
                                                         provider_count: Some(state.providers.len()),
+                                                        sha256: None,
                                                     });
                                                 }
                                                 if complete {
@@ -3422,6 +3441,7 @@ async fn run_node(
                                                                     completed_bytes: finished.offer.total_bytes,
                                                                     total_bytes: finished.offer.total_bytes,
                                                                     provider_count: None,
+                                                                    sha256: None,
                                                                 });
                                                             }
                                                             Err(error) => {
@@ -3434,6 +3454,7 @@ async fn run_node(
                                                                     completed_bytes: completed_plaintext_bytes(&finished.offer, &finished.received_chunks),
                                                                     total_bytes: finished.offer.total_bytes,
                                                                     provider_count: None,
+                                                                    sha256: None,
                                                                 });
                                                             }
                                                         }
@@ -3814,6 +3835,7 @@ fn retry_provider(
                 completed_bytes: completed_plaintext_bytes(&state.offer, &state.received_chunks),
                 total_bytes: state.offer.total_bytes,
                 provider_count: Some(state.providers.len()),
+                sha256: None,
             });
             start_next_batch(swarm, state, pending);
         } else {
@@ -3827,6 +3849,7 @@ fn retry_provider(
                     completed_bytes: completed_plaintext_bytes(&state.offer, &state.received_chunks),
                     total_bytes: state.offer.total_bytes,
                     provider_count: Some(state.providers.len()),
+                    sha256: None,
                 };
                 let name = state.offer.filename.clone();
                 let automatic_fallback = !state.manual;
@@ -4091,6 +4114,7 @@ mod tests {
             completed_bytes: 10,
             total_bytes: 20,
             provider_count: None,
+            sha256: None,
         };
         assert!(!is_terminal_matrix_receive(&update));
         update.phase = transfer::TransferPhase::Complete;
