@@ -297,6 +297,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provider_catalog_rolls_back_memory_when_atomic_save_fails() {
+        let dir = std::env::temp_dir().join(format!("thematrix-provider-rollback-{}", uuid::Uuid::new_v4()));
+        let shared = dir.join("shared-files");
+        tokio::fs::create_dir_all(&shared).await.expect("create snapshot directory");
+
+        let bytes = b"encrypted snapshot";
+        let snapshot = shared.join("rollback-transfer.enc");
+        tokio::fs::write(&snapshot, bytes).await.expect("write snapshot");
+
+        // A directory at the destination makes the final atomic rename fail on
+        // both Unix and Windows, after the in-memory candidate has been inserted.
+        let catalog_path = dir.join("provider-catalog.json");
+        tokio::fs::create_dir_all(&catalog_path).await.expect("create blocking catalog directory");
+        let mut catalog = ProviderCatalog {
+            catalog_path,
+            shared_dir: shared,
+            entries: HashMap::new(),
+        };
+
+        let result = catalog.register(offer(bytes), &snapshot).await;
+        assert!(result.is_err());
+        assert!(catalog.entries.is_empty(), "failed persistence must roll back the in-memory entry");
+        assert!(tokio::fs::try_exists(&snapshot).await.expect("inspect source snapshot"));
+
+        tokio::fs::remove_dir_all(dir).await.expect("remove test directory");
+    }
+
+    #[tokio::test]
     async fn provider_catalog_prunes_missing_snapshots() {
         let dir = std::env::temp_dir().join(format!("thematrix-provider-missing-{}", uuid::Uuid::new_v4()));
         let shared = dir.join("shared-files");
