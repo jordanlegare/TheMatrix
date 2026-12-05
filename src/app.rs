@@ -2081,7 +2081,7 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
             );
             let peers = item.provider_count.map(|count| {
                 if count == 1 { "1 provider".to_owned() } else { format!("{count} providers") }
-            }).unwrap_or_else(|| "Provider count pending".to_owned());
+            }).unwrap_or_else(|| "Provider count unavailable".to_owned());
             let eta = transfer_eta_label(state, item);
             let progress_detail = if item.phase == TransferPhase::Transferring {
                 amount
@@ -2163,7 +2163,11 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
         let status_detail = if is_complete {
             "This file is already in your completed transfers.".to_owned()
         } else if is_downloading {
-            "A file transfer is running. Newly discovered providers will be added to the live count.".to_owned()
+            if provider_count.is_some() {
+                "A P2P transfer is running. Newly discovered providers will update the live count.".to_owned()
+            } else {
+                "A transfer is running, but this path does not expose a Kademlia provider count.".to_owned()
+            }
         } else if is_discovering {
             match provider_count {
                 Some(0) => "Searching Kademlia. No providers have been reported yet.".to_owned(),
@@ -2520,6 +2524,24 @@ mod downloads_tests {
             nonce_b64: String::new(),
             capability_b64: String::new(),
         }
+    }
+
+    #[test]
+    fn timeline_append_only_reports_new_events_once() {
+        let mut timeline = Vec::new();
+        let entry = RoomTimelineEntry {
+            event_id: "$offer-event".to_owned(),
+            sender: "@peer:example.org".to_owned(),
+            content: RoomTimelineContent::FileShared {
+                filename: "sample.bin".to_owned(),
+                total_bytes: 5_000,
+                p2p_offer: Some(test_offer("timeline-offer")),
+            },
+        };
+
+        assert!(append_timeline_entry(&mut timeline, entry.clone()));
+        assert!(!append_timeline_entry(&mut timeline, entry));
+        assert_eq!(timeline.len(), 1);
     }
 
     #[test]
