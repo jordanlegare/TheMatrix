@@ -38,7 +38,7 @@ impl PeerDirectory {
      Err(error)=>{warn!(%error,"ignoring corrupt peer directory cache");return Ok(out);}
     };
     if cache.version!=VERSION{warn!(version=cache.version,"unsupported peer cache version");return Ok(out);}
-    let now=unix_time();for mut r in cache.records.into_iter().take(MAX_PEERS){if (r.is_expired(now)&&r.trust!=TrustLevel::Blocked)||r.peer_id.parse::<libp2p::PeerId>().is_err(){continue;}
+    let now=unix_time();for mut r in cache.records.into_iter().take(MAX_PEERS){if (r.is_expired(now)&&!matches!(r.trust,TrustLevel::Blocked|TrustLevel::Trusted))||r.peer_id.parse::<libp2p::PeerId>().is_err(){continue;}
      r.addresses.retain(|a|valid_peer_address(a,&r.peer_id));r.addresses.truncate(MAX_ADDRESSES);
      // Keep blocked records even without addresses: the block is a durable local policy.
      out.records.insert(r.peer_id.clone(),r);
@@ -94,6 +94,10 @@ impl PeerDirectory {
   self.records.values().filter(|record|record.trust==TrustLevel::Unknown)
    .map(|record|record.peer_id.clone()).collect()
  }
+ pub fn expired_untrusted_peer_ids(&self,now:u64)->Vec<String>{
+  self.records.values().filter(|record|record.trust==TrustLevel::Unknown&&record.is_expired(now))
+   .map(|record|record.peer_id.clone()).collect()
+ }
  pub fn withdraw(&mut self,id:&str)->bool{
   if self.is_blocked(id){return false;}
   self.records.remove(id).is_some()
@@ -118,7 +122,7 @@ impl PeerDirectory {
  pub fn mark_connected(&mut self,id:&str,latency:Option<u64>){if let Some(r)=self.records.get_mut(id){r.connection_succeeded(unix_time(),latency);}}
  pub fn mark_failed(&mut self,id:&str){if let Some(r)=self.records.get_mut(id){r.connection_failed(unix_time());}}
  pub fn retry_candidates(&self,now:u64)->Vec<String>{self.records.values().filter(|r|!r.is_expired(now)&&r.retry_ready(now)).flat_map(|r|r.addresses.iter().cloned()).collect()}
- pub fn expire(&mut self,now:u64)->usize{let n=self.records.len();self.records.retain(|_,r|r.trust==TrustLevel::Blocked||!r.is_expired(now));n-self.records.len()}
+ pub fn expire(&mut self,now:u64)->usize{let n=self.records.len();self.records.retain(|_,r|matches!(r.trust,TrustLevel::Blocked|TrustLevel::Trusted)||!r.is_expired(now));n-self.records.len()}
  pub async fn save(&self)->Result<()>{
   if let Some(parent)=self.path.parent(){fs::create_dir_all(parent).await.context("create peer cache directory")?;}
   let mut records:Vec<_>=self.records.values().cloned().collect();records.sort_by(|a,b|a.peer_id.cmp(&b.peer_id));
