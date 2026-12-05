@@ -1449,9 +1449,12 @@ async fn run_node(
                     if peer_id == *swarm.local_peer_id()
                         || swarm.is_connected(&peer_id)
                         || bootstrap_ids.contains(&peer_id)
-                        || (matrix.is_some()
-                            && !peer_directory.is_trusted(&peer_id.to_string())
-                            && !active_room_peer_ids.contains(&peer_id))
+                        || !peer_is_allowed_in_active_overlay(
+                            &peer_id,
+                            matrix.is_some(),
+                            &active_room_peer_ids,
+                            &peer_directory,
+                        )
                     {
                         continue;
                     }
@@ -1792,6 +1795,43 @@ async fn run_node(
                                     }
                                 }
 
+                                // Remove providers from previous rooms from active
+                                // transfers and pending availability queries as well as
+                                // from the routing table.
+                                let stale_download_providers: HashSet<libp2p::PeerId> =
+                                    downloads.values().flat_map(|state| state.providers.iter().copied())
+                                        .chain(pending_requests.values().map(|request| request.provider))
+                                        .filter(|provider| !peer_is_allowed_in_active_overlay(
+                                            provider,
+                                            matrix.is_some(),
+                                            &active_room_peer_ids,
+                                            &peer_directory,
+                                        ))
+                                        .collect();
+                                for provider in stale_download_providers {
+                                    for failed_request in pending_requests_for_peer(
+                                        provider,
+                                        &downloads,
+                                        &pending_requests,
+                                    ) {
+                                        retry_provider(
+                                            &mut swarm,
+                                            &mut downloads,
+                                            &mut pending_requests,
+                                            failed_request,
+                                            &retry_context,
+                                            "provider left the active Matrix room",
+                                        );
+                                    }
+                                }
+                                for (_, found) in pending_discovery_queries.values_mut() {
+                                    found.retain(|provider| peer_is_allowed_in_active_overlay(
+                                        provider,
+                                        matrix.is_some(),
+                                        &active_room_peer_ids,
+                                        &peer_directory,
+                                    ));
+                                }
                                 connected_to_bootstrap =
                                     bootstrap_ids.iter().any(|known| swarm.is_connected(known));
                                 if let Err(error) = peer_directory.save().await {
@@ -1884,6 +1924,23 @@ async fn run_node(
                                             let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
                                             let _ = peer_connection_details_tx.send(peer_connection_details.clone());
                                             let _ = network_available_tx.send(swarm.connected_peers().next().is_some());
+                                            for failed_request in pending_requests_for_peer(
+                                                peer_id,
+                                                &downloads,
+                                                &pending_requests,
+                                            ) {
+                                                retry_provider(
+                                                    &mut swarm,
+                                                    &mut downloads,
+                                                    &mut pending_requests,
+                                                    failed_request,
+                                                    &retry_context,
+                                                    "provider withdrew from the active Matrix room",
+                                                );
+                                            }
+                                            for (_, found) in pending_discovery_queries.values_mut() {
+                                                found.remove(&peer_id);
+                                            }
                                         }
                                         connected_to_bootstrap =
                                             bootstrap_ids.iter().any(|known| swarm.is_connected(known));
@@ -2127,11 +2184,12 @@ async fn run_node(
             event = swarm.select_next_some() => {
                 match event {
                     libp2p::swarm::SwarmEvent::ConnectionEstablished { peer_id, endpoint, established_in, .. } => {
-                        if peer_directory.is_blocked(&peer_id.to_string())
-                            || (matrix.is_some()
-                                && !peer_directory.is_trusted(&peer_id.to_string())
-                                && !active_room_peer_ids.contains(&peer_id))
-                        {
+                        if !peer_is_allowed_in_active_overlay(
+                            &peer_id,
+                            matrix.is_some(),
+                            &active_room_peer_ids,
+                            &peer_directory,
+                        ) {
                             // After Matrix is attached, room membership and signed
                             // announcements are the allow-list for the libp2p overlay.
                             // This also rejects dials that finish after a withdrawal.
@@ -2360,9 +2418,12 @@ async fn run_node(
                             .filter(|provider| {
                                 provider != swarm.local_peer_id()
                                     && !blocked_provider_ids.contains(&provider.to_string())
-                                    && (matrix.is_none()
-                                        || active_room_peer_ids.contains(provider)
-                                        || peer_directory.is_trusted(&provider.to_string()))
+                                    && peer_is_allowed_in_active_overlay(
+                                        provider,
+                                        matrix.is_some(),
+                                        &active_room_peer_ids,
+                                        &peer_directory,
+                                    )
                             })
                             .collect();
                         if let Some((offer, found)) = pending_discovery_queries.get_mut(&id) {
