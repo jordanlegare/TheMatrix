@@ -1777,6 +1777,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn duplicate_matrix_receive_reuses_an_existing_verified_download() {
+        let downloads = std::env::temp_dir()
+            .join(format!("thematrix-matrix-replay-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&downloads).await.expect("create Downloads");
+        let payload = b"verified Matrix fallback payload";
+        let digest = hex::encode(Sha256::digest(payload));
+        let temporary = downloads.join("existing.part");
+        tokio::fs::write(&temporary, payload).await.expect("write temporary payload");
+        crate::download_store::install_verified_file(
+            &temporary,
+            &downloads,
+            "replayed.bin",
+            &digest,
+        ).await.expect("install first verified receive");
+
+        let updates = TransferUpdateHub::new(8);
+        let mut receiver_updates = updates.subscribe();
+        let receiver = PacketReceiver::new(downloads.clone(), true, updates);
+        let total_bytes = payload.len() as u64;
+        let incoming = IncomingTransfer {
+            transfer_id: uuid::Uuid::new_v4().to_string(),
+            filename: "replayed.bin".to_owned(),
+            total_bytes,
+            encrypted_bytes: total_bytes + GCM_TAG_LEN as u64,
+            total_chunks: 1,
+            expected_sha256: digest.clone(),
+            key: decode_key(&STANDARD.encode([0_u8; 32])).expect("decode test key"),
+            cipher: IncomingCipher::WholeFile { nonce: [0_u8; 12] },
+            buffer_len: payload.len() + GCM_TAG_LEN,
+            buffer: None,
+            received_chunks: vec![false],
+            received_count: 0,
+            received_bytes: 0,
+        };
+
+        assert!(!receiver.register_incoming_transfer(incoming).await
+            .expect("recognize already-installed verified receive"));
+        let completed = receiver_updates.recv().await.expect("receive synthetic completion");
+        assert_eq!(completed.phase, TransferPhase::Complete);
+        assert_eq!(completed.completed_bytes, total_bytes);
+        assert_eq!(completed.sha256.as_deref(), Some(digest.as_str()));
+        assert!(receiver.transfers.lock().await.is_empty());
+        assert_eq!(receiver.reserved_bytes.load(Ordering::Relaxed), 0);
+
+        tokio::fs::remove_dir_all(downloads).await.expect("remove test Downloads");
+    }
+
+    #[tokio::test]
     async fn duplicate_matrix_manifest_does_not_reset_the_existing_transfer() {
         let updates = TransferUpdateHub::new(16);
         let receiver = PacketReceiver::new(
