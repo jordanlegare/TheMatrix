@@ -822,16 +822,16 @@ impl MatrixController {
                             );
                         }
                         let capabilities = negotiated_peer_capabilities(&announcement);
-                        record_room_peer_announcement(&tracker, &room.room_id().to_string(), &announcement);
+                        record_room_peer_announcement(&tracker, room.room_id().as_ref(), &announcement);
                         let (completed, applied) = oneshot::channel();
                         if peers.send(discovery::RoomPeerUpdate::Event {
                             room_id: room.room_id().to_string(),
                             announcement,
                             completed,
-                        }).await.is_ok() {
-                            if applied.await.is_err() {
-                                warn!("DHT worker stopped before applying a live Matrix peer update");
-                            }
+                        }).await.is_ok()
+                            && applied.await.is_err()
+                        {
+                            warn!("DHT worker stopped before applying a live Matrix peer update");
                         }
                         let _ = room_updates.send(RoomUpdate::PeerAnnouncement {
                             user_id: user_id.clone(),
