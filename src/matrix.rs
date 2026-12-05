@@ -150,7 +150,7 @@ pub struct MatrixController {
     dht_snapshot_room_id: Arc<RwLock<Option<String>>>,
     tracker_update_lock: Arc<Mutex<()>>,
     room_updates: broadcast::Sender<RoomUpdate>,
-    transfer_updates: broadcast::Sender<transfer::TransferProgress>,
+    transfer_updates: transfer::TransferUpdateHub,
     packet_receiver: PacketReceiver,
     data_dir: PathBuf,
     downloads_dir: PathBuf,
@@ -229,7 +229,7 @@ impl MatrixController {
         let tracker_update_lock = Arc::new(Mutex::new(()));
         let room_id = Arc::new(RwLock::new(None));
         let (room_updates, _) = broadcast::channel(256);
-        let (transfer_updates, _) = broadcast::channel(256);
+        let transfer_updates = transfer::TransferUpdateHub::new(256);
 
         let downloads_dir = dirs::download_dir()
             .unwrap_or_else(|| data_dir.join("Downloads").to_path_buf())
@@ -468,6 +468,10 @@ impl MatrixController {
         &self,
     ) -> broadcast::Receiver<transfer::TransferProgress> {
         self.transfer_updates.subscribe()
+    }
+
+    pub fn transfer_status_snapshot(&self) -> Vec<(std::time::Instant, transfer::TransferProgress)> {
+        self.transfer_updates.snapshot()
     }
 
     pub fn active_room_id(&self) -> Option<String> {
