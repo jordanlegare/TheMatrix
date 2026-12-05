@@ -190,6 +190,15 @@ pub struct DhtHandle {
     peer_connection_details: watch::Receiver<HashMap<String, (bool, u64)>>,
     download_updates: broadcast::Sender<String>,
     transfer_updates: transfer::TransferUpdateHub,
+    seeded_files: watch::Receiver<HashMap<String, SeededFile>>,
+}
+
+/// Non-sensitive metadata for one encrypted provider snapshot currently being seeded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeededFile {
+    pub transfer_id: String,
+    pub filename: String,
+    pub total_bytes: u64,
 }
 
 impl fmt::Debug for DhtHandle {
@@ -201,6 +210,7 @@ impl fmt::Debug for DhtHandle {
 #[derive(Debug)]
 enum Command {
     ProvideFile { offer: FileOffer, path: PathBuf, completed: oneshot::Sender<Result<()>> },
+    StopSeeding { transfer_id: String, completed: oneshot::Sender<Result<bool>> },
     CompletedDownloadSeedingFinished { transfer_id: String, success: bool },
     DiscoverProviders { offer: FileOffer },
     DownloadOffer { offer: FileOffer, attempt: u8, manual: bool },
@@ -256,6 +266,15 @@ impl DhtHandle {
         self.transfer_updates.snapshot()
     }
 
+    /// Return the currently registered local seeds, without exposing their
+    /// encryption keys, capabilities, or on-disk snapshot paths.
+    pub fn seeded_files(&self) -> Vec<SeededFile> {
+        let mut files = self.seeded_files.borrow().values().cloned().collect::<Vec<_>>();
+        files.sort_by(|left, right| left.filename.cmp(&right.filename)
+            .then_with(|| left.transfer_id.cmp(&right.transfer_id)));
+        files
+    }
+
     pub fn is_connected_to_network(&self) -> bool {
         *self.network_available.borrow()
     }
@@ -300,6 +319,15 @@ impl DhtHandle {
             attempt: 0,
             manual: true,
         }).await.context("DHT worker is not running while starting a download")
+    }
+
+    /// Stop advertising one completed download while retaining its plaintext
+    /// file in the user's Downloads directory.
+    pub async fn stop_seeding(&self, transfer_id: String) -> Result<bool> {
+        let (completed, result) = oneshot::channel();
+        self.commands.send(Command::StopSeeding { transfer_id, completed }).await
+            .context("DHT worker is not running while stopping a file seed")?;
+        result.await.context("DHT worker stopped before confirming the seed was removed")?
     }
 
     /// Publish a fresh signed peer record after a Matrix room invitation.
@@ -398,6 +426,7 @@ async fn start_worker(
     let (peer_ids_tx, peer_ids_rx) = watch::channel(HashSet::<String>::new());
     let (blocked_peer_ids_tx, blocked_peer_ids_rx) = watch::channel(HashSet::<String>::new());
     let (peer_connection_details_tx, peer_connection_details_rx) = watch::channel(HashMap::<String, (bool, u64)>::new());
+    let (seeded_files_tx, seeded_files_rx) = watch::channel(HashMap::<String, SeededFile>::new());
     let (download_updates, _) = broadcast::channel::<String>(128);
     let transfer_updates = transfer::TransferUpdateHub::new(128);
 
@@ -429,6 +458,7 @@ async fn start_worker(
                 connected_peer_ids_tx: peer_ids_tx,
                 blocked_peer_ids_tx,
                 peer_connection_details_tx,
+                seeded_files_tx,
                 download_updates: worker_updates.clone(),
                 transfer_updates: worker_transfer_updates.clone(),
             },
@@ -459,6 +489,7 @@ async fn start_worker(
         peer_connection_details: peer_connection_details_rx,
         download_updates,
         transfer_updates,
+        seeded_files: seeded_files_rx,
     })
 }
 
@@ -1171,6 +1202,7 @@ struct WorkerChannels {
     connected_peer_ids_tx: watch::Sender<HashSet<String>>,
     blocked_peer_ids_tx: watch::Sender<HashSet<String>>,
     peer_connection_details_tx: watch::Sender<HashMap<String, (bool, u64)>>,
+    seeded_files_tx: watch::Sender<HashMap<String, SeededFile>>,
     download_updates: broadcast::Sender<String>,
     transfer_updates: transfer::TransferUpdateHub,
 }
@@ -1469,6 +1501,7 @@ async fn run_node(
         connected_peer_ids_tx,
         blocked_peer_ids_tx,
         peer_connection_details_tx,
+        seeded_files_tx,
         download_updates,
         transfer_updates,
         relay_server_enabled,
@@ -1487,6 +1520,16 @@ async fn run_node(
     let mut provider_catalog = ProviderCatalog::load(&data_dir).await
         .context("could not load persistent P2P provider catalog")?;
     let restored_providers = provider_catalog.restore().await;
+    let _ = seeded_files_tx.send(
+        restored_providers.iter().map(|(offer, _)| (
+            offer.transfer_id.clone(),
+            SeededFile {
+                transfer_id: offer.transfer_id.clone(),
+                filename: offer.filename.clone(),
+                total_bytes: offer.total_bytes,
+            },
+        )).collect(),
+    );
     info!(count = restored_providers.len(), "restored persistent encrypted P2P provider snapshots");
     let _ = blocked_peer_ids_tx.send(peer_directory.blocked_peer_ids());
     let relay_member_gate = relay_room_admission_required(relay_server_enabled);
@@ -1932,6 +1975,16 @@ async fn run_node(
                             provider_catalog.register(offer.clone(), &path).await
                                 .context("could not persist encrypted P2P provider snapshot")?;
                             provided_files.insert(transfer_id, SharedFile { offer, path });
+                            let _ = seeded_files_tx.send(
+                                provided_files.iter().map(|(transfer_id, shared)| (
+                                    transfer_id.clone(),
+                                    SeededFile {
+                                        transfer_id: transfer_id.clone(),
+                                        filename: shared.offer.filename.clone(),
+                                        total_bytes: shared.offer.total_bytes,
+                                    },
+                                )).collect(),
+                            );
 
                             if pending_provider_queries.values().any(|pending| pending == &provider) {
                                 // Content-addressed provider keys are shared by all
@@ -1975,6 +2028,59 @@ async fn run_node(
                                 warn!(%cleanup_error, path = %cleanup_path.display(), "could not remove unregistered provider snapshot");
                             }
                         }
+                        let _ = completed.send(result);
+                    }
+                    Command::StopSeeding { transfer_id, completed } => {
+                        let result: Result<bool> = async {
+                            let Some((offer, snapshot_path)) =
+                                provider_catalog.unregister(&transfer_id).await?
+                            else {
+                                return Ok(false);
+                            };
+
+                            provided_files.remove(&transfer_id);
+                            let provider = (offer.sha256.clone(), offer.protocol_version);
+                            let another_seed_uses_same_content = provided_files.values().any(|shared| {
+                                shared.offer.sha256 == provider.0
+                                    && shared.offer.protocol_version == provider.1
+                            });
+                            if !another_seed_uses_same_content {
+                                pending_providers.retain(|pending| pending != &provider);
+                                // Ignore any late completion event for a publication
+                                // query that was started before the user stopped this seed.
+                                pending_provider_queries.retain(|_, pending| pending != &provider);
+                                swarm.behaviour_mut().kademlia.stop_providing(
+                                    &provider_key(&provider.0, provider.1),
+                                );
+                            }
+
+                            let _ = seeded_files_tx.send(
+                                provided_files.iter().map(|(transfer_id, shared)| (
+                                    transfer_id.clone(),
+                                    SeededFile {
+                                        transfer_id: transfer_id.clone(),
+                                        filename: shared.offer.filename.clone(),
+                                        total_bytes: shared.offer.total_bytes,
+                                    },
+                                )).collect(),
+                            );
+
+                            if let Err(error) = tokio::fs::remove_file(&snapshot_path).await
+                                && error.kind() != ErrorKind::NotFound
+                            {
+                                // The catalogue and Kademlia entry are already removed.
+                                // A leftover encrypted snapshot is harmless; never touch
+                                // the plaintext download in the Downloads directory.
+                                warn!(
+                                    %error,
+                                    path = %snapshot_path.display(),
+                                    transfer_id = %transfer_id,
+                                    "could not remove encrypted snapshot after stopping its seed"
+                                );
+                            }
+                            info!(%transfer_id, filename = %offer.filename, "stopped seeding completed download");
+                            Ok(true)
+                        }.await;
                         let _ = completed.send(result);
                     }
                     Command::CompletedDownloadSeedingFinished { transfer_id, success } => {
