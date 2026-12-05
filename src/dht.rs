@@ -2076,14 +2076,17 @@ async fn run_node(
                                 }
                                 let _ = completed.send(());
                             }
-                            discovery::RoomPeerUpdate::Event { room_id, announcement } => {
+                            discovery::RoomPeerUpdate::Event { room_id, announcement, completed } => {
                                 if active_room_id.as_deref() != Some(room_id.as_str()) {
+                                    let _ = completed.send(());
                                     continue;
                                 }
                                 let Ok(peer_id) = announcement.peer_id.parse::<libp2p::PeerId>() else {
+                                    let _ = completed.send(());
                                     continue;
                                 };
                                 if peer_id == *swarm.local_peer_id() {
+                                    let _ = completed.send(());
                                     continue;
                                 }
                                 let current_owner = active_room_peer_owners.get(&peer_id);
@@ -2093,6 +2096,7 @@ async fn run_node(
                                     warn!(%peer_id, announced_by = %announcement.matrix_user_id,
                                         current_owner = %owner,
                                         "ignored Matrix peer update that conflicts with the active room owner");
+                                    let _ = completed.send(());
                                     continue;
                                 }
 
@@ -2125,6 +2129,7 @@ async fn run_node(
                                     }
                                     discovery::AnnouncementKind::Withdraw => {
                                         if current_owner != Some(&announcement.matrix_user_id) {
+                                            let _ = completed.send(());
                                             continue;
                                         }
                                         active_room_peer_ids.remove(&peer_id);
@@ -2169,6 +2174,9 @@ async fn run_node(
                                         }
                                     }
                                 }
+                                // Matrix only publishes the corresponding UI/member
+                                // update after the DHT has applied this signed state.
+                                let _ = completed.send(());
                             }
                         }
                     }
