@@ -78,6 +78,7 @@ pub enum Message {
     ToggleDownloadsFullscreen,
     SearchProviders(String),
     RequestDownload(String),
+    RetryDownload(String),
     ProviderSearchQueued(Result<(), String>),
     DownloadRequested(Result<(), String>),
     SelectPeer(String),
@@ -475,7 +476,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 Message::ProviderSearchQueued,
             );
         }
-        Message::RequestDownload(transfer_id) => {
+        Message::RequestDownload(transfer_id) | Message::RetryDownload(transfer_id) => {
             let Some(dht) = state.dht.clone() else {
                 state.set_status("Kademlia is not running; connect to P2P before downloading.".to_owned());
                 return Task::none();
@@ -2180,6 +2181,29 @@ fn is_active_transfer_phase(phase: TransferPhase) -> bool {
     matches!(phase, TransferPhase::Preparing | TransferPhase::Transferring)
 }
 
+/// A failed or exhausted lookup can always be restarted with a manual request.
+/// Discovery and transfer phases already have a live worker job and must not
+/// offer a duplicate retry button.
+fn can_retry_p2p_download(
+    phase: Option<TransferPhase>,
+    provider_count: Option<usize>,
+) -> bool {
+    if matches!(
+        phase,
+        Some(
+            TransferPhase::Preparing
+                | TransferPhase::Discovering
+                | TransferPhase::Transferring
+        )
+    ) {
+        return false;
+    }
+    matches!(
+        phase,
+        Some(TransferPhase::Failed | TransferPhase::DiscoveryFailed)
+    ) || provider_count == Some(0)
+}
+
 fn downloads_view(state: &App) -> Element<'_, Message> {
     // Provider discovery is activity, but it is not yet a file transfer. Keep
     // the transfer counter and progress list reserved for bytes being prepared
@@ -2356,10 +2380,10 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                 None => "Searching Kademlia for peers advertising this file.".to_owned(),
             }
         } else if is_search_failed {
-            "Kademlia could not complete the provider lookup. Retry the search to check availability again.".to_owned()
+            "The previous download could not complete provider discovery. Retry the download to start a fresh lookup; verified P2P chunks are reused.".to_owned()
         } else {
             match provider_count {
-                Some(0) => "Kademlia returned no provider records for this file. Search again to refresh the result.".to_owned(),
+                Some(0) => "Kademlia returned no provider records. Search again to refresh availability, or retry the download to start a new transfer job.".to_owned(),
                 Some(1) => "Kademlia lists one remote provider. Its live reachability is verified when a transfer is attempted.".to_owned(),
                 Some(count) => format!("Kademlia lists {count} remote providers. Their live reachability is verified as transfer requests succeed."),
                 None => "Check peer availability or start a download to search the network.".to_owned(),
@@ -2384,10 +2408,15 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                 .padding([7, 10])
                 .style(container::rounded_box)
                 .into()
-        } else if is_search_failed || provider_count == Some(0) {
-            button("Search again")
-                .on_press(Message::SearchProviders(offer.transfer_id.clone()))
-                .into()
+        } else if can_retry_p2p_download(phase, provider_count) {
+            row![
+                button("Search again")
+                    .on_press(Message::SearchProviders(offer.transfer_id.clone())),
+                button("Retry download")
+                    .on_press(Message::RetryDownload(offer.transfer_id.clone())),
+            ]
+            .spacing(6)
+            .into()
         } else {
             button("Download")
                 .on_press(Message::RequestDownload(offer.transfer_id.clone()))
@@ -2435,16 +2464,12 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
         .rev()
         .fold(column![], |list, item| {
             let offer_available = p2p_offer_for_transfer(state, &item.transfer_id).is_some();
-            let action: Element<'_, Message> = if offer_available && item.provider_count == Some(0) {
-                button("Search peers")
-                    .on_press(Message::SearchProviders(item.transfer_id.clone()))
-                    .into()
-            } else if offer_available {
+            let action: Element<'_, Message> = if offer_available {
                 button("Retry download")
-                    .on_press(Message::RequestDownload(item.transfer_id.clone()))
+                    .on_press(Message::RetryDownload(item.transfer_id.clone()))
                     .into()
             } else {
-                text("No retry action available").size(10).into()
+                text("Offer no longer available in this room").size(10).into()
             };
             list.push(
                 container(
@@ -2736,6 +2761,17 @@ mod downloads_tests {
         assert!(append_timeline_entry(&mut timeline, entry.clone()));
         assert!(!append_timeline_entry(&mut timeline, entry));
         assert_eq!(timeline.len(), 1);
+    }
+
+    #[test]
+    fn failed_downloads_and_exhausted_lookups_can_be_restarted_in_session() {
+        assert!(can_retry_p2p_download(Some(TransferPhase::Failed), None));
+        assert!(can_retry_p2p_download(Some(TransferPhase::Failed), Some(0)));
+        assert!(can_retry_p2p_download(Some(TransferPhase::DiscoveryFailed), None));
+        assert!(can_retry_p2p_download(Some(TransferPhase::Unavailable), Some(0)));
+        assert!(!can_retry_p2p_download(Some(TransferPhase::Preparing), Some(0)));
+        assert!(!can_retry_p2p_download(Some(TransferPhase::Discovering), Some(0)));
+        assert!(!can_retry_p2p_download(Some(TransferPhase::Transferring), None));
     }
 
     #[test]
