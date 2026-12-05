@@ -204,11 +204,11 @@ pub fn verify_announcement_details(
 /// Compatibility helper for consumers that only need the first address.
 pub fn verify_announcement(body: &str, matrix_sender: &str) -> Option<(String, Option<String>)> {
     let announcement = verify_announcement_details(body, matrix_sender)?;
-    let address = announcement.addresses.into_iter().next();
-    Some((
-        announcement.peer_id,
-        (announcement.kind == AnnouncementKind::Announce).then_some(address?).or(None),
-    ))
+    let address = match announcement.kind {
+        AnnouncementKind::Announce => Some(announcement.addresses.into_iter().next()?),
+        AnnouncementKind::Withdraw => None,
+    };
+    Some((announcement.peer_id, address))
 }
 
 
