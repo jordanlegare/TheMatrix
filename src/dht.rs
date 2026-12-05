@@ -568,8 +568,15 @@ struct PendingFileRequest {
     chunk_count: u32,
 }
 
-fn should_enable_peer_admission(matrix_attached: bool, relay_member_gate: bool) -> bool {
-    matrix_attached || relay_member_gate
+fn should_admit_cached_peer_at_startup(
+    matrix_attached: bool,
+    relay_member_gate: bool,
+    explicit_bootstrap: bool,
+    is_blocked: bool,
+    is_expired: bool,
+) -> bool {
+    !is_blocked
+        && (explicit_bootstrap || (!matrix_attached && !relay_member_gate && !is_expired))
 }
 
 fn peer_is_allowed_in_active_overlay(
@@ -1234,20 +1241,23 @@ async fn run_node(
     info!(count = restored_providers.len(), "restored persistent encrypted P2P provider snapshots");
     let _ = blocked_peer_ids_tx.send(peer_directory.blocked_peer_ids());
     let relay_member_gate = relay_room_admission_required(relay_server_enabled);
-    // Matrix-attached swarms always enforce the selected room's allow-list,
-    // even when this node is not serving as a relay. The optional relay setting
-    // extends that policy to offline relay-server mode.
-    let peer_admission_enabled =
-        should_enable_peer_admission(matrix.is_some(), relay_member_gate);
-    let initial_allowed_peers: Vec<libp2p::PeerId> = if peer_admission_enabled {
-        peer_directory.records()
-            .filter(|record| record.explicit_bootstrap)
-            .filter(|record| !record.addresses.is_empty())
-            .filter_map(|record| record.peer_id.parse().ok())
-            .collect()
-    } else {
-        Vec::new()
-    };
+    // Keep the allow-list behaviour installed for the lifetime of the swarm.
+    // That lets an offline-started worker tighten admission immediately when
+    // Matrix attaches instead of waiting for connections to finish and then
+    // disconnecting peers outside the selected room.
+    let peer_admission_enabled = true;
+    let now = unix_time();
+    let initial_allowed_peers: Vec<libp2p::PeerId> = peer_directory.records()
+        .filter(|record| should_admit_cached_peer_at_startup(
+            matrix.is_some(),
+            relay_member_gate,
+            record.explicit_bootstrap,
+            record.trust == crate::peer_manager::TrustLevel::Blocked,
+            record.is_expired(now),
+        ))
+        .filter(|record| !record.addresses.is_empty())
+        .filter_map(|record| record.peer_id.parse().ok())
+        .collect();
     info!(
         relay_member_gate,
         peer_admission_enabled,
@@ -1322,7 +1332,7 @@ async fn run_node(
                     for peer in &initial_allowed_peers {
                         admission.allow_peer(*peer);
                     }
-                    Toggle::from(peer_admission_enabled.then_some(admission))
+                    Toggle::from(Some(admission))
                 },
             }
         })?
@@ -3534,11 +3544,21 @@ mod tests {
     }
 
     #[test]
-    fn matrix_attachment_enables_connection_admission_without_relay_server_mode() {
-        assert!(should_enable_peer_admission(true, false));
-        assert!(should_enable_peer_admission(true, true));
-        assert!(should_enable_peer_admission(false, true));
-        assert!(!should_enable_peer_admission(false, false));
+    fn startup_admission_uses_room_or_offline_cache_policy() {
+        // Matrix mode starts with only operator-added bootstraps. Room members
+        // are allow-listed as soon as their signed room snapshot is applied.
+        assert!(should_admit_cached_peer_at_startup(true, false, true, false, false));
+        assert!(!should_admit_cached_peer_at_startup(true, false, false, false, false));
+        assert!(!should_admit_cached_peer_at_startup(true, false, false, false, true));
+
+        // Offline relay serving retains the stricter explicit-bootstrap gate.
+        assert!(should_admit_cached_peer_at_startup(false, true, true, false, false));
+        assert!(!should_admit_cached_peer_at_startup(false, true, false, false, false));
+
+        // Ordinary offline mode may use unexpired cached peers, but never blocks.
+        assert!(should_admit_cached_peer_at_startup(false, false, false, false, false));
+        assert!(!should_admit_cached_peer_at_startup(false, false, false, false, true));
+        assert!(!should_admit_cached_peer_at_startup(false, false, true, true, false));
     }
 
     type TestFileTransfer = request_response::json::Behaviour<FileRequest, FileResponse>;
