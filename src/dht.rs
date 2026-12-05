@@ -1899,6 +1899,12 @@ async fn run_node(
                             if completed_transfer_ids.contains(&offer.transfer_id) {
                                 continue;
                             }
+                            // Do not create an empty DownloadState when Kademlia only
+                            // reports the local node (or no remote peers). The terminal
+                            // query event must still be able to retry or report zero.
+                            if !providers.iter().any(|provider| provider != swarm.local_peer_id()) {
+                                continue;
+                            }
                             let records = swarm.behaviour_mut().kademlia.store_mut().providers(&provider_key(&offer.sha256, offer.protocol_version));
                             let address_map: HashMap<libp2p::PeerId, Vec<Multiaddr>> = records
                                 .into_iter()
