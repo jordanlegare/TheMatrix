@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -31,6 +32,8 @@ fn safe_transfer_suffix(transfer_id: &str) -> String {
 }
 
 pub async fn prepare(downloads_dir: &Path, offer: &FileOffer) -> Result<ResumeFiles> {
+    crate::transfer::validate_file_offer(offer)
+        .context("cannot prepare resume state from an invalid transfer offer")?;
     tokio::fs::create_dir_all(downloads_dir).await
         .context("could not create download directory")?;
     let suffix = safe_transfer_suffix(&offer.transfer_id);
@@ -140,31 +143,12 @@ pub async fn finalize(downloads_dir: &Path, offer: &FileOffer, files: &mut Resum
         bail!("completed transfer SHA-256 does not match its manifest; partial download was reset for retry");
     }
 
-    let safe_name = Path::new(&offer.filename)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
-        .unwrap_or("received-file.bin");
-    let mut destination = downloads_dir.join(safe_name);
-    if tokio::fs::try_exists(&destination).await.unwrap_or(false) {
-        let stem = Path::new(safe_name).file_stem().and_then(|s| s.to_str()).unwrap_or("received-file");
-        let extension = Path::new(safe_name).extension().and_then(|s| s.to_str());
-        let renamed = match extension {
-            Some(ext) => format!("{stem}-{}.{}", &digest[..12], ext),
-            None => format!("{stem}-{}", &digest[..12]),
-        };
-        destination = downloads_dir.join(renamed);
-        if tokio::fs::try_exists(&destination).await.unwrap_or(false) {
-            let unique = uuid::Uuid::new_v4();
-            let renamed = match extension {
-                Some(ext) => format!("{stem}-{}-{unique}.{}", &digest[..12], ext),
-                None => format!("{stem}-{}-{unique}", &digest[..12]),
-            };
-            destination = downloads_dir.join(renamed);
-        }
-    }
-    tokio::fs::rename(&files.partial_path, &destination).await
-        .context("could not move verified streamed download into Downloads")?;
+    let destination = crate::download_store::install_verified_file(
+        &files.partial_path,
+        downloads_dir,
+        &offer.filename,
+        &digest,
+    ).await?;
     let _ = tokio::fs::remove_file(&files.metadata_path).await;
     Ok(destination)
 }
@@ -210,9 +194,9 @@ mod tests {
             encrypted_bytes: bytes.len() as u64 + 16,
             total_chunks: 1,
             sha256: hex::encode(Sha256::digest(bytes)),
-            key_b64: String::new(),
-            nonce_b64: String::new(),
-            capability_b64: String::new(),
+            key_b64: STANDARD.encode([0_u8; 32]),
+            nonce_b64: STANDARD.encode([0_u8; 4]),
+            capability_b64: STANDARD.encode([1_u8; 32]),
         };
 
         let mut files = prepare(&dir, &offer).await.expect("create resume state");
