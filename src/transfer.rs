@@ -1677,13 +1677,12 @@ mod tests {
 
     #[tokio::test]
     async fn matrix_receiver_bounds_active_transfers_and_releases_reservations() {
-        let (_updates_tx, updates_rx) = broadcast::channel(16);
+        let updates = TransferUpdateHub::new(16);
         let receiver = PacketReceiver::new(
             std::env::temp_dir().join(format!("thematrix-matrix-budget-{}", uuid::Uuid::new_v4())),
             true,
-            _updates_tx,
+            updates,
         );
-        drop(updates_rx);
 
         for index in 0..MAX_ACTIVE_MATRIX_TRANSFERS {
             receiver.accept_body(&matrix_manifest_body(&format!("budget-{index}"), 0))
@@ -1699,11 +1698,12 @@ mod tests {
 
     #[tokio::test]
     async fn disabling_matrix_auto_download_marks_partial_transfers_failed() {
-        let (updates_tx, mut updates_rx) = broadcast::channel(16);
+        let updates = TransferUpdateHub::new(16);
+        let mut updates_rx = updates.subscribe();
         let receiver = PacketReceiver::new(
             std::env::temp_dir().join(format!("thematrix-matrix-disable-{}", uuid::Uuid::new_v4())),
             true,
-            updates_tx,
+            updates,
         );
         receiver.accept_body(&matrix_manifest_body("disable-test", 12))
             .await.expect("register transfer");
@@ -1721,11 +1721,11 @@ mod tests {
 
     #[tokio::test]
     async fn matrix_receiver_enforces_aggregate_buffer_budget_before_allocating() {
-        let (updates_tx, _) = broadcast::channel(16);
+        let updates = TransferUpdateHub::new(16);
         let receiver = PacketReceiver::new(
             std::env::temp_dir().join(format!("thematrix-matrix-memory-{}", uuid::Uuid::new_v4())),
             true,
-            updates_tx,
+            updates,
         );
         let large_size = 300_u64 * 1024 * 1024;
         receiver.accept_body(&matrix_manifest_body("large-a", large_size))
@@ -1740,11 +1740,11 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_matrix_manifest_does_not_reset_the_existing_transfer() {
-        let (updates_tx, _) = broadcast::channel(16);
+        let updates = TransferUpdateHub::new(16);
         let receiver = PacketReceiver::new(
             std::env::temp_dir().join(format!("thematrix-matrix-duplicate-{}", uuid::Uuid::new_v4())),
             true,
-            updates_tx,
+            updates,
         );
         receiver.accept_body(&matrix_manifest_body("duplicate-id", 1))
             .await.expect("register first manifest");
