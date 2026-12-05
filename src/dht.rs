@@ -3846,7 +3846,8 @@ async fn run_node(
                                                                     provider_count: None,
                                                                     sha256: None,
                                                                 });
-                                                                spawn_completed_download_seeding(
+                                                                start_completed_download_seeding(
+                                                                    &mut pending_download_seeds,
                                                                     command_sender.clone(),
                                                                     data_dir.clone(),
                                                                     finished.offer.clone(),
