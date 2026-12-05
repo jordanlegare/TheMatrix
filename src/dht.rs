@@ -2387,17 +2387,17 @@ async fn run_node(
                     }
                     Command::DiscoverProviders { offer } => {
                         if completed_transfer_ids.contains(&offer.transfer_id) {
-                            if !provided_files.contains_key(&offer.transfer_id) {
-                                if let Err(error) = pending_download_seeds.enqueue_and_schedule(
+                            if !provided_files.contains_key(&offer.transfer_id)
+                                && let Err(error) = pending_download_seeds.enqueue_and_schedule(
                                     offer.clone(),
                                     &provided_files,
                                     &downloads_dir,
                                     &data_dir,
                                     command_sender.clone(),
                                     download_updates.clone(),
-                                ).await {
-                                    warn!(%error, transfer_id = %offer.transfer_id, "could not repair completed download's automatic seed registration");
-                                }
+                                ).await
+                            {
+                                warn!(%error, transfer_id = %offer.transfer_id, "could not repair completed download's automatic seed registration");
                             }
                             let _ = transfer_updates.send(transfer::TransferProgress {
                                 transfer_id: offer.transfer_id.clone(),
@@ -2553,17 +2553,17 @@ async fn run_node(
                         if completed_transfer_ids.contains(&offer.transfer_id) {
                             // Replayed offers can repair a prior seed attempt without
                             // depending on the room-history replay window for recovery.
-                            if !provided_files.contains_key(&offer.transfer_id) {
-                                if let Err(error) = pending_download_seeds.enqueue_and_schedule(
+                            if !provided_files.contains_key(&offer.transfer_id)
+                                && let Err(error) = pending_download_seeds.enqueue_and_schedule(
                                     offer.clone(),
                                     &provided_files,
                                     &downloads_dir,
                                     &data_dir,
                                     command_sender.clone(),
                                     download_updates.clone(),
-                                ).await {
-                                    warn!(%error, transfer_id = %offer.transfer_id, "could not queue replayed completed download for seeding");
-                                }
+                                ).await
+                            {
+                                warn!(%error, transfer_id = %offer.transfer_id, "could not queue replayed completed download for seeding");
                             }
                             info!(transfer_id = %offer.transfer_id, filename = %offer.filename, "ignored replayed P2P offer for an already completed transfer");
                             continue;
