@@ -154,6 +154,23 @@ impl ProviderCatalog {
         Ok(())
     }
 
+    /// Remove a provider entry from the durable catalogue without touching
+    /// the downloaded plaintext file. The caller removes the returned encrypted
+    /// serving snapshot after Kademlia has stopped advertising the content.
+    pub async fn unregister(&mut self, transfer_id: &str) -> Result<Option<(FileOffer, PathBuf)>> {
+        let Some(entry) = self.entries.remove(transfer_id) else {
+            return Ok(None);
+        };
+        let snapshot = (entry.offer.clone(), self.shared_dir.join(&entry.cache_file));
+        if let Err(error) = self.save().await {
+            // A failed durable update must not leave the in-memory provider view
+            // different from the catalogue that will be loaded after restart.
+            self.entries.insert(transfer_id.to_owned(), entry);
+            return Err(error);
+        }
+        Ok(Some(snapshot))
+    }
+
     pub async fn save(&self) -> Result<()> {
         if let Some(parent) = self.catalog_path.parent() {
             tokio::fs::create_dir_all(parent).await
@@ -262,6 +279,30 @@ mod tests {
         let mut restored = ProviderCatalog::load(&dir).await.expect("reload catalog");
         assert!(restored.restore().await.is_empty());
 
+        tokio::fs::remove_dir_all(dir).await.expect("remove test directory");
+    }
+
+    #[tokio::test]
+    async fn provider_catalog_unregisters_a_seed_and_persists_the_removal() {
+        let dir = std::env::temp_dir().join(format!("thematrix-provider-unregister-{}", uuid::Uuid::new_v4()));
+        let shared = dir.join("shared-files");
+        tokio::fs::create_dir_all(&shared).await.expect("create snapshot directory");
+        let snapshot = shared.join("unregister-transfer.enc");
+        let bytes = b"encrypted snapshot";
+        tokio::fs::write(&snapshot, bytes).await.expect("write snapshot");
+        let mut catalog = ProviderCatalog::load(&dir).await.expect("load catalog");
+        catalog.register(offer(bytes), &snapshot).await.expect("register snapshot");
+
+        let removed = catalog.unregister("provider-test-transfer").await
+            .expect("unregister provider").expect("provider entry exists");
+        assert_eq!(removed.1, snapshot);
+        assert!(tokio::fs::try_exists(&snapshot).await.expect("snapshot remains until caller cleanup"));
+
+        let mut restored = ProviderCatalog::load(&dir).await.expect("reload catalogue");
+        assert!(restored.restore().await.is_empty());
+        assert!(restored.entries.is_empty());
+
+        tokio::fs::remove_file(snapshot).await.expect("remove encrypted snapshot");
         tokio::fs::remove_dir_all(dir).await.expect("remove test directory");
     }
 

@@ -285,3 +285,11 @@ When migrating an older **peer-directory.json**, records whose legacy trust leve
 ## License
 
 The repository is licensed under [The Unlicense](LICENSE).
+
+### Managing completed-download seeding
+
+Verified P2P downloads are advertised to other peers automatically. The Downloads
+window includes a **Seeding** list with a per-file **Stop seeding** action. Stopping
+a seed removes its provider-catalogue entry and encrypted serving snapshot, while
+keeping the downloaded plaintext file in the Downloads folder. A different seeded
+transfer with the same content remains advertised until its own seed is stopped.

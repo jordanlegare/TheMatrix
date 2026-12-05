@@ -79,8 +79,10 @@ pub enum Message {
     SearchProviders(String),
     RequestDownload(String),
     RetryDownload(String),
+    StopSeeding(String),
     ProviderSearchQueued(Result<(), String>),
     DownloadRequested(Result<(), String>),
+    SeedingStopped { transfer_id: String, result: Result<bool, String> },
     SelectPeer(String),
     BlockPeer(String),
     PeerBlockUpdated(Result<(String, bool), String>),
@@ -163,6 +165,7 @@ pub struct App {
     matrix_transfer_updates: Option<broadcast::Receiver<TransferProgress>>,
     dht_transfer_updates: Option<broadcast::Receiver<TransferProgress>>,
     transfer_queue: Vec<TransferProgress>,
+    stopping_seed_ids: HashSet<String>,
     drag_drop_hovered: bool,
     dht_error_reported: bool,
     auto_download: bool,
@@ -222,6 +225,7 @@ impl Default for App {
             matrix_transfer_updates: None,
             dht_transfer_updates: None,
             transfer_queue: Vec::new(),
+            stopping_seed_ids: HashSet::new(),
             drag_drop_hovered: false,
             dht_error_reported: false,
             auto_download: false,
@@ -499,6 +503,32 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             Ok(()) => state.set_status("Download requested. Searching advertised peers…".to_owned()),
             Err(error) => return show_alert(state, "Could not start download", &error),
         },
+        Message::StopSeeding(transfer_id) => {
+            let Some(dht) = state.dht.clone() else {
+                state.set_status("P2P is not running; no local seeds can be changed.".to_owned());
+                return Task::none();
+            };
+            if !state.stopping_seed_ids.insert(transfer_id.clone()) {
+                return Task::none();
+            }
+            return Task::perform(async move {
+                let result = dht.stop_seeding(transfer_id.clone())
+                    .await.map_err(|error| format!("{error:#}"));
+                (transfer_id, result)
+            }, |(transfer_id, result)| Message::SeedingStopped { transfer_id, result });
+        }
+        Message::SeedingStopped { transfer_id, result } => {
+            state.stopping_seed_ids.remove(&transfer_id);
+            match result {
+                Ok(true) => state.set_status(
+                    "Stopped seeding this download. The plaintext file remains in your Downloads folder.".to_owned()
+                ),
+                Ok(false) => state.set_status(
+                    "This download is no longer registered as a local seed.".to_owned()
+                ),
+                Err(error) => return show_alert(state, "Could not stop seeding this download", &error),
+            }
+        }
         Message::SelectPeer(peer_id) => state.selected_peer_id = peer_id,
         Message::BootstrapAddressInputChanged(value) => state.bootstrap_address_input = value,
         Message::AddBootstrapAddress => {
@@ -2216,6 +2246,9 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
     let failed_count = state.transfer_queue.iter()
         .filter(|item| item.phase == TransferPhase::Failed).count();
     let offers = p2p_offers(state);
+    let seeded_files = state.dht.as_ref()
+        .map(DhtHandle::seeded_files)
+        .unwrap_or_default();
     let p2p_status = if state.dht.is_none() {
         "P2P worker offline"
     } else if state.dht.as_ref().is_some_and(DhtHandle::is_connected_to_network) {
@@ -2541,6 +2574,41 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
         completed_rows.into()
     };
 
+    let seeding_rows = seeded_files.iter().fold(column![], |list, seeded| {
+        let action: Element<'_, Message> = if state.stopping_seed_ids.contains(&seeded.transfer_id) {
+            text("Stopping…").size(10).into()
+        } else {
+            button("Stop seeding")
+                .on_press(Message::StopSeeding(seeded.transfer_id.clone()))
+                .into()
+        };
+        list.push(
+            container(
+                row![
+                    column![
+                        text(seeded.filename.clone()).size(13),
+                        text(format!(
+                            "Seeding · {} · Available to other P2P peers",
+                            format_bytes(seeded.total_bytes)
+                        )).size(10),
+                    ]
+                    .spacing(3)
+                    .width(Length::Fill),
+                    action,
+                ]
+                .align_y(iced::Alignment::Center),
+            )
+            .padding(12)
+            .width(Length::Fill)
+            .style(container::rounded_box),
+        )
+    });
+    let seeding_content: Element<'_, Message> = if seeded_files.is_empty() {
+        empty_state("No files being seeded", "Completed P2P downloads appear here while this device is advertising them to other peers.")
+    } else {
+        seeding_rows.into()
+    };
+
     container(
         column![
             row![
@@ -2594,6 +2662,14 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                     .width(Length::Fill)
                     .style(container::rounded_box),
                 container(column![
+                    text("SEEDING").size(9),
+                    text(seeded_files.len().to_string()).size(23),
+                    text("Local P2P seeds").size(10),
+                ].spacing(3))
+                    .padding(13)
+                    .width(Length::Fill)
+                    .style(container::rounded_box),
+                container(column![
                     text("PEER SHARES").size(9),
                     text(offers.len().to_string()).size(23),
                     text("Peer-shared files").size(10),
@@ -2607,6 +2683,8 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                 column![
                     section_title("In progress", active_count),
                     active_content,
+                    section_title("Seeding", seeded_files.len()),
+                    seeding_content,
                     section_title("Peer-shared files", offers.len()),
                     offer_content,
                     failed_content,
