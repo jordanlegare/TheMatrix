@@ -240,15 +240,31 @@ impl Default for App {
     }
 }
 
+const LIVE_NETWORK_REFRESH_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(200);
+
+fn should_poll_live_updates(
+    matrix_connected: bool,
+    dht_running: bool,
+    network_window_open: bool,
+) -> bool {
+    matrix_connected || dht_running || network_window_open
+}
+
 pub fn subscription(state: &App) -> Subscription<Message> {
     let mut subscriptions = vec![
         window::close_events().map(Message::WindowClosed),
         event::listen_with(file_drop_event),
     ];
-    if state.matrix.is_some() || state.dht.is_some() {
-        // Drain Matrix and P2P update channels so the active windows repaint.
+    if should_poll_live_updates(
+        state.matrix.is_some(),
+        state.dht.is_some(),
+        state.network_window.is_some(),
+    ) {
+        // Drain Matrix and P2P update channels so open windows repaint while
+        // network, peer-announcement, and transfer state changes.
         subscriptions.push(
-            iced::time::every(std::time::Duration::from_millis(200))
+            iced::time::every(LIVE_NETWORK_REFRESH_INTERVAL)
                 .map(|_| Message::PollRoomUpdates),
         );
     }
@@ -928,6 +944,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 state.peer_connection_details = dht.peer_connection_details();
             } else {
                 state.connected_peer_ids.clear();
+                state.peer_connection_details.clear();
             }
 
             let bootstrap_address = state.bootstrap_address_updates.as_ref()
@@ -1820,13 +1837,8 @@ fn network_view(state: &App) -> Element<'_, Message> {
     }
     peers.sort_by(|left, right| left.1.cmp(&right.1));
     let rows = peers.into_iter().fold(column![], |list, (user_id, peer_id)| {
-        let connected = state.connected_peer_ids.contains(&peer_id);
         let blocked = state.blocked_peer_ids.contains(&peer_id);
-        let status = if blocked { "BLOCKED".to_owned() }
-            else if let Some((relayed, latency_ms)) = state.peer_connection_details.get(&peer_id) {
-                format!("CONNECTED · {} · {latency_ms} ms", if *relayed { "RELAYED" } else { "DIRECT" })
-            } else if connected { "CONNECTED".to_owned() }
-            else { "ANNOUNCED · NOT CONNECTED".to_owned() };
+        let status = network_peer_status(state, &peer_id);
         let capabilities = state.peer_capabilities_by_id.get(&peer_id)
             .map(|items| items.join(", ")).filter(|items| !items.is_empty())
             .unwrap_or_else(|| "legacy / unknown capabilities".to_owned());
@@ -1865,6 +1877,7 @@ fn network_view(state: &App) -> Element<'_, Message> {
             column![
                 text("Network").size(25),
                 text(network_status).size(12),
+                text("Live peer and transport status · refreshes every 200 ms").size(10),
                 text(relay_status).size(11),
             ].spacing(3),
             space().width(Length::Fill),
@@ -1888,6 +1901,23 @@ fn network_view(state: &App) -> Element<'_, Message> {
     ].spacing(12).padding(20).width(Length::Fill).height(Length::Fill))
         .width(Length::Fill).height(Length::Fill).into()
 }
+fn network_peer_status(state: &App, peer_id: &str) -> String {
+    if state.blocked_peer_ids.contains(peer_id) {
+        return "BLOCKED".to_owned();
+    }
+    if let Some((relayed, established_ms)) = state.peer_connection_details.get(peer_id) {
+        return format!(
+            "CONNECTED · {} · established in {established_ms} ms",
+            if *relayed { "RELAYED" } else { "DIRECT" }
+        );
+    }
+    if state.connected_peer_ids.contains(peer_id) {
+        "CONNECTED".to_owned()
+    } else {
+        "ANNOUNCED · NOT CONNECTED".to_owned()
+    }
+}
+
 fn network_relay_status(
     active_relay_server: Option<bool>,
     relay_selected: bool,
@@ -1935,8 +1965,11 @@ fn diagnostics_report(state: &App) -> String {
     peers.sort_by(|a,b| a.1.cmp(b.1));
     for (user_id, peer_id) in peers {
         let status = if state.blocked_peer_ids.contains(peer_id) { "blocked".to_owned() }
-            else if let Some((relayed, latency_ms)) = state.peer_connection_details.get(peer_id) {
-                format!("{} · {latency_ms} ms", if *relayed { "relayed" } else { "direct" })
+            else if let Some((relayed, established_ms)) = state.peer_connection_details.get(peer_id) {
+                format!(
+                    "{} · connection established in {established_ms} ms",
+                    if *relayed { "relayed" } else { "direct" }
+                )
             } else if state.connected_peer_ids.contains(peer_id) { "connected".to_owned() }
             else { "announced".to_owned() };
         let caps = state.peer_capabilities_by_id.get(peer_id).map(|v| v.join(", ")).unwrap_or_default();
@@ -2620,6 +2653,42 @@ mod downloads_tests {
         let eta = transfer_eta_label(&state, &progress);
         assert!(eta.starts_with("ETA less than a minute"), "{eta}");
         assert!(eta.contains("/s"), "{eta}");
+    }
+
+    #[test]
+    fn network_window_keeps_live_refresh_active_while_open() {
+        assert!(should_poll_live_updates(false, false, true));
+        assert!(should_poll_live_updates(true, false, false));
+        assert!(should_poll_live_updates(false, true, false));
+        assert!(!should_poll_live_updates(false, false, false));
+    }
+
+    #[test]
+    fn network_peer_rows_reflect_connection_snapshot_transitions() {
+        let peer_id = "12D3KooWTestPeer";
+        let mut state = App::default();
+        state.peer_ids_by_user.insert(
+            "@peer:example.org".to_owned(),
+            HashSet::from([peer_id.to_owned()]),
+        );
+
+        assert_eq!(network_peer_status(&state, peer_id), "ANNOUNCED · NOT CONNECTED");
+
+        state.connected_peer_ids.insert(peer_id.to_owned());
+        assert_eq!(network_peer_status(&state, peer_id), "CONNECTED");
+
+        state.peer_connection_details.insert(peer_id.to_owned(), (false, 27));
+        assert_eq!(
+            network_peer_status(&state, peer_id),
+            "CONNECTED · DIRECT · established in 27 ms"
+        );
+
+        state.peer_connection_details.clear();
+        state.connected_peer_ids.remove(peer_id);
+        assert_eq!(network_peer_status(&state, peer_id), "ANNOUNCED · NOT CONNECTED");
+
+        state.blocked_peer_ids.insert(peer_id.to_owned());
+        assert_eq!(network_peer_status(&state, peer_id), "BLOCKED");
     }
 
     #[test]
