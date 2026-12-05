@@ -6234,12 +6234,12 @@ mod tests {
         assert_eq!(preferred_connection_details(std::iter::empty()), None);
     }
 
-    #[test]
-    fn connected_peer_snapshot_reconciles_only_live_authorized_overlay_peers() {
-        let mut directory = PeerDirectory {
-            path: PathBuf::from("unused"),
-            records: HashMap::new(),
-        };
+    #[tokio::test]
+    async fn connected_peer_snapshot_reconciles_only_live_authorized_overlay_peers() {
+        let directory_path = std::env::temp_dir()
+            .join(format!("thematrix-connection-snapshot-{}", uuid::Uuid::new_v4()));
+        let mut directory = PeerDirectory::load(&directory_path)
+            .await.expect("load connection snapshot peer directory");
         let room_peer = libp2p::identity::Keypair::generate_ed25519()
             .public().to_peer_id();
         let trusted_peer = libp2p::identity::Keypair::generate_ed25519()
@@ -6295,6 +6295,7 @@ mod tests {
                 unknown_peer.to_string(),
             ]),
         );
+        let _ = tokio::fs::remove_dir_all(directory_path).await;
     }
 
     #[tokio::test]
