@@ -57,6 +57,12 @@ pub struct RoomTimelineEntry {
     pub content: RoomTimelineContent,
 }
 
+#[derive(Debug, Clone)]
+pub struct RoomFileOffer {
+    pub sender: String,
+    pub offer: transfer::FileOffer,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InviteStatus {
     Invited,
@@ -97,11 +103,13 @@ pub struct RoomMemberInfo {
 pub struct RoomSnapshot {
     pub members: Vec<RoomMemberInfo>,
     pub timeline: Vec<RoomTimelineEntry>,
+    pub offers: Vec<RoomFileOffer>,
 }
 
 #[derive(Debug, Clone)]
 pub enum RoomUpdate {
     Timeline(RoomTimelineEntry),
+    PeerOffer { sender: String, offer: transfer::FileOffer },
     Members(Vec<RoomMemberInfo>),
     MemberPresence { user_id: String, presence: MemberPresence },
     PeerAnnouncement { user_id: String, peer_id: String, online: bool, capabilities: Vec<String> },
@@ -506,7 +514,7 @@ impl MatrixController {
     pub async fn room_snapshot(&self) -> Result<RoomSnapshot> {
         let room_id = self.current_room_id()?;
         let room = self.client.get_room(&room_id).context("selected room is not available")?;
-        let members = self.replay_dht_announcements().await?;
+        let (members, offers) = self.replay_dht_announcements().await?;
 
         // Matrix returns a backwards-paginated chunk newest-first. Reverse it for
         // normal top-to-bottom conversation order in the desktop window.
@@ -534,7 +542,7 @@ impl MatrixController {
             }
         }
 
-        Ok(RoomSnapshot { members, timeline })
+        Ok(RoomSnapshot { members, timeline, offers })
     }
 
     pub async fn send_chat_message(&self, body: &str) -> Result<()> {
@@ -873,7 +881,7 @@ impl MatrixController {
         });
     }
 
-    async fn replay_dht_announcements(&self) -> Result<Vec<RoomMemberInfo>> {
+    async fn replay_dht_announcements(&self) -> Result<(Vec<RoomMemberInfo>, Vec<RoomFileOffer>)> {
         let _guard = self.tracker_update_lock.lock().await;
         let room_id = self.current_room_id()?;
         let room = self.client.get_room(&room_id)
@@ -906,9 +914,6 @@ impl MatrixController {
         // were removed since the last sync. It seeds the current joined-user set
         // before any historical message can be considered authoritative.
         let members = self.refresh_room_members_locked(&room).await?;
-        let Some(targets) = targets else {
-            return Ok(members);
-        };
         let joined_users = self.room_peer_tracker
             .read()
             .map_err(|_| anyhow::anyhow!("room peer tracker lock poisoned"))?
@@ -979,11 +984,13 @@ impl MatrixController {
                 {
                     replayed_fallback_requests.push((transfer_id, user_id));
                 } else if own_user.as_deref() != Some(user_id.as_str())
-                    && self.packet_receiver.auto_download_enabled()
                     && let Some(offer) = transfer::parse_p2p_offer(body)
                     && seen_transfers.insert(offer.transfer_id.clone())
                 {
-                    replayed_offers.push(offer);
+                    replayed_offers.push(RoomFileOffer {
+                        sender: user_id,
+                        offer,
+                    });
                 }
             }
 
@@ -1006,28 +1013,39 @@ impl MatrixController {
             tracker.joined_users = joined_users;
             tracker.peer_ids_by_user = peer_ids_by_user;
         }
-        let (completed, applied) = oneshot::channel();
-        targets.peers.send(discovery::RoomPeerUpdate::Snapshot {
-            room_id: room_id.to_string(),
-            announcements,
-            completed,
-        }).await.context("DHT worker stopped before accepting the room peer snapshot")?;
-        applied.await.context("DHT worker stopped while applying the room peer snapshot")?;
-        *self.dht_snapshot_room_id.write()
-            .map_err(|_| anyhow::anyhow!("DHT applied-room lock poisoned"))? =
-            Some(room_id.to_string());
+        if let Some(targets) = targets.as_ref() {
+            let (completed, applied) = oneshot::channel();
+            targets.peers.send(discovery::RoomPeerUpdate::Snapshot {
+                room_id: room_id.to_string(),
+                announcements,
+                completed,
+            }).await.context("DHT worker stopped before accepting the room peer snapshot")?;
+            applied.await.context("DHT worker stopped while applying the room peer snapshot")?;
+            *self.dht_snapshot_room_id.write()
+                .map_err(|_| anyhow::anyhow!("DHT applied-room lock poisoned"))? =
+                Some(room_id.to_string());
 
-        for (transfer_id, sender) in replayed_fallback_requests {
-            if targets.fallback_requests.send((transfer_id, sender)).await.is_err() {
-                break;
+            for (transfer_id, sender) in replayed_fallback_requests {
+                if targets.fallback_requests.send((transfer_id, sender)).await.is_err() {
+                    break;
+                }
+            }
+            if self.packet_receiver.auto_download_enabled() {
+                for item in &replayed_offers {
+                    if targets.offers.send(item.offer.clone()).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
-        for offer in replayed_offers {
-            if targets.offers.send(offer).await.is_err() {
-                break;
-            }
+
+        for item in &replayed_offers {
+            let _ = self.room_updates.send(RoomUpdate::PeerOffer {
+                sender: item.sender.clone(),
+                offer: item.offer.clone(),
+            });
         }
-        Ok(members)
+        Ok((members, replayed_offers))
     }
 
     async fn refresh_room_members(
