@@ -2133,6 +2133,7 @@ async fn run_node(
                                     anyhow::bail!("peer trust directory is full; remove old blocks before adding another");
                                 }
                                 bootstrap_ids.retain(|known| *known != peer_id);
+                                active_room_peer_ids.remove(&peer_id);
                                 if let Some(admission) = swarm.behaviour_mut().peer_admission.as_mut() {
                                     admission.disallow_peer(peer_id);
                                 }
