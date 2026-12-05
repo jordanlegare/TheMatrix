@@ -611,6 +611,8 @@ impl MatrixController {
 
     pub async fn share_file(&self, file_path: &Path, dht: Option<&DhtHandle>) -> Result<String> {
         let room_id = self.current_room_id()?;
+        // File sharing is gated on the current local room-member allow-list.
+        self.ensure_all_members_authorized(&room_id).await?;
         if let Some(dht) = dht.filter(|handle| handle.is_connected_to_network()) {
             transfer::send_file_p2p(
                 &self.client,
@@ -682,6 +684,7 @@ impl MatrixController {
             bail!("Matrix fallback is limited to 512 MiB; this P2P transfer is too large");
         }
         let room_id = self.current_room_id()?;
+        self.ensure_all_members_authorized(&room_id).await?;
         let plaintext = transfer::materialize_p2p_snapshot(
             &self.data_dir,
             offer,
