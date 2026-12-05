@@ -46,7 +46,6 @@ pub enum RoomTimelineContent {
     FileShared {
         filename: String,
         total_bytes: u64,
-        p2p_offer: Option<transfer::FileOffer>,
     },
 }
 
@@ -984,7 +983,6 @@ impl MatrixController {
                     }
                     let online = announcement.kind == discovery::AnnouncementKind::Announce
                         && announcement.lease_is_active();
-                    let capabilities = negotiated_peer_capabilities(&announcement);
                     if online {
                         peer_ids_by_user.entry(user_id.clone())
                             .or_default().insert(announcement.peer_id.clone());
@@ -1262,16 +1260,14 @@ fn parse_p2p_fallback_request(body: &str) -> Option<String> {
 
 fn timeline_entry(event_id: String, sender: String, body: &str) -> Option<RoomTimelineEntry> {
     if let Some((filename, total_bytes)) = transfer::file_manifest(body) {
-        // Retain the validated P2P offer for explicit downloads from the UI.
-        // Matrix-only file shares remain visible, without claiming P2P availability.
-        let p2p_offer = transfer::parse_p2p_offer(body);
+        // Matrix-only file shares remain visible; trusted P2P offers are
+        // separately populated by the authorized room tracker.
         return Some(RoomTimelineEntry {
             event_id,
             sender,
             content: RoomTimelineContent::FileShared {
                 filename,
                 total_bytes,
-                p2p_offer,
             },
         });
     }
