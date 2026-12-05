@@ -189,6 +189,8 @@ enum Command {
     DiscoverProviders { offer: FileOffer },
     DownloadOffer { offer: FileOffer, attempt: u8, manual: bool },
     AddBootstrap(String),
+    AddCachedBootstrap(String),
+    RoomPeerUpdate(discovery::RoomPeerUpdate),
     RemoveBootstrap(String),
     SetPeerBlocked { peer_id: String, blocked: bool, completed: oneshot::Sender<Result<()>> },
     RequestMatrixFallback { transfer_id: String },
@@ -425,20 +427,18 @@ async fn start_worker(
 }
 
 fn spawn_matrix_bridges(controller: MatrixController, command_sender: mpsc::Sender<Command>) {
-    let (announcement_tx, mut announcement_rx) = mpsc::channel::<String>(64);
+    let (announcement_tx, mut announcement_rx) =
+        mpsc::channel::<discovery::RoomPeerUpdate>(64);
     let (offer_tx, mut offer_rx) = mpsc::channel::<FileOffer>(64);
     let (fallback_tx, mut fallback_rx) = mpsc::channel::<(String, String)>(32);
     controller.subscribe_dht_announcements(announcement_tx, offer_tx, fallback_tx);
 
     let commands = command_sender.clone();
     tokio::spawn(async move {
-        while let Some(address) = announcement_rx.recv().await {
-            let command = if let Some(peer_id) = address.strip_prefix("OFFLINE ") {
-                Command::RemoveBootstrap(peer_id.to_owned())
-            } else {
-                Command::AddBootstrap(address)
-            };
-            if commands.send(command).await.is_err() { break; }
+        while let Some(update) = announcement_rx.recv().await {
+            if commands.send(Command::RoomPeerUpdate(update)).await.is_err() {
+                break;
+            }
         }
     });
 
@@ -972,7 +972,7 @@ async fn run_node(
     let cached_command_sender = command_sender.clone();
     tokio::spawn(async move {
         for address in cached_addresses {
-            if cached_command_sender.send(Command::AddBootstrap(address)).await.is_err() {
+            if cached_command_sender.send(Command::AddCachedBootstrap(address)).await.is_err() {
                 break;
             }
         }
