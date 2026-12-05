@@ -15,7 +15,7 @@ pub enum TrustLevel { #[default] Unknown, Trusted, Blocked }
 pub struct PeerRecord {
  pub peer_id:String, #[serde(default)] pub addresses:Vec<String>,
  pub first_seen:u64,pub last_seen:u64,pub expires_at:u64,
- #[serde(default)] pub trust:TrustLevel,#[serde(default)] pub last_connected:Option<u64>,
+ #[serde(default)] pub trust:TrustLevel,#[serde(default)] pub explicit_bootstrap:bool,#[serde(default)] pub last_connected:Option<u64>,
  #[serde(default)] pub last_latency_ms:Option<u64>,#[serde(default)] pub consecutive_failures:u32,
  #[serde(default)] pub retry_after:Option<u64>,
 }
@@ -62,7 +62,7 @@ impl PeerDirectory {
    if let Some(oldest)=oldest {self.records.remove(&oldest);} else {return false;}
   }
   let now=unix_time();
-  let r=self.records.entry(id.clone()).or_insert_with(||PeerRecord{peer_id:id,addresses:vec![],first_seen:now,last_seen:now,expires_at:now.saturating_add(ttl),trust:TrustLevel::Unknown,last_connected:None,last_latency_ms:None,consecutive_failures:0,retry_after:None});
+  let r=self.records.entry(id.clone()).or_insert_with(||PeerRecord{peer_id:id,addresses:vec![],first_seen:now,last_seen:now,expires_at:now.saturating_add(ttl),trust:TrustLevel::Unknown,explicit_bootstrap:false,last_connected:None,last_latency_ms:None,consecutive_failures:0,retry_after:None});
   r.last_seen=now;r.expires_at=now.saturating_add(ttl);if !r.addresses.iter().any(|a|a==address){if r.addresses.len()==MAX_ADDRESSES{r.addresses.remove(0);}r.addresses.push(address.to_owned());}true
  }
  pub fn replace_addresses(&mut self,id:&str,addresses:&[String],ttl:u64)->bool{
@@ -120,11 +120,21 @@ impl PeerDirectory {
    if let Some(oldest)=oldest {self.records.remove(&oldest);} else {return false;}
   }
   let now=unix_time();
-  let r=self.records.entry(id.to_owned()).or_insert_with(||PeerRecord{peer_id:id.to_owned(),addresses:vec![],first_seen:now,last_seen:now,expires_at:u64::MAX,trust:TrustLevel::Blocked,last_connected:None,last_latency_ms:None,consecutive_failures:0,retry_after:None});
+  let r=self.records.entry(id.to_owned()).or_insert_with(||PeerRecord{peer_id:id.to_owned(),addresses:vec![],first_seen:now,last_seen:now,expires_at:u64::MAX,trust:TrustLevel::Blocked,explicit_bootstrap:false,last_connected:None,last_latency_ms:None,consecutive_failures:0,retry_after:None});
   r.trust=TrustLevel::Blocked;r.addresses.clear();r.retry_after=None;r.expires_at=u64::MAX;true
  }
  pub fn is_blocked(&self,id:&str)->bool{self.records.get(id).is_some_and(|r|r.trust==TrustLevel::Blocked)}
  pub fn is_trusted(&self,id:&str)->bool{self.records.get(id).is_some_and(|r|r.trust==TrustLevel::Trusted)}
+ pub fn is_explicit_bootstrap(&self,id:&str)->bool{self.records.get(id).is_some_and(|r|r.explicit_bootstrap)}
+ pub fn mark_explicit_bootstrap(&mut self,id:&str)->bool{
+  let Some(record)=self.records.get_mut(id) else{return false;};
+  if record.trust==TrustLevel::Blocked{return false;}
+  record.explicit_bootstrap=true;
+  record.trust=TrustLevel::Trusted;
+  record.expires_at=u64::MAX;
+  record.retry_after=None;
+  true
+ }
  pub fn mark_dialing(&mut self,id:&str,now:u64){if let Some(r)=self.records.get_mut(id){r.retry_after=Some(now.saturating_add(30));}}
  pub fn mark_connected(&mut self,id:&str,latency:Option<u64>){if let Some(r)=self.records.get_mut(id){r.connection_succeeded(unix_time(),latency);}}
  pub fn mark_failed(&mut self,id:&str){if let Some(r)=self.records.get_mut(id){r.connection_failed(unix_time());}}
