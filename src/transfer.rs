@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     ffi::OsStr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -135,6 +135,74 @@ pub struct TransferProgress {
     pub provider_count: Option<usize>,
 }
 
+const MAX_TRANSFER_STATUS_SNAPSHOT: usize = 120;
+
+/// Broadcasts low-latency transfer progress while retaining a bounded latest
+/// state per transfer so consumers can recover after broadcast lag.
+#[derive(Clone)]
+pub struct TransferUpdateHub {
+    sender: broadcast::Sender<TransferProgress>,
+    latest: Arc<std::sync::Mutex<VecDeque<(std::time::Instant, TransferProgress)>>>,
+}
+
+impl TransferUpdateHub {
+    pub fn new(channel_capacity: usize) -> Self {
+        let (sender, _) = broadcast::channel(channel_capacity);
+        Self {
+            sender,
+            latest: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+        }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<TransferProgress> {
+        self.sender.subscribe()
+    }
+
+    pub fn send(
+        &self,
+        update: TransferProgress,
+    ) -> Result<usize, broadcast::error::SendError<TransferProgress>> {
+        if let Ok(mut latest) = self.latest.lock() {
+            let now = std::time::Instant::now();
+            if let Some((updated_at, current)) = latest.iter_mut()
+                .find(|(_, current)| current.transfer_id == update.transfer_id)
+            {
+                *updated_at = now;
+                *current = update.clone();
+            } else {
+                if latest.len() >= MAX_TRANSFER_STATUS_SNAPSHOT {
+                    let terminal = latest.iter().position(|(_, progress)| {
+                        matches!(
+                            progress.phase,
+                            TransferPhase::Complete
+                                | TransferPhase::Failed
+                                | TransferPhase::Unavailable
+                                | TransferPhase::DiscoveryFailed
+                                | TransferPhase::Offered
+                        )
+                    });
+                    if let Some(index) = terminal {
+                        latest.remove(index);
+                    } else {
+                        latest.pop_front();
+                    }
+                }
+                latest.push_back((now, update.clone()));
+            }
+        }
+        self.sender.send(update)
+    }
+
+    /// Return the current bounded state ordered from oldest to newest update.
+    pub fn snapshot(&self) -> Vec<(std::time::Instant, TransferProgress)> {
+        let mut snapshot = self.latest.lock()
+            .map(|latest| latest.iter().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        snapshot.sort_by_key(|(updated_at, _)| *updated_at);
+        snapshot
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EncryptedChunk {
     pub index: u32,
@@ -235,14 +303,14 @@ pub struct PacketReceiver {
     transfers: Arc<Mutex<HashMap<String, IncomingTransfer>>>,
     reserved_bytes: Arc<AtomicU64>,
     auto_download: Arc<AtomicBool>,
-    transfer_updates: broadcast::Sender<TransferProgress>,
+    transfer_updates: TransferUpdateHub,
 }
 
 impl PacketReceiver {
     pub fn new(
         downloads_dir: PathBuf,
         auto_download: bool,
-        transfer_updates: broadcast::Sender<TransferProgress>,
+        transfer_updates: TransferUpdateHub,
     ) -> Self {
         Self {
             downloads_dir,
@@ -975,7 +1043,7 @@ pub async fn send_file_p2p_v2(
     file_path: &Path,
     data_dir: &Path,
     dht: &DhtHandle,
-    updates: &broadcast::Sender<TransferProgress>,
+    updates: &TransferUpdateHub,
 ) -> Result<String> {
     // Reject unsupported sizes before reading the file into memory. Check again
     // after reading in case the source changes between metadata and read.
@@ -1109,7 +1177,7 @@ pub async fn send_file_p2p(
     file_path: &Path,
     data_dir: &Path,
     dht: &DhtHandle,
-    updates: &broadcast::Sender<TransferProgress>,
+    updates: &TransferUpdateHub,
 ) -> Result<String> {
     let metadata = tokio::fs::metadata(file_path).await
         .with_context(|| format!("could not inspect {}", file_path.display()))?;
@@ -1443,7 +1511,7 @@ pub async fn send_file(
     client: &Client,
     room_id: &matrix_sdk::ruma::RoomId,
     file_path: &Path,
-    updates: &broadcast::Sender<TransferProgress>,
+    updates: &TransferUpdateHub,
 ) -> Result<String> {
     send_file_with_transfer_id(
         client,
@@ -1459,7 +1527,7 @@ pub async fn send_file_with_transfer_id(
     room_id: &matrix_sdk::ruma::RoomId,
     file_path: &Path,
     transfer_id: String,
-    updates: &broadcast::Sender<TransferProgress>,
+    updates: &TransferUpdateHub,
 ) -> Result<String> {
     let mut bytes = tokio::fs::read(file_path)
         .await
@@ -1784,6 +1852,78 @@ mod tests {
         let total_bytes = (total_chunks as u64 - 1) * CHUNK_SIZE as u64 + 1;
         let encrypted_bytes = total_bytes + total_chunks as u64 * GCM_TAG_LEN as u64;
         assert!(validate_p2p_manifest_v3(total_bytes, encrypted_bytes, total_chunks).is_err());
+    }
+
+    #[tokio::test]
+    async fn transfer_update_snapshot_recovers_states_after_broadcast_lag() {
+        let hub = TransferUpdateHub::new(2);
+        let mut receiver = hub.subscribe();
+        for id in ["one", "two", "three"] {
+            let _ = hub.send(TransferProgress {
+                transfer_id: id.to_owned(),
+                filename: format!("{id}.bin"),
+                direction: TransferDirection::Incoming,
+                phase: TransferPhase::Transferring,
+                completed_bytes: 24,
+                total_bytes: 48,
+                provider_count: Some(1),
+            });
+        }
+
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(1))
+        ));
+        let mut snapshot = hub.snapshot();
+        assert_eq!(snapshot.len(), 3);
+
+        let _ = hub.send(TransferProgress {
+            transfer_id: "three".to_owned(),
+            filename: "three.bin".to_owned(),
+            direction: TransferDirection::Incoming,
+            phase: TransferPhase::Complete,
+            completed_bytes: 48,
+            total_bytes: 48,
+            provider_count: Some(1),
+        });
+        snapshot = hub.snapshot();
+        assert_eq!(snapshot.len(), 3);
+        assert_eq!(snapshot.last().expect("latest status").1.transfer_id, "three");
+        assert_eq!(snapshot.last().expect("latest status").1.phase, TransferPhase::Complete);
+    }
+
+    #[test]
+    fn transfer_update_snapshot_evicts_terminal_states_before_active_states() {
+        let hub = TransferUpdateHub::new(4);
+        for index in 0..MAX_TRANSFER_STATUS_SNAPSHOT {
+            let _ = hub.send(TransferProgress {
+                transfer_id: format!("transfer-{index}"),
+                filename: format!("{index}.bin"),
+                direction: TransferDirection::Incoming,
+                phase: if index == 0 {
+                    TransferPhase::Complete
+                } else {
+                    TransferPhase::Transferring
+                },
+                completed_bytes: 1,
+                total_bytes: 2,
+                provider_count: None,
+            });
+        }
+        let _ = hub.send(TransferProgress {
+            transfer_id: "new-transfer".to_owned(),
+            filename: "new.bin".to_owned(),
+            direction: TransferDirection::Incoming,
+            phase: TransferPhase::Preparing,
+            completed_bytes: 0,
+            total_bytes: 1,
+            provider_count: None,
+        });
+        let snapshot = hub.snapshot();
+        assert_eq!(snapshot.len(), MAX_TRANSFER_STATUS_SNAPSHOT);
+        assert!(!snapshot.iter().any(|(_, item)| item.transfer_id == "transfer-0"));
+        assert!(snapshot.iter().any(|(_, item)| item.transfer_id == "transfer-1"));
+        assert!(snapshot.iter().any(|(_, item)| item.transfer_id == "new-transfer"));
     }
 
     #[test]
