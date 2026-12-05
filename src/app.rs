@@ -2695,6 +2695,7 @@ mod downloads_tests {
         FileOffer {
             protocol_version: 3,
             transfer_id: id.to_owned(),
+            origin_room_id: None,
             filename: "sample.bin".to_owned(),
             total_bytes: 5_000,
             encrypted_bytes: 5_016,
