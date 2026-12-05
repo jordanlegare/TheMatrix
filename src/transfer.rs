@@ -1356,6 +1356,13 @@ async fn save_verified_bytes(
     // reserves the final name without replacing concurrent downloads.
     let temporary = downloads_dir.join(format!(".thematrix-{}.part", uuid::Uuid::new_v4()));
     tokio::fs::write(&temporary, &bytes).await?;
+    let temporary_file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&temporary)
+        .await
+        .context("could not open verified temporary download for synchronization")?;
+    temporary_file.sync_all().await
+        .context("could not sync verified temporary download before installation")?;
     let output = crate::download_store::install_verified_file(
         &temporary,
         downloads_dir,
