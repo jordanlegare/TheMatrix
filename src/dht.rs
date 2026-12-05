@@ -1803,7 +1803,87 @@ async fn run_node(
                     }
                     Command::RoomPeerUpdate(update) => {
                         match update {
-                            discovery::RoomPeerUpdate::Snapshot { room_id, announcements } => {
+                            discovery::RoomPeerUpdate::BeginSnapshot { room_id, completed } => {
+                                if active_room_id.as_deref() != Some(room_id.as_str()) {
+                                    // Remove every route that was admitted by the
+                                    // previous room (or an offline cache) before
+                                    // the replacement history is replayed. Explicit
+                                    // local bootstraps remain trusted across rooms.
+                                    let mut stale_peer_ids = active_room_peer_ids.clone();
+                                    stale_peer_ids.extend(
+                                        peer_directory.untrusted_peer_ids().into_iter()
+                                            .filter_map(|peer| peer.parse::<libp2p::PeerId>().ok()),
+                                    );
+                                    stale_peer_ids.extend(
+                                        connected_peer_ids.iter().filter_map(|peer| {
+                                            let peer_id = peer.parse::<libp2p::PeerId>().ok()?;
+                                            (!peer_directory.is_trusted(peer)).then_some(peer_id)
+                                        }),
+                                    );
+                                    stale_peer_ids.extend(
+                                        bootstrap_ids.iter().filter(|peer| {
+                                            !peer_directory.is_trusted(&peer.to_string())
+                                        }).copied(),
+                                    );
+                                    stale_peer_ids.extend(
+                                        downloads.values().flat_map(|state| state.providers.iter().copied())
+                                            .chain(pending_requests.values().map(|request| request.provider))
+                                            .filter(|peer| !peer_directory.is_trusted(&peer.to_string())),
+                                    );
+
+                                    let mut removed_connection = false;
+                                    for peer_id in stale_peer_ids {
+                                        let removed = (BootstrapRouting {
+                                            swarm: &mut swarm,
+                                            peer_directory: &mut peer_directory,
+                                            bootstrap_ids: &mut bootstrap_ids,
+                                            bootstrap_addresses: &mut bootstrap_addresses,
+                                            relay_addresses: &mut relay_addresses,
+                                            relay_reservations: &mut relay_reservations,
+                                        }).withdraw_room_peer(peer_id);
+                                        if removed {
+                                            connected_peer_ids.remove(&peer_id.to_string());
+                                            peer_connection_details.remove(&peer_id.to_string());
+                                            removed_connection = true;
+                                            for failed_request in pending_requests_for_peer(
+                                                peer_id,
+                                                &downloads,
+                                                &pending_requests,
+                                            ) {
+                                                retry_provider(
+                                                    &mut swarm,
+                                                    &mut downloads,
+                                                    &mut pending_requests,
+                                                    failed_request,
+                                                    &retry_context,
+                                                    "previous Matrix room is no longer selected",
+                                                );
+                                            }
+                                        }
+                                        for (_, found) in pending_discovery_queries.values_mut() {
+                                            found.remove(&peer_id);
+                                        }
+                                    }
+
+                                    active_room_id = None;
+                                    active_room_peer_ids.clear();
+                                    active_room_peer_owners.clear();
+                                    active_room_announcements.clear();
+                                    pending_discovery_queries.clear();
+                                    connected_to_bootstrap =
+                                        bootstrap_ids.iter().any(|known| swarm.is_connected(known));
+                                    if removed_connection {
+                                        let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
+                                        let _ = peer_connection_details_tx.send(peer_connection_details.clone());
+                                        let _ = network_available_tx.send(swarm.connected_peers().next().is_some());
+                                    }
+                                    if let Err(error) = peer_directory.save().await {
+                                        warn!(%error, %room_id, "could not persist old-room peer revocations");
+                                    }
+                                }
+                                let _ = completed.send(());
+                            }
+                            discovery::RoomPeerUpdate::Snapshot { room_id, announcements, completed } => {
                                 let now = unix_time();
                                 let mut next_peer_ids = HashSet::new();
                                 let mut next_peer_owners = HashMap::new();
@@ -1973,6 +2053,7 @@ async fn run_node(
                                         }
                                     });
                                 }
+                                let _ = completed.send(());
                             }
                             discovery::RoomPeerUpdate::Event { room_id, announcement } => {
                                 if active_room_id.as_deref() != Some(room_id.as_str()) {
