@@ -331,6 +331,59 @@ mod tests {
     }
 
     #[test]
+    fn verified_announcement_retains_every_signed_address() {
+        let identity = Keypair::generate_ed25519();
+        let peer_id = identity.public().to_peer_id();
+        let addresses = vec![
+            format!("/ip4/203.0.113.10/tcp/4001/p2p/{peer_id}"),
+            format!("/ip6/2001:db8::10/udp/4001/quic-v1/p2p/{peer_id}"),
+            format!("/ip4/203.0.113.20/tcp/4001/p2p/12D3KooWRelay/p2p-circuit/p2p/{peer_id}"),
+        ];
+        let message = create_announcement(
+            &identity,
+            "@alice:example.org",
+            "announce",
+            addresses.clone(),
+            true,
+        ).expect("create signed announcement");
+        let verified = verify_announcement_details(&message, "@alice:example.org")
+            .expect("verify complete announcement");
+
+        assert_eq!(verified.addresses, addresses);
+        assert_eq!(verified.peer_id, peer_id.to_string());
+        assert_eq!(verified.kind, AnnouncementKind::Announce);
+    }
+
+    #[test]
+    fn rejects_a_signed_snapshot_if_any_address_belongs_to_another_peer() {
+        let identity = Keypair::generate_ed25519();
+        let peer_id = identity.public().to_peer_id();
+        let other_peer = Keypair::generate_ed25519().public().to_peer_id();
+        let address = format!("/ip4/203.0.113.10/tcp/4001/p2p/{peer_id}");
+        let invalid_address = format!("/ip4/203.0.113.11/tcp/4001/p2p/{other_peer}");
+        let message = create_announcement(
+            &identity,
+            "@alice:example.org",
+            "announce",
+            vec![address, invalid_address],
+            true,
+        ).expect("create signed announcement");
+
+        assert_eq!(verify_announcement_details(&message, "@alice:example.org"), None);
+    }
+
+    #[test]
+    fn rejects_unsigned_legacy_matrix_bootstrap_messages() {
+        assert_eq!(
+            verify_announcement_details(
+                "THEMATRIX_DHT_BOOTSTRAP/1 /ip4/203.0.113.10/tcp/4001/p2p/12D3KooWPeer",
+                "@alice:example.org",
+            ),
+            None,
+        );
+    }
+
+    #[test]
     fn rejects_expired_or_tampered_announcements() {
         let identity = Keypair::generate_ed25519();
         let peer_id = identity.public().to_peer_id();
