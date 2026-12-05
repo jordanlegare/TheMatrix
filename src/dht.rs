@@ -1143,7 +1143,7 @@ async fn run_node(
     let relay_member_gate = relay_room_admission_required(relay_server_enabled);
     let initial_allowed_peers: Vec<libp2p::PeerId> = if relay_member_gate {
         peer_directory.records()
-            .filter(|record| record.trust != crate::peer_manager::TrustLevel::Blocked)
+            .filter(|record| record.trust == crate::peer_manager::TrustLevel::Trusted)
             .filter(|record| !record.addresses.is_empty())
             .filter_map(|record| record.peer_id.parse().ok())
             .collect()
@@ -1156,6 +1156,8 @@ async fn run_node(
         "configured relay connection admission"
     );
     let cached_addresses: Vec<String> = peer_directory.records()
+        .filter(|record| matrix.is_none()
+            || record.trust == crate::peer_manager::TrustLevel::Trusted)
         .flat_map(|record| record.addresses.iter().cloned()).collect();
     // Queue cached peers asynchronously: filling the command channel before
     // the swarm enters its select loop would otherwise deadlock startup.
@@ -1260,6 +1262,9 @@ async fn run_node(
     let mut bootstrap_ids = Vec::new();
     let mut active_room_id: Option<String> = None;
     let mut active_room_peer_ids = HashSet::<libp2p::PeerId>::new();
+    let mut active_room_peer_owners = HashMap::<libp2p::PeerId, String>::new();
+    let mut active_room_announcements =
+        HashMap::<libp2p::PeerId, discovery::VerifiedAnnouncement>::new();
     let mut pending_room_offers = Vec::<(FileOffer, u8, bool)>::new();
     let mut bootstrap_addresses: HashMap<libp2p::PeerId, Vec<Multiaddr>> = HashMap::new();
     // Direct bootstrap peers can provide relay reservations. A relayed peer
@@ -1393,7 +1398,15 @@ async fn run_node(
             _ = reconnect_timer.tick() => {
                 for address in peer_directory.retry_candidates(unix_time()) {
                     let Ok((_, peer_id)) = split_peer_address(&address) else { continue; };
-                    if peer_id == *swarm.local_peer_id() || swarm.is_connected(&peer_id) || bootstrap_ids.contains(&peer_id) { continue; }
+                    if peer_id == *swarm.local_peer_id()
+                        || swarm.is_connected(&peer_id)
+                        || bootstrap_ids.contains(&peer_id)
+                        || (matrix.is_some()
+                            && !peer_directory.is_trusted(&peer_id.to_string())
+                            && !active_room_peer_ids.contains(&peer_id))
+                    {
+                        continue;
+                    }
                     match address.parse::<Multiaddr>().map_err(anyhow::Error::from).and_then(|addr| swarm.dial(addr).map_err(anyhow::Error::from)) {
                         Ok(_) => {
                             if !bootstrap_ids.contains(&peer_id) { bootstrap_ids.push(peer_id); }
