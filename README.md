@@ -249,7 +249,7 @@ The directory can contain:
 - **authorized-users.json** — this installation's local sender allow-list.
 - **auto-download.json** — persisted automatic-download preference.
 - **libp2p-identity.key** — persistent libp2p node identity; back this file up securely if you need to retain the same Peer ID after reinstalling.
-- **peer-directory.json** — cached peer addresses, connection health, retry state, and local trust/block decisions.
+- **peer-directory.json** — cached peer addresses, connection health, retry state, and local trust/block decisions. Room-discovered peers are leased; explicitly entered bootstrap routes are operator-trusted and persistent.
 - **shared-files/** — immutable, encrypted P2P provider snapshots created when files are shared through libp2p.
 - **provider-catalog.json** — owner-only index of provider manifests, snapshot filenames, and ciphertext digests used to restore and re-advertise providers after restart.
 - **Downloads/.thematrix-*.part** and **Downloads/.thematrix-*.resume.json** — partial P2P v3 downloads and their authenticated-chunk completion bitmap.
@@ -257,6 +257,8 @@ The directory can contain:
 Verified downloads are saved to the operating-system Downloads directory under **TheMatrix**. If the platform does not provide a Downloads directory, the application uses a Downloads directory under its application-data directory.
 
 On Unix, the application attempts to set mode 0600 on session, allow-list, automatic-download, libp2p identity, peer directory, and cached P2P file data. This does not replace OS account protection, full-disk encryption, or secure backups. Protect the entire application-data directory; it contains sensitive Matrix session and cryptographic state.
+
+When migrating an older **peer-directory.json**, records whose legacy trust level is **Trusted** are retained as explicit local bootstrap overrides because older versions used that state for manually entered bootstrap routes. The old format did not separately record the reason for trust, so a legacy trusted record created by a different workflow cannot be distinguished automatically; review old peer entries if that distinction matters. New Matrix-discovered peers use the expiring **Unknown** state and do not become persistent local bootstraps.
 
 ## Security model and current limitations
 
