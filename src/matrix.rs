@@ -739,30 +739,42 @@ impl MatrixController {
 
     pub fn subscribe_dht_announcements(
         &self,
-        sender: mpsc::Sender<String>,
+        peers: mpsc::Sender<discovery::RoomPeerUpdate>,
         offers: mpsc::Sender<transfer::FileOffer>,
         fallback_requests: mpsc::Sender<(String, String)>,
     ) {
+        let targets = DhtAnnouncementTargets {
+            peers: peers.clone(),
+            offers: offers.clone(),
+            fallback_requests: fallback_requests.clone(),
+        };
+        if let Ok(mut stored) = self.dht_announcement_targets.write() {
+            *stored = Some(targets);
+        }
+
         let allowed_users = self.authorized_users.clone();
         let active_room = self.room_id.clone();
+        let tracker = self.room_peer_tracker.clone();
+        let update_lock = self.tracker_update_lock.clone();
         let self_user_id = self.client.user_id().map(ToString::to_string);
-        let replay_self_user_id = self_user_id.clone();
-        let history_sender = sender.clone();
-        let replay_offers = offers.clone();
-        let replay_fallback_requests = fallback_requests.clone();
-        let replay_packet_receiver = self.packet_receiver.clone();
-        let room_updates = self.room_updates.clone();
         let packet_receiver = self.packet_receiver.clone();
+        let room_updates = self.room_updates.clone();
         self.client.add_event_handler(move |event: SyncRoomMessageEvent, room: matrix_sdk::room::Room| {
-            let sender = sender.clone();
+            let peers = peers.clone();
             let offers = offers.clone();
             let fallback_requests = fallback_requests.clone();
             let allowed_users = allowed_users.clone();
             let active_room = active_room.clone();
+            let tracker = tracker.clone();
+            let update_lock = update_lock.clone();
             let packet_receiver = packet_receiver.clone();
             let room_updates = room_updates.clone();
             let self_user_id = self_user_id.clone();
             async move {
+                // Serialize live events with history replay and membership changes.
+                // A live message received during replay is applied after the snapshot,
+                // so it cannot be overwritten by an older replay result.
+                let _guard = update_lock.lock().await;
                 let selected_room = active_room.read().ok().and_then(|id| id.clone());
                 if selected_room.as_deref() != Some(room.room_id()) {
                     return;
@@ -773,23 +785,34 @@ impl MatrixController {
                         .read()
                         .map(|users| users.get(&user_id).copied().unwrap_or(false))
                         .unwrap_or(false);
-                    if !approved {
+                    let joined = tracker.read().map(|state| {
+                        state.room_id.as_deref() == Some(room.room_id().as_str())
+                            && state.joined_users.contains(&user_id)
+                    }).unwrap_or(false);
+                    // The local allow-list is an additional local policy, not a
+                    // substitute for current membership in the selected room.
+                    if !approved || !joined {
                         return;
                     }
+
                     let body = original.content.body();
-                    if let Some((peer_id, address)) = parse_dht_room_event(body, &user_id) {
-                        let capabilities = discovery::negotiated_capabilities(body, &user_id).unwrap_or_default();
+                    if let Some(announcement) =
+                        discovery::verify_announcement_details(body, &user_id)
+                    {
+                        let peer_id = announcement.peer_id.clone();
+                        let online = announcement.kind == discovery::AnnouncementKind::Announce;
+                        let capabilities = negotiated_peer_capabilities(&announcement);
+                        record_room_peer_announcement(&tracker, &room.room_id().to_string(), &announcement);
+                        let _ = peers.send(discovery::RoomPeerUpdate::Event {
+                            room_id: room.room_id().to_string(),
+                            announcement,
+                        }).await;
                         let _ = room_updates.send(RoomUpdate::PeerAnnouncement {
                             user_id: user_id.clone(),
-                            peer_id: peer_id.clone(),
-                            online: address.is_some(),
+                            peer_id,
+                            online,
                             capabilities,
                         });
-                        if let Some(address) = address {
-                            let _ = sender.send(address).await;
-                        } else {
-                            let _ = sender.send(format!("OFFLINE {peer_id}")).await;
-                        }
                     } else if self_user_id.as_deref() != Some(user_id.as_str())
                         && let Some(transfer_id) = parse_p2p_fallback_request(body)
                     {
@@ -804,108 +827,145 @@ impl MatrixController {
             }
         });
 
-        // Live sync only observes events received after registration. Replay
-        // the room history so clients joining later can find existing bootstraps.
-        let replay_room = self.room_id
+        // The bridge can be attached after room selection (offline-to-online
+        // transition), so immediately reconcile the selected room's current set.
+        let controller = self.clone();
+        tokio::spawn(async move {
+            if let Err(error) = controller.replay_dht_announcements().await {
+                warn!(%error, "could not initialize the Matrix room peer tracker");
+            }
+        });
+    }
+
+    async fn replay_dht_announcements(&self) -> Result<()> {
+        let _guard = self.tracker_update_lock.lock().await;
+        let targets = self.dht_announcement_targets
             .read()
-            .ok()
-            .and_then(|id| id.clone())
-            .and_then(|room_id| self.client.get_room(&room_id));
-        if let Some(room) = replay_room {
-            let replay_sender = history_sender;
-            let replay_users = self.authorized_users.clone();
-            let replay_updates = self.room_updates.clone();
-            let replay_offer_sender = replay_offers;
-            tokio::spawn(async move {
-                let mut cursor: Option<String> = None;
-                let mut seen_peers = HashSet::new();
-                let mut seen_transfers = HashSet::new();
-                let mut addresses = Vec::new();
+            .map_err(|_| anyhow::anyhow!("DHT announcement target lock poisoned"))?
+            .clone();
+        let Some(targets) = targets else {
+            return Ok(());
+        };
 
-                for _ in 0..MAX_ROOM_HISTORY_REPLAY_PAGES {
-                    let mut options = MessagesOptions::backward();
-                    options.limit = ROOM_HISTORY_REPLAY_PAGE_SIZE.into();
-                    options.from = cursor.clone();
-                    let page = match room.messages(options).await {
-                        Ok(page) => page,
-                        Err(error) => {
-                            warn!(%error, "could not replay Matrix room history for peer announcements and P2P offers");
-                            break;
-                        }
-                    };
-                    if page.chunk.is_empty() {
-                        break;
-                    }
+        let room_id = self.current_room_id()?;
+        let room = self.client.get_room(&room_id)
+            .context("selected Matrix room is not available for peer tracker replay")?;
+        // Refreshing membership also withdraws peers owned by users who left or
+        // were removed since the last sync. It seeds the current joined-user set
+        // before any historical message can be considered authoritative.
+        let _ = self.refresh_room_members(&room).await?;
+        let joined_users = self.room_peer_tracker
+            .read()
+            .map_err(|_| anyhow::anyhow!("room peer tracker lock poisoned"))?
+            .joined_users.clone();
+        let allowed_users = self.authorized_users
+            .read()
+            .map_err(|_| anyhow::anyhow!("authorized-user lock poisoned"))?
+            .clone();
+        let own_user = self.client.user_id().map(ToString::to_string);
 
-                    // Events are newest-first. The first message for each peer
-                    // (announcement or OFFLINE marker) is that peer's current state.
-                    for event in page.chunk {
-                        let Ok(SyncRoomMessageEvent::Original(original)) =
-                            event.raw().deserialize_as_unchecked::<SyncRoomMessageEvent>()
-                        else {
-                            continue;
-                        };
-                        let user_id = original.sender.to_string();
-                        let approved = replay_users
-                            .read()
-                            .map(|users| users.get(&user_id).copied().unwrap_or(false))
-                            .unwrap_or(false);
-                        if !approved {
-                            continue;
-                        }
-                        let body = original.content.body();
-                        if let Some((peer_id, address)) = parse_dht_room_event(body, &user_id) {
-                            if seen_peers.insert(peer_id.clone()) {
-                                let capabilities = discovery::negotiated_capabilities(body, &user_id).unwrap_or_default();
-                                let online = address.is_some();
-                                let _ = replay_updates.send(RoomUpdate::PeerAnnouncement {
-                                    user_id,
-                                    peer_id,
-                                    online,
-                                    capabilities,
-                                });
-                                if let Some(address) = address {
-                                    addresses.push(address);
-                                }
-                            }
-                        } else if replay_self_user_id.as_deref() != Some(user_id.as_str())
-                            && let Some(transfer_id) = parse_p2p_fallback_request(body)
-                        {
-                            // Fallback requests are replayed so a sender that was
-                            // offline when the request was posted can still respond.
-                            if replay_fallback_requests.send((transfer_id, user_id)).await.is_err() {
-                                break;
-                            }
-                        } else if replay_self_user_id.as_deref() != Some(user_id.as_str())
-                            && replay_packet_receiver.auto_download_enabled()
-                            && let Some(offer) = transfer::parse_p2p_offer(body)
-                            && seen_transfers.insert(offer.transfer_id.clone())
-                        {
-                            // Matrix room history is the durable offer log. Replay
-                            // only authorized P2P manifests; the DHT worker filters
-                            // IDs already completed or handed off on this device.
-                            if replay_offer_sender.send(offer).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
+        let mut cursor: Option<String> = None;
+        let mut seen_peers = HashSet::new();
+        let mut seen_transfers = HashSet::new();
+        let mut announcements = Vec::new();
+        let mut peer_ids_by_user: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut replayed_offers = Vec::new();
+        let mut replayed_fallback_requests = Vec::new();
 
-                    let Some(next_cursor) = page.end else {
-                        break;
-                    };
-                    if cursor.as_ref() == Some(&next_cursor) {
-                        break;
-                    }
-                    cursor = Some(next_cursor);
+        for _ in 0..MAX_ROOM_HISTORY_REPLAY_PAGES {
+            let mut options = MessagesOptions::backward();
+            options.limit = ROOM_HISTORY_REPLAY_PAGE_SIZE.into();
+            options.from = cursor.clone();
+            let page = room.messages(options).await
+                .context("could not replay Matrix room history for peer announcements and P2P offers")?;
+            if page.chunk.is_empty() {
+                break;
+            }
+
+            // Messages are newest-first. The first valid signed state for each
+            // Peer ID wins, including withdrawals. Unsigned legacy address lines
+            // are deliberately ignored: Matrix membership alone does not bind a
+            // sender to an arbitrary libp2p identity.
+            for event in page.chunk {
+                let Ok(SyncRoomMessageEvent::Original(original)) =
+                    event.raw().deserialize_as_unchecked::<SyncRoomMessageEvent>()
+                else {
+                    continue;
+                };
+                let user_id = original.sender.to_string();
+                if !joined_users.contains(&user_id)
+                    || !allowed_users.get(&user_id).copied().unwrap_or(false)
+                {
+                    continue;
                 }
-
-                for address in addresses {
-                    if replay_sender.send(address).await.is_err() {
-                        break;
+                let body = original.content.body();
+                if let Some(announcement) =
+                    discovery::verify_announcement_details(body, &user_id)
+                {
+                    if !seen_peers.insert(announcement.peer_id.clone()) {
+                        continue;
                     }
+                    let online = announcement.kind == discovery::AnnouncementKind::Announce;
+                    let capabilities = negotiated_peer_capabilities(&announcement);
+                    if online {
+                        peer_ids_by_user.entry(user_id.clone())
+                            .or_default().insert(announcement.peer_id.clone());
+                        announcements.push(announcement.clone());
+                    }
+                    let _ = self.room_updates.send(RoomUpdate::PeerAnnouncement {
+                        user_id,
+                        peer_id: announcement.peer_id.clone(),
+                        online,
+                        capabilities,
+                    });
+                } else if own_user.as_deref() != Some(user_id.as_str())
+                    && let Some(transfer_id) = parse_p2p_fallback_request(body)
+                {
+                    replayed_fallback_requests.push((transfer_id, user_id));
+                } else if own_user.as_deref() != Some(user_id.as_str())
+                    && self.packet_receiver.auto_download_enabled()
+                    && let Some(offer) = transfer::parse_p2p_offer(body)
+                    && seen_transfers.insert(offer.transfer_id.clone())
+                {
+                    replayed_offers.push(offer);
                 }
-            });
+            }
+
+            let Some(next_cursor) = page.end else {
+                break;
+            };
+            if cursor.as_ref() == Some(&next_cursor) {
+                break;
+            }
+            cursor = Some(next_cursor);
         }
+
+        // This is a replacement, not an additive replay. A selected-room change
+        // must remove peers left over from the previous room before dialing the
+        // new room's current members.
+        {
+            let mut tracker = self.room_peer_tracker.write()
+                .map_err(|_| anyhow::anyhow!("room peer tracker lock poisoned"))?;
+            tracker.room_id = Some(room_id.to_string());
+            tracker.joined_users = joined_users;
+            tracker.peer_ids_by_user = peer_ids_by_user;
+        }
+        targets.peers.send(discovery::RoomPeerUpdate::Snapshot {
+            room_id: room_id.to_string(),
+            announcements,
+        }).await.context("DHT worker stopped before accepting the room peer snapshot")?;
+
+        for (transfer_id, sender) in replayed_fallback_requests {
+            if targets.fallback_requests.send((transfer_id, sender)).await.is_err() {
+                break;
+            }
+        }
+        for offer in replayed_offers {
+            if targets.offers.send(offer).await.is_err() {
+                break;
+            }
+        }
+        Ok(())
     }
 
     async fn refresh_room_members(
