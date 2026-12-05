@@ -198,7 +198,8 @@ enum Command {
     RequestMatrixFallback { offer: FileOffer },
     MatrixTransferUpdate(transfer::TransferProgress),
     FallbackRequested { transfer_id: String, sender: String },
-    FallbackSendFinished { transfer_id: String, success: bool },
+    FallbackCompleted { transfer_id: String, sender: String },
+    FallbackSendFinished { transfer_id: String, sender: String, success: bool },
     AttachMatrix {
         matrix: MatrixController,
         completed: oneshot::Sender<Result<()>>,
@@ -470,7 +471,13 @@ fn spawn_matrix_bridges(controller: MatrixController, command_sender: mpsc::Send
         mpsc::channel::<discovery::RoomPeerUpdate>(64);
     let (offer_tx, mut offer_rx) = mpsc::channel::<FileOffer>(64);
     let (fallback_tx, mut fallback_rx) = mpsc::channel::<(String, String)>(32);
-    controller.subscribe_dht_announcements(announcement_tx, offer_tx, fallback_tx);
+    let (fallback_complete_tx, mut fallback_complete_rx) = mpsc::channel::<(String, String)>(32);
+    controller.subscribe_dht_announcements(
+        announcement_tx,
+        offer_tx,
+        fallback_tx,
+        fallback_complete_tx,
+    );
 
     let commands = command_sender.clone();
     tokio::spawn(async move {
@@ -492,6 +499,15 @@ fn spawn_matrix_bridges(controller: MatrixController, command_sender: mpsc::Send
     tokio::spawn(async move {
         while let Some((transfer_id, sender)) = fallback_rx.recv().await {
             if fallback_commands.send(Command::FallbackRequested { transfer_id, sender }).await.is_err() { break; }
+        }
+    });
+
+    let completion_commands = command_sender.clone();
+    tokio::spawn(async move {
+        while let Some((transfer_id, sender)) = fallback_complete_rx.recv().await {
+            if completion_commands.send(Command::FallbackCompleted { transfer_id, sender }).await.is_err() {
+                break;
+            }
         }
     });
 
