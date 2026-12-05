@@ -103,11 +103,12 @@ pub async fn find_verified_existing_file(
         if !installed_filename_matches(&candidate_name, filename, digest) {
             continue;
         }
-        let metadata = match entry.metadata().await {
-            Ok(metadata) if metadata.len() == total_bytes => metadata,
-            _ => continue,
-        };
-        let _ = metadata;
+        let length_matches = entry.metadata().await
+            .map(|metadata| metadata.len() == total_bytes)
+            .unwrap_or(false);
+        if !length_matches {
+            continue;
+        }
         match hash_file(&entry.path()).await {
             Ok(actual) if actual.eq_ignore_ascii_case(digest) => return Ok(Some(entry.path())),
             Ok(_) | Err(_) => {}
