@@ -203,12 +203,12 @@ enum Command {
     SetPeerBlocked { peer_id: String, blocked: bool, completed: oneshot::Sender<Result<()>> },
     RequestMatrixFallback { offer: FileOffer },
     MatrixTransferUpdate(transfer::TransferProgress),
-    FallbackRequested { transfer_id: String, sender: String },
-    FallbackCompleted { transfer_id: String, sender: String },
-    FallbackRetryReady { transfer_id: String, sender: String },
+    FallbackRequested { transfer_id: String, sender: String, room_id: String },
+    FallbackCompleted { transfer_id: String, sender: String, room_id: String },
+    FallbackRetryReady { transfer_id: String, sender: String, room_id: String },
     FallbackAcknowledgementSent { transfer_id: String, success: bool },
     RetryFallbackAcknowledgement { transfer_id: String },
-    FallbackSendFinished { transfer_id: String, sender: String, success: bool },
+    FallbackSendFinished { transfer_id: String, sender: String, room_id: String, success: bool },
     AttachMatrix {
         matrix: MatrixController,
         completed: oneshot::Sender<Result<()>>,
@@ -479,8 +479,8 @@ fn spawn_matrix_bridges(controller: MatrixController, command_sender: mpsc::Send
     let (announcement_tx, mut announcement_rx) =
         mpsc::channel::<discovery::RoomPeerUpdate>(64);
     let (offer_tx, mut offer_rx) = mpsc::channel::<FileOffer>(64);
-    let (fallback_tx, mut fallback_rx) = mpsc::channel::<(String, String)>(32);
-    let (fallback_complete_tx, mut fallback_complete_rx) = mpsc::channel::<(String, String)>(32);
+    let (fallback_tx, mut fallback_rx) = mpsc::channel::<(String, String, String)>(32);
+    let (fallback_complete_tx, mut fallback_complete_rx) = mpsc::channel::<(String, String, String)>(32);
     controller.subscribe_dht_announcements(
         announcement_tx,
         offer_tx,
@@ -506,15 +506,15 @@ fn spawn_matrix_bridges(controller: MatrixController, command_sender: mpsc::Send
 
     let fallback_commands = command_sender.clone();
     tokio::spawn(async move {
-        while let Some((transfer_id, sender)) = fallback_rx.recv().await {
-            if fallback_commands.send(Command::FallbackRequested { transfer_id, sender }).await.is_err() { break; }
+        while let Some((transfer_id, sender, room_id)) = fallback_rx.recv().await {
+            if fallback_commands.send(Command::FallbackRequested { transfer_id, sender, room_id }).await.is_err() { break; }
         }
     });
 
     let completion_commands = command_sender.clone();
     tokio::spawn(async move {
-        while let Some((transfer_id, sender)) = fallback_complete_rx.recv().await {
-            if completion_commands.send(Command::FallbackCompleted { transfer_id, sender }).await.is_err() {
+        while let Some((transfer_id, sender, room_id)) = fallback_complete_rx.recv().await {
+            if completion_commands.send(Command::FallbackCompleted { transfer_id, sender, room_id }).await.is_err() {
                 break;
             }
         }
