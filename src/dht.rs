@@ -1924,6 +1924,10 @@ async fn run_node(
                             let _ = download_updates.send(format!("P2P transfer {transfer_id} failed; Matrix fallback is unavailable in offline mode."));
                             continue;
                         };
+                        let Some(origin_room_id) = offer.origin_room_id.as_deref() else {
+                            warn!(%transfer_id, "cannot request Matrix fallback because the originating room ID is unknown");
+                            continue;
+                        };
                         fallback_pending_ids.insert(
                             transfer_id.clone(),
                             PendingMatrixFallback::from_offer(&offer),
@@ -1938,7 +1942,7 @@ async fn run_node(
                         }
                         match matrix_controller.request_matrix_fallback(
                             &transfer_id,
-                            offer.origin_room_id.as_deref(),
+                            origin_room_id,
                         ).await {
                             Ok(()) => {
                                 let _ = transfer_updates.send(transfer::TransferProgress {
@@ -2096,9 +2100,13 @@ async fn run_node(
                         let Some(expected) = fallback_pending_ids.get(&transfer_id) else {
                             continue;
                         };
+                        let Some(origin_room_id) = expected.origin_room_id.as_deref() else {
+                            warn!(%transfer_id, "cannot retry Matrix fallback acknowledgement because its origin room is unknown");
+                            continue;
+                        };
                         let success = match controller.acknowledge_matrix_fallback(
                             &transfer_id,
-                            expected.origin_room_id.as_deref(),
+                            origin_room_id,
                         ).await {
                             Ok(()) => true,
                             Err(error) => {
