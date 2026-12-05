@@ -1351,10 +1351,36 @@ async fn run_node(
     loop {
         tokio::select! {
             _ = peer_cache_timer.tick() => {
-                if peer_directory.expire(unix_time()) > 0
+                let now = unix_time();
+                let expired_peers = peer_directory.expired_untrusted_peer_ids(now);
+                let mut removed_connection = false;
+                for peer_id_text in expired_peers {
+                    let Ok(peer_id) = peer_id_text.parse::<libp2p::PeerId>() else { continue; };
+                    let removed = BootstrapRouting {
+                        swarm: &mut swarm,
+                        peer_directory: &mut peer_directory,
+                        bootstrap_ids: &mut bootstrap_ids,
+                        bootstrap_addresses: &mut bootstrap_addresses,
+                        relay_addresses: &mut relay_addresses,
+                        relay_reservations: &mut relay_reservations,
+                    }.withdraw_room_peer(peer_id);
+                    if removed {
+                        active_room_peer_ids.remove(&peer_id);
+                        connected_peer_ids.remove(&peer_id.to_string());
+                        peer_connection_details.remove(&peer_id.to_string());
+                        removed_connection = true;
+                    }
+                }
+                let expired_records = peer_directory.expire(now) > 0;
+                if (expired_records || removed_connection)
                     && let Err(error) = peer_directory.save().await
                 {
                     warn!(%error, "could not save expired peer cache");
+                }
+                if removed_connection {
+                    let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
+                    let _ = peer_connection_details_tx.send(peer_connection_details.clone());
+                    let _ = network_available_tx.send(swarm.connected_peers().next().is_some());
                 }
             }
             _ = provider_retry_timer.tick(), if server_mode && !pending_providers.is_empty() => {
