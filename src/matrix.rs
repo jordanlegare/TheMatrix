@@ -716,7 +716,8 @@ impl MatrixController {
         );
 
         // Always attempt membership leave even if sending the courtesy notice fails.
-        let send_error = async {
+        // A courtesy message must never prevent the actual membership leave.
+        let send_error = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             room.enable_encryption()
                 .await
                 .context("could not enable room encryption for the shutdown notice")?;
@@ -724,13 +725,18 @@ impl MatrixController {
                 .await
                 .context("could not send the Matrix room shutdown notice")?;
             Ok::<(), anyhow::Error>(())
-        }
+        })
         .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out sending the Matrix room shutdown notice")))
         .err();
 
-        let leave_error = room.leave().await
-            .context("could not leave the selected Matrix room")
-            .err();
+        let leave_error = match tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            room.leave(),
+        ).await {
+            Ok(result) => result.context("could not leave the selected Matrix room").err(),
+            Err(_) => Some(anyhow::anyhow!("timed out leaving the selected Matrix room")),
+        };
 
         if let Ok(mut active_room) = self.room_id.write() {
             *active_room = None;
