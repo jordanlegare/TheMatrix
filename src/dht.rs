@@ -189,7 +189,8 @@ enum Command {
     DiscoverProviders { offer: FileOffer },
     DownloadOffer { offer: FileOffer, attempt: u8, manual: bool },
     AddBootstrap(String),
-    RemoveBootstrap(String),
+    AddCachedBootstrap(String),
+    RoomPeerUpdate(discovery::RoomPeerUpdate),
     SetPeerBlocked { peer_id: String, blocked: bool, completed: oneshot::Sender<Result<()>> },
     RequestMatrixFallback { transfer_id: String },
     FallbackRequested { transfer_id: String, sender: String },
@@ -455,20 +456,18 @@ fn preferred_connection_details(
 }
 
 fn spawn_matrix_bridges(controller: MatrixController, command_sender: mpsc::Sender<Command>) {
-    let (announcement_tx, mut announcement_rx) = mpsc::channel::<String>(64);
+    let (announcement_tx, mut announcement_rx) =
+        mpsc::channel::<discovery::RoomPeerUpdate>(64);
     let (offer_tx, mut offer_rx) = mpsc::channel::<FileOffer>(64);
     let (fallback_tx, mut fallback_rx) = mpsc::channel::<(String, String)>(32);
     controller.subscribe_dht_announcements(announcement_tx, offer_tx, fallback_tx);
 
     let commands = command_sender.clone();
     tokio::spawn(async move {
-        while let Some(address) = announcement_rx.recv().await {
-            let command = if let Some(peer_id) = address.strip_prefix("OFFLINE ") {
-                Command::RemoveBootstrap(peer_id.to_owned())
-            } else {
-                Command::AddBootstrap(address)
-            };
-            if commands.send(command).await.is_err() { break; }
+        while let Some(update) = announcement_rx.recv().await {
+            if commands.send(Command::RoomPeerUpdate(update)).await.is_err() {
+                break;
+            }
         }
     });
 
@@ -562,11 +561,78 @@ fn merge_provider_results(
     state.providers.len() > previous_count
 }
 
+#[derive(Clone)]
 struct PendingFileRequest {
     transfer_id: String,
     provider: libp2p::PeerId,
     first_chunk: u32,
     chunk_count: u32,
+}
+
+fn should_admit_cached_peer_at_startup(
+    matrix_attached: bool,
+    relay_member_gate: bool,
+    explicit_bootstrap: bool,
+    is_blocked: bool,
+    is_expired: bool,
+) -> bool {
+    !is_blocked
+        && (explicit_bootstrap || (!matrix_attached && !relay_member_gate && !is_expired))
+}
+
+fn peer_is_allowed_in_active_overlay(
+    peer_id: &libp2p::PeerId,
+    matrix_attached: bool,
+    active_room_peer_ids: &HashSet<libp2p::PeerId>,
+    peer_directory: &PeerDirectory,
+) -> bool {
+    !peer_directory.is_blocked(&peer_id.to_string())
+        && (!matrix_attached
+            || active_room_peer_ids.contains(peer_id)
+            || peer_directory.is_trusted(&peer_id.to_string()))
+}
+
+fn remember_active_room_announcement(
+    peer_id: libp2p::PeerId,
+    announcement: &discovery::VerifiedAnnouncement,
+    owners: &mut HashMap<libp2p::PeerId, String>,
+    announcements: &mut HashMap<libp2p::PeerId, discovery::VerifiedAnnouncement>,
+) {
+    owners.insert(peer_id, announcement.matrix_user_id.clone());
+    announcements.insert(peer_id, announcement.clone());
+}
+
+fn pending_requests_for_peer(
+    peer_id: libp2p::PeerId,
+    downloads: &HashMap<String, DownloadState>,
+    pending: &HashMap<request_response::OutboundRequestId, PendingFileRequest>,
+) -> Vec<PendingFileRequest> {
+    let mut transfer_ids: HashSet<String> = downloads.iter()
+        .filter(|(_, state)| state.providers.contains(&peer_id))
+        .map(|(transfer_id, _)| transfer_id.clone())
+        .collect();
+    transfer_ids.extend(
+        pending.values()
+            .filter(|request| request.provider == peer_id)
+            .map(|request| request.transfer_id.clone()),
+    );
+
+    transfer_ids.into_iter().map(|transfer_id| {
+        pending.values()
+            .find(|request| request.transfer_id == transfer_id && request.provider == peer_id)
+            .map(|request| PendingFileRequest {
+                transfer_id: transfer_id.clone(),
+                provider: peer_id,
+                first_chunk: request.first_chunk,
+                chunk_count: request.chunk_count,
+            })
+            .unwrap_or(PendingFileRequest {
+                transfer_id,
+                provider: peer_id,
+                first_chunk: 0,
+                chunk_count: 0,
+            })
+    }).collect()
 }
 
 type UpnpGateway = igd_next::aio::Gateway<igd_next::aio::tokio::Tokio>;
@@ -867,6 +933,201 @@ struct RetryProviderContext {
     command_sender: mpsc::Sender<Command>,
 }
 
+struct BootstrapRouting<'a> {
+    swarm: &'a mut libp2p::Swarm<Behaviour>,
+    peer_directory: &'a mut PeerDirectory,
+    bootstrap_ids: &'a mut Vec<libp2p::PeerId>,
+    bootstrap_addresses: &'a mut HashMap<libp2p::PeerId, Vec<Multiaddr>>,
+    relay_addresses: &'a mut HashMap<libp2p::PeerId, Multiaddr>,
+    relay_reservations: &'a mut HashSet<libp2p::PeerId>,
+}
+
+impl BootstrapRouting<'_> {
+    fn add_address(&mut self, address: &str, ttl: u64, manually_trusted: bool) -> Result<bool> {
+        let (transport_address, peer_id) = split_peer_address(address)?;
+        if peer_id == *self.swarm.local_peer_id()
+            || self.peer_directory.is_blocked(&peer_id.to_string())
+        {
+            return Ok(false);
+        }
+
+        if !self.peer_directory.remember(address, ttl) {
+            bail!("peer directory could not retain the bootstrap address");
+        }
+        if manually_trusted
+            && !self.peer_directory.mark_explicit_bootstrap(&peer_id.to_string())
+        {
+            bail!("peer directory could not persist explicit bootstrap trust");
+        }
+        if let Some(admission) = self.swarm.behaviour_mut().peer_admission.as_mut() {
+            admission.allow_peer(peer_id);
+        }
+
+        let is_relayed = transport_address.iter()
+            .any(|protocol| protocol == Protocol::P2pCircuit);
+        let known_addresses = self.bootstrap_addresses.entry(peer_id).or_default();
+        if !known_addresses.contains(&transport_address) {
+            known_addresses.push(transport_address.clone());
+            self.swarm.behaviour_mut().kademlia.add_address(&peer_id, transport_address.clone());
+        }
+
+        // Keep a direct route as a potential relay server even when the same
+        // peer also advertises one or more relay-circuit addresses.
+        if !is_relayed {
+            let relay_address = transport_address.clone().with(Protocol::P2p(peer_id));
+            let changed = self.relay_addresses
+                .insert(peer_id, relay_address.clone())
+                .is_some_and(|previous| previous != relay_address);
+            if changed {
+                self.relay_reservations.remove(&peer_id);
+            }
+            if !self.relay_reservations.contains(&peer_id) {
+                match self.swarm.listen_on(relay_address.with(Protocol::P2pCircuit)) {
+                    Ok(_) => {
+                        self.relay_reservations.insert(peer_id);
+                        info!(%peer_id, "requesting a Circuit Relay v2 reservation");
+                    }
+                    Err(error) => warn!(%error, %peer_id, "could not request a relay reservation"),
+                }
+            }
+        }
+
+        if !self.swarm.is_connected(&peer_id) && !self.bootstrap_ids.contains(&peer_id) {
+            match self.swarm.dial(address.parse::<Multiaddr>()
+                .context("invalid announced bootstrap multiaddress")?)
+            {
+                Ok(_) => {
+                    self.peer_directory.mark_dialing(&peer_id.to_string(), unix_time());
+                    self.bootstrap_ids.push(peer_id);
+                    info!(%peer_id, relayed = is_relayed, "dialing peer discovered in encrypted Matrix room");
+                }
+                Err(error) => {
+                    self.peer_directory.mark_failed(&peer_id.to_string());
+                    tracing::debug!(%error, %peer_id, "could not dial announced bootstrap peer");
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn replace_room_announcement(
+        &mut self,
+        announcement: &discovery::VerifiedAnnouncement,
+        now: u64,
+    ) -> Result<Option<libp2p::PeerId>> {
+        if announcement.kind != discovery::AnnouncementKind::Announce {
+            return Ok(None);
+        }
+        let peer_id = announcement.peer_id.parse::<libp2p::PeerId>()
+            .context("Matrix announcement contains an invalid Peer ID")?;
+        if peer_id == *self.swarm.local_peer_id()
+            || self.peer_directory.is_blocked(&announcement.peer_id)
+        {
+            return Ok(None);
+        }
+        let ttl = announcement.expires_at.saturating_sub(now);
+        if ttl == 0 || announcement.addresses.is_empty() {
+            return Ok(None);
+        }
+
+        let mut parsed = Vec::with_capacity(announcement.addresses.len());
+        for address in &announcement.addresses {
+            let (transport, address_peer) = split_peer_address(address)?;
+            if address_peer != peer_id {
+                bail!("signed Matrix address does not match its Peer ID");
+            }
+            parsed.push((address.clone(), transport));
+        }
+        let complete_addresses: Vec<String> = parsed.iter()
+            .map(|(address, _)| address.clone()).collect();
+        if !self.peer_directory.replace_addresses(&announcement.peer_id, &complete_addresses, ttl) {
+            return Ok(None);
+        }
+
+        if let Some(admission) = self.swarm.behaviour_mut().peer_admission.as_mut() {
+            admission.allow_peer(peer_id);
+        }
+        let new_transport_addresses: Vec<Multiaddr> =
+            parsed.iter().map(|(_, address)| address.clone()).collect();
+        let old_transport_addresses = self.bootstrap_addresses
+            .insert(peer_id, new_transport_addresses.clone())
+            .unwrap_or_default();
+        for stale in old_transport_addresses.iter()
+            .filter(|address| !new_transport_addresses.contains(address))
+        {
+            self.swarm.behaviour_mut().kademlia.remove_address(&peer_id, stale);
+        }
+        for address in &new_transport_addresses {
+            self.swarm.behaviour_mut().kademlia.add_address(&peer_id, address.clone());
+        }
+
+        let direct_address = new_transport_addresses.iter().find(|address| {
+            !address.iter().any(|protocol| protocol == Protocol::P2pCircuit)
+        });
+        if let Some(direct_address) = direct_address {
+            let relay_address = direct_address.clone().with(Protocol::P2p(peer_id));
+            let changed = self.relay_addresses
+                .insert(peer_id, relay_address.clone())
+                .is_some_and(|previous| previous != relay_address);
+            if changed {
+                self.relay_reservations.remove(&peer_id);
+            }
+            if !self.relay_reservations.contains(&peer_id) {
+                match self.swarm.listen_on(relay_address.with(Protocol::P2pCircuit)) {
+                    Ok(_) => {
+                        self.relay_reservations.insert(peer_id);
+                        info!(%peer_id, "requesting a Circuit Relay v2 reservation");
+                    }
+                    Err(error) => warn!(%error, %peer_id, "could not request a relay reservation"),
+                }
+            }
+        } else {
+            self.relay_addresses.remove(&peer_id);
+            self.relay_reservations.remove(&peer_id);
+        }
+
+        if !self.swarm.is_connected(&peer_id) && !self.bootstrap_ids.contains(&peer_id) {
+            for (address, _) in &parsed {
+                match self.swarm.dial(address.parse::<Multiaddr>()
+                    .context("invalid signed Matrix bootstrap address")?)
+                {
+                    Ok(_) => {
+                        self.peer_directory.mark_dialing(&peer_id.to_string(), now);
+                        self.bootstrap_ids.push(peer_id);
+                        break;
+                    }
+                    Err(error) => tracing::debug!(%error, %peer_id, "announced address dial failed; trying another signed address"),
+                }
+            }
+        }
+        Ok(Some(peer_id))
+    }
+
+    fn withdraw_room_peer(&mut self, peer_id: libp2p::PeerId) -> bool {
+        let manually_trusted = self.peer_directory.records()
+            .any(|record| record.peer_id == peer_id.to_string()
+                && record.trust == crate::peer_manager::TrustLevel::Trusted);
+        if manually_trusted {
+            return false;
+        }
+        self.peer_directory.withdraw(&peer_id.to_string());
+        self.bootstrap_ids.retain(|known| *known != peer_id);
+        self.relay_addresses.remove(&peer_id);
+        self.relay_reservations.remove(&peer_id);
+        if let Some(addresses) = self.bootstrap_addresses.remove(&peer_id) {
+            for address in addresses {
+                self.swarm.behaviour_mut().kademlia.remove_address(&peer_id, &address);
+            }
+        }
+        self.swarm.behaviour_mut().kademlia.remove_peer(&peer_id);
+        if let Some(admission) = self.swarm.behaviour_mut().peer_admission.as_mut() {
+            admission.disallow_peer(peer_id);
+        }
+        let _ = self.swarm.disconnect_peer_id(peer_id);
+        true
+    }
+}
+
 
 /// When enabled, only peers admitted through verified Matrix room discovery or
 /// explicit operator bootstrap entries may connect to this relay node. The gate
@@ -981,28 +1242,39 @@ async fn run_node(
     info!(count = restored_providers.len(), "restored persistent encrypted P2P provider snapshots");
     let _ = blocked_peer_ids_tx.send(peer_directory.blocked_peer_ids());
     let relay_member_gate = relay_room_admission_required(relay_server_enabled);
-    let initial_allowed_peers: Vec<libp2p::PeerId> = if relay_member_gate {
-        peer_directory.records()
-            .filter(|record| record.trust != crate::peer_manager::TrustLevel::Blocked)
-            .filter(|record| !record.addresses.is_empty())
-            .filter_map(|record| record.peer_id.parse().ok())
-            .collect()
-    } else {
-        Vec::new()
-    };
+    // Keep the allow-list behaviour installed for the lifetime of the swarm.
+    // That lets an offline-started worker tighten admission immediately when
+    // Matrix attaches instead of waiting for connections to finish and then
+    // disconnecting peers outside the selected room.
+    let peer_admission_enabled = true;
+    let now = unix_time();
+    let initial_allowed_peers: Vec<libp2p::PeerId> = peer_directory.records()
+        .filter(|record| should_admit_cached_peer_at_startup(
+            matrix.is_some(),
+            relay_member_gate,
+            record.explicit_bootstrap,
+            record.trust == crate::peer_manager::TrustLevel::Blocked,
+            record.is_expired(now),
+        ))
+        .filter(|record| !record.addresses.is_empty())
+        .filter_map(|record| record.peer_id.parse().ok())
+        .collect();
     info!(
         relay_member_gate,
+        peer_admission_enabled,
         initial_allowed_peers = initial_allowed_peers.len(),
-        "configured relay connection admission"
+        "configured libp2p connection admission"
     );
     let cached_addresses: Vec<String> = peer_directory.records()
+        .filter(|record| matrix.is_none()
+            || record.trust == crate::peer_manager::TrustLevel::Trusted)
         .flat_map(|record| record.addresses.iter().cloned()).collect();
     // Queue cached peers asynchronously: filling the command channel before
     // the swarm enters its select loop would otherwise deadlock startup.
     let cached_command_sender = command_sender.clone();
     tokio::spawn(async move {
         for address in cached_addresses {
-            if cached_command_sender.send(Command::AddBootstrap(address)).await.is_err() {
+            if cached_command_sender.send(Command::AddCachedBootstrap(address)).await.is_err() {
                 break;
             }
         }
@@ -1061,7 +1333,7 @@ async fn run_node(
                     for peer in &initial_allowed_peers {
                         admission.allow_peer(*peer);
                     }
-                    Toggle::from(relay_member_gate.then_some(admission))
+                    Toggle::from(Some(admission))
                 },
             }
         })?
@@ -1098,6 +1370,13 @@ async fn run_node(
     }
 
     let mut bootstrap_ids = Vec::new();
+    let mut active_room_id: Option<String> = None;
+    let mut active_room_peer_ids = HashSet::<libp2p::PeerId>::new();
+    let mut active_room_peer_owners = HashMap::<libp2p::PeerId, String>::new();
+    let mut active_room_announcements =
+        HashMap::<libp2p::PeerId, discovery::VerifiedAnnouncement>::new();
+    let mut pending_room_offers = Vec::<(FileOffer, u8, bool)>::new();
+    let mut pending_room_discoveries = Vec::<FileOffer>::new();
     let mut bootstrap_addresses: HashMap<libp2p::PeerId, Vec<Multiaddr>> = HashMap::new();
     // Direct bootstrap peers can provide relay reservations. A relayed peer
     // address is a valid DHT route but must not be mistaken for a relay server.
@@ -1190,10 +1469,59 @@ async fn run_node(
     loop {
         tokio::select! {
             _ = peer_cache_timer.tick() => {
-                if peer_directory.expire(unix_time()) > 0
+                let now = unix_time();
+                let expired_peers = peer_directory.expired_untrusted_peer_ids(now);
+                let mut removed_connection = false;
+                let mut expired_peer_ids = Vec::new();
+                for peer_id_text in expired_peers {
+                    let Ok(peer_id) = peer_id_text.parse::<libp2p::PeerId>() else { continue; };
+                    let removed = (BootstrapRouting {
+                        swarm: &mut swarm,
+                        peer_directory: &mut peer_directory,
+                        bootstrap_ids: &mut bootstrap_ids,
+                        bootstrap_addresses: &mut bootstrap_addresses,
+                        relay_addresses: &mut relay_addresses,
+                        relay_reservations: &mut relay_reservations,
+                    }).withdraw_room_peer(peer_id);
+                    if removed {
+                        expired_peer_ids.push(peer_id);
+                        active_room_peer_ids.remove(&peer_id);
+                        active_room_peer_owners.remove(&peer_id);
+                        active_room_announcements.remove(&peer_id);
+                        connected_peer_ids.remove(&peer_id.to_string());
+                        peer_connection_details.remove(&peer_id.to_string());
+                        removed_connection = true;
+                    }
+                }
+                for peer_id in expired_peer_ids {
+                    for failed_request in pending_requests_for_peer(
+                        peer_id,
+                        &downloads,
+                        &pending_requests,
+                    ) {
+                        retry_provider(
+                            &mut swarm,
+                            &mut downloads,
+                            &mut pending_requests,
+                            failed_request,
+                            &retry_context,
+                            "Matrix peer announcement expired",
+                        );
+                    }
+                    for (_, found) in pending_discovery_queries.values_mut() {
+                        found.remove(&peer_id);
+                    }
+                }
+                let expired_records = peer_directory.expire(now) > 0;
+                if (expired_records || removed_connection)
                     && let Err(error) = peer_directory.save().await
                 {
                     warn!(%error, "could not save expired peer cache");
+                }
+                if removed_connection {
+                    let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
+                    let _ = peer_connection_details_tx.send(peer_connection_details.clone());
+                    let _ = network_available_tx.send(swarm.connected_peers().next().is_some());
                 }
             }
             _ = provider_retry_timer.tick(), if server_mode && !pending_providers.is_empty() => {
@@ -1206,7 +1534,18 @@ async fn run_node(
             _ = reconnect_timer.tick() => {
                 for address in peer_directory.retry_candidates(unix_time()) {
                     let Ok((_, peer_id)) = split_peer_address(&address) else { continue; };
-                    if peer_id == *swarm.local_peer_id() || swarm.is_connected(&peer_id) || bootstrap_ids.contains(&peer_id) { continue; }
+                    if peer_id == *swarm.local_peer_id()
+                        || swarm.is_connected(&peer_id)
+                        || bootstrap_ids.contains(&peer_id)
+                        || !peer_is_allowed_in_active_overlay(
+                            &peer_id,
+                            matrix.is_some(),
+                            &active_room_peer_ids,
+                            &peer_directory,
+                        )
+                    {
+                        continue;
+                    }
                     match address.parse::<Multiaddr>().map_err(anyhow::Error::from).and_then(|addr| swarm.dial(addr).map_err(anyhow::Error::from)) {
                         Ok(_) => {
                             if !bootstrap_ids.contains(&peer_id) { bootstrap_ids.push(peer_id); }
@@ -1352,6 +1691,10 @@ async fn run_node(
                         }
                     }
                     Command::DiscoverProviders { offer } => {
+                        if matrix.is_some() && active_room_id.is_none() {
+                            pending_room_discoveries.push(offer);
+                            continue;
+                        }
                         if completed_transfer_ids.contains(&offer.transfer_id) {
                             let _ = transfer_updates.send(transfer::TransferProgress {
                                 transfer_id: offer.transfer_id.clone(),
@@ -1388,6 +1731,10 @@ async fn run_node(
                         if !manual
                             && !matrix.as_ref().map(|controller| controller.auto_download_enabled()).unwrap_or(offline_auto_download)
                         {
+                            continue;
+                        }
+                        if matrix.is_some() && active_room_id.is_none() {
+                            pending_room_offers.push((offer, attempt, manual));
                             continue;
                         }
                         if completed_transfer_ids.contains(&offer.transfer_id) {
@@ -1455,96 +1802,433 @@ async fn run_node(
                         let query = swarm.behaviour_mut().kademlia.get_providers(provider_key(&offer.sha256, offer.protocol_version));
                         pending_offer_queries.insert(query, (offer, attempt, manual));
                     }
-                    Command::AddBootstrap(address) => {
-                        match split_peer_address(&address) {
-                            Ok((transport_address, peer_id)) => {
-                                if &peer_id == swarm.local_peer_id()
-                                    || peer_directory.is_blocked(&peer_id.to_string())
-                                {
-                                    continue;
-                                }
-                                if let Some(admission) = swarm.behaviour_mut().peer_admission.as_mut() {
-                                    admission.allow_peer(peer_id);
-                                }
+                    Command::RoomPeerUpdate(update) => {
+                        match update {
+                            discovery::RoomPeerUpdate::BeginSnapshot { room_id, completed } => {
+                                if active_room_id.as_deref() != Some(room_id.as_str()) {
+                                    // Remove every route that was admitted by the
+                                    // previous room (or an offline cache) before
+                                    // the replacement history is replayed. Explicit
+                                    // local bootstraps remain trusted across rooms.
+                                    let mut stale_peer_ids = active_room_peer_ids.clone();
+                                    stale_peer_ids.extend(
+                                        peer_directory.untrusted_peer_ids().into_iter()
+                                            .filter_map(|peer| peer.parse::<libp2p::PeerId>().ok()),
+                                    );
+                                    stale_peer_ids.extend(
+                                        connected_peer_ids.iter().filter_map(|peer| {
+                                            let peer_id = peer.parse::<libp2p::PeerId>().ok()?;
+                                            (!peer_directory.is_trusted(peer)).then_some(peer_id)
+                                        }),
+                                    );
+                                    stale_peer_ids.extend(
+                                        bootstrap_ids.iter().filter(|peer| {
+                                            !peer_directory.is_trusted(&peer.to_string())
+                                        }).copied(),
+                                    );
+                                    stale_peer_ids.extend(
+                                        downloads.values().flat_map(|state| state.providers.iter().copied())
+                                            .chain(pending_requests.values().map(|request| request.provider))
+                                            .filter(|peer| !peer_directory.is_trusted(&peer.to_string())),
+                                    );
 
-                                if peer_directory.remember(&address, discovery::ANNOUNCEMENT_TTL_SECS)
-                                    && let Err(error) = peer_directory.save().await
-                                {
-                                    warn!(%error, "could not persist discovered peer");
-                                }
-                                let is_relayed = transport_address
-                                    .iter()
-                                    .any(|protocol| protocol == Protocol::P2pCircuit);
+                                    // Capture outstanding source requests before
+                                    // pruning providers from transfer state.
+                                    let stale_requests: Vec<(libp2p::PeerId, PendingFileRequest)> =
+                                        stale_peer_ids.iter().flat_map(|peer_id| {
+                                            pending_requests_for_peer(
+                                                *peer_id,
+                                                &downloads,
+                                                &pending_requests,
+                                            ).into_iter().map(|request| (*peer_id, request))
+                                        }).collect();
 
-                                if is_relayed {
-                                    relay_addresses.remove(&peer_id);
-                                    relay_reservations.remove(&peer_id);
-                                } else {
-                                    let relay_address = transport_address
-                                        .clone()
-                                        .with(Protocol::P2p(peer_id));
-                                    let relay_address_changed = relay_addresses
-                                        .insert(peer_id, relay_address.clone())
-                                        .is_some_and(|previous| previous != relay_address);
-                                    if relay_address_changed {
-                                        relay_reservations.remove(&peer_id);
+                                    // Immediately make the previous room ineligible.
+                                    // Explicit bootstraps still pass the local-trust
+                                    // branch of peer_is_allowed_in_active_overlay.
+                                    active_room_id = None;
+                                    active_room_peer_ids.clear();
+                                    active_room_peer_owners.clear();
+                                    active_room_announcements.clear();
+                                    for state in downloads.values_mut() {
+                                        state.providers.retain(|provider| {
+                                            peer_directory.is_trusted(&provider.to_string())
+                                        });
+                                        state.provider_addresses.retain(|provider, _| {
+                                            peer_directory.is_trusted(&provider.to_string())
+                                        });
                                     }
 
-                                    if !relay_reservations.contains(&peer_id) {
-                                        match swarm.listen_on(
-                                            relay_address.with(Protocol::P2pCircuit),
-                                        ) {
-                                            Ok(_listener_id) => {
-                                                relay_reservations.insert(peer_id);
-                                                info!(%peer_id, "requesting a Circuit Relay v2 reservation");
-                                            }
-                                            Err(error) => {
-                                                warn!(%error, %peer_id, "could not request a relay reservation");
+                                    let mut removed_connection = false;
+                                    for peer_id in stale_peer_ids {
+                                        let removed = (BootstrapRouting {
+                                            swarm: &mut swarm,
+                                            peer_directory: &mut peer_directory,
+                                            bootstrap_ids: &mut bootstrap_ids,
+                                            bootstrap_addresses: &mut bootstrap_addresses,
+                                            relay_addresses: &mut relay_addresses,
+                                            relay_reservations: &mut relay_reservations,
+                                        }).withdraw_room_peer(peer_id);
+                                        if removed {
+                                            connected_peer_ids.remove(&peer_id.to_string());
+                                            peer_connection_details.remove(&peer_id.to_string());
+                                            removed_connection = true;
+                                            for (_, failed_request) in stale_requests.iter()
+                                                .filter(|(provider, _)| *provider == peer_id)
+                                            {
+                                                retry_provider(
+                                                    &mut swarm,
+                                                    &mut downloads,
+                                                    &mut pending_requests,
+                                                    failed_request.clone(),
+                                                    &retry_context,
+                                                    "previous Matrix room is no longer selected",
+                                                );
                                             }
                                         }
+                                        for (_, found) in pending_discovery_queries.values_mut() {
+                                            found.remove(&peer_id);
+                                        }
+                                    }
+                                    pending_discovery_queries.clear();
+                                    connected_to_bootstrap =
+                                        bootstrap_ids.iter().any(|known| swarm.is_connected(known));
+                                    if removed_connection {
+                                        let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
+                                        let _ = peer_connection_details_tx.send(peer_connection_details.clone());
+                                        let _ = network_available_tx.send(swarm.connected_peers().next().is_some());
+                                    }
+                                    if let Err(error) = peer_directory.save().await {
+                                        warn!(%error, %room_id, "could not persist old-room peer revocations");
+                                    }
+                                }
+                                let _ = completed.send(());
+                            }
+                            discovery::RoomPeerUpdate::Snapshot { room_id, announcements, completed } => {
+                                let now = unix_time();
+                                let mut next_peer_ids = HashSet::new();
+                                let mut next_peer_owners = HashMap::new();
+                                let mut next_peer_announcements = HashMap::new();
+                                for announcement in &announcements {
+                                    if announcement.kind != discovery::AnnouncementKind::Announce
+                                        || announcement.expires_at <= now
+                                    {
+                                        continue;
+                                    }
+                                    let Ok(peer_id) = announcement.peer_id.parse::<libp2p::PeerId>() else {
+                                        continue;
+                                    };
+                                    if peer_id == *swarm.local_peer_id() {
+                                        continue;
+                                    }
+                                    // Remember the signed room state even when a
+                                    // local block prevents it from becoming an active
+                                    // route. An explicit unblock can then restore this
+                                    // still-valid room record without waiting for the
+                                    // remote's next periodic announcement.
+                                    next_peer_owners.insert(peer_id, announcement.matrix_user_id.clone());
+                                    next_peer_announcements.insert(peer_id, announcement.clone());
+                                    if peer_directory.is_blocked(&announcement.peer_id) {
+                                        continue;
+                                    }
+                                    next_peer_ids.insert(peer_id);
+                                }
+
+                                // Remove peers from the old room and cached unknown
+                                // records that are not present in this authoritative
+                                // snapshot. Explicit operator-trusted peers are kept.
+                                let mut stale_peer_ids: HashSet<libp2p::PeerId> =
+                                    active_room_peer_ids.difference(&next_peer_ids).copied().collect();
+                                for peer_id in peer_directory.untrusted_peer_ids() {
+                                    if let Ok(peer_id) = peer_id.parse::<libp2p::PeerId>()
+                                        && !next_peer_ids.contains(&peer_id)
+                                    {
+                                        stale_peer_ids.insert(peer_id);
+                                    }
+                                }
+                                // Connections and in-flight dials established before
+                                // the Matrix snapshot may not yet have peer-cache records.
+                                for peer_id_text in connected_peer_ids.iter() {
+                                    if let Ok(peer_id) = peer_id_text.parse::<libp2p::PeerId>()
+                                        && !next_peer_ids.contains(&peer_id)
+                                        && !peer_directory.is_trusted(peer_id_text)
+                                    {
+                                        stale_peer_ids.insert(peer_id);
+                                    }
+                                }
+                                for peer_id in &bootstrap_ids {
+                                    if !next_peer_ids.contains(peer_id)
+                                        && !peer_directory.is_trusted(&peer_id.to_string())
+                                    {
+                                        stale_peer_ids.insert(*peer_id);
+                                    }
+                                }
+                                let mut removed_connection = false;
+                                for peer_id in stale_peer_ids {
+                                    let removed = (BootstrapRouting {
+                                        swarm: &mut swarm,
+                                        peer_directory: &mut peer_directory,
+                                        bootstrap_ids: &mut bootstrap_ids,
+                                        bootstrap_addresses: &mut bootstrap_addresses,
+                                        relay_addresses: &mut relay_addresses,
+                                        relay_reservations: &mut relay_reservations,
+                                    }).withdraw_room_peer(peer_id);
+                                    if removed {
+                                        connected_peer_ids.remove(&peer_id.to_string());
+                                        peer_connection_details.remove(&peer_id.to_string());
+                                        removed_connection = true;
                                     }
                                 }
 
-                                let known_addresses = bootstrap_addresses.entry(peer_id).or_default();
-                                if !known_addresses.contains(&transport_address) {
-                                    for stale_address in known_addresses.drain(..) {
-                                        swarm.behaviour_mut().kademlia.remove_address(
-                                            &peer_id,
-                                            &stale_address,
+                                active_room_id = Some(room_id.clone());
+                                active_room_peer_ids.clear();
+                                active_room_peer_owners = next_peer_owners;
+                                active_room_announcements = next_peer_announcements;
+
+                                // Apply the complete signed address list for every
+                                // currently announced and locally unblocked peer. The
+                                // DHT cache is a lease mirror of this room snapshot,
+                                // not an independent authority for Matrix-connected operation.
+                                for announcement in announcements {
+                                    if peer_directory.is_blocked(&announcement.peer_id) {
+                                        continue;
+                                    }
+                                    let applied = (BootstrapRouting {
+                                        swarm: &mut swarm,
+                                        peer_directory: &mut peer_directory,
+                                        bootstrap_ids: &mut bootstrap_ids,
+                                        bootstrap_addresses: &mut bootstrap_addresses,
+                                        relay_addresses: &mut relay_addresses,
+                                        relay_reservations: &mut relay_reservations,
+                                    }).replace_room_announcement(&announcement, now);
+                                    if let Some(peer_id) = applied.ok().flatten() {
+                                        active_room_peer_ids.insert(peer_id);
+                                    }
+                                }
+
+                                // Remove providers from previous rooms from active
+                                // transfers and pending availability queries as well as
+                                // from the routing table.
+                                let stale_download_providers: HashSet<libp2p::PeerId> =
+                                    downloads.values().flat_map(|state| state.providers.iter().copied())
+                                        .chain(pending_requests.values().map(|request| request.provider))
+                                        .filter(|provider| !peer_is_allowed_in_active_overlay(
+                                            provider,
+                                            matrix.is_some(),
+                                            &active_room_peer_ids,
+                                            &peer_directory,
+                                        ))
+                                        .collect();
+                                for provider in stale_download_providers {
+                                    for failed_request in pending_requests_for_peer(
+                                        provider,
+                                        &downloads,
+                                        &pending_requests,
+                                    ) {
+                                        retry_provider(
+                                            &mut swarm,
+                                            &mut downloads,
+                                            &mut pending_requests,
+                                            failed_request,
+                                            &retry_context,
+                                            "provider left the active Matrix room",
                                         );
                                     }
-                                    known_addresses.push(transport_address.clone());
-                                    swarm.behaviour_mut().kademlia.add_address(
-                                        &peer_id,
-                                        transport_address,
-                                    );
                                 }
-                                // Re-announcements can carry a changed NAT or relay
-                                // address. Refresh the routing table and retry a peer
-                                // whenever it is currently disconnected.
-                                if !swarm.is_connected(&peer_id) && !bootstrap_ids.contains(&peer_id) {
-                                    match swarm.dial(
-                                        address.parse::<Multiaddr>()
-                                            .context("invalid announced bootstrap multiaddress")?,
-                                    ) {
-                                        Ok(_connection_id) => {
-                                            peer_directory.mark_dialing(&peer_id.to_string(), unix_time());
-                                            if !bootstrap_ids.contains(&peer_id) {
-                                                bootstrap_ids.push(peer_id);
+                                for (_, found) in pending_discovery_queries.values_mut() {
+                                    found.retain(|provider| peer_is_allowed_in_active_overlay(
+                                        provider,
+                                        matrix.is_some(),
+                                        &active_room_peer_ids,
+                                        &peer_directory,
+                                    ));
+                                }
+                                connected_to_bootstrap =
+                                    bootstrap_ids.iter().any(|known| swarm.is_connected(known));
+                                if let Err(error) = peer_directory.save().await {
+                                    warn!(%error, "could not persist the active Matrix room peer snapshot");
+                                }
+                                if removed_connection {
+                                    let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
+                                    let _ = peer_connection_details_tx.send(peer_connection_details.clone());
+                                    let _ = network_available_tx.send(swarm.connected_peers().next().is_some());
+                                }
+
+                                // Offers and explicit availability requests can arrive
+                                // from Matrix as soon as replay begins. Run them only
+                                // after the authoritative room peer set is installed.
+                                if !pending_room_offers.is_empty() || !pending_room_discoveries.is_empty() {
+                                    let sender = command_sender.clone();
+                                    let offers = std::mem::take(&mut pending_room_offers);
+                                    let searches = std::mem::take(&mut pending_room_discoveries);
+                                    tokio::spawn(async move {
+                                        for (offer, attempt, manual) in offers {
+                                            if sender.send(Command::DownloadOffer { offer, attempt, manual }).await.is_err() {
+                                                return;
                                             }
-                                            info!(%peer_id, relayed = is_relayed, "dialing peer discovered in encrypted Matrix room");
                                         }
-                                        Err(error) => {
-                                            peer_directory.mark_failed(&peer_id.to_string());
-                                            warn!(%error, %peer_id, "could not dial announced bootstrap peer");
-                                        },
+                                        for offer in searches {
+                                            if sender.send(Command::DiscoverProviders { offer }).await.is_err() {
+                                                return;
+                                            }
+                                        }
+                                    });
+                                }
+                                let _ = completed.send(());
+                            }
+                            discovery::RoomPeerUpdate::Event { room_id, announcement, completed } => {
+                                if active_room_id.as_deref() != Some(room_id.as_str()) {
+                                    let _ = completed.send(());
+                                    continue;
+                                }
+                                let Ok(peer_id) = announcement.peer_id.parse::<libp2p::PeerId>() else {
+                                    let _ = completed.send(());
+                                    continue;
+                                };
+                                if peer_id == *swarm.local_peer_id() {
+                                    let _ = completed.send(());
+                                    continue;
+                                }
+                                let current_owner = active_room_peer_owners.get(&peer_id);
+                                if let Some(owner) = current_owner
+                                    && owner != &announcement.matrix_user_id
+                                {
+                                    warn!(%peer_id, announced_by = %announcement.matrix_user_id,
+                                        current_owner = %owner,
+                                        "ignored Matrix peer update that conflicts with the active room owner");
+                                    let _ = completed.send(());
+                                    continue;
+                                }
+
+                                match announcement.kind {
+                                    discovery::AnnouncementKind::Announce => {
+                                        // Keep the latest signed room state even when
+                                        // local policy currently blocks its route. An
+                                        // explicit unblock can restore this exact record
+                                        // without waiting for another remote announcement.
+                                        remember_active_room_announcement(
+                                            peer_id,
+                                            &announcement,
+                                            &mut active_room_peer_owners,
+                                            &mut active_room_announcements,
+                                        );
+                                        let applied = (BootstrapRouting {
+                                            swarm: &mut swarm,
+                                            peer_directory: &mut peer_directory,
+                                            bootstrap_ids: &mut bootstrap_ids,
+                                            bootstrap_addresses: &mut bootstrap_addresses,
+                                            relay_addresses: &mut relay_addresses,
+                                            relay_reservations: &mut relay_reservations,
+                                        }).replace_room_announcement(&announcement, unix_time());
+                                        if let Some(peer_id) = applied.ok().flatten() {
+                                            active_room_peer_ids.insert(peer_id);
+                                            if let Err(error) = peer_directory.save().await {
+                                                warn!(%error, "could not persist a live Matrix peer announcement");
+                                            }
+                                        }
+                                    }
+                                    discovery::AnnouncementKind::Withdraw => {
+                                        if current_owner != Some(&announcement.matrix_user_id) {
+                                            let _ = completed.send(());
+                                            continue;
+                                        }
+                                        active_room_peer_ids.remove(&peer_id);
+                                        active_room_peer_owners.remove(&peer_id);
+                                        active_room_announcements.remove(&peer_id);
+                                        let removed = BootstrapRouting {
+                                            swarm: &mut swarm,
+                                            peer_directory: &mut peer_directory,
+                                            bootstrap_ids: &mut bootstrap_ids,
+                                            bootstrap_addresses: &mut bootstrap_addresses,
+                                            relay_addresses: &mut relay_addresses,
+                                            relay_reservations: &mut relay_reservations,
+                                        }.withdraw_room_peer(peer_id);
+                                        if removed {
+                                            connected_peer_ids.remove(&peer_id.to_string());
+                                            peer_connection_details.remove(&peer_id.to_string());
+                                            let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
+                                            let _ = peer_connection_details_tx.send(peer_connection_details.clone());
+                                            let _ = network_available_tx.send(swarm.connected_peers().next().is_some());
+                                            for failed_request in pending_requests_for_peer(
+                                                peer_id,
+                                                &downloads,
+                                                &pending_requests,
+                                            ) {
+                                                retry_provider(
+                                                    &mut swarm,
+                                                    &mut downloads,
+                                                    &mut pending_requests,
+                                                    failed_request,
+                                                    &retry_context,
+                                                    "provider withdrew from the active Matrix room",
+                                                );
+                                            }
+                                            for (_, found) in pending_discovery_queries.values_mut() {
+                                                found.remove(&peer_id);
+                                            }
+                                        }
+                                        connected_to_bootstrap =
+                                            bootstrap_ids.iter().any(|known| swarm.is_connected(known));
+                                        if let Err(error) = peer_directory.save().await {
+                                            warn!(%error, "could not persist a Matrix peer withdrawal");
+                                        }
                                     }
                                 }
+                                // Matrix only publishes the corresponding UI/member
+                                // update after the DHT has applied this signed state.
+                                let _ = completed.send(());
                             }
-                            Err(error) => warn!(%error, "ignored invalid DHT bootstrap announcement"),
                         }
                     }
-                    Command::SetPeerBlocked { peer_id, blocked, completed } => {
+                    Command::AddBootstrap(address) => {
+                        let result = BootstrapRouting {
+                            swarm: &mut swarm,
+                            peer_directory: &mut peer_directory,
+                            bootstrap_ids: &mut bootstrap_ids,
+                            bootstrap_addresses: &mut bootstrap_addresses,
+                            relay_addresses: &mut relay_addresses,
+                            relay_reservations: &mut relay_reservations,
+                        }.add_address(&address, discovery::ANNOUNCEMENT_TTL_SECS, true);
+                        match result {
+                            Ok(true) => {
+                                if let Err(error) = peer_directory.save().await {
+                                    warn!(%error, "could not persist manually trusted bootstrap peer");
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(error) => warn!(%error, address, "ignored invalid manual bootstrap address"),
+                        }
+                    }
+                    Command::AddCachedBootstrap(address) => {
+                        let Ok((_, peer_id)) = split_peer_address(&address) else {
+                            warn!(address, "ignored invalid cached bootstrap address");
+                            continue;
+                        };
+                        // Once Matrix is attached, unknown cache records are no
+                        // longer proof of room membership. Keep only explicit
+                        // operator-trusted bootstrap entries outside the room set.
+                        if matrix.is_some() && !peer_directory.is_trusted(&peer_id.to_string()) {
+                            continue;
+                        }
+                        let result = BootstrapRouting {
+                            swarm: &mut swarm,
+                            peer_directory: &mut peer_directory,
+                            bootstrap_ids: &mut bootstrap_ids,
+                            bootstrap_addresses: &mut bootstrap_addresses,
+                            relay_addresses: &mut relay_addresses,
+                            relay_reservations: &mut relay_reservations,
+                        }.add_address(&address, discovery::ANNOUNCEMENT_TTL_SECS, false);
+                        match result {
+                            Ok(true) => {
+                                if let Err(error) = peer_directory.save().await {
+                                    warn!(%error, "could not refresh cached peer address");
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(error) => warn!(%error, address, "ignored invalid cached bootstrap address"),
+                        }
+                    }
+                                        Command::SetPeerBlocked { peer_id, blocked, completed } => {
                         let result: Result<()> = async {
                             let peer_id = peer_id.parse::<libp2p::PeerId>()
                                 .context("invalid Peer ID in local trust command")?;
@@ -1555,7 +2239,12 @@ async fn run_node(
                                 if !peer_directory.remember_block(&peer_id.to_string()) {
                                     anyhow::bail!("peer trust directory is full; remove old blocks before adding another");
                                 }
+                                // Keep the signed room record for a later unblock,
+                                // but do not treat it as an active room member while
+                                // the local block policy is in force.
+                                active_room_peer_ids.remove(&peer_id);
                                 bootstrap_ids.retain(|known| *known != peer_id);
+                                active_room_peer_ids.remove(&peer_id);
                                 if let Some(admission) = swarm.behaviour_mut().peer_admission.as_mut() {
                                     admission.disallow_peer(peer_id);
                                 }
@@ -1611,11 +2300,48 @@ async fn run_node(
                                         "blocked locally",
                                     );
                                 }
-                            } else if !peer_directory.set_trust(
-                                &peer_id.to_string(),
-                                crate::peer_manager::TrustLevel::Trusted,
-                            ) {
-                                anyhow::bail!("peer trust record was not found");
+                            } else {
+                                let room_announcement = active_room_announcements.get(&peer_id).cloned();
+                                let restored_trust = if peer_directory.is_explicit_bootstrap(&peer_id.to_string()) {
+                                    crate::peer_manager::TrustLevel::Trusted
+                                } else {
+                                    crate::peer_manager::TrustLevel::Unknown
+                                };
+                                if !peer_directory.set_trust(&peer_id.to_string(), restored_trust) {
+                                    anyhow::bail!("peer trust record was not found");
+                                }
+                                if let Some(announcement) = room_announcement {
+                                    let restored = BootstrapRouting {
+                                        swarm: &mut swarm,
+                                        peer_directory: &mut peer_directory,
+                                        bootstrap_ids: &mut bootstrap_ids,
+                                        bootstrap_addresses: &mut bootstrap_addresses,
+                                        relay_addresses: &mut relay_addresses,
+                                        relay_reservations: &mut relay_reservations,
+                                    }.replace_room_announcement(&announcement, unix_time())?;
+                                    if restored.is_some() {
+                                        active_room_peer_ids.insert(peer_id);
+                                    }
+                                } else if peer_directory.is_explicit_bootstrap(&peer_id.to_string()) {
+                                    let cached_addresses = peer_directory.records()
+                                        .find(|record| record.peer_id == peer_id.to_string())
+                                        .map(|record| record.addresses.clone())
+                                        .unwrap_or_default();
+                                    for address in cached_addresses {
+                                        BootstrapRouting {
+                                            swarm: &mut swarm,
+                                            peer_directory: &mut peer_directory,
+                                            bootstrap_ids: &mut bootstrap_ids,
+                                            bootstrap_addresses: &mut bootstrap_addresses,
+                                            relay_addresses: &mut relay_addresses,
+                                            relay_reservations: &mut relay_reservations,
+                                        }.add_address(
+                                            &address,
+                                            discovery::ANNOUNCEMENT_TTL_SECS,
+                                            false,
+                                        )?;
+                                    }
+                                }
                             }
                             let blocked_snapshot = peer_directory.blocked_peer_ids();
                             let save_result = peer_directory.save().await
@@ -1629,29 +2355,6 @@ async fn run_node(
                             warn!(%error, "could not apply local peer trust decision");
                         }
                         let _ = completed.send(result);
-                    }
-                    Command::RemoveBootstrap(peer_id) => {
-                        match peer_id.parse::<libp2p::PeerId>() {
-                            Ok(peer_id) => {
-                                if let Some(admission) = swarm.behaviour_mut().peer_admission.as_mut() {
-                                    admission.disallow_peer(peer_id);
-                                }
-                                peer_directory.withdraw(&peer_id.to_string());
-                                if let Err(error) = peer_directory.save().await { warn!(%error, "could not persist peer withdrawal"); }
-                                bootstrap_ids.retain(|known| *known != peer_id);
-                                relay_addresses.remove(&peer_id);
-                                relay_reservations.remove(&peer_id);
-                                if let Some(addresses) = bootstrap_addresses.remove(&peer_id) {
-                                    for address in addresses {
-                                        swarm.behaviour_mut().kademlia.remove_address(&peer_id, &address);
-                                    }
-                                }
-                                swarm.behaviour_mut().kademlia.remove_peer(&peer_id);
-                                connected_to_bootstrap = bootstrap_ids.iter().any(|known| swarm.is_connected(known));
-                                info!(%peer_id, "removed withdrawn Matrix peer from bootstrap candidates");
-                            }
-                            Err(error) => warn!(%error, peer_id, "ignored invalid Matrix peer withdrawal"),
-                        }
                     }
                     Command::AttachMatrix { matrix: controller, completed } => {
                         let result: Result<()> = async {
@@ -1674,6 +2377,73 @@ async fn run_node(
                                 public_address_announced = nat_is_public;
                                 let _ = bootstrap_address_tx.send(addresses.first().cloned());
                             }
+
+                            // The offline swarm may have connections admitted from
+                            // an older room's cache. Revoke every non-explicitly-trusted
+                            // peer before enabling Matrix mode; the selected-room
+                            // snapshot will re-admit only its current signed members.
+                            let mut stale_peers: HashSet<libp2p::PeerId> =
+                                peer_directory.untrusted_peer_ids().into_iter()
+                                    .filter_map(|peer| peer.parse().ok())
+                                    .collect();
+                            for peer_text in &connected_peer_ids {
+                                if let Ok(peer_id) = peer_text.parse::<libp2p::PeerId>()
+                                    && !peer_directory.is_trusted(peer_text)
+                                {
+                                    stale_peers.insert(peer_id);
+                                }
+                            }
+                            for peer_id in &bootstrap_ids {
+                                if !peer_directory.is_trusted(&peer_id.to_string()) {
+                                    stale_peers.insert(*peer_id);
+                                }
+                            }
+                            let mut removed_connection = false;
+                            for peer_id in stale_peers {
+                                active_room_peer_ids.remove(&peer_id);
+                                active_room_peer_owners.remove(&peer_id);
+                                active_room_announcements.remove(&peer_id);
+                                let removed = (BootstrapRouting {
+                                    swarm: &mut swarm,
+                                    peer_directory: &mut peer_directory,
+                                    bootstrap_ids: &mut bootstrap_ids,
+                                    bootstrap_addresses: &mut bootstrap_addresses,
+                                    relay_addresses: &mut relay_addresses,
+                                    relay_reservations: &mut relay_reservations,
+                                }).withdraw_room_peer(peer_id);
+                                if removed {
+                                    connected_peer_ids.remove(&peer_id.to_string());
+                                    peer_connection_details.remove(&peer_id.to_string());
+                                    removed_connection = true;
+                                    for failed_request in pending_requests_for_peer(
+                                        peer_id,
+                                        &downloads,
+                                        &pending_requests,
+                                    ) {
+                                        retry_provider(
+                                            &mut swarm,
+                                            &mut downloads,
+                                            &mut pending_requests,
+                                            failed_request,
+                                            &retry_context,
+                                            "offline cache peer is not yet verified in the selected Matrix room",
+                                        );
+                                    }
+                                    for (_, found) in pending_discovery_queries.values_mut() {
+                                        found.remove(&peer_id);
+                                    }
+                                }
+                            }
+                            pending_discovery_queries.clear();
+                            if removed_connection {
+                                let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
+                                let _ = peer_connection_details_tx.send(peer_connection_details.clone());
+                                let _ = network_available_tx.send(swarm.connected_peers().next().is_some());
+                            }
+                            if let Err(error) = peer_directory.save().await {
+                                warn!(%error, "could not persist offline peer revocations during Matrix attachment");
+                            }
+
                             spawn_matrix_bridges(controller.clone(), command_sender.clone());
                             matrix = Some(controller);
                             if server_mode {
@@ -1745,7 +2515,15 @@ async fn run_node(
                         established_in,
                         ..
                     } => {
-                        if peer_directory.is_blocked(&peer_id.to_string()) {
+                        if !peer_is_allowed_in_active_overlay(
+                            &peer_id,
+                            matrix.is_some(),
+                            &active_room_peer_ids,
+                            &peer_directory,
+                        ) {
+                            // After Matrix is attached, room membership and signed
+                            // announcements are the allow-list for the libp2p overlay.
+                            // This also rejects dials that finish after a withdrawal.
                             let _ = swarm.disconnect_peer_id(peer_id);
                             continue;
                         }
@@ -1988,6 +2766,18 @@ async fn run_node(
                         ..
                     })) => {
                         let blocked_provider_ids = peer_directory.blocked_peer_ids();
+                        let providers: HashSet<libp2p::PeerId> = providers.into_iter()
+                            .filter(|provider| {
+                                provider != swarm.local_peer_id()
+                                    && !blocked_provider_ids.contains(&provider.to_string())
+                                    && peer_is_allowed_in_active_overlay(
+                                        provider,
+                                        matrix.is_some(),
+                                        &active_room_peer_ids,
+                                        &peer_directory,
+                                    )
+                            })
+                            .collect();
                         if let Some((offer, found)) = pending_discovery_queries.get_mut(&id) {
                             for provider in &providers {
                                 if provider != swarm.local_peer_id()
@@ -2863,6 +3653,91 @@ mod tests {
             Some(relay_route)
         );
         assert_eq!(preferred_connection_details(std::iter::empty()), None);
+    }
+
+    #[tokio::test]
+    async fn matrix_room_membership_is_the_provider_allow_list_unless_locally_trusted() {
+        let directory_path = std::env::temp_dir()
+            .join(format!("thematrix-room-allowlist-{}", uuid::Uuid::new_v4()));
+        let mut directory = PeerDirectory::load(&directory_path).await.expect("load test directory");
+        let peer_id = libp2p::identity::Keypair::generate_ed25519().public().to_peer_id();
+        let address = format!("/ip4/203.0.113.20/tcp/4001/p2p/{peer_id}");
+        assert!(directory.remember(&address, discovery::ANNOUNCEMENT_TTL_SECS));
+
+        let active_room = HashSet::new();
+        assert!(peer_is_allowed_in_active_overlay(
+            &peer_id, false, &active_room, &directory,
+        ));
+        assert!(!peer_is_allowed_in_active_overlay(
+            &peer_id, true, &active_room, &directory,
+        ));
+
+        let room_peers = HashSet::from([peer_id]);
+        assert!(peer_is_allowed_in_active_overlay(
+            &peer_id, true, &room_peers, &directory,
+        ));
+
+        assert!(directory.set_trust(
+            &peer_id.to_string(),
+            crate::peer_manager::TrustLevel::Blocked,
+        ));
+        assert!(!peer_is_allowed_in_active_overlay(
+            &peer_id, true, &room_peers, &directory,
+        ));
+        assert!(directory.set_trust(
+            &peer_id.to_string(),
+            crate::peer_manager::TrustLevel::Trusted,
+        ));
+        assert!(peer_is_allowed_in_active_overlay(
+            &peer_id, true, &active_room, &directory,
+        ));
+        let _ = tokio::fs::remove_dir_all(directory_path).await;
+    }
+
+    #[test]
+    fn blocked_live_room_announcement_is_remembered_without_admitting_a_route() {
+        let peer_id = libp2p::identity::Keypair::generate_ed25519().public().to_peer_id();
+        let announcement = discovery::VerifiedAnnouncement {
+            matrix_user_id: "@peer:example.org".to_owned(),
+            peer_id: peer_id.to_string(),
+            kind: discovery::AnnouncementKind::Announce,
+            addresses: vec![format!("/ip4/203.0.113.30/tcp/4001/p2p/{peer_id}")],
+            capabilities: vec!["kad".to_owned()],
+            issued_at: 1,
+            expires_at: u64::MAX,
+        };
+        let mut owners = HashMap::new();
+        let mut announcements = HashMap::new();
+        let active_room_peer_ids = HashSet::<libp2p::PeerId>::new();
+
+        remember_active_room_announcement(
+            peer_id,
+            &announcement,
+            &mut owners,
+            &mut announcements,
+        );
+
+        assert_eq!(owners.get(&peer_id), Some(&announcement.matrix_user_id));
+        assert_eq!(announcements.get(&peer_id), Some(&announcement));
+        assert!(!active_room_peer_ids.contains(&peer_id));
+    }
+
+    #[test]
+    fn startup_admission_uses_room_or_offline_cache_policy() {
+        // Matrix mode starts with only operator-added bootstraps. Room members
+        // are allow-listed as soon as their signed room snapshot is applied.
+        assert!(should_admit_cached_peer_at_startup(true, false, true, false, false));
+        assert!(!should_admit_cached_peer_at_startup(true, false, false, false, false));
+        assert!(!should_admit_cached_peer_at_startup(true, false, false, false, true));
+
+        // Offline relay serving retains the stricter explicit-bootstrap gate.
+        assert!(should_admit_cached_peer_at_startup(false, true, true, false, false));
+        assert!(!should_admit_cached_peer_at_startup(false, true, false, false, false));
+
+        // Ordinary offline mode may use unexpired cached peers, but never blocks.
+        assert!(should_admit_cached_peer_at_startup(false, false, false, false, false));
+        assert!(!should_admit_cached_peer_at_startup(false, false, false, false, true));
+        assert!(!should_admit_cached_peer_at_startup(false, false, true, true, false));
     }
 
     type TestFileTransfer = request_response::json::Behaviour<FileRequest, FileResponse>;
