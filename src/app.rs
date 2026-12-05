@@ -2209,11 +2209,7 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                 .padding([7, 10])
                 .style(container::rounded_box)
                 .into()
-        } else if is_search_failed {
-            button("Search again")
-                .on_press(Message::SearchProviders(offer.transfer_id.clone()))
-                .into()
-        } else if provider_count == Some(0) {
+        } else if is_search_failed || provider_count == Some(0) {
             button("Search again")
                 .on_press(Message::SearchProviders(offer.transfer_id.clone()))
                 .into()
