@@ -799,11 +799,20 @@ impl MatrixController {
                     }
 
                     let body = original.content.body();
-                    if let Some(announcement) =
+                    if let Some(mut announcement) =
                         discovery::verify_announcement_details(body, &user_id)
                     {
                         let peer_id = announcement.peer_id.clone();
-                        let online = announcement.kind == discovery::AnnouncementKind::Announce;
+                        let online = announcement.kind == discovery::AnnouncementKind::Announce
+                            && announcement.lease_is_active();
+                        if announcement.kind == discovery::AnnouncementKind::Announce && !online {
+                            // The expired signed record still wins history ordering,
+                            // but it no longer supplies an active route.
+                            announcement = discovery::VerifiedAnnouncement::membership_withdrawal(
+                                user_id.clone(),
+                                peer_id.clone(),
+                            );
+                        }
                         let capabilities = negotiated_peer_capabilities(&announcement);
                         record_room_peer_announcement(&tracker, &room.room_id().to_string(), &announcement);
                         let _ = peers.send(discovery::RoomPeerUpdate::Event {
@@ -907,7 +916,8 @@ impl MatrixController {
                     if !seen_peers.insert(announcement.peer_id.clone()) {
                         continue;
                     }
-                    let online = announcement.kind == discovery::AnnouncementKind::Announce;
+                    let online = announcement.kind == discovery::AnnouncementKind::Announce
+                        && announcement.lease_is_active();
                     let capabilities = negotiated_peer_capabilities(&announcement);
                     if online {
                         peer_ids_by_user.entry(user_id.clone())
