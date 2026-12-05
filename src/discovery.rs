@@ -110,6 +110,13 @@ pub enum RoomPeerUpdate {
 }
 
 impl VerifiedAnnouncement {
+    /// Whether the signed announce lease is still active. Expired signed
+    /// announcements remain verifiable history state so replay can prevent an
+    /// older address for the same Peer ID from being resurrected.
+    pub fn lease_is_active(&self) -> bool {
+        unix_time().is_ok_and(|now| self.expires_at > now)
+    }
+
     /// Build a local withdrawal when Matrix room membership is revoked.
     /// This is an internal tracker update, not a wire announcement.
     pub fn membership_withdrawal(matrix_user_id: String, peer_id: String) -> Self {
@@ -157,7 +164,6 @@ pub fn verify_announcement_details(
 
     let now = unix_time().ok()?;
     if payload.issued_at > now.saturating_add(MAX_CLOCK_SKEW_SECS)
-        || payload.expires_at <= now
         || payload.expires_at <= payload.issued_at
         || payload.expires_at.saturating_sub(payload.issued_at) > ANNOUNCEMENT_TTL_SECS
     {
@@ -205,8 +211,10 @@ pub fn verify_announcement_details(
 pub fn verify_announcement(body: &str, matrix_sender: &str) -> Option<(String, Option<String>)> {
     let announcement = verify_announcement_details(body, matrix_sender)?;
     let address = match announcement.kind {
-        AnnouncementKind::Announce => Some(announcement.addresses.into_iter().next()?),
-        AnnouncementKind::Withdraw => None,
+        AnnouncementKind::Announce if announcement.lease_is_active() => {
+            Some(announcement.addresses.into_iter().next()?)
+        }
+        AnnouncementKind::Announce | AnnouncementKind::Withdraw => None,
     };
     Some((announcement.peer_id, address))
 }
@@ -220,6 +228,9 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &["kad", "file-transfer", "relay", "
 /// ignored; Kademlia remains mandatory for discovery announcements.
 pub fn negotiated_capabilities(body: &str, matrix_sender: &str) -> Option<Vec<String>> {
     let announcement = verify_announcement_details(body, matrix_sender)?;
+    if announcement.kind != AnnouncementKind::Announce || !announcement.lease_is_active() {
+        return Some(Vec::new());
+    }
     Some(
         announcement.capabilities.into_iter()
             .filter(|capability| SUPPORTED_CAPABILITIES.contains(&capability.as_str()))
@@ -375,6 +386,44 @@ mod tests {
         ).expect("create signed announcement");
 
         assert_eq!(verify_announcement_details(&message, "@alice:example.org"), None);
+    }
+
+    #[test]
+    fn expired_signed_announcement_is_verifiable_history_state_but_not_a_live_route() {
+        let identity = Keypair::generate_ed25519();
+        let peer_id = identity.public().to_peer_id();
+        let address = format!("/ip4/203.0.113.12/tcp/4001/p2p/{peer_id}");
+        let message = create_announcement(
+            &identity,
+            "@alice:example.org",
+            "announce",
+            vec![address],
+            false,
+        ).expect("create announcement");
+        let mut envelope: SignedAnnouncement = serde_json::from_str(
+            message.strip_prefix(ANNOUNCEMENT_PREFIX).expect("prefix"),
+        ).expect("decode envelope");
+        let now = super::unix_time().expect("current time");
+        envelope.payload.issued_at = now.saturating_sub(ANNOUNCEMENT_TTL_SECS + 10);
+        envelope.payload.expires_at = now.saturating_sub(1);
+        let bytes = serde_json::to_vec(&envelope.payload).expect("serialize payload");
+        envelope.signature = STANDARD.encode(identity.sign(&bytes).expect("sign payload"));
+        let expired = format!(
+            "{ANNOUNCEMENT_PREFIX}{}",
+            serde_json::to_string(&envelope).expect("encode envelope"),
+        );
+
+        let verified = verify_announcement_details(&expired, "@alice:example.org")
+            .expect("expired announcement still identifies the newest signed state");
+        assert!(!verified.lease_is_active());
+        assert_eq!(
+            verify_announcement(&expired, "@alice:example.org"),
+            Some((peer_id.to_string(), None)),
+        );
+        assert_eq!(
+            negotiated_capabilities(&expired, "@alice:example.org"),
+            Some(Vec::new()),
+        );
     }
 
     #[test]
