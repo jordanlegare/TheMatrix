@@ -823,10 +823,16 @@ impl MatrixController {
                         }
                         let capabilities = negotiated_peer_capabilities(&announcement);
                         record_room_peer_announcement(&tracker, &room.room_id().to_string(), &announcement);
-                        let _ = peers.send(discovery::RoomPeerUpdate::Event {
+                        let (completed, applied) = oneshot::channel();
+                        if peers.send(discovery::RoomPeerUpdate::Event {
                             room_id: room.room_id().to_string(),
                             announcement,
-                        }).await;
+                            completed,
+                        }).await.is_ok() {
+                            if applied.await.is_err() {
+                                warn!("DHT worker stopped before applying a live Matrix peer update");
+                            }
+                        }
                         let _ = room_updates.send(RoomUpdate::PeerAnnouncement {
                             user_id: user_id.clone(),
                             peer_id,
@@ -1189,10 +1195,15 @@ async fn publish_membership_withdrawals(
         return;
     };
     for announcement in withdrawals {
+        let (completed, applied) = oneshot::channel();
         if sender.send(discovery::RoomPeerUpdate::Event {
             room_id: room_id.to_owned(),
             announcement,
+            completed,
         }).await.is_err() {
+            break;
+        }
+        if applied.await.is_err() {
             break;
         }
     }
