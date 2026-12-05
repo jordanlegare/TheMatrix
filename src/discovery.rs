@@ -95,6 +95,20 @@ pub struct VerifiedAnnouncement {
     pub expires_at: u64,
 }
 
+/// Matrix is the authoritative source for the active room's peer set. A
+/// snapshot replaces the prior room view; event updates then maintain it live.
+#[derive(Debug, Clone)]
+pub enum RoomPeerUpdate {
+    Snapshot {
+        room_id: String,
+        announcements: Vec<VerifiedAnnouncement>,
+    },
+    Event {
+        room_id: String,
+        announcement: VerifiedAnnouncement,
+    },
+}
+
 impl VerifiedAnnouncement {
     /// Build a local withdrawal when Matrix room membership is revoked.
     /// This is an internal tracker update, not a wire announcement.
