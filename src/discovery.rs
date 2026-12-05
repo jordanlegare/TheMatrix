@@ -290,8 +290,9 @@ mod tests {
                 vec![address.clone()],
                 enabled,
             ).expect("create announcement");
-            let capabilities = negotiated_capabilities(&message, "@alice:example.org")
-                .expect("verify signed announcement");
+            let capabilities = verify_announcement_details(&message, "@alice:example.org")
+                .expect("verify signed announcement")
+                .capabilities;
             assert_eq!(
                 capabilities.iter().any(|capability| capability == "relay"),
                 enabled,
@@ -392,7 +393,7 @@ mod tests {
             &identity,
             "@alice:example.org",
             "announce",
-            vec![address],
+            vec![address.clone()],
             false,
         ).expect("create announcement");
         let mut envelope: SignedAnnouncement = serde_json::from_str(
@@ -441,6 +442,6 @@ mod tests {
         )
         .expect("create signed announcement");
         let tampered = message.replace("203.0.113.10", "203.0.113.11");
-        assert_eq!(verify_announcement(&tampered, "@alice:example.org"), None);
+        assert_eq!(verify_announcement_details(&tampered, "@alice:example.org"), None);
     }
 }
