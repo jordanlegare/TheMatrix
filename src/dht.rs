@@ -1672,6 +1672,14 @@ async fn run_node(
                         }.await;
                         if let Err(error) = &result {
                             warn!(%error, "could not register P2P file provider");
+                            // The caller created this uniquely named encrypted snapshot
+                            // for this registration attempt. Do not leave it orphaned
+                            // when the persistent catalog rejects or cannot save it.
+                            if let Err(cleanup_error) = tokio::fs::remove_file(&path).await {
+                                if cleanup_error.kind() != ErrorKind::NotFound {
+                                    warn!(%cleanup_error, path = %path.display(), "could not remove unregistered provider snapshot");
+                                }
+                            }
                         }
                         let _ = completed.send(result);
                     }
