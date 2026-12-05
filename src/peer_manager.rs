@@ -230,4 +230,20 @@ pub fn retry_delay(failures:u32)->Duration{let e=failures.saturating_sub(1).min(
  assert!(!d.replace_addresses(&key,&[address],900));
  assert!(d.is_blocked(&key));
 }
+#[test]fn explicit_bootstrap_survives_block_and_unblock_without_losing_its_route(){
+ let mut d=PeerDirectory{path:PathBuf::from("unused"),records:HashMap::new()};
+ let key=libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string();
+ let address=format!("/ip4/203.0.113.5/tcp/4001/p2p/{key}");
+ assert!(d.remember(&address,600));
+ assert!(d.mark_explicit_bootstrap(&key));
+ assert!(d.is_trusted(&key));
+ assert!(d.is_explicit_bootstrap(&key));
+ assert!(d.remember_block(&key));
+ assert!(d.is_blocked(&key));
+ assert_eq!(d.retry_candidates(unix_time()).len(),0);
+ assert!(d.records().find(|record|record.peer_id==key).unwrap().addresses.contains(&address));
+ assert!(d.set_trust(&key,TrustLevel::Trusted));
+ assert!(d.is_explicit_bootstrap(&key));
+ assert_eq!(d.retry_candidates(unix_time()),vec![address]);
+}
 }
