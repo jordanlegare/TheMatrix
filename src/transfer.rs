@@ -134,6 +134,8 @@ pub struct TransferProgress {
     pub total_bytes: u64,
     /// Number of remote Kademlia providers advertising this transfer, when known.
     pub provider_count: Option<usize>,
+    /// SHA-256 digest authenticated by the receiver, when available.
+    pub sha256: Option<String>,
 }
 
 const MAX_TRANSFER_STATUS_SNAPSHOT: usize = 120;
@@ -344,6 +346,7 @@ impl PacketReceiver {
                 completed_bytes: state.received_bytes.min(state.total_bytes),
                 total_bytes: state.total_bytes,
                 provider_count: None,
+                sha256: None,
             }).collect::<Vec<_>>();
             transfers.clear();
             let _ = self.reserved_bytes.try_update(
@@ -483,6 +486,7 @@ impl PacketReceiver {
                         completed_bytes: 0,
                         total_bytes: incoming.total_bytes,
                         provider_count: None,
+                        sha256: None,
                     };
                     if self.register_incoming_transfer(incoming).await? {
                         let _ = self.transfer_updates.send(update);
@@ -526,6 +530,7 @@ impl PacketReceiver {
                             completed_bytes: state.received_bytes,
                             total_bytes: state.total_bytes,
                             provider_count: None,
+                            sha256: None,
                         });
                         if complete {
                             transfers.remove(&transfer_id)
@@ -600,6 +605,7 @@ impl PacketReceiver {
                         completed_bytes: 0,
                         total_bytes: incoming.total_bytes,
                         provider_count: None,
+                        sha256: None,
                     };
                     self.transfers.lock().await.insert(transfer_id, incoming);
                     let _ = self.transfer_updates.send(update);
@@ -655,6 +661,7 @@ impl PacketReceiver {
                                 completed_bytes: state.received_bytes,
                                 total_bytes: state.total_bytes,
                                 provider_count: None,
+                                sha256: None,
                             });
                             if complete {
                                 transfers.remove(&transfer_id)
@@ -684,6 +691,7 @@ impl PacketReceiver {
             completed_bytes: state.total_bytes,
             total_bytes: state.total_bytes,
             provider_count: None,
+            sha256: Some(state.expected_sha256.clone()),
         };
         let result = self.finish_transfer_inner(state).await;
         let _ = self.reserved_bytes.try_update(
@@ -1080,6 +1088,7 @@ pub async fn send_file_p2p_v2(
         completed_bytes: 0,
         total_bytes,
         provider_count: None,
+        sha256: None,
     });
     let (key, _) = generate_transfer_material()?;
     let nonce = generate_file_nonce()?;
@@ -1164,6 +1173,7 @@ pub async fn send_file_p2p_v2(
         completed_bytes: 0,
         total_bytes,
         provider_count: None,
+        sha256: None,
     });
     info!(digest = %digest, encrypted_bytes, "published whole-file encrypted P2P manifest to the Matrix room");
     Ok(digest)
@@ -1203,6 +1213,7 @@ pub async fn send_file_p2p(
         direction: TransferDirection::Outgoing, phase: TransferPhase::Preparing,
         completed_bytes: 0, total_bytes,
         provider_count: None,
+        sha256: None,
     });
 
     // First pass computes the final plaintext digest without retaining the file.
@@ -1289,6 +1300,7 @@ pub async fn send_file_p2p(
             direction: TransferDirection::Outgoing, phase: TransferPhase::Preparing,
             completed_bytes: plaintext_total, total_bytes,
             provider_count: None,
+            sha256: None,
         });
     }
     let extra = input.read(&mut buffer[..1]).await
@@ -1326,6 +1338,7 @@ pub async fn send_file_p2p(
         direction: TransferDirection::Outgoing, phase: TransferPhase::Offered,
         completed_bytes: total_bytes, total_bytes,
         provider_count: None,
+        sha256: None,
     });
     info!(digest = %digest, total_bytes, encrypted_bytes, "published streaming P2P v3 manifest");
     Ok(digest)
@@ -1554,6 +1567,7 @@ pub async fn send_file_with_transfer_id(
         completed_bytes: 0,
         total_bytes,
         provider_count: None,
+        sha256: None,
     });
     let (key, _) = generate_transfer_material()?;
     let nonce = generate_file_nonce()?;
@@ -1604,6 +1618,7 @@ pub async fn send_file_with_transfer_id(
             completed_bytes,
             total_bytes,
             provider_count: None,
+            sha256: None,
         });
     }
     let _ = updates.send(TransferProgress {
@@ -1614,6 +1629,7 @@ pub async fn send_file_with_transfer_id(
         completed_bytes: total_bytes,
         total_bytes,
         provider_count: None,
+        sha256: None,
     });
     Ok(digest)
 }
@@ -1868,6 +1884,7 @@ mod tests {
                 completed_bytes: 24,
                 total_bytes: 48,
                 provider_count: Some(1),
+                sha256: None,
             });
         }
 
@@ -1886,6 +1903,7 @@ mod tests {
             completed_bytes: 48,
             total_bytes: 48,
             provider_count: Some(1),
+            sha256: None,
         });
         snapshot = hub.snapshot();
         assert_eq!(snapshot.len(), 3);
@@ -1909,6 +1927,7 @@ mod tests {
                 completed_bytes: 1,
                 total_bytes: 2,
                 provider_count: None,
+                sha256: None,
             });
         }
         let _ = hub.send(TransferProgress {
@@ -1919,6 +1938,7 @@ mod tests {
             completed_bytes: 0,
             total_bytes: 1,
             provider_count: None,
+            sha256: None,
         });
         let snapshot = hub.snapshot();
         assert_eq!(snapshot.len(), MAX_TRANSFER_STATUS_SNAPSHOT);
