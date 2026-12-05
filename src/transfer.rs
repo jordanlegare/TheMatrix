@@ -34,13 +34,14 @@ pub const CHUNK_SIZE: usize = 24 * 1024;
 /// Bound resume bitmap and per-transfer metadata memory to a few MiB.
 pub const MAX_P2P_V3_CHUNKS: u32 = 4_194_304;
 pub const MATRIX_MAX_FILE_SIZE: usize = 512 * 1024 * 1024;
-/// NIST SP 800-38D limits one AES-GCM invocation to 2^39 - 256 plaintext bits.
-pub const MAX_P2P_FILE_SIZE: u64 = (1_u64 << 36) - 32;
+/// Legacy P2P v2 uses one whole-file buffer and therefore has a conservative
+/// receive limit. New P2P v3 is streamed to disk and has a separate chunk cap.
+pub const MAX_P2P_V2_FILE_SIZE: u64 = MATRIX_MAX_FILE_SIZE as u64;
+pub const MAX_P2P_V2_BUFFER_BYTES: u64 = MAX_P2P_V2_FILE_SIZE + GCM_TAG_LEN as u64;
 const MAX_ENCRYPTED_FILE_SIZE: usize = MATRIX_MAX_FILE_SIZE + GCM_TAG_LEN;
-const MAX_P2P_ENCRYPTED_FILE_SIZE: u64 = MAX_P2P_FILE_SIZE + GCM_TAG_LEN as u64;
 const MAX_CHUNKS: usize = MAX_ENCRYPTED_FILE_SIZE.div_ceil(CHUNK_SIZE);
 const LEGACY_MAX_CHUNKS: usize = MATRIX_MAX_FILE_SIZE.div_ceil(CHUNK_SIZE);
-const MAX_P2P_CHUNKS: u64 = MAX_P2P_ENCRYPTED_FILE_SIZE.div_ceil(CHUNK_SIZE as u64);
+const MAX_P2P_V2_CHUNKS: u64 = MAX_P2P_V2_BUFFER_BYTES.div_ceil(CHUNK_SIZE as u64);
 const MAX_ACTIVE_MATRIX_TRANSFERS: usize = 8;
 const MAX_MATRIX_RECEIVE_BUFFER_BYTES: u64 = MATRIX_MAX_FILE_SIZE as u64 + GCM_TAG_LEN as u64;
 
@@ -772,8 +773,8 @@ fn validate_v2_manifest(total_bytes: u64, encrypted_bytes: u64, total_chunks: u3
 }
 
 fn validate_p2p_manifest(total_bytes: u64, encrypted_bytes: u64, total_chunks: u32) -> Result<()> {
-    if total_bytes > MAX_P2P_FILE_SIZE {
-        bail!("P2P transfer exceeds the maximum size supported by one AES-256-GCM invocation");
+    if total_bytes > MAX_P2P_V2_FILE_SIZE {
+        bail!("legacy P2P v2 exceeds its safe whole-file memory-buffer limit");
     }
     let expected_encrypted = total_bytes
         .checked_add(GCM_TAG_LEN as u64)
@@ -783,7 +784,7 @@ fn validate_p2p_manifest(total_bytes: u64, encrypted_bytes: u64, total_chunks: u
     }
     let expected_chunks = encrypted_bytes.div_ceil(CHUNK_SIZE as u64);
     if total_chunks == 0
-        || total_chunks as u64 > MAX_P2P_CHUNKS
+        || total_chunks as u64 > MAX_P2P_V2_CHUNKS
         || total_chunks as u64 != expected_chunks
     {
         bail!("invalid P2P ciphertext chunk count in transfer manifest");
@@ -802,8 +803,8 @@ fn expected_chunk_len(encrypted_bytes: u64, index: usize) -> Result<usize> {
 }
 
 fn validate_p2p_size(size: u64) -> Result<()> {
-    if size > MAX_P2P_FILE_SIZE {
-        bail!("P2P transfer exceeds the maximum size supported by one AES-256-GCM invocation");
+    if size > MAX_P2P_V2_FILE_SIZE {
+        bail!("legacy P2P v2 exceeds its safe whole-file memory-buffer limit");
     }
     Ok(())
 }
@@ -1860,14 +1861,14 @@ mod tests {
     }
 
     #[test]
-    fn p2p_offer_accepts_files_larger_than_the_matrix_limit() {
-        let total_bytes = MATRIX_MAX_FILE_SIZE as u64 + 1;
-        let encrypted_bytes = total_bytes + GCM_TAG_LEN as u64;
+    fn legacy_p2p_v2_is_capped_at_its_whole_file_buffer_limit() {
+        let total_bytes = MAX_P2P_V2_FILE_SIZE;
+        let encrypted_bytes = MAX_P2P_V2_BUFFER_BYTES;
         let total_chunks = encrypted_bytes.div_ceil(CHUNK_SIZE as u64) as u32;
         let offer = FileOffer {
             protocol_version: 2,
-            transfer_id: "large-p2p-test".to_owned(),
-            filename: "large-file.bin".to_owned(),
+            transfer_id: "bounded-v2-test".to_owned(),
+            filename: "bounded-file.bin".to_owned(),
             total_bytes,
             encrypted_bytes,
             total_chunks,
@@ -1878,16 +1879,13 @@ mod tests {
         };
 
         assert!(validate_file_offer(&offer).is_ok());
-        assert!(validate_v2_manifest(total_bytes, encrypted_bytes, total_chunks).is_err());
-    }
-
-    #[test]
-    fn p2p_manifest_rejects_sizes_beyond_the_aes_gcm_invocation_limit() {
-        let total_bytes = MAX_P2P_FILE_SIZE + 1;
-        let encrypted_bytes = total_bytes + GCM_TAG_LEN as u64;
-        let total_chunks = encrypted_bytes.div_ceil(CHUNK_SIZE as u64) as u32;
-
-        assert!(validate_p2p_manifest(total_bytes, encrypted_bytes, total_chunks).is_err());
+        let oversized = FileOffer {
+            total_bytes: total_bytes + 1,
+            encrypted_bytes: encrypted_bytes + 1,
+            total_chunks: (encrypted_bytes + 1).div_ceil(CHUNK_SIZE as u64) as u32,
+            ..offer
+        };
+        assert!(validate_file_offer(&oversized).is_err());
     }
 
     #[test]
