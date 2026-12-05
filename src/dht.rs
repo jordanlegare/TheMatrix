@@ -1407,21 +1407,44 @@ async fn run_node(
                 let now = unix_time();
                 let expired_peers = peer_directory.expired_untrusted_peer_ids(now);
                 let mut removed_connection = false;
+                let mut expired_peer_ids = Vec::new();
                 for peer_id_text in expired_peers {
                     let Ok(peer_id) = peer_id_text.parse::<libp2p::PeerId>() else { continue; };
-                    let removed = BootstrapRouting {
+                    let removed = (BootstrapRouting {
                         swarm: &mut swarm,
                         peer_directory: &mut peer_directory,
                         bootstrap_ids: &mut bootstrap_ids,
                         bootstrap_addresses: &mut bootstrap_addresses,
                         relay_addresses: &mut relay_addresses,
                         relay_reservations: &mut relay_reservations,
-                    }.withdraw_room_peer(peer_id);
+                    }).withdraw_room_peer(peer_id);
                     if removed {
+                        expired_peer_ids.push(peer_id);
                         active_room_peer_ids.remove(&peer_id);
+                        active_room_peer_owners.remove(&peer_id);
+                        active_room_announcements.remove(&peer_id);
                         connected_peer_ids.remove(&peer_id.to_string());
                         peer_connection_details.remove(&peer_id.to_string());
                         removed_connection = true;
+                    }
+                }
+                for peer_id in expired_peer_ids {
+                    for failed_request in pending_requests_for_peer(
+                        peer_id,
+                        &downloads,
+                        &pending_requests,
+                    ) {
+                        retry_provider(
+                            &mut swarm,
+                            &mut downloads,
+                            &mut pending_requests,
+                            failed_request,
+                            &retry_context,
+                            "Matrix peer announcement expired",
+                        );
+                    }
+                    for (_, found) in pending_discovery_queries.values_mut() {
+                        found.remove(&peer_id);
                     }
                 }
                 let expired_records = peer_directory.expire(now) > 0;
