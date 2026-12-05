@@ -4377,16 +4377,16 @@ fn spawn_completed_download_seeding(
     download_updates: broadcast::Sender<String>,
 ) {
     tokio::spawn(async move {
-        let snapshot = match transfer::create_downloaded_provider_snapshot(
+        let transfer_id = offer.transfer_id.clone();
+        match transfer::create_downloaded_provider_snapshot(
             &data_dir,
             &offer,
             &downloaded_path,
         ).await {
-            Ok(snapshot) => snapshot,
             Err(error) => {
                 warn!(
                     %error,
-                    transfer_id = %offer.transfer_id,
+                    transfer_id = %transfer_id,
                     filename = %offer.filename,
                     "completed P2P download could not be prepared for seeding"
                 );
@@ -4394,57 +4394,60 @@ fn spawn_completed_download_seeding(
                     "Downloaded {}, but this peer could not prepare a seed: {error:#}",
                     offer.filename
                 ));
-                return;
             }
-        };
-
-        let (completed, result) = oneshot::channel();
-        if let Err(error) = command_sender.send(Command::ProvideFile {
-            offer: offer.clone(),
-            path: snapshot.clone(),
-            completed,
-        }).await {
-            warn!(
-                %error,
-                transfer_id = %offer.transfer_id,
-                "DHT worker stopped before registering the completed download as a provider"
-            );
-            if let Err(cleanup_error) = tokio::fs::remove_file(&snapshot).await
-                && cleanup_error.kind() != ErrorKind::NotFound
-            {
-                warn!(%cleanup_error, path = %snapshot.display(), "could not remove unregistered completed-download snapshot");
+            Ok(snapshot) => {
+                let (completed, result) = oneshot::channel();
+                match command_sender.send(Command::ProvideFile {
+                    offer: offer.clone(),
+                    path: snapshot.clone(),
+                    completed,
+                }).await {
+                    Err(error) => {
+                        warn!(
+                            %error,
+                            transfer_id = %transfer_id,
+                            "DHT worker stopped before registering the completed download as a provider"
+                        );
+                        if let Err(cleanup_error) = tokio::fs::remove_file(&snapshot).await
+                            && cleanup_error.kind() != ErrorKind::NotFound
+                        {
+                            warn!(%cleanup_error, path = %snapshot.display(), "could not remove unregistered completed-download snapshot");
+                        }
+                    }
+                    Ok(()) => match result.await {
+                        Ok(Ok(())) => {
+                            info!(
+                                transfer_id = %transfer_id,
+                                filename = %offer.filename,
+                                "completed P2P download is now a local provider"
+                            );
+                            let _ = download_updates.send(format!(
+                                "Now seeding {} as a P2P provider.",
+                                offer.filename
+                            ));
+                        }
+                        Ok(Err(error)) => warn!(
+                            %error,
+                            transfer_id = %transfer_id,
+                            filename = %offer.filename,
+                            "could not register completed P2P download as a provider"
+                        ),
+                        Err(error) => warn!(
+                            %error,
+                            transfer_id = %offer.transfer_id,
+                            filename = %offer.filename,
+                            "provider registration ended before confirming completed-download seeding"
+                        ),
+                    },
+                }
             }
-            return;
         }
 
-        match result.await {
-            Ok(Ok(())) => {
-                info!(
-                    transfer_id = %offer.transfer_id,
-                    filename = %offer.filename,
-                    "completed P2P download is now a local provider"
-                );
-                let _ = download_updates.send(format!(
-                    "Now seeding {} as a P2P provider.",
-                    offer.filename
-                ));
-            }
-            Ok(Err(error)) => warn!(
-                %error,
-                transfer_id = %offer.transfer_id,
-                filename = %offer.filename,
-                "could not register completed P2P download as a provider"
-            ),
-            Err(error) => warn!(
-                %error,
-                transfer_id = %offer.transfer_id,
-                filename = %offer.filename,
-                "provider registration ended before confirming completed-download seeding"
-            ),
-        }
+        let _ = command_sender.send(Command::CompletedDownloadSeedingFinished {
+            transfer_id,
+        }).await;
     });
 }
-
 
 
 const MAX_COMPLETED_TRANSFER_IDS: usize = 10_000;
