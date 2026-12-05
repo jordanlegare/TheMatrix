@@ -13,11 +13,15 @@ use iced::{
 };
 use tokio::sync::{broadcast, watch};
 
+const MAX_ROOM_OFFER_INVENTORY: usize = 2_500;
+const MAX_AUTOMATIC_PROVIDER_SEARCHES: usize = 32;
+const MAX_EVENT_LOG_ENTRIES: usize = 2_000;
+
 use crate::{
     dht::DhtHandle,
     matrix::{
-        InviteStatus, MatrixController, MemberPresence, RoomMemberInfo, RoomSnapshot,
-        RoomTimelineContent, RoomTimelineEntry, RoomUpdate,
+        InviteStatus, MatrixController, MemberPresence, RoomFileOffer, RoomMemberInfo,
+        RoomSnapshot, RoomTimelineContent, RoomTimelineEntry, RoomUpdate,
     },
     transfer::{FileOffer, TransferDirection, TransferPhase, TransferProgress},
 };
@@ -148,6 +152,7 @@ pub struct App {
     connected_peer_ids: HashSet<String>,
     peer_connection_details: HashMap<String, (bool, u64)>,
     room_timeline: Vec<RoomTimelineEntry>,
+    peer_offers: Vec<RoomFileOffer>,
     room_events: Option<broadcast::Receiver<RoomUpdate>>,
     matrix: Option<MatrixController>,
     dht: Option<DhtHandle>,
@@ -206,6 +211,7 @@ impl Default for App {
             connected_peer_ids: HashSet::new(),
             peer_connection_details: HashMap::new(),
             room_timeline: Vec::new(),
+            peer_offers: Vec::new(),
             room_events: None,
             matrix: None,
             dht: None,
@@ -284,7 +290,15 @@ impl App {
     fn set_status(&mut self, message: impl Into<String>) {
         let message = message.into();
         self._status = message.clone();
+        self.record_event(message);
+    }
+
+    fn record_event(&mut self, message: String) {
         self.event_log.push(message);
+        if self.event_log.len() > MAX_EVENT_LOG_ENTRIES {
+            let excess = self.event_log.len() - MAX_EVENT_LOG_ENTRIES;
+            self.event_log.drain(0..excess);
+        }
     }
 }
 
@@ -654,6 +668,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             state.connected_peer_ids.clear();
             state.peer_connection_details.clear();
             state.room_timeline.clear();
+            state.peer_offers.clear();
             state.busy = true;
             state.room_transition_pending = true;
             state.set_status("Creating encrypted room…".to_owned());
@@ -693,6 +708,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             state.peer_ids_by_user.clear();
             state.connected_peer_ids.clear();
             state.room_timeline.clear();
+            state.peer_offers.clear();
             state.busy = true;
             state.room_transition_pending = true;
             state.set_status("Joining room and enabling end-to-end encryption…".to_owned());
@@ -732,6 +748,9 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 state.room_timeline = snapshot.timeline;
                 for entry in pending_updates {
                     append_timeline_entry(&mut state.room_timeline, entry);
+                }
+                for offer in snapshot.offers {
+                    upsert_room_offer(&mut state.peer_offers, offer);
                 }
 
                 let mut tasks = Vec::new();
@@ -900,19 +919,39 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             for update in updates {
                 match update {
                     RoomUpdate::Timeline(entry) => {
-                        let offer = if state.downloads_window.is_some() && entry.sender != state.user_id {
+                        let inventory_offer = if entry.sender != state.user_id {
                             match &entry.content {
-                                RoomTimelineContent::FileShared { p2p_offer: Some(offer), .. } => Some(offer.clone()),
+                                RoomTimelineContent::FileShared { p2p_offer: Some(offer), .. } => {
+                                    Some(RoomFileOffer {
+                                        sender: entry.sender.clone(),
+                                        offer: offer.clone(),
+                                    })
+                                }
                                 _ => None,
                             }
                         } else {
                             None
                         };
                         if append_timeline_entry(&mut state.room_timeline, entry)
-                            && let Some(offer) = offer
-                            && auto_discovered_ids.insert(offer.transfer_id.clone())
+                            && let Some(item) = inventory_offer
                         {
-                            auto_discover_offers.push(offer);
+                            let offer = item.offer.clone();
+                            upsert_room_offer(&mut state.peer_offers, item);
+                            if state.downloads_window.is_some()
+                                && auto_discovered_ids.insert(offer.transfer_id.clone())
+                            {
+                                auto_discover_offers.push(offer);
+                            }
+                        }
+                    }
+                    RoomUpdate::PeerOffer { sender, offer } => {
+                        let item = RoomFileOffer { sender, offer };
+                        let discovered = item.offer.clone();
+                        upsert_room_offer(&mut state.peer_offers, item);
+                        if state.downloads_window.is_some()
+                            && auto_discovered_ids.insert(discovered.transfer_id.clone())
+                        {
+                            auto_discover_offers.push(discovered);
                         }
                     }
                     RoomUpdate::Members(members) => state.room_members = members,
@@ -942,6 +981,8 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                         state.peer_ids_by_user.clear();
                         state.peer_capabilities_by_id.clear();
                         state.peer_connection_details.clear();
+                        state.room_timeline.clear();
+                        state.peer_offers.clear();
                         state.room_id = room_id.clone();
                         state.room_id_copy_field = room_id;
                         state.room_selection_changed = true;
@@ -2038,20 +2079,24 @@ fn diagnostics_report(state: &App) -> String {
     report
 }
 
+fn upsert_room_offer(offers: &mut Vec<RoomFileOffer>, item: RoomFileOffer) -> bool {
+    if offers.iter().any(|existing| existing.offer.transfer_id == item.offer.transfer_id) {
+        return false;
+    }
+    offers.push(item);
+    if offers.len() > MAX_ROOM_OFFER_INVENTORY {
+        let excess = offers.len() - MAX_ROOM_OFFER_INVENTORY;
+        offers.drain(0..excess);
+    }
+    true
+}
+
 fn p2p_offers(state: &App) -> Vec<FileOffer> {
-    let mut seen = HashSet::new();
-    state.room_timeline.iter().filter_map(|entry| {
-        if entry.sender == state.user_id { return None; }
-        let offer = match &entry.content {
-            RoomTimelineContent::FileShared { p2p_offer: Some(offer), .. } => offer,
-            _ => return None,
-        };
-        seen.insert(offer.transfer_id.clone()).then(|| offer.clone())
-    }).collect()
+    state.peer_offers.iter().map(|item| item.offer.clone()).collect()
 }
 
 fn provider_discovery_tasks(dht: DhtHandle, offers: Vec<FileOffer>) -> Vec<Task<Message>> {
-    offers.into_iter().map(|offer| {
+    offers.into_iter().take(MAX_AUTOMATIC_PROVIDER_SEARCHES).map(|offer| {
         let dht = dht.clone();
         Task::perform(
             async move {
@@ -2064,11 +2109,9 @@ fn provider_discovery_tasks(dht: DhtHandle, offers: Vec<FileOffer>) -> Vec<Task<
 }
 
 fn p2p_offer_for_transfer(state: &App, transfer_id: &str) -> Option<FileOffer> {
-    state.room_timeline.iter().find_map(|entry| match &entry.content {
-        RoomTimelineContent::FileShared { p2p_offer: Some(offer), .. }
-            if offer.transfer_id == transfer_id => Some(offer.clone()),
-        _ => None,
-    })
+    state.peer_offers.iter()
+        .find(|item| item.offer.transfer_id == transfer_id)
+        .map(|item| item.offer.clone())
 }
 
 fn transfer_eta_label(state: &App, progress: &TransferProgress) -> String {
@@ -2225,11 +2268,10 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
     };
 
     let offer_rows = offers.iter().fold(column![], |list, offer| {
-        let sender = state.room_timeline.iter().find_map(|entry| match &entry.content {
-            RoomTimelineContent::FileShared { p2p_offer: Some(candidate), .. }
-                if candidate.transfer_id == offer.transfer_id => Some(entry.sender.clone()),
-            _ => None,
-        }).unwrap_or_else(|| "Room peer".to_owned());
+        let sender = state.peer_offers.iter()
+            .find(|item| item.offer.transfer_id == offer.transfer_id)
+            .map(|item| item.sender.clone())
+            .unwrap_or_else(|| "Room peer".to_owned());
         let progress = state.transfer_queue.iter()
             .find(|item| item.transfer_id == offer.transfer_id);
         let provider_count = progress.and_then(|item| item.provider_count);
@@ -2560,7 +2602,7 @@ fn alert_view(state: &App) -> Element<'_, Message> {
 }
 
 fn show_alert(state: &mut App, title: &str, error: &str) -> Task<Message> {
-    state.event_log.push(format!("{title}\n{error}"));
+    state.record_event(format!("{title}\n{error}"));
     if state.alert_window.is_some() {
         Task::none()
     } else {
@@ -2782,43 +2824,53 @@ mod downloads_tests {
     }
 
     #[test]
-    fn inventory_deduplicates_peer_offers_and_hides_local_shares() {
-        let mut state = App {
-            user_id: "@local:example.org".to_owned(),
-            ..App::default()
+    fn replayed_offer_inventory_is_independent_of_visible_timeline() {
+        let mut state = App::default();
+        let offer = test_offer("history-only-transfer");
+        let item = RoomFileOffer {
+            sender: "@peer:example.org".to_owned(),
+            offer: offer.clone(),
         };
-        let offer = test_offer("remote-transfer");
-        state.room_timeline = vec![
-            RoomTimelineEntry {
-                event_id: "$one".to_owned(),
-                sender: "@peer:example.org".to_owned(),
-                content: RoomTimelineContent::FileShared {
-                    filename: offer.filename.clone(),
-                    total_bytes: offer.total_bytes,
-                    p2p_offer: Some(offer.clone()),
-                },
-            },
-            RoomTimelineEntry {
-                event_id: "$duplicate".to_owned(),
-                sender: "@peer:example.org".to_owned(),
-                content: RoomTimelineContent::FileShared {
-                    filename: offer.filename.clone(),
-                    total_bytes: offer.total_bytes,
-                    p2p_offer: Some(offer.clone()),
-                },
-            },
-            RoomTimelineEntry {
-                event_id: "$local".to_owned(),
-                sender: "@local:example.org".to_owned(),
-                content: RoomTimelineContent::FileShared {
-                    filename: "own.bin".to_owned(),
-                    total_bytes: 12,
-                    p2p_offer: Some(test_offer("local-transfer")),
-                },
-            },
-        ];
+
+        assert!(upsert_room_offer(&mut state.peer_offers, item.clone()));
+        assert!(!upsert_room_offer(&mut state.peer_offers, item));
+        assert!(state.room_timeline.is_empty());
+
         let offers = p2p_offers(&state);
         assert_eq!(offers.len(), 1);
-        assert_eq!(offers[0].transfer_id, "remote-transfer");
+        assert_eq!(offers[0].transfer_id, "history-only-transfer");
+        assert_eq!(
+            p2p_offer_for_transfer(&state, "history-only-transfer")
+                .expect("historical offer is downloadable").transfer_id,
+            offer.transfer_id
+        );
+    }
+
+    #[test]
+    fn room_offer_inventory_keeps_a_bounded_recent_window() {
+        let mut offers = Vec::new();
+        for index in 0..=MAX_ROOM_OFFER_INVENTORY {
+            assert!(upsert_room_offer(
+                &mut offers,
+                RoomFileOffer {
+                    sender: "@peer:example.org".to_owned(),
+                    offer: test_offer(&format!("offer-{index}")),
+                },
+            ));
+        }
+        assert_eq!(offers.len(), MAX_ROOM_OFFER_INVENTORY);
+        assert!(!offers.iter().any(|item| item.offer.transfer_id == "offer-0"));
+        assert!(offers.iter().any(|item| item.offer.transfer_id == format!("offer-{MAX_ROOM_OFFER_INVENTORY}")));
+    }
+
+    #[test]
+    fn activity_log_discards_oldest_entries_at_its_limit() {
+        let mut state = App::default();
+        for index in 0..=MAX_EVENT_LOG_ENTRIES {
+            state.record_event(format!("event-{index}"));
+        }
+        assert_eq!(state.event_log.len(), MAX_EVENT_LOG_ENTRIES);
+        assert_eq!(state.event_log.first().map(String::as_str), Some("event-1"));
+        assert_eq!(state.event_log.last().map(String::as_str), Some("event-2000"));
     }
 }
