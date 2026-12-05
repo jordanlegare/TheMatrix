@@ -3929,6 +3929,59 @@ async fn load_completed_transfer_ids(path: &Path) -> Result<CompletedTransferJou
     Ok(journal)
 }
 
+async fn load_pending_matrix_fallback_ids(path: &Path) -> Result<HashSet<String>> {
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(error) => return Err(error).context("could not read pending Matrix fallback journal"),
+    };
+    let ids: Vec<String> = serde_json::from_slice(&bytes)
+        .context("pending Matrix fallback journal is not valid JSON")?;
+    Ok(ids.into_iter()
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+        .take(MAX_PENDING_MATRIX_FALLBACKS)
+        .collect())
+}
+
+async fn save_pending_matrix_fallback_ids(path: &Path, ids: &HashSet<String>) -> Result<()> {
+    if ids.len() > MAX_PENDING_MATRIX_FALLBACKS {
+        bail!("pending Matrix fallback journal exceeds its configured capacity");
+    }
+    let mut ordered_ids = ids.iter().cloned().collect::<Vec<_>>();
+    ordered_ids.sort_unstable();
+    let bytes = serde_json::to_vec_pretty(&ordered_ids)
+        .context("could not serialize pending Matrix fallback IDs")?;
+    let temporary = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+    tokio::fs::write(&temporary, bytes).await
+        .context("could not write pending Matrix fallback journal")?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(error) = std::fs::set_permissions(
+            &temporary,
+            std::fs::Permissions::from_mode(0o600),
+        ) {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(error).context("could not restrict pending Matrix fallback journal permissions");
+        }
+    }
+
+    #[cfg(windows)]
+    if tokio::fs::try_exists(path).await.unwrap_or(false) {
+        if let Err(error) = tokio::fs::remove_file(path).await {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(error).context("could not replace pending Matrix fallback journal");
+        }
+    }
+
+    if let Err(error) = tokio::fs::rename(&temporary, path).await {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(error).context("could not atomically update pending Matrix fallback journal");
+    }
+    Ok(())
+}
+
 async fn save_completed_transfer_ids(path: &Path, ids: &CompletedTransferJournal) -> Result<()> {
     let ordered_ids = ids.insertion_order.iter().cloned().collect::<Vec<_>>();
     let bytes = serde_json::to_vec_pretty(&ordered_ids)
