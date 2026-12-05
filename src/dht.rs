@@ -717,6 +717,26 @@ struct DownloadState {
     manual: bool,
 }
 
+#[cfg(test)]
+fn pending_provider_queue_is_deduplicated_and_bounded() {
+    let mut pending = Vec::new();
+    let provider = ("a".repeat(64), 3);
+    assert!(queue_pending_provider(&mut pending, provider.clone()));
+    assert!(!queue_pending_provider(&mut pending, provider.clone()));
+    assert_eq!(pending.len(), 1);
+
+    for index in 0..MAX_PENDING_PROVIDER_PUBLICATIONS {
+        let digest = format!("{index:064x}");
+        queue_pending_provider(&mut pending, (digest, 2));
+    }
+    assert_eq!(pending.len(), MAX_PENDING_PROVIDER_PUBLICATIONS);
+    assert!(!queue_pending_provider(
+        &mut pending,
+        ("f".repeat(64), 2),
+    ));
+    assert_eq!(pending.len(), MAX_PENDING_PROVIDER_PUBLICATIONS);
+}
+
 fn active_download_slots_used(
     downloads: &HashMap<String, DownloadState>,
     pending_offer_queries: &HashMap<kad::QueryId, (FileOffer, u8, bool)>,
@@ -4013,12 +4033,34 @@ fn promote_to_server(swarm: &mut libp2p::Swarm<Behaviour>) {
     swarm.behaviour_mut().kademlia.set_mode(Some(kad::Mode::Server));
 }
 
+fn queue_pending_provider(
+    pending_providers: &mut Vec<(String, u8)>,
+    provider: (String, u8),
+) -> bool {
+    if pending_providers.contains(&provider) {
+        return false;
+    }
+    if pending_providers.len() >= MAX_PENDING_PROVIDER_PUBLICATIONS {
+        warn!(
+            digest = %provider.0,
+            protocol_version = provider.1,
+            "pending Kademlia provider publication queue is full"
+        );
+        return false;
+    }
+    pending_providers.push(provider);
+    true
+}
+
 fn publish_pending_providers(
     swarm: &mut libp2p::Swarm<Behaviour>,
     pending_providers: &mut Vec<(String, u8)>,
     pending_queries: &mut HashMap<kad::QueryId, (String, u8)>,
 ) {
-    let queued = std::mem::take(pending_providers);
+    let available = MAX_ACTIVE_PROVIDER_PUBLICATION_QUERIES
+        .saturating_sub(pending_queries.len());
+    let take = available.min(pending_providers.len());
+    let queued = pending_providers.drain(..take).collect::<Vec<_>>();
     for (digest, protocol_version) in queued {
         match swarm.behaviour_mut().kademlia.start_providing(provider_key(&digest, protocol_version)) {
             Ok(query) => {
@@ -4026,7 +4068,7 @@ fn publish_pending_providers(
                 info!(?query, %digest, protocol_version, "announced queued file provider in Kademlia");
             }
             Err(error) => {
-                pending_providers.push((digest.clone(), protocol_version));
+                queue_pending_provider(pending_providers, (digest.clone(), protocol_version));
                 warn!(%error, %digest, protocol_version, "could not announce queued file provider; retained for retry");
             }
         }
