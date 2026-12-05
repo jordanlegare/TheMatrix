@@ -2719,7 +2719,6 @@ mod downloads_tests {
             content: RoomTimelineContent::FileShared {
                 filename: "sample.bin".to_owned(),
                 total_bytes: 5_000,
-                p2p_offer: Some(test_offer("timeline-offer")),
             },
         };
 
@@ -2905,7 +2904,6 @@ mod downloads_tests {
             content: RoomTimelineContent::FileShared {
                 filename: "unapproved.bin".to_owned(),
                 total_bytes: 5_000,
-                p2p_offer: Some(test_offer("unapproved-transfer")),
             },
         });
 
