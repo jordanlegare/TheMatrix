@@ -37,6 +37,7 @@ const DHT_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_BOOTSTRAP/1 ";
 const DHT_RELAY_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_RELAY/1 ";
 const DHT_CANDIDATE_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_CANDIDATE/1 ";
 const P2P_FALLBACK_REQUEST_PREFIX: &str = "THEMATRIX_P2P_FALLBACK/1 REQUEST ";
+const P2P_FALLBACK_COMPLETE_PREFIX: &str = "THEMATRIX_P2P_FALLBACK/1 COMPLETE ";
 const MAX_ROOM_HISTORY_REPLAY_PAGES: usize = 25;
 const ROOM_HISTORY_REPLAY_PAGE_SIZE: u32 = 100;
 
@@ -46,7 +47,6 @@ pub enum RoomTimelineContent {
     FileShared {
         filename: String,
         total_bytes: u64,
-        p2p_offer: Option<transfer::FileOffer>,
     },
 }
 
@@ -55,6 +55,19 @@ pub struct RoomTimelineEntry {
     pub event_id: String,
     pub sender: String,
     pub content: RoomTimelineContent,
+}
+
+#[derive(Debug, Clone)]
+pub struct RoomFileOffer {
+    pub sender: String,
+    pub offer: transfer::FileOffer,
+}
+
+#[derive(Debug, Clone)]
+pub struct RoomPeerInfo {
+    pub user_id: String,
+    pub peer_id: String,
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,11 +110,14 @@ pub struct RoomMemberInfo {
 pub struct RoomSnapshot {
     pub members: Vec<RoomMemberInfo>,
     pub timeline: Vec<RoomTimelineEntry>,
+    pub offers: Vec<RoomFileOffer>,
 }
 
 #[derive(Debug, Clone)]
 pub enum RoomUpdate {
     Timeline(RoomTimelineEntry),
+    PeerOffer { sender: String, offer: transfer::FileOffer },
+    PeerSnapshot(Vec<RoomPeerInfo>),
     Members(Vec<RoomMemberInfo>),
     MemberPresence { user_id: String, presence: MemberPresence },
     PeerAnnouncement { user_id: String, peer_id: String, online: bool, capabilities: Vec<String> },
@@ -120,7 +136,8 @@ struct RoomPeerTracker {
 struct DhtAnnouncementTargets {
     peers: mpsc::Sender<discovery::RoomPeerUpdate>,
     offers: mpsc::Sender<transfer::FileOffer>,
-    fallback_requests: mpsc::Sender<(String, String)>,
+    fallback_requests: mpsc::Sender<(String, String, String)>,
+    fallback_completions: mpsc::Sender<(String, String, String)>,
 }
 
 #[derive(Clone)]
@@ -134,7 +151,7 @@ pub struct MatrixController {
     dht_snapshot_room_id: Arc<RwLock<Option<String>>>,
     tracker_update_lock: Arc<Mutex<()>>,
     room_updates: broadcast::Sender<RoomUpdate>,
-    transfer_updates: broadcast::Sender<transfer::TransferProgress>,
+    transfer_updates: transfer::TransferUpdateHub,
     packet_receiver: PacketReceiver,
     data_dir: PathBuf,
     downloads_dir: PathBuf,
@@ -213,7 +230,7 @@ impl MatrixController {
         let tracker_update_lock = Arc::new(Mutex::new(()));
         let room_id = Arc::new(RwLock::new(None));
         let (room_updates, _) = broadcast::channel(256);
-        let (transfer_updates, _) = broadcast::channel(256);
+        let transfer_updates = transfer::TransferUpdateHub::new(256);
 
         let downloads_dir = dirs::download_dir()
             .unwrap_or_else(|| data_dir.join("Downloads").to_path_buf())
@@ -454,6 +471,10 @@ impl MatrixController {
         self.transfer_updates.subscribe()
     }
 
+    pub fn transfer_status_snapshot(&self) -> Vec<(std::time::Instant, transfer::TransferProgress)> {
+        self.transfer_updates.snapshot()
+    }
+
     pub fn active_room_id(&self) -> Option<String> {
         self.room_id
             .read()
@@ -506,7 +527,7 @@ impl MatrixController {
     pub async fn room_snapshot(&self) -> Result<RoomSnapshot> {
         let room_id = self.current_room_id()?;
         let room = self.client.get_room(&room_id).context("selected room is not available")?;
-        let members = self.replay_dht_announcements().await?;
+        let (members, offers) = self.replay_dht_announcements().await?;
 
         // Matrix returns a backwards-paginated chunk newest-first. Reverse it for
         // normal top-to-bottom conversation order in the desktop window.
@@ -534,7 +555,7 @@ impl MatrixController {
             }
         }
 
-        Ok(RoomSnapshot { members, timeline })
+        Ok(RoomSnapshot { members, timeline, offers })
     }
 
     pub async fn send_chat_message(&self, body: &str) -> Result<()> {
@@ -655,35 +676,65 @@ impl MatrixController {
 
     pub async fn send_dht_announcement(&self, message: &str) -> Result<()> {
         let room_id = self.current_room_id()?;
+        self.send_dht_announcement_in_room(&room_id, message).await
+    }
+
+    async fn send_dht_announcement_in_room(
+        &self,
+        room_id: &OwnedRoomId,
+        message: &str,
+    ) -> Result<()> {
         // This is an internal control-plane send from the DHT worker. Do not
         // refresh room membership here: membership reconciliation can wait for
         // an acknowledgement from that same worker, creating a worker/lock
         // cycle that stalls chat sends and prevents shutdown from leaving the room.
-        let room = self.client.get_room(&room_id).context("selected room is not available")?;
+        let room = self.client.get_room(room_id).context("target Matrix room is not available")?;
         room.enable_encryption().await?;
         room.send(RoomMessageEventContent::text_plain(message.to_owned()))
             .await
-            .context("could not publish the DHT bootstrap announcement to the encrypted Matrix room")?;
+            .context("could not publish the DHT control message to its originating encrypted Matrix room")?;
         Ok(())
     }
 
-    pub async fn request_matrix_fallback(&self, transfer_id: &str) -> Result<()> {
+    pub async fn request_matrix_fallback(
+        &self,
+        transfer_id: &str,
+        origin_room_id: &str,
+    ) -> Result<()> {
         if uuid::Uuid::parse_str(transfer_id).is_err() {
             bail!("invalid transfer ID in Matrix fallback request");
         }
+        let room_id = origin_room_id.parse::<OwnedRoomId>()
+            .context("Matrix fallback request has no valid origin room ID")?;
         let body = format!("{P2P_FALLBACK_REQUEST_PREFIX}{transfer_id}");
-        self.send_dht_announcement(&body).await
+        self.send_dht_announcement_in_room(&room_id, &body).await
+    }
+
+    pub async fn acknowledge_matrix_fallback(
+        &self,
+        transfer_id: &str,
+        origin_room_id: &str,
+    ) -> Result<()> {
+        if uuid::Uuid::parse_str(transfer_id).is_err() {
+            bail!("invalid transfer ID in Matrix fallback completion acknowledgement");
+        }
+        let room_id = origin_room_id.parse::<OwnedRoomId>()
+            .context("Matrix fallback acknowledgement has no valid origin room ID")?;
+        let body = format!("{P2P_FALLBACK_COMPLETE_PREFIX}{transfer_id}");
+        self.send_dht_announcement_in_room(&room_id, &body).await
     }
 
     pub async fn send_p2p_matrix_fallback(
         &self,
         offer: &transfer::FileOffer,
         encrypted_snapshot: &Path,
+        origin_room_id: &str,
     ) -> Result<()> {
         if offer.total_bytes > transfer::MATRIX_MAX_FILE_SIZE as u64 {
             bail!("Matrix fallback is limited to 512 MiB; this P2P transfer is too large");
         }
-        let room_id = self.current_room_id()?;
+        let room_id = origin_room_id.parse::<OwnedRoomId>()
+            .context("Matrix fallback send has no valid origin room ID")?;
         self.ensure_all_members_authorized(&room_id).await?;
         let plaintext = transfer::materialize_p2p_snapshot(
             &self.data_dir,
@@ -757,12 +808,14 @@ impl MatrixController {
         &self,
         peers: mpsc::Sender<discovery::RoomPeerUpdate>,
         offers: mpsc::Sender<transfer::FileOffer>,
-        fallback_requests: mpsc::Sender<(String, String)>,
+        fallback_requests: mpsc::Sender<(String, String, String)>,
+        fallback_completions: mpsc::Sender<(String, String, String)>,
     ) {
         let targets = DhtAnnouncementTargets {
             peers: peers.clone(),
             offers: offers.clone(),
             fallback_requests: fallback_requests.clone(),
+            fallback_completions: fallback_completions.clone(),
         };
         if let Ok(mut applied_room) = self.dht_snapshot_room_id.write() {
             // A newly attached or restarted worker has not installed a room
@@ -784,6 +837,7 @@ impl MatrixController {
             let peers = peers.clone();
             let offers = offers.clone();
             let fallback_requests = fallback_requests.clone();
+            let fallback_completions = fallback_completions.clone();
             let allowed_users = allowed_users.clone();
             let active_room = active_room.clone();
             let tracker = tracker.clone();
@@ -852,12 +906,30 @@ impl MatrixController {
                     } else if self_user_id.as_deref() != Some(user_id.as_str())
                         && let Some(transfer_id) = parse_p2p_fallback_request(body)
                     {
-                        let _ = fallback_requests.send((transfer_id, user_id)).await;
+                        let _ = fallback_requests.send((
+                            transfer_id,
+                            user_id,
+                            room.room_id().to_string(),
+                        )).await;
                     } else if self_user_id.as_deref() != Some(user_id.as_str())
-                        && packet_receiver.auto_download_enabled()
-                        && let Some(offer) = transfer::parse_p2p_offer(body)
+                        && let Some(transfer_id) = parse_p2p_fallback_completion(body)
                     {
-                        let _ = offers.send(offer).await;
+                        let _ = fallback_completions.send((
+                            transfer_id,
+                            user_id,
+                            room.room_id().to_string(),
+                        )).await;
+                    } else if self_user_id.as_deref() != Some(user_id.as_str())
+                        && let Some(mut offer) = transfer::parse_p2p_offer(body)
+                    {
+                        offer.origin_room_id = Some(room.room_id().to_string());
+                        let _ = room_updates.send(RoomUpdate::PeerOffer {
+                            sender: user_id,
+                            offer: offer.clone(),
+                        });
+                        if packet_receiver.auto_download_enabled() {
+                            let _ = offers.send(offer).await;
+                        }
                     }
                 }
             }
@@ -873,7 +945,7 @@ impl MatrixController {
         });
     }
 
-    async fn replay_dht_announcements(&self) -> Result<Vec<RoomMemberInfo>> {
+    async fn replay_dht_announcements(&self) -> Result<(Vec<RoomMemberInfo>, Vec<RoomFileOffer>)> {
         let _guard = self.tracker_update_lock.lock().await;
         let room_id = self.current_room_id()?;
         let room = self.client.get_room(&room_id)
@@ -906,9 +978,6 @@ impl MatrixController {
         // were removed since the last sync. It seeds the current joined-user set
         // before any historical message can be considered authoritative.
         let members = self.refresh_room_members_locked(&room).await?;
-        let Some(targets) = targets else {
-            return Ok(members);
-        };
         let joined_users = self.room_peer_tracker
             .read()
             .map_err(|_| anyhow::anyhow!("room peer tracker lock poisoned"))?
@@ -926,6 +995,7 @@ impl MatrixController {
         let mut peer_ids_by_user: HashMap<String, HashSet<String>> = HashMap::new();
         let mut replayed_offers = Vec::new();
         let mut replayed_fallback_requests = Vec::new();
+        let mut replayed_fallback_completions = Vec::new();
 
         for _ in 0..MAX_ROOM_HISTORY_REPLAY_PAGES {
             let mut options = MessagesOptions::backward();
@@ -962,28 +1032,28 @@ impl MatrixController {
                     }
                     let online = announcement.kind == discovery::AnnouncementKind::Announce
                         && announcement.lease_is_active();
-                    let capabilities = negotiated_peer_capabilities(&announcement);
                     if online {
                         peer_ids_by_user.entry(user_id.clone())
                             .or_default().insert(announcement.peer_id.clone());
                         announcements.push(announcement.clone());
                     }
-                    let _ = self.room_updates.send(RoomUpdate::PeerAnnouncement {
-                        user_id,
-                        peer_id: announcement.peer_id.clone(),
-                        online,
-                        capabilities,
-                    });
                 } else if own_user.as_deref() != Some(user_id.as_str())
                     && let Some(transfer_id) = parse_p2p_fallback_request(body)
                 {
-                    replayed_fallback_requests.push((transfer_id, user_id));
+                    replayed_fallback_requests.push((transfer_id, user_id, room_id.to_string()));
                 } else if own_user.as_deref() != Some(user_id.as_str())
-                    && self.packet_receiver.auto_download_enabled()
-                    && let Some(offer) = transfer::parse_p2p_offer(body)
+                    && let Some(transfer_id) = parse_p2p_fallback_completion(body)
+                {
+                    replayed_fallback_completions.push((transfer_id, user_id, room_id.to_string()));
+                } else if own_user.as_deref() != Some(user_id.as_str())
+                    && let Some(mut offer) = transfer::parse_p2p_offer(body)
                     && seen_transfers.insert(offer.transfer_id.clone())
                 {
-                    replayed_offers.push(offer);
+                    offer.origin_room_id = Some(room_id.to_string());
+                    replayed_offers.push(RoomFileOffer {
+                        sender: user_id,
+                        offer,
+                    });
                 }
             }
 
@@ -996,6 +1066,16 @@ impl MatrixController {
             cursor = Some(next_cursor);
         }
 
+        // The pages were read newest-first. Keep the inventory in chronological
+        // order so later live offers can evict the oldest entries from its front.
+        replayed_offers.reverse();
+
+        let peer_snapshot = announcements.iter().map(|announcement| RoomPeerInfo {
+            user_id: announcement.matrix_user_id.clone(),
+            peer_id: announcement.peer_id.clone(),
+            capabilities: negotiated_peer_capabilities(announcement),
+        }).collect::<Vec<_>>();
+
         // This is a replacement, not an additive replay. A selected-room change
         // must remove peers left over from the previous room before dialing the
         // new room's current members.
@@ -1006,28 +1086,48 @@ impl MatrixController {
             tracker.joined_users = joined_users;
             tracker.peer_ids_by_user = peer_ids_by_user;
         }
-        let (completed, applied) = oneshot::channel();
-        targets.peers.send(discovery::RoomPeerUpdate::Snapshot {
-            room_id: room_id.to_string(),
-            announcements,
-            completed,
-        }).await.context("DHT worker stopped before accepting the room peer snapshot")?;
-        applied.await.context("DHT worker stopped while applying the room peer snapshot")?;
-        *self.dht_snapshot_room_id.write()
-            .map_err(|_| anyhow::anyhow!("DHT applied-room lock poisoned"))? =
-            Some(room_id.to_string());
+        if let Some(targets) = targets.as_ref() {
+            let (completed, applied) = oneshot::channel();
+            targets.peers.send(discovery::RoomPeerUpdate::Snapshot {
+                room_id: room_id.to_string(),
+                announcements,
+                completed,
+            }).await.context("DHT worker stopped before accepting the room peer snapshot")?;
+            applied.await.context("DHT worker stopped while applying the room peer snapshot")?;
+            *self.dht_snapshot_room_id.write()
+                .map_err(|_| anyhow::anyhow!("DHT applied-room lock poisoned"))? =
+                Some(room_id.to_string());
 
-        for (transfer_id, sender) in replayed_fallback_requests {
-            if targets.fallback_requests.send((transfer_id, sender)).await.is_err() {
-                break;
+            // A completion acknowledgement supersedes a stale request in this
+            // same history window; do not re-send a fallback already received.
+            replayed_fallback_requests.retain(|(transfer_id, sender, request_room)| {
+                !replayed_fallback_completions.iter().any(|(completed_id, completed_sender, completed_room)| {
+                    completed_id == transfer_id && completed_sender == sender && completed_room == request_room
+                })
+            });
+            for (transfer_id, sender, request_room) in replayed_fallback_requests {
+                if targets.fallback_requests.send((transfer_id, sender, request_room)).await.is_err() {
+                    break;
+                }
+            }
+            for (transfer_id, sender, request_room) in replayed_fallback_completions {
+                if targets.fallback_completions.send((transfer_id, sender, request_room)).await.is_err() {
+                    break;
+                }
+            }
+            if self.packet_receiver.auto_download_enabled() {
+                for item in replayed_offers.iter().rev() {
+                    if targets.offers.send(item.offer.clone()).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
-        for offer in replayed_offers {
-            if targets.offers.send(offer).await.is_err() {
-                break;
-            }
-        }
-        Ok(members)
+
+        // Replace the UI's peer list in one event. Replaying hundreds of signed
+        // announcements individually can overflow the 256-event broadcast ring.
+        let _ = self.room_updates.send(RoomUpdate::PeerSnapshot(peer_snapshot));
+        Ok((members, replayed_offers))
     }
 
     async fn refresh_room_members(
@@ -1219,6 +1319,11 @@ async fn publish_membership_withdrawals(
     }
 }
 
+fn parse_p2p_fallback_completion(body: &str) -> Option<String> {
+    let transfer_id = body.strip_prefix(P2P_FALLBACK_COMPLETE_PREFIX)?.trim();
+    uuid::Uuid::parse_str(transfer_id).ok().map(|id| id.to_string())
+}
+
 fn parse_p2p_fallback_request(body: &str) -> Option<String> {
     let transfer_id = body.strip_prefix(P2P_FALLBACK_REQUEST_PREFIX)?.trim();
     uuid::Uuid::parse_str(transfer_id).ok().map(|id| id.to_string())
@@ -1226,16 +1331,14 @@ fn parse_p2p_fallback_request(body: &str) -> Option<String> {
 
 fn timeline_entry(event_id: String, sender: String, body: &str) -> Option<RoomTimelineEntry> {
     if let Some((filename, total_bytes)) = transfer::file_manifest(body) {
-        // Retain the validated P2P offer for explicit downloads from the UI.
-        // Matrix-only file shares remain visible, without claiming P2P availability.
-        let p2p_offer = transfer::parse_p2p_offer(body);
+        // Matrix-only file shares remain visible; trusted P2P offers are
+        // separately populated by the authorized room tracker.
         return Some(RoomTimelineEntry {
             event_id,
             sender,
             content: RoomTimelineContent::FileShared {
                 filename,
                 total_bytes,
-                p2p_offer,
             },
         });
     }
@@ -1251,6 +1354,7 @@ fn timeline_entry(event_id: String, sender: String, body: &str) -> Option<RoomTi
         || body.starts_with(DHT_RELAY_ANNOUNCEMENT_PREFIX)
         || body.starts_with(DHT_CANDIDATE_ANNOUNCEMENT_PREFIX)
         || body.starts_with(P2P_FALLBACK_REQUEST_PREFIX)
+        || body.starts_with(P2P_FALLBACK_COMPLETE_PREFIX)
         || body.trim().is_empty()
     {
         return None;
@@ -1385,6 +1489,23 @@ mod tests {
             issued_at: 1,
             expires_at: 901,
         }
+    }
+
+    #[test]
+    fn fallback_request_and_completion_control_messages_parse_only_valid_ids() {
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let request = format!("{}{}", super::P2P_FALLBACK_REQUEST_PREFIX, transfer_id);
+        let completion = format!("{}{}", super::P2P_FALLBACK_COMPLETE_PREFIX, transfer_id);
+
+        assert_eq!(super::parse_p2p_fallback_request(&request), Some(transfer_id.clone()));
+        assert_eq!(super::parse_p2p_fallback_completion(&completion), Some(transfer_id));
+
+        assert!(super::parse_p2p_fallback_request(
+            &format!("{}not-a-uuid", super::P2P_FALLBACK_REQUEST_PREFIX),
+        ).is_none());
+        assert!(super::parse_p2p_fallback_completion(
+            &format!("{}not-a-uuid", super::P2P_FALLBACK_COMPLETE_PREFIX),
+        ).is_none());
     }
 
     #[test]

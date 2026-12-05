@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use tokio::io::AsyncWriteExt;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Install a fully verified temporary file without ever replacing an existing
 /// download. Prefer a same-filesystem hard link (atomic and no-clobber); fall
@@ -16,6 +17,104 @@ fn restrict_download_permissions(path: &Path) -> Result<()> {
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
+}
+
+fn installed_filename_matches(filename: &str, requested_filename: &str, digest: &str) -> bool {
+    let safe_name = Path::new(requested_filename)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+        .unwrap_or("received-file.bin");
+    if filename == safe_name {
+        return true;
+    }
+
+    let name_path = Path::new(safe_name);
+    let stem = name_path.file_stem().and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty())
+        .unwrap_or("received-file");
+    let extension = name_path.extension().and_then(|value| value.to_str());
+    let digest_suffix: String = digest.chars().take(12).collect();
+    let deterministic_name = match extension {
+        Some(extension) => format!("{stem}-{digest_suffix}.{extension}"),
+        None => format!("{stem}-{digest_suffix}"),
+    };
+    if filename == deterministic_name {
+        return true;
+    }
+
+    let unique_prefix = format!("{stem}-{digest_suffix}-");
+    let Some(unique_name) = filename.strip_prefix(&unique_prefix) else {
+        return false;
+    };
+    let unique_id = match extension {
+        Some(extension) => {
+            let suffix = format!(".{extension}");
+            let Some(value) = unique_name.strip_suffix(&suffix) else {
+                return false;
+            };
+            value
+        }
+        None => unique_name,
+    };
+    uuid::Uuid::parse_str(unique_id).is_ok()
+}
+
+async fn hash_file(path: &Path) -> Result<String> {
+    const HASH_BUFFER_SIZE: usize = 64 * 1024;
+    let mut file = tokio::fs::File::open(path).await
+        .with_context(|| format!("could not open {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; HASH_BUFFER_SIZE];
+    loop {
+        let count = file.read(&mut buffer).await
+            .with_context(|| format!("could not read {}", path.display()))?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Return an already-installed download only when its no-clobber filename,
+/// exact length, and SHA-256 all match the incoming manifest.
+pub async fn find_verified_existing_file(
+    downloads_dir: &Path,
+    filename: &str,
+    total_bytes: u64,
+    digest: &str,
+) -> Result<Option<PathBuf>> {
+    let mut directory = match tokio::fs::read_dir(downloads_dir).await {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("could not scan Downloads for an existing verified file"),
+    };
+    while let Some(entry) = directory.next_entry().await
+        .context("could not enumerate Downloads while checking for an existing verified file")?
+    {
+        let is_file = entry.file_type().await
+            .map(|file_type| file_type.is_file())
+            .unwrap_or(false);
+        if !is_file {
+            continue;
+        }
+        let candidate_name = entry.file_name().to_string_lossy().into_owned();
+        if !installed_filename_matches(&candidate_name, filename, digest) {
+            continue;
+        }
+        let length_matches = entry.metadata().await
+            .map(|metadata| metadata.len() == total_bytes)
+            .unwrap_or(false);
+        if !length_matches {
+            continue;
+        }
+        match hash_file(&entry.path()).await {
+            Ok(actual) if actual.eq_ignore_ascii_case(digest) => return Ok(Some(entry.path())),
+            Ok(_) | Err(_) => {}
+        }
+    }
+    Ok(None)
 }
 
 pub async fn install_verified_file(
@@ -125,6 +224,50 @@ pub async fn install_verified_file(
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+
+    #[tokio::test]
+    async fn existing_verified_download_is_detected_for_duplicate_transfers() {
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-download-dedup-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.expect("create download directory");
+        let temporary = directory.join("source.part");
+        let bytes = b"already installed and authenticated";
+        tokio::fs::write(&temporary, bytes).await.expect("write temporary payload");
+        let digest = hex::encode(Sha256::digest(bytes));
+        let installed = install_verified_file(
+            &temporary,
+            &directory,
+            "archive.tar.gz",
+            &digest,
+        ).await.expect("install verified download");
+
+        let found = find_verified_existing_file(
+            &directory,
+            "archive.tar.gz",
+            bytes.len() as u64,
+            &digest,
+        ).await.expect("search existing verified download");
+        assert_eq!(found.as_deref(), Some(installed.as_path()));
+
+        let wrong_digest = hex::encode(Sha256::digest(b"different payload with other bytes"));
+        let not_found = find_verified_existing_file(
+            &directory,
+            "archive.tar.gz",
+            bytes.len() as u64,
+            &wrong_digest,
+        ).await.expect("search with incorrect digest");
+        assert!(not_found.is_none());
+
+        let wrong_size = find_verified_existing_file(
+            &directory,
+            "archive.tar.gz",
+            bytes.len() as u64 + 1,
+            &digest,
+        ).await.expect("search with incorrect size");
+        assert!(wrong_size.is_none());
+
+        tokio::fs::remove_dir_all(directory).await.expect("remove test directory");
+    }
 
     #[tokio::test]
     async fn concurrent_downloads_never_replace_each_other() {

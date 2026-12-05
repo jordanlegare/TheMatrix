@@ -237,6 +237,7 @@ mod tests {
         let offer = FileOffer {
             protocol_version: 3,
             transfer_id: "resume-integration-test".to_owned(),
+            origin_room_id: None,
             filename: "resumed.txt".to_owned(),
             total_bytes: bytes.len() as u64,
             encrypted_bytes: bytes.len() as u64 + 16,
@@ -278,6 +279,7 @@ mod tests {
         let offer = FileOffer {
             protocol_version: 3,
             transfer_id: "resume-v1-migration".to_owned(),
+            origin_room_id: None,
             filename: "legacy-resume.bin".to_owned(),
             total_bytes: 4,
             encrypted_bytes: 20,
@@ -315,6 +317,7 @@ mod tests {
         let mut offer = FileOffer {
             protocol_version: 3,
             transfer_id: "resume-reset-test".to_owned(),
+            origin_room_id: None,
             filename: "reset.bin".to_owned(),
             total_bytes: 4,
             encrypted_bytes: 20,

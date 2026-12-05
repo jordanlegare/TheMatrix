@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     ffi::OsStr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -45,11 +45,56 @@ const MAX_P2P_V2_CHUNKS: u64 = MAX_P2P_V2_BUFFER_BYTES.div_ceil(CHUNK_SIZE as u6
 const MAX_ACTIVE_MATRIX_TRANSFERS: usize = 8;
 const MAX_MATRIX_RECEIVE_BUFFER_BYTES: u64 = MATRIX_MAX_FILE_SIZE as u64 + GCM_TAG_LEN as u64;
 
+/// Removes an incomplete provider snapshot unless it is explicitly committed.
+struct TemporarySnapshotCleanup {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TemporarySnapshotCleanup {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TemporarySnapshotCleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+async fn register_provider_snapshot(
+    dht: &DhtHandle,
+    offer: FileOffer,
+    snapshot: &Path,
+) -> Result<()> {
+    if let Err(error) = dht.advertise_file(offer, snapshot.to_path_buf()).await {
+        // The worker normally removes failed registrations itself. This also
+        // covers a worker that stopped before it received the command.
+        if let Err(cleanup_error) = tokio::fs::remove_file(snapshot).await
+            && cleanup_error.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!(%cleanup_error, path = %snapshot.display(), "could not remove unregistered provider snapshot");
+        }
+        return Err(error).context("could not register encrypted P2P provider snapshot");
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileOffer {
     #[serde(default = "default_file_offer_version")]
     pub protocol_version: u8,
     pub transfer_id: String,
+    /// Local Matrix room that supplied this offer; not part of the wire manifest.
+    #[serde(default)]
+    pub origin_room_id: Option<String>,
     pub filename: String,
     /// Original plaintext size.
     pub total_bytes: u64,
@@ -76,6 +121,7 @@ pub enum TransferPhase {
     Transferring,
     Available,
     Unavailable,
+    FallbackPending,
     Offered,
     Complete,
     Failed,
@@ -84,6 +130,8 @@ pub enum TransferPhase {
 #[derive(Debug, Clone)]
 pub struct TransferProgress {
     pub transfer_id: String,
+    /// Originating Matrix room for incoming message transfers.
+    pub origin_room_id: Option<String>,
     pub filename: String,
     pub direction: TransferDirection,
     pub phase: TransferPhase,
@@ -91,6 +139,78 @@ pub struct TransferProgress {
     pub total_bytes: u64,
     /// Number of remote Kademlia providers advertising this transfer, when known.
     pub provider_count: Option<usize>,
+    /// SHA-256 digest authenticated by the receiver, when available.
+    pub sha256: Option<String>,
+}
+
+// Keep enough terminal Matrix receive receipts for the bounded fallback outbox
+// so a lagging DHT bridge can still recover completion acknowledgements.
+const MAX_TRANSFER_STATUS_SNAPSHOT: usize = 1_024;
+
+/// Broadcasts low-latency transfer progress while retaining a bounded latest
+/// state per transfer so consumers can recover after broadcast lag.
+#[derive(Clone)]
+pub struct TransferUpdateHub {
+    sender: broadcast::Sender<TransferProgress>,
+    latest: Arc<std::sync::Mutex<VecDeque<(std::time::Instant, TransferProgress)>>>,
+}
+
+impl TransferUpdateHub {
+    pub fn new(channel_capacity: usize) -> Self {
+        let (sender, _) = broadcast::channel(channel_capacity);
+        Self {
+            sender,
+            latest: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+        }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<TransferProgress> {
+        self.sender.subscribe()
+    }
+
+    pub fn send(
+        &self,
+        update: TransferProgress,
+    ) -> Result<usize, broadcast::error::SendError<TransferProgress>> {
+        if let Ok(mut latest) = self.latest.lock() {
+            let now = std::time::Instant::now();
+            if let Some((updated_at, current)) = latest.iter_mut()
+                .find(|(_, current)| current.transfer_id == update.transfer_id)
+            {
+                *updated_at = now;
+                *current = update.clone();
+            } else {
+                if latest.len() >= MAX_TRANSFER_STATUS_SNAPSHOT {
+                    let terminal = latest.iter().position(|(_, progress)| {
+                        matches!(
+                            progress.phase,
+                            TransferPhase::Complete
+                                | TransferPhase::Failed
+                                | TransferPhase::Unavailable
+                                | TransferPhase::DiscoveryFailed
+                                | TransferPhase::Offered
+                        )
+                    });
+                    if let Some(index) = terminal {
+                        latest.remove(index);
+                    } else {
+                        latest.pop_front();
+                    }
+                }
+                latest.push_back((now, update.clone()));
+            }
+        }
+        self.sender.send(update)
+    }
+
+    /// Return the current bounded state ordered from oldest to newest update.
+    pub fn snapshot(&self) -> Vec<(std::time::Instant, TransferProgress)> {
+        let mut snapshot = self.latest.lock()
+            .map(|latest| latest.iter().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        snapshot.sort_by_key(|(updated_at, _)| *updated_at);
+        snapshot
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,6 +293,7 @@ enum IncomingCipher {
 
 struct IncomingTransfer {
     transfer_id: String,
+    origin_room_id: Option<String>,
     filename: String,
     total_bytes: u64,
     encrypted_bytes: u64,
@@ -193,14 +314,14 @@ pub struct PacketReceiver {
     transfers: Arc<Mutex<HashMap<String, IncomingTransfer>>>,
     reserved_bytes: Arc<AtomicU64>,
     auto_download: Arc<AtomicBool>,
-    transfer_updates: broadcast::Sender<TransferProgress>,
+    transfer_updates: TransferUpdateHub,
 }
 
 impl PacketReceiver {
     pub fn new(
         downloads_dir: PathBuf,
         auto_download: bool,
-        transfer_updates: broadcast::Sender<TransferProgress>,
+        transfer_updates: TransferUpdateHub,
     ) -> Self {
         Self {
             downloads_dir,
@@ -227,12 +348,14 @@ impl PacketReceiver {
                 .fold(0_u64, u64::saturating_add);
             let abandoned = transfers.values().map(|state| TransferProgress {
                 transfer_id: state.transfer_id.clone(),
+                origin_room_id: state.origin_room_id.clone(),
                 filename: state.filename.clone(),
                 direction: TransferDirection::Incoming,
                 phase: TransferPhase::Failed,
                 completed_bytes: state.received_bytes.min(state.total_bytes),
                 total_bytes: state.total_bytes,
                 provider_count: None,
+                sha256: None,
             }).collect::<Vec<_>>();
             transfers.clear();
             let _ = self.reserved_bytes.try_update(
@@ -255,6 +378,28 @@ impl PacketReceiver {
             return Ok(false);
         }
         if transfers.contains_key(&incoming.transfer_id) {
+            return Ok(false);
+        }
+        if crate::download_store::find_verified_existing_file(
+            &self.downloads_dir,
+            &incoming.filename,
+            incoming.total_bytes,
+            &incoming.expected_sha256,
+        ).await?.is_some() {
+            // Matrix may replay a fallback request after a sender restart. If
+            // this exact verified content is already installed, acknowledge
+            // completion without writing another collision-suffixed copy.
+            let _ = self.transfer_updates.send(TransferProgress {
+                transfer_id: incoming.transfer_id.clone(),
+                origin_room_id: incoming.origin_room_id.clone(),
+                filename: incoming.filename.clone(),
+                direction: TransferDirection::Incoming,
+                phase: TransferPhase::Complete,
+                completed_bytes: incoming.total_bytes,
+                total_bytes: incoming.total_bytes,
+                provider_count: None,
+                sha256: Some(incoming.expected_sha256.clone()),
+            });
             return Ok(false);
         }
         if transfers.len() >= MAX_ACTIVE_MATRIX_TRANSFERS {
@@ -306,7 +451,10 @@ impl PacketReceiver {
                         return;
                     }
                     let body = original.content.body().to_owned();
-                    if let Err(error) = receiver.accept_body(&body).await {
+                    if let Err(error) = receiver.accept_body_from_room(
+                        &body,
+                        Some(room.room_id().to_string()),
+                    ).await {
                         warn!(%sender, error = %error, "could not process incoming TheMatrix packet");
                     }
                 }
@@ -315,6 +463,14 @@ impl PacketReceiver {
     }
 
     async fn accept_body(&self, body: &str) -> Result<()> {
+        self.accept_body_from_room(body, None).await
+    }
+
+    async fn accept_body_from_room(
+        &self,
+        body: &str,
+        origin_room_id: Option<String>,
+    ) -> Result<()> {
         if !self.auto_download_enabled() {
             return Ok(());
         }
@@ -351,6 +507,7 @@ impl PacketReceiver {
                         .context("encrypted file size does not fit this platform")?;
                     let incoming = IncomingTransfer {
                         transfer_id: transfer_id.clone(),
+                        origin_room_id: origin_room_id.clone(),
                         filename,
                         total_bytes,
                         encrypted_bytes,
@@ -366,12 +523,14 @@ impl PacketReceiver {
                     };
                     let update = TransferProgress {
                         transfer_id: transfer_id.clone(),
+                        origin_room_id: incoming.origin_room_id.clone(),
                         filename: incoming.filename.clone(),
                         direction: TransferDirection::Incoming,
                         phase: TransferPhase::Transferring,
                         completed_bytes: 0,
                         total_bytes: incoming.total_bytes,
                         provider_count: None,
+                        sha256: None,
                     };
                     if self.register_incoming_transfer(incoming).await? {
                         let _ = self.transfer_updates.send(update);
@@ -415,6 +574,8 @@ impl PacketReceiver {
                             completed_bytes: state.received_bytes,
                             total_bytes: state.total_bytes,
                             provider_count: None,
+                            origin_room_id: state.origin_room_id.clone(),
+                            sha256: None,
                         });
                         if complete {
                             transfers.remove(&transfer_id)
@@ -468,6 +629,7 @@ impl PacketReceiver {
                         .context("legacy file size does not fit this platform")?;
                     let incoming = IncomingTransfer {
                         transfer_id: transfer_id.clone(),
+                        origin_room_id: origin_room_id.clone(),
                         filename,
                         total_bytes,
                         encrypted_bytes: total_bytes,
@@ -483,12 +645,14 @@ impl PacketReceiver {
                     };
                     let update = TransferProgress {
                         transfer_id: transfer_id.clone(),
+                        origin_room_id: incoming.origin_room_id.clone(),
                         filename: incoming.filename.clone(),
                         direction: TransferDirection::Incoming,
                         phase: TransferPhase::Transferring,
                         completed_bytes: 0,
                         total_bytes: incoming.total_bytes,
                         provider_count: None,
+                        sha256: None,
                     };
                     self.transfers.lock().await.insert(transfer_id, incoming);
                     let _ = self.transfer_updates.send(update);
@@ -544,6 +708,8 @@ impl PacketReceiver {
                                 completed_bytes: state.received_bytes,
                                 total_bytes: state.total_bytes,
                                 provider_count: None,
+                                origin_room_id: state.origin_room_id.clone(),
+                                sha256: None,
                             });
                             if complete {
                                 transfers.remove(&transfer_id)
@@ -567,12 +733,14 @@ impl PacketReceiver {
         let reserved_bytes = state.buffer_len as u64;
         let pending = TransferProgress {
             transfer_id: state.transfer_id.clone(),
+            origin_room_id: state.origin_room_id.clone(),
             filename: state.filename.clone(),
             direction: TransferDirection::Incoming,
             phase: TransferPhase::Transferring,
             completed_bytes: state.total_bytes,
             total_bytes: state.total_bytes,
             provider_count: None,
+            sha256: Some(state.expected_sha256.clone()),
         };
         let result = self.finish_transfer_inner(state).await;
         let _ = self.reserved_bytes.try_update(
@@ -646,7 +814,7 @@ pub fn parse_p2p_offer(body: &str) -> Option<FileOffer> {
                 capability_b64,
             } if chunk_size as usize == CHUNK_SIZE => FileOffer {
                 protocol_version: 3,
-                transfer_id, filename, total_bytes, encrypted_bytes, total_chunks,
+                transfer_id, origin_room_id: None, filename, total_bytes, encrypted_bytes, total_chunks,
                 sha256, key_b64, nonce_b64: nonce_prefix_b64, capability_b64,
             },
             _ => return None,
@@ -673,6 +841,7 @@ pub fn parse_p2p_offer(body: &str) -> Option<FileOffer> {
         } => FileOffer {
             protocol_version,
             transfer_id,
+            origin_room_id: None,
             filename,
             total_bytes,
             encrypted_bytes,
@@ -933,7 +1102,7 @@ pub async fn send_file_p2p_v2(
     file_path: &Path,
     data_dir: &Path,
     dht: &DhtHandle,
-    updates: &broadcast::Sender<TransferProgress>,
+    updates: &TransferUpdateHub,
 ) -> Result<String> {
     // Reject unsupported sizes before reading the file into memory. Check again
     // after reading in case the source changes between metadata and read.
@@ -969,6 +1138,8 @@ pub async fn send_file_p2p_v2(
         completed_bytes: 0,
         total_bytes,
         provider_count: None,
+        origin_room_id: None,
+        sha256: None,
     });
     let (key, _) = generate_transfer_material()?;
     let nonce = generate_file_nonce()?;
@@ -995,6 +1166,7 @@ pub async fn send_file_p2p_v2(
     let offer = FileOffer {
         protocol_version: 2,
         transfer_id: transfer_id.clone(),
+        origin_room_id: None,
         filename,
         total_bytes,
         encrypted_bytes,
@@ -1012,10 +1184,24 @@ pub async fn send_file_p2p_v2(
     let shared_dir = data_dir.join("shared-files");
     tokio::fs::create_dir_all(&shared_dir).await?;
     let cache_path = shared_dir.join(format!("{}-{}.enc", offer.sha256, offer.transfer_id));
-    tokio::fs::write(&cache_path, &bytes).await?;
-    set_private_file_permissions(&cache_path)?;
+    let temporary_path = shared_dir.join(format!(".{}-{}.tmp", offer.sha256, offer.transfer_id));
+    let mut output = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary_path)
+        .await
+        .context("could not create temporary encrypted P2P snapshot")?;
+    let mut cleanup = TemporarySnapshotCleanup::new(temporary_path.clone());
+    output.write_all(&bytes).await.context("could not write encrypted P2P snapshot")?;
+    output.flush().await.context("could not flush encrypted P2P snapshot")?;
+    output.sync_all().await.context("could not sync encrypted P2P snapshot")?;
+    drop(output);
+    set_private_file_permissions(&temporary_path)?;
+    tokio::fs::rename(&temporary_path, &cache_path).await
+        .context("could not atomically install encrypted P2P snapshot")?;
+    cleanup.disarm();
 
-    dht.advertise_file(offer.clone(), cache_path.clone()).await?;
+    register_provider_snapshot(dht, offer.clone(), &cache_path).await?;
 
     let manifest = WirePacket::Manifest {
         protocol_version: 2,
@@ -1039,6 +1225,8 @@ pub async fn send_file_p2p_v2(
         completed_bytes: 0,
         total_bytes,
         provider_count: None,
+        origin_room_id: None,
+        sha256: None,
     });
     info!(digest = %digest, encrypted_bytes, "published whole-file encrypted P2P manifest to the Matrix room");
     Ok(digest)
@@ -1053,7 +1241,7 @@ pub async fn send_file_p2p(
     file_path: &Path,
     data_dir: &Path,
     dht: &DhtHandle,
-    updates: &broadcast::Sender<TransferProgress>,
+    updates: &TransferUpdateHub,
 ) -> Result<String> {
     let metadata = tokio::fs::metadata(file_path).await
         .with_context(|| format!("could not inspect {}", file_path.display()))?;
@@ -1078,6 +1266,8 @@ pub async fn send_file_p2p(
         direction: TransferDirection::Outgoing, phase: TransferPhase::Preparing,
         completed_bytes: 0, total_bytes,
         provider_count: None,
+        origin_room_id: None,
+        sha256: None,
     });
 
     // First pass computes the final plaintext digest without retaining the file.
@@ -1107,6 +1297,7 @@ pub async fn send_file_p2p(
     let offer = FileOffer {
         protocol_version: 3,
         transfer_id: transfer_id.clone(),
+        origin_room_id: None,
         filename: filename.clone(),
         total_bytes,
         encrypted_bytes,
@@ -1121,10 +1312,16 @@ pub async fn send_file_p2p(
     let shared_dir = data_dir.join("shared-files");
     tokio::fs::create_dir_all(&shared_dir).await?;
     let cache_path = shared_dir.join(format!("{}-{}.enc", offer.sha256, offer.transfer_id));
+    let temporary_path = shared_dir.join(format!(".{}-{}.tmp", offer.sha256, offer.transfer_id));
     let mut input = tokio::fs::File::open(file_path).await
         .with_context(|| format!("could not reopen {}", file_path.display()))?;
-    let mut output = tokio::fs::File::create(&cache_path).await
-        .context("could not create encrypted P2P snapshot")?;
+    let mut output = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary_path)
+        .await
+        .context("could not create temporary encrypted P2P snapshot")?;
+    let mut cleanup = TemporarySnapshotCleanup::new(temporary_path.clone());
     let mut encrypt_hasher = Sha256::new();
     let mut encrypted_total = 0_u64;
     let mut plaintext_total = 0_u64;
@@ -1158,6 +1355,8 @@ pub async fn send_file_p2p(
             direction: TransferDirection::Outgoing, phase: TransferPhase::Preparing,
             completed_bytes: plaintext_total, total_bytes,
             provider_count: None,
+            origin_room_id: None,
+            sha256: None,
         });
     }
     let extra = input.read(&mut buffer[..1]).await
@@ -1165,15 +1364,17 @@ pub async fn send_file_p2p(
     if extra != 0 || plaintext_total != total_bytes || encrypted_total != encrypted_bytes
         || hex::encode(encrypt_hasher.finalize()) != digest
     {
-        let _ = tokio::fs::remove_file(&cache_path).await;
         bail!("source file changed while the encrypted P2P snapshot was being created");
     }
     output.flush().await.context("could not flush encrypted P2P snapshot")?;
     output.sync_all().await.context("could not sync encrypted P2P snapshot")?;
     drop(output);
-    set_private_file_permissions(&cache_path)?;
+    set_private_file_permissions(&temporary_path)?;
+    tokio::fs::rename(&temporary_path, &cache_path).await
+        .context("could not atomically install encrypted P2P snapshot")?;
+    cleanup.disarm();
 
-    dht.advertise_file(offer.clone(), cache_path.clone()).await?;
+    register_provider_snapshot(dht, offer.clone(), &cache_path).await?;
     let manifest = WirePacket::ManifestV3 {
         transfer_id: offer.transfer_id.clone(),
         filename: offer.filename.clone(),
@@ -1193,6 +1394,8 @@ pub async fn send_file_p2p(
         direction: TransferDirection::Outgoing, phase: TransferPhase::Offered,
         completed_bytes: total_bytes, total_bytes,
         provider_count: None,
+        origin_room_id: None,
+        sha256: None,
     });
     info!(digest = %digest, total_bytes, encrypted_bytes, "published streaming P2P v3 manifest");
     Ok(digest)
@@ -1379,7 +1582,7 @@ pub async fn send_file(
     client: &Client,
     room_id: &matrix_sdk::ruma::RoomId,
     file_path: &Path,
-    updates: &broadcast::Sender<TransferProgress>,
+    updates: &TransferUpdateHub,
 ) -> Result<String> {
     send_file_with_transfer_id(
         client,
@@ -1395,7 +1598,7 @@ pub async fn send_file_with_transfer_id(
     room_id: &matrix_sdk::ruma::RoomId,
     file_path: &Path,
     transfer_id: String,
-    updates: &broadcast::Sender<TransferProgress>,
+    updates: &TransferUpdateHub,
 ) -> Result<String> {
     let mut bytes = tokio::fs::read(file_path)
         .await
@@ -1421,6 +1624,8 @@ pub async fn send_file_with_transfer_id(
         completed_bytes: 0,
         total_bytes,
         provider_count: None,
+        origin_room_id: None,
+        sha256: None,
     });
     let (key, _) = generate_transfer_material()?;
     let nonce = generate_file_nonce()?;
@@ -1471,6 +1676,8 @@ pub async fn send_file_with_transfer_id(
             completed_bytes,
             total_bytes,
             provider_count: None,
+            origin_room_id: None,
+            sha256: None,
         });
     }
     let _ = updates.send(TransferProgress {
@@ -1481,6 +1688,8 @@ pub async fn send_file_with_transfer_id(
         completed_bytes: total_bytes,
         total_bytes,
         provider_count: None,
+        origin_room_id: None,
+        sha256: None,
     });
     Ok(digest)
 }
@@ -1545,13 +1754,12 @@ mod tests {
 
     #[tokio::test]
     async fn matrix_receiver_bounds_active_transfers_and_releases_reservations() {
-        let (_updates_tx, updates_rx) = broadcast::channel(16);
+        let updates = TransferUpdateHub::new(16);
         let receiver = PacketReceiver::new(
             std::env::temp_dir().join(format!("thematrix-matrix-budget-{}", uuid::Uuid::new_v4())),
             true,
-            _updates_tx,
+            updates,
         );
-        drop(updates_rx);
 
         for index in 0..MAX_ACTIVE_MATRIX_TRANSFERS {
             receiver.accept_body(&matrix_manifest_body(&format!("budget-{index}"), 0))
@@ -1567,21 +1775,26 @@ mod tests {
 
     #[tokio::test]
     async fn disabling_matrix_auto_download_marks_partial_transfers_failed() {
-        let (updates_tx, mut updates_rx) = broadcast::channel(16);
+        let updates = TransferUpdateHub::new(16);
+        let mut updates_rx = updates.subscribe();
         let receiver = PacketReceiver::new(
             std::env::temp_dir().join(format!("thematrix-matrix-disable-{}", uuid::Uuid::new_v4())),
             true,
-            updates_tx,
+            updates,
         );
-        receiver.accept_body(&matrix_manifest_body("disable-test", 12))
-            .await.expect("register transfer");
+        receiver.accept_body_from_room(
+            &matrix_manifest_body("disable-test", 12),
+            Some("!origin-room:example.org".to_owned()),
+        ).await.expect("register transfer");
         let started = updates_rx.recv().await.expect("receive initial transfer update");
         assert_eq!(started.phase, TransferPhase::Transferring);
+        assert_eq!(started.origin_room_id.as_deref(), Some("!origin-room:example.org"));
 
         receiver.set_auto_download(false).await;
         let stopped = updates_rx.recv().await.expect("receive terminal transfer update");
         assert_eq!(stopped.transfer_id, "disable-test");
         assert_eq!(stopped.phase, TransferPhase::Failed);
+        assert_eq!(stopped.origin_room_id.as_deref(), Some("!origin-room:example.org"));
         assert_eq!(stopped.completed_bytes, 0);
         assert!(receiver.transfers.lock().await.is_empty());
         assert_eq!(receiver.reserved_bytes.load(Ordering::Relaxed), 0);
@@ -1589,11 +1802,11 @@ mod tests {
 
     #[tokio::test]
     async fn matrix_receiver_enforces_aggregate_buffer_budget_before_allocating() {
-        let (updates_tx, _) = broadcast::channel(16);
+        let updates = TransferUpdateHub::new(16);
         let receiver = PacketReceiver::new(
             std::env::temp_dir().join(format!("thematrix-matrix-memory-{}", uuid::Uuid::new_v4())),
             true,
-            updates_tx,
+            updates,
         );
         let large_size = 300_u64 * 1024 * 1024;
         receiver.accept_body(&matrix_manifest_body("large-a", large_size))
@@ -1607,12 +1820,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn duplicate_matrix_receive_reuses_an_existing_verified_download() {
+        let downloads = std::env::temp_dir()
+            .join(format!("thematrix-matrix-replay-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&downloads).await.expect("create Downloads");
+        let payload = b"verified Matrix fallback payload";
+        let digest = hex::encode(Sha256::digest(payload));
+        let temporary = downloads.join("existing.part");
+        tokio::fs::write(&temporary, payload).await.expect("write temporary payload");
+        crate::download_store::install_verified_file(
+            &temporary,
+            &downloads,
+            "replayed.bin",
+            &digest,
+        ).await.expect("install first verified receive");
+
+        let updates = TransferUpdateHub::new(8);
+        let mut receiver_updates = updates.subscribe();
+        let receiver = PacketReceiver::new(downloads.clone(), true, updates);
+        let total_bytes = payload.len() as u64;
+        let incoming = IncomingTransfer {
+            transfer_id: uuid::Uuid::new_v4().to_string(),
+            origin_room_id: None,
+            filename: "replayed.bin".to_owned(),
+            total_bytes,
+            encrypted_bytes: total_bytes + GCM_TAG_LEN as u64,
+            total_chunks: 1,
+            expected_sha256: digest.clone(),
+            key: decode_key(&STANDARD.encode([0_u8; 32])).expect("decode test key"),
+            cipher: IncomingCipher::WholeFile { nonce: [0_u8; 12] },
+            buffer_len: payload.len() + GCM_TAG_LEN,
+            buffer: None,
+            received_chunks: vec![false],
+            received_count: 0,
+            received_bytes: 0,
+        };
+
+        assert!(!receiver.register_incoming_transfer(incoming).await
+            .expect("recognize already-installed verified receive"));
+        let completed = receiver_updates.recv().await.expect("receive synthetic completion");
+        assert_eq!(completed.phase, TransferPhase::Complete);
+        assert_eq!(completed.completed_bytes, total_bytes);
+        assert_eq!(completed.sha256.as_deref(), Some(digest.as_str()));
+        assert!(receiver.transfers.lock().await.is_empty());
+        assert_eq!(receiver.reserved_bytes.load(Ordering::Relaxed), 0);
+
+        tokio::fs::remove_dir_all(downloads).await.expect("remove test Downloads");
+    }
+
+    #[tokio::test]
     async fn duplicate_matrix_manifest_does_not_reset_the_existing_transfer() {
-        let (updates_tx, _) = broadcast::channel(16);
+        let updates = TransferUpdateHub::new(16);
         let receiver = PacketReceiver::new(
             std::env::temp_dir().join(format!("thematrix-matrix-duplicate-{}", uuid::Uuid::new_v4())),
             true,
-            updates_tx,
+            updates,
         );
         receiver.accept_body(&matrix_manifest_body("duplicate-id", 1))
             .await.expect("register first manifest");
@@ -1646,6 +1908,7 @@ mod tests {
         let offer = FileOffer {
             protocol_version: 3,
             transfer_id,
+            origin_room_id: None,
             filename: "fallback-payload.bin".to_owned(),
             total_bytes: plaintext.len() as u64,
             encrypted_bytes: ciphertext.len() as u64,
@@ -1676,6 +1939,7 @@ mod tests {
         let offer = FileOffer {
             protocol_version: 3,
             transfer_id: "v3-manifest-roundtrip".to_owned(),
+            origin_room_id: None,
             filename: "two-chunks.bin".to_owned(),
             total_bytes,
             encrypted_bytes,
@@ -1722,6 +1986,86 @@ mod tests {
         assert!(validate_p2p_manifest_v3(total_bytes, encrypted_bytes, total_chunks).is_err());
     }
 
+    #[tokio::test]
+    async fn transfer_update_snapshot_recovers_states_after_broadcast_lag() {
+        let hub = TransferUpdateHub::new(2);
+        let mut receiver = hub.subscribe();
+        for id in ["one", "two", "three"] {
+            let _ = hub.send(TransferProgress {
+                transfer_id: id.to_owned(),
+                filename: format!("{id}.bin"),
+                direction: TransferDirection::Incoming,
+                phase: TransferPhase::Transferring,
+                completed_bytes: 24,
+                total_bytes: 48,
+                provider_count: Some(1),
+                origin_room_id: None,
+                sha256: None,
+            });
+        }
+
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(1))
+        ));
+        let mut snapshot = hub.snapshot();
+        assert_eq!(snapshot.len(), 3);
+
+        let _ = hub.send(TransferProgress {
+            transfer_id: "three".to_owned(),
+            filename: "three.bin".to_owned(),
+            direction: TransferDirection::Incoming,
+            phase: TransferPhase::Complete,
+            completed_bytes: 48,
+            total_bytes: 48,
+            provider_count: Some(1),
+            origin_room_id: None,
+            sha256: None,
+        });
+        snapshot = hub.snapshot();
+        assert_eq!(snapshot.len(), 3);
+        assert_eq!(snapshot.last().expect("latest status").1.transfer_id, "three");
+        assert_eq!(snapshot.last().expect("latest status").1.phase, TransferPhase::Complete);
+    }
+
+    #[test]
+    fn transfer_update_snapshot_evicts_terminal_states_before_active_states() {
+        let hub = TransferUpdateHub::new(4);
+        for index in 0..MAX_TRANSFER_STATUS_SNAPSHOT {
+            let _ = hub.send(TransferProgress {
+                transfer_id: format!("transfer-{index}"),
+                filename: format!("{index}.bin"),
+                direction: TransferDirection::Incoming,
+                phase: if index == 0 {
+                    TransferPhase::Complete
+                } else {
+                    TransferPhase::Transferring
+                },
+                completed_bytes: 1,
+                total_bytes: 2,
+                provider_count: None,
+                origin_room_id: None,
+                sha256: None,
+            });
+        }
+        let _ = hub.send(TransferProgress {
+            transfer_id: "new-transfer".to_owned(),
+            filename: "new.bin".to_owned(),
+            direction: TransferDirection::Incoming,
+            phase: TransferPhase::Preparing,
+            completed_bytes: 0,
+            total_bytes: 1,
+            provider_count: None,
+            origin_room_id: None,
+            sha256: None,
+        });
+        let snapshot = hub.snapshot();
+        assert_eq!(snapshot.len(), MAX_TRANSFER_STATUS_SNAPSHOT);
+        assert!(!snapshot.iter().any(|(_, item)| item.transfer_id == "transfer-0"));
+        assert!(snapshot.iter().any(|(_, item)| item.transfer_id == "transfer-1"));
+        assert!(snapshot.iter().any(|(_, item)| item.transfer_id == "new-transfer"));
+    }
+
     #[test]
     fn streaming_v3_chunks_are_independently_authenticated() {
         let (key, prefix) = generate_transfer_material().expect("generate key and nonce prefix");
@@ -1732,6 +2076,7 @@ mod tests {
         let offer = FileOffer {
             protocol_version: 3,
             transfer_id: transfer_id.clone(),
+            origin_room_id: None,
             filename: "stream.bin".to_owned(),
             total_bytes: plaintext.len() as u64,
             encrypted_bytes: plaintext.len() as u64 + GCM_TAG_LEN as u64,
@@ -1769,6 +2114,7 @@ mod tests {
         let offer = FileOffer {
             protocol_version: 3,
             transfer_id,
+            origin_room_id: None,
             filename: "empty.bin".to_owned(),
             total_bytes: 0,
             encrypted_bytes: GCM_TAG_LEN as u64,
@@ -1809,6 +2155,7 @@ mod tests {
         // contiguous ciphertext receive buffer, exactly as Matrix reception does.
         let mut receive = IncomingTransfer {
             transfer_id: transfer_id.clone(),
+            origin_room_id: None,
             filename: "round-trip.bin".to_owned(),
             total_bytes: original.len() as u64,
             encrypted_bytes: encrypted_bytes as u64,
@@ -1839,6 +2186,7 @@ mod tests {
         let offer = FileOffer {
             protocol_version: 2,
             transfer_id,
+            origin_room_id: None,
             filename: "round-trip.bin".to_owned(),
             total_bytes: original.len() as u64,
             encrypted_bytes: encrypted_bytes as u64,
@@ -1868,6 +2216,7 @@ mod tests {
         let offer = FileOffer {
             protocol_version: 2,
             transfer_id: "bounded-v2-test".to_owned(),
+            origin_room_id: None,
             filename: "bounded-file.bin".to_owned(),
             total_bytes,
             encrypted_bytes,

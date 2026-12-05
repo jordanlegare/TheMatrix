@@ -12,6 +12,7 @@ use tracing::warn;
 use crate::transfer::FileOffer;
 
 const CATALOG_VERSION: u8 = 1;
+const MAX_PROVIDER_CATALOG_ENTRIES: usize = 10_000;
 const HASH_BUFFER_SIZE: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,7 +51,7 @@ impl ProviderCatalog {
         match tokio::fs::read(&catalog.catalog_path).await {
             Ok(bytes) => match serde_json::from_slice::<ProviderCatalogFile>(&bytes) {
                 Ok(saved) if saved.version == CATALOG_VERSION => {
-                    for entry in saved.entries.into_iter().take(10_000) {
+                    for entry in saved.entries.into_iter().take(MAX_PROVIDER_CATALOG_ENTRIES) {
                         if valid_cache_filename(&entry.cache_file)
                             && entry.ciphertext_sha256.len() == 64
                             && entry.ciphertext_sha256.bytes().all(|b| b.is_ascii_hexdigit())
@@ -110,6 +111,16 @@ impl ProviderCatalog {
     }
 
     pub async fn register(&mut self, offer: FileOffer, snapshot: &Path) -> Result<()> {
+        if !self.entries.contains_key(&offer.transfer_id)
+            && self.entries.len() >= MAX_PROVIDER_CATALOG_ENTRIES
+        {
+            bail!(
+                "provider catalog reached its {}-share limit; existing encrypted snapshots were left unchanged",
+                MAX_PROVIDER_CATALOG_ENTRIES
+            );
+        }
+        crate::transfer::validate_file_offer(&offer)
+            .context("refusing to persist an invalid provider manifest")?;
         let parent = snapshot.parent().context("provider snapshot has no parent directory")?;
         if parent != self.shared_dir {
             bail!("provider snapshot must be stored in the TheMatrix shared-files directory");
@@ -125,12 +136,22 @@ impl ProviderCatalog {
             bail!("encrypted provider snapshot length does not match its manifest");
         }
         let ciphertext_sha256 = hash_file(snapshot).await?;
-        self.entries.insert(offer.transfer_id.clone(), ProviderEntry {
+        let transfer_id = offer.transfer_id.clone();
+        let previous = self.entries.insert(transfer_id.clone(), ProviderEntry {
             offer,
             cache_file,
             ciphertext_sha256,
         });
-        self.save().await
+        if let Err(error) = self.save().await {
+            // Keep the in-memory view aligned with the last durable catalog.
+            if let Some(previous) = previous {
+                self.entries.insert(transfer_id, previous);
+            } else {
+                self.entries.remove(&transfer_id);
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub async fn save(&self) -> Result<()> {
@@ -171,7 +192,7 @@ fn valid_cache_filename(name: &str) -> bool {
         && name.ends_with(".enc")
 }
 
-async fn hash_file(path: &Path) -> Result<String> {
+pub(crate) async fn hash_file(path: &Path) -> Result<String> {
     let mut file = tokio::fs::File::open(path).await
         .with_context(|| format!("could not open {}", path.display()))?;
     let mut hasher = Sha256::new();
@@ -209,6 +230,7 @@ mod tests {
         FileOffer {
             protocol_version: 2,
             transfer_id: "provider-test-transfer".to_owned(),
+            origin_room_id: None,
             filename: "test.bin".to_owned(),
             total_bytes: bytes.len().saturating_sub(16) as u64,
             encrypted_bytes: bytes.len() as u64,
@@ -239,6 +261,66 @@ mod tests {
         tokio::fs::write(&snapshot, b"modified").await.expect("tamper snapshot");
         let mut restored = ProviderCatalog::load(&dir).await.expect("reload catalog");
         assert!(restored.restore().await.is_empty());
+
+        tokio::fs::remove_dir_all(dir).await.expect("remove test directory");
+    }
+
+    #[tokio::test]
+    async fn provider_catalog_rejects_new_entries_at_capacity_without_evicting_existing_shares() {
+        let dir = std::env::temp_dir().join(format!("thematrix-provider-cap-{}", uuid::Uuid::new_v4()));
+        let shared = dir.join("shared-files");
+        tokio::fs::create_dir_all(&shared).await.expect("create snapshot directory");
+        let base_offer = offer(b"encrypted snapshot");
+        let mut catalog = ProviderCatalog {
+            catalog_path: dir.join("provider-catalog.json"),
+            shared_dir: shared.clone(),
+            entries: HashMap::new(),
+        };
+        for index in 0..MAX_PROVIDER_CATALOG_ENTRIES {
+            let mut entry_offer = base_offer.clone();
+            entry_offer.transfer_id = format!("existing-{index}");
+            catalog.entries.insert(entry_offer.transfer_id.clone(), ProviderEntry {
+                offer: entry_offer,
+                cache_file: format!("existing-{index}.enc"),
+                ciphertext_sha256: "0".repeat(64),
+            });
+        }
+
+        let snapshot = shared.join("new-transfer.enc");
+        let result = catalog.register(base_offer, &snapshot).await;
+        assert!(result.is_err());
+        assert_eq!(catalog.entries.len(), MAX_PROVIDER_CATALOG_ENTRIES);
+        assert!(catalog.entries.contains_key("existing-0"));
+        assert!(catalog.entries.contains_key("existing-9999"));
+        assert!(!tokio::fs::try_exists(snapshot).await.expect("check snapshot"));
+
+        tokio::fs::remove_dir_all(dir).await.expect("remove test directory");
+    }
+
+    #[tokio::test]
+    async fn provider_catalog_rolls_back_memory_when_atomic_save_fails() {
+        let dir = std::env::temp_dir().join(format!("thematrix-provider-rollback-{}", uuid::Uuid::new_v4()));
+        let shared = dir.join("shared-files");
+        tokio::fs::create_dir_all(&shared).await.expect("create snapshot directory");
+
+        let bytes = b"encrypted snapshot";
+        let snapshot = shared.join("rollback-transfer.enc");
+        tokio::fs::write(&snapshot, bytes).await.expect("write snapshot");
+
+        // A directory at the destination makes the final atomic rename fail on
+        // both Unix and Windows, after the in-memory candidate has been inserted.
+        let catalog_path = dir.join("provider-catalog.json");
+        tokio::fs::create_dir_all(&catalog_path).await.expect("create blocking catalog directory");
+        let mut catalog = ProviderCatalog {
+            catalog_path,
+            shared_dir: shared,
+            entries: HashMap::new(),
+        };
+
+        let result = catalog.register(offer(bytes), &snapshot).await;
+        assert!(result.is_err());
+        assert!(catalog.entries.is_empty(), "failed persistence must roll back the in-memory entry");
+        assert!(tokio::fs::try_exists(&snapshot).await.expect("inspect source snapshot"));
 
         tokio::fs::remove_dir_all(dir).await.expect("remove test directory");
     }

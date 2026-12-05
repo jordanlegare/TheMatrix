@@ -1,12 +1,12 @@
 #![allow(unreachable_code)]
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fmt,
     net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
     path::{Path, PathBuf},
     io::ErrorKind,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -38,6 +38,14 @@ use crate::{
 
 pub const DEFAULT_LISTEN_PORT: u16 = 4001;
 const MAX_ACTIVE_P2P_DOWNLOADS: usize = 4;
+const MAX_PENDING_MATRIX_FALLBACKS: usize = 1_000;
+const MAX_MATRIX_FALLBACK_SENDS_IN_FLIGHT: usize = 2;
+const MAX_QUEUED_MATRIX_FALLBACK_SENDS: usize = 128;
+const MAX_FALLBACK_SEND_HISTORY: usize = 1_000;
+const MAX_FALLBACK_SEND_ATTEMPTS: u8 = 3;
+const FALLBACK_SEND_COOLDOWN: Duration = Duration::from_secs(30);
+const FALLBACK_ACK_RETRY_DELAY: Duration = Duration::from_secs(10);
+const MAX_FALLBACK_ACKNOWLEDGEMENTS: usize = 10_000;
 const MAX_PROVIDER_DISCOVERY_QUERIES: usize = 32;
 
 /// Resolve the configured TCP/UDP listener port once at startup.
@@ -176,7 +184,7 @@ pub struct DhtHandle {
     blocked_peer_ids: watch::Receiver<HashSet<String>>,
     peer_connection_details: watch::Receiver<HashMap<String, (bool, u64)>>,
     download_updates: broadcast::Sender<String>,
-    transfer_updates: broadcast::Sender<transfer::TransferProgress>,
+    transfer_updates: transfer::TransferUpdateHub,
 }
 
 impl fmt::Debug for DhtHandle {
@@ -194,8 +202,14 @@ enum Command {
     AddCachedBootstrap(String),
     RoomPeerUpdate(discovery::RoomPeerUpdate),
     SetPeerBlocked { peer_id: String, blocked: bool, completed: oneshot::Sender<Result<()>> },
-    RequestMatrixFallback { transfer_id: String },
-    FallbackRequested { transfer_id: String, sender: String },
+    RequestMatrixFallback { offer: FileOffer },
+    MatrixTransferUpdate(transfer::TransferProgress),
+    FallbackRequested { transfer_id: String, sender: String, room_id: String },
+    FallbackCompleted { transfer_id: String, sender: String, room_id: String },
+    FallbackRetryReady { transfer_id: String, sender: String, room_id: String },
+    FallbackAcknowledgementSent { transfer_id: String, success: bool },
+    RetryFallbackAcknowledgement { transfer_id: String },
+    FallbackSendFinished { transfer_id: String, sender: String, room_id: String, success: bool },
     AttachMatrix {
         matrix: MatrixController,
         completed: oneshot::Sender<Result<()>>,
@@ -230,6 +244,10 @@ impl DhtHandle {
         &self,
     ) -> broadcast::Receiver<transfer::TransferProgress> {
         self.transfer_updates.subscribe()
+    }
+
+    pub fn transfer_status_snapshot(&self) -> Vec<(std::time::Instant, transfer::TransferProgress)> {
+        self.transfer_updates.snapshot()
     }
 
     pub fn is_connected_to_network(&self) -> bool {
@@ -375,7 +393,7 @@ async fn start_worker(
     let (blocked_peer_ids_tx, blocked_peer_ids_rx) = watch::channel(HashSet::<String>::new());
     let (peer_connection_details_tx, peer_connection_details_rx) = watch::channel(HashMap::<String, (bool, u64)>::new());
     let (download_updates, _) = broadcast::channel::<String>(128);
-    let (transfer_updates, _) = broadcast::channel::<transfer::TransferProgress>(128);
+    let transfer_updates = transfer::TransferUpdateHub::new(128);
 
     if let Some(controller) = matrix.as_ref() {
         spawn_matrix_bridges(controller.clone(), tx.clone());
@@ -462,8 +480,14 @@ fn spawn_matrix_bridges(controller: MatrixController, command_sender: mpsc::Send
     let (announcement_tx, mut announcement_rx) =
         mpsc::channel::<discovery::RoomPeerUpdate>(64);
     let (offer_tx, mut offer_rx) = mpsc::channel::<FileOffer>(64);
-    let (fallback_tx, mut fallback_rx) = mpsc::channel::<(String, String)>(32);
-    controller.subscribe_dht_announcements(announcement_tx, offer_tx, fallback_tx);
+    let (fallback_tx, mut fallback_rx) = mpsc::channel::<(String, String, String)>(32);
+    let (fallback_complete_tx, mut fallback_complete_rx) = mpsc::channel::<(String, String, String)>(32);
+    controller.subscribe_dht_announcements(
+        announcement_tx,
+        offer_tx,
+        fallback_tx,
+        fallback_complete_tx,
+    );
 
     let commands = command_sender.clone();
     tokio::spawn(async move {
@@ -481,11 +505,162 @@ fn spawn_matrix_bridges(controller: MatrixController, command_sender: mpsc::Send
         }
     });
 
+    let fallback_commands = command_sender.clone();
     tokio::spawn(async move {
-        while let Some((transfer_id, sender)) = fallback_rx.recv().await {
-            if command_sender.send(Command::FallbackRequested { transfer_id, sender }).await.is_err() { break; }
+        while let Some((transfer_id, sender, room_id)) = fallback_rx.recv().await {
+            if fallback_commands.send(Command::FallbackRequested { transfer_id, sender, room_id }).await.is_err() { break; }
         }
     });
+
+    let completion_commands = command_sender.clone();
+    tokio::spawn(async move {
+        while let Some((transfer_id, sender, room_id)) = fallback_complete_rx.recv().await {
+            if completion_commands.send(Command::FallbackCompleted { transfer_id, sender, room_id }).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut transfer_updates = controller.subscribe_transfer_updates();
+    let snapshot_controller = controller.clone();
+    let initial_transfer_snapshot = controller.transfer_status_snapshot();
+    let commands = command_sender.clone();
+    tokio::spawn(async move {
+        for (_, update) in initial_transfer_snapshot {
+            if is_terminal_matrix_receive(&update)
+                && commands.send(Command::MatrixTransferUpdate(update)).await.is_err()
+            {
+                return;
+            }
+        }
+        loop {
+            match transfer_updates.recv().await {
+                Ok(update) => {
+                    if is_terminal_matrix_receive(&update)
+                        && commands.send(Command::MatrixTransferUpdate(update)).await.is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    for (_, update) in snapshot_controller.transfer_status_snapshot() {
+                        if is_terminal_matrix_receive(&update)
+                            && commands.send(Command::MatrixTransferUpdate(update)).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
+fn replay_pending_matrix_fallbacks(
+    controller: MatrixController,
+    pending: Vec<PendingMatrixFallback>,
+    completed_ids: HashSet<String>,
+    commands: mpsc::Sender<Command>,
+) {
+    tokio::spawn(async move {
+        if controller.active_room_id().is_none() {
+            return;
+        }
+        for expectation in pending {
+            let Some(origin_room_id) = expectation.origin_room_id.as_deref() else {
+                warn!(
+                    transfer_id = %expectation.transfer_id,
+                    "pending Matrix fallback has no originating room; refusing to redirect it to the currently selected room"
+                );
+                continue;
+            };
+            if completed_ids.contains(&expectation.transfer_id) {
+                let success = match controller.acknowledge_matrix_fallback(
+                    &expectation.transfer_id,
+                    origin_room_id,
+                ).await {
+                    Ok(()) => true,
+                    Err(error) => {
+                        warn!(
+                            %error,
+                            transfer_id = %expectation.transfer_id,
+                            "could not replay Matrix fallback completion acknowledgement"
+                        );
+                        false
+                    }
+                };
+                let _ = commands.send(Command::FallbackAcknowledgementSent {
+                    transfer_id: expectation.transfer_id,
+                    success,
+                }).await;
+            } else if controller.auto_download_enabled()
+                && let Err(error) = controller.request_matrix_fallback(
+                    &expectation.transfer_id,
+                    origin_room_id,
+                ).await
+            {
+                warn!(
+                    %error,
+                    transfer_id = %expectation.transfer_id,
+                    "could not replay pending Matrix fallback request after room attachment"
+                );
+            }
+        }
+    });
+}
+
+fn schedule_fallback_send_retry(
+    commands: &mpsc::Sender<Command>,
+    scheduled: &mut HashSet<(String, String, String)>,
+    transfer_id: String,
+    sender: String,
+    room_id: String,
+) {
+    let key = (transfer_id.clone(), sender.clone(), room_id.clone());
+    if scheduled.len() >= MAX_QUEUED_MATRIX_FALLBACK_SENDS
+        || !scheduled.insert(key)
+    {
+        return;
+    }
+    let commands = commands.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(FALLBACK_SEND_COOLDOWN).await;
+        let _ = commands.send(Command::FallbackRetryReady { transfer_id, sender, room_id }).await;
+    });
+}
+
+fn schedule_fallback_ack_retry(
+    commands: &mpsc::Sender<Command>,
+    scheduled: &mut HashSet<String>,
+    transfer_id: String,
+) {
+    if scheduled.len() >= MAX_PENDING_MATRIX_FALLBACKS
+        || !scheduled.insert(transfer_id.clone())
+    {
+        return;
+    }
+    let commands = commands.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(FALLBACK_ACK_RETRY_DELAY).await;
+        let _ = commands.send(Command::RetryFallbackAcknowledgement { transfer_id }).await;
+    });
+}
+
+fn should_defer_to_matrix_fallback(
+    transfer_id: &str,
+    pending_fallback_ids: &HashMap<String, PendingMatrixFallback>,
+    manual: bool,
+) -> bool {
+    !manual && pending_fallback_ids.contains_key(transfer_id)
+}
+
+fn is_terminal_matrix_receive(update: &transfer::TransferProgress) -> bool {
+    update.direction == transfer::TransferDirection::Incoming
+        && matches!(
+            update.phase,
+            transfer::TransferPhase::Complete | transfer::TransferPhase::Failed
+        )
 }
 
 async fn discover_external_address(listen_port: u16) -> Result<Multiaddr> {
@@ -970,12 +1145,12 @@ struct WorkerChannels {
     blocked_peer_ids_tx: watch::Sender<HashSet<String>>,
     peer_connection_details_tx: watch::Sender<HashMap<String, (bool, u64)>>,
     download_updates: broadcast::Sender<String>,
-    transfer_updates: broadcast::Sender<transfer::TransferProgress>,
+    transfer_updates: transfer::TransferUpdateHub,
 }
 
 struct RetryProviderContext {
     updates: broadcast::Sender<String>,
-    transfer_updates: broadcast::Sender<transfer::TransferProgress>,
+    transfer_updates: transfer::TransferUpdateHub,
     command_sender: mpsc::Sender<Command>,
 }
 
@@ -1467,10 +1642,55 @@ async fn run_node(
         Ok(ids) => ids,
         Err(error) => {
             warn!(%error, "could not load completed P2P transfer journal; previously received offers may be replayed");
-            HashSet::new()
+            CompletedTransferJournal::default()
         }
     };
-    let mut fallback_served_ids = HashSet::<String>::new();
+    let fallback_pending_ids_path = data_dir.join("pending-matrix-fallbacks.json");
+    let mut fallback_pending_ids = match load_pending_matrix_fallback_ids(&fallback_pending_ids_path).await {
+        Ok(ids) => ids,
+        Err(error) => {
+            warn!(%error, "could not load pending Matrix fallback journal; automatic P2P discovery may resume");
+            HashMap::new()
+        }
+    };
+    match recover_installed_matrix_fallbacks(
+        &downloads_dir,
+        &completed_transfer_ids_path,
+        &fallback_pending_ids_path,
+        &mut completed_transfer_ids,
+        &mut fallback_pending_ids,
+    ).await {
+        Ok(recovered) if !recovered.is_empty() => {
+            info!(
+                recovered = recovered.len(),
+                "reconciled Matrix fallback files installed before the previous shutdown"
+            );
+        }
+        Ok(_) => {}
+        Err(error) => warn!(%error, "could not reconcile installed Matrix fallback files on startup"),
+    }
+    let fallback_acknowledgements_path = data_dir.join("completed-matrix-fallback-acks.json");
+    let mut fallback_acknowledgements = match load_fallback_acknowledgements(&fallback_acknowledgements_path).await {
+        Ok(journal) => journal,
+        Err(error) => {
+            warn!(%error, "could not load Matrix fallback acknowledgements; previously completed fallback sends may be retried");
+            FallbackAcknowledgementJournal::default()
+        }
+    };
+    let mut fallback_inflight = HashSet::<(String, String, String)>::new();
+    let mut fallback_queued_ids = HashSet::<(String, String, String)>::new();
+    let mut pending_fallback_sends = VecDeque::<(String, String, String)>::new();
+    let mut fallback_retry_scheduled = HashSet::<(String, String, String)>::new();
+    let mut fallback_ack_retry_scheduled = HashSet::<String>::new();
+    let mut fallback_last_sent = HashMap::<(String, String, String), Instant>::new();
+    if let Some(controller) = matrix.as_ref() {
+        replay_pending_matrix_fallbacks(
+            controller.clone(),
+            fallback_pending_ids.values().cloned().collect(),
+            completed_transfer_ids.ids.clone(),
+            command_sender.clone(),
+        );
+    }
     let fallback_timer = tokio::time::sleep(FALLBACK_AFTER);
     tokio::pin!(fallback_timer);
     let mut fallback_attempted = false;
@@ -1646,6 +1866,9 @@ async fn run_node(
                 let Some(command) = command else { break; };
                 match command {
                     Command::ProvideFile { offer, path, completed } => {
+                        // Keep an independent path for cleanup if registration fails;
+                        // the async registration path moves the owned path on success.
+                        let cleanup_path = path.clone();
                         let result: Result<()> = async {
                             let digest = offer.sha256.clone();
                             let protocol_version = offer.protocol_version;
@@ -1672,80 +1895,376 @@ async fn run_node(
                         }.await;
                         if let Err(error) = &result {
                             warn!(%error, "could not register P2P file provider");
+                            // The caller created this uniquely named encrypted snapshot
+                            // for this registration attempt. Do not leave it orphaned
+                            // when the persistent catalog rejects or cannot save it.
+                            if let Err(cleanup_error) = tokio::fs::remove_file(&cleanup_path).await {
+                                if cleanup_error.kind() != ErrorKind::NotFound {
+                                    warn!(%cleanup_error, path = %cleanup_path.display(), "could not remove unregistered provider snapshot");
+                                }
+                            }
                         }
                         let _ = completed.send(result);
                     }
-                    Command::RequestMatrixFallback { transfer_id } => {
+                    Command::RequestMatrixFallback { offer } => {
+                        let transfer_id = offer.transfer_id.clone();
                         if completed_transfer_ids.contains(&transfer_id)
+                            || fallback_pending_ids.contains_key(&transfer_id)
                             || !matrix.as_ref().map(|controller| controller.auto_download_enabled()).unwrap_or(offline_auto_download)
                         {
+                            continue;
+                        }
+                        if fallback_pending_ids.len() >= MAX_PENDING_MATRIX_FALLBACKS {
+                            let _ = download_updates.send(format!(
+                                "Pending Matrix fallback limit reached; cannot queue fallback for {transfer_id} yet."
+                            ));
                             continue;
                         }
                         let Some(matrix_controller) = matrix.as_ref() else {
                             let _ = download_updates.send(format!("P2P transfer {transfer_id} failed; Matrix fallback is unavailable in offline mode."));
                             continue;
                         };
-                        match matrix_controller.request_matrix_fallback(&transfer_id).await {
+                        let Some(origin_room_id) = offer.origin_room_id.as_deref() else {
+                            warn!(%transfer_id, "cannot request Matrix fallback because the originating room ID is unknown");
+                            let _ = download_updates.send(format!(
+                                "Cannot request Matrix fallback for {} because its originating room is unknown; retry P2P manually.",
+                                offer.filename
+                            ));
+                            continue;
+                        };
+                        fallback_pending_ids.insert(
+                            transfer_id.clone(),
+                            PendingMatrixFallback::from_offer(&offer),
+                        );
+                        if let Err(error) = save_pending_matrix_fallback_ids(
+                            &fallback_pending_ids_path,
+                            &fallback_pending_ids,
+                        ).await {
+                            fallback_pending_ids.remove(&transfer_id);
+                            warn!(%error, %transfer_id, "could not persist pending Matrix fallback state");
+                            continue;
+                        }
+                        match matrix_controller.request_matrix_fallback(
+                            &transfer_id,
+                            origin_room_id,
+                        ).await {
                             Ok(()) => {
-                                // Treat this offer as handed off so room-history replay
-                                // does not restart the failed P2P attempt after a reboot.
-                                completed_transfer_ids.insert(transfer_id.clone());
+                                let _ = transfer_updates.send(transfer::TransferProgress {
+                                    transfer_id: transfer_id.clone(),
+                                    origin_room_id: offer.origin_room_id.clone(),
+                                    filename: offer.filename.clone(),
+                                    direction: transfer::TransferDirection::Incoming,
+                                    phase: transfer::TransferPhase::FallbackPending,
+                                    completed_bytes: 0,
+                                    total_bytes: offer.total_bytes,
+                                    provider_count: None,
+                                    sha256: None,
+                                });
+                                let _ = download_updates.send(format!(
+                                    "No P2P provider completed transfer {transfer_id}; requested encrypted Matrix fallback. Waiting for the encrypted fallback to arrive."
+                                ));
+                                info!(%transfer_id, "requested Matrix fallback for failed P2P transfer");
+                            }
+                            Err(error) => {
+                                fallback_pending_ids.remove(&transfer_id);
+                                if let Err(save_error) = save_pending_matrix_fallback_ids(
+                                    &fallback_pending_ids_path,
+                                    &fallback_pending_ids,
+                                ).await {
+                                    warn!(%save_error, %transfer_id, "could not roll back failed Matrix fallback request state");
+                                }
+                                warn!(%error, %transfer_id, "could not request Matrix fallback");
+                            }
+                        }
+                    }
+                    Command::MatrixTransferUpdate(update) => {
+                        let Some(expected) = fallback_pending_ids.get(&update.transfer_id) else {
+                            continue;
+                        };
+                        if !fallback_update_matches(expected, &update) {
+                            warn!(
+                                transfer_id = %update.transfer_id,
+                                filename = %update.filename,
+                                "ignored Matrix transfer status that did not match the pending P2P fallback manifest"
+                            );
+                            continue;
+                        }
+                        match update.phase {
+                            transfer::TransferPhase::Complete => {
+                                let newly_completed = completed_transfer_ids.insert(update.transfer_id.clone());
                                 if let Err(error) = save_completed_transfer_ids(
                                     &completed_transfer_ids_path,
                                     &completed_transfer_ids,
                                 ).await {
-                                    warn!(%error, %transfer_id, "could not persist Matrix fallback handoff receipt");
+                                    if newly_completed {
+                                        completed_transfer_ids.ids.remove(&update.transfer_id);
+                                        completed_transfer_ids.insertion_order.retain(|id| id != &update.transfer_id);
+                                    }
+                                    warn!(%error, transfer_id = %update.transfer_id, "could not persist completed Matrix fallback receipt");
+                                    continue;
+                                }
+                                if let Some(controller) = matrix.as_ref()
+                                    && let Some(origin_room_id) = expected.origin_room_id.as_deref()
+                                {
+                                    let success = match controller.acknowledge_matrix_fallback(
+                                        &update.transfer_id,
+                                        origin_room_id,
+                                    ).await {
+                                        Ok(()) => true,
+                                        Err(error) => {
+                                            warn!(
+                                                %error,
+                                                transfer_id = %update.transfer_id,
+                                                "could not acknowledge received Matrix fallback to the original sender"
+                                            );
+                                            false
+                                        }
+                                    };
+                                    let _ = command_sender.send(Command::FallbackAcknowledgementSent {
+                                        transfer_id: update.transfer_id.clone(),
+                                        success,
+                                    }).await;
                                 }
                                 let _ = download_updates.send(format!(
-                                    "No P2P provider completed transfer {transfer_id}; requested encrypted Matrix fallback."
+                                    "Matrix fallback for {} was received, authenticated, and saved.",
+                                    update.filename
                                 ));
-                                info!(%transfer_id, "requested Matrix fallback for failed P2P transfer");
+                                let _ = transfer_updates.send(update);
                             }
-                            Err(error) => warn!(%error, %transfer_id, "could not request Matrix fallback"),
+                            transfer::TransferPhase::Failed => {
+                                fallback_pending_ids.remove(&update.transfer_id);
+                                if let Err(error) = save_pending_matrix_fallback_ids(
+                                    &fallback_pending_ids_path,
+                                    &fallback_pending_ids,
+                                ).await {
+                                    warn!(%error, transfer_id = %update.transfer_id, "could not clear failed Matrix fallback state");
+                                }
+                                let _ = download_updates.send(format!(
+                                    "Matrix fallback for {} failed; retry with P2P or request fallback again.",
+                                    update.filename
+                                ));
+                                let _ = transfer_updates.send(update);
+                            }
+                            _ => {}
                         }
                     }
-                    Command::FallbackRequested { transfer_id, sender } => {
-                        if fallback_served_ids.contains(&transfer_id) {
+                    Command::FallbackRetryReady { transfer_id, sender, room_id } => {
+                        let key = (transfer_id.clone(), sender.clone(), room_id.clone());
+                        fallback_retry_scheduled.remove(&key);
+                        if fallback_acknowledgements.contains(&transfer_id, &sender, &room_id)
+                            || fallback_inflight.contains(&key)
+                            || fallback_queued_ids.contains(&key)
+                        {
                             continue;
                         }
-                        if let Some(shared) = provided_files.get(&transfer_id) {
-                            fallback_served_ids.insert(transfer_id.clone());
-                            let offer = shared.offer.clone();
-                            let path = shared.path.clone();
-                            if let Some(matrix_controller) = matrix.clone() {
-                                let updates = download_updates.clone();
-                                tokio::spawn(async move {
-                                    match matrix_controller.send_p2p_matrix_fallback(&offer, &path).await {
-                                    Ok(()) => info!(%transfer_id, %sender, "fulfilled P2P fallback request through encrypted Matrix transfer"),
-                                    Err(error) => {
-                                        let _ = updates.send(format!(
-                                            "Matrix fallback for {} requested by {} could not be sent: {error:#}",
-                                            offer.filename, sender
-                                        ));
-                                        warn!(%error, %transfer_id, %sender, "could not fulfill P2P fallback request");
-                                    }
-                                    }
-                                });
-                            } else {
-                                let _ = download_updates.send(format!("Cannot fulfill Matrix fallback for {transfer_id} while running offline."));
-                            }
+                        let _ = command_sender.send(Command::FallbackRequested {
+                            transfer_id,
+                            sender,
+                            room_id,
+                        }).await;
+                    }
+                    Command::FallbackAcknowledgementSent { transfer_id, success } => {
+                        fallback_ack_retry_scheduled.remove(&transfer_id);
+                        if !success {
+                            schedule_fallback_ack_retry(
+                                &command_sender,
+                                &mut fallback_ack_retry_scheduled,
+                                transfer_id,
+                            );
+                            continue;
+                        }
+                        let Some(expected) = fallback_pending_ids.remove(&transfer_id) else {
+                            continue;
+                        };
+                        if let Err(error) = save_pending_matrix_fallback_ids(
+                            &fallback_pending_ids_path,
+                            &fallback_pending_ids,
+                        ).await {
+                            fallback_pending_ids.insert(transfer_id.clone(), expected);
+                            warn!(%error, %transfer_id, "could not persist completed Matrix fallback acknowledgement outbox");
+                            schedule_fallback_ack_retry(
+                                &command_sender,
+                                &mut fallback_ack_retry_scheduled,
+                                transfer_id,
+                            );
                         } else {
+                            info!(%transfer_id, "cleared pending Matrix fallback after its completion acknowledgement was sent");
+                        }
+                    }
+                    Command::RetryFallbackAcknowledgement { transfer_id } => {
+                        fallback_ack_retry_scheduled.remove(&transfer_id);
+                        if !completed_transfer_ids.contains(&transfer_id)
+                            || !fallback_pending_ids.contains_key(&transfer_id)
+                        {
+                            continue;
+                        }
+                        let Some(controller) = matrix.as_ref() else {
+                            continue;
+                        };
+                        let Some(expected) = fallback_pending_ids.get(&transfer_id) else {
+                            continue;
+                        };
+                        let Some(origin_room_id) = expected.origin_room_id.as_deref() else {
+                            warn!(%transfer_id, "cannot retry Matrix fallback acknowledgement because its origin room is unknown");
+                            continue;
+                        };
+                        let success = match controller.acknowledge_matrix_fallback(
+                            &transfer_id,
+                            origin_room_id,
+                        ).await {
+                            Ok(()) => true,
+                            Err(error) => {
+                                warn!(%error, %transfer_id, "retrying Matrix fallback completion acknowledgement failed");
+                                false
+                            }
+                        };
+                        let _ = command_sender.send(Command::FallbackAcknowledgementSent {
+                            transfer_id,
+                            success,
+                        }).await;
+                    }
+                    Command::FallbackCompleted { transfer_id, sender, room_id } => {
+                        let previous_acknowledgements = fallback_acknowledgements.clone();
+                        if fallback_acknowledgements.insert(
+                            transfer_id.clone(),
+                            sender.clone(),
+                            room_id.clone(),
+                        ) {
+                            if let Err(error) = save_fallback_acknowledgements(
+                                &fallback_acknowledgements_path,
+                                &fallback_acknowledgements,
+                            ).await {
+                                fallback_acknowledgements = previous_acknowledgements;
+                                warn!(%error, %transfer_id, %sender, "could not persist fallback completion acknowledgement");
+                            } else {
+                                let acknowledged = (transfer_id.clone(), sender.clone(), room_id.clone());
+                                fallback_last_sent.remove(&acknowledged);
+                                fallback_retry_scheduled.remove(&acknowledged);
+                                fallback_queued_ids.remove(&acknowledged);
+                                pending_fallback_sends.retain(|key| key != &acknowledged);
+                                info!(%transfer_id, %sender, "recorded recipient acknowledgement for completed Matrix fallback");
+                            }
+                        }
+                    }
+                    Command::FallbackSendFinished { transfer_id, sender, room_id, success } => {
+                        let key = (transfer_id.clone(), sender.clone(), room_id.clone());
+                        fallback_inflight.remove(&key);
+                        if !fallback_acknowledgements.contains(&transfer_id, &sender, &room_id) {
+                            remember_fallback_send(&mut fallback_last_sent, key.clone(), Instant::now());
+                            schedule_fallback_send_retry(
+                                &command_sender,
+                                &mut fallback_retry_scheduled,
+                                transfer_id.clone(),
+                                sender.clone(),
+                                room_id.clone(),
+                            );
+                        }
+                        if !success {
+                            warn!(%transfer_id, %sender, "Matrix fallback delivery failed; a bounded retry is scheduled");
+                        }
+                        if let Some(next) = pending_fallback_sends.pop_front() {
+                            fallback_queued_ids.remove(&next);
+                            let _ = command_sender.send(Command::FallbackRequested {
+                                transfer_id: next.0,
+                                sender: next.1,
+                                room_id: next.2,
+                            }).await;
+                        }
+                    }
+                    Command::FallbackRequested { transfer_id, sender, room_id } => {
+                        let key = (transfer_id.clone(), sender.clone(), room_id.clone());
+                        if fallback_acknowledgements.contains(&transfer_id, &sender, &room_id)
+                            || fallback_inflight.contains(&key)
+                            || fallback_queued_ids.contains(&key)
+                            || fallback_send_recently_started(&fallback_last_sent, &key, Instant::now())
+                        {
+                            continue;
+                        }
+                        let Some(shared) = provided_files.get(&transfer_id) else {
                             let _ = download_updates.send(format!(
                                 "Cannot fulfill Matrix fallback for {transfer_id} requested by {sender}: the encrypted provider snapshot is not available on this device."
                             ));
                             warn!(%transfer_id, %sender, "received Matrix fallback request but the encrypted P2P snapshot is not available locally");
+                            continue;
+                        };
+                        let Some(matrix_controller) = matrix.clone() else {
+                            let _ = download_updates.send(format!("Cannot fulfill Matrix fallback for {transfer_id} while running offline."));
+                            continue;
+                        };
+                        if fallback_inflight.len() >= MAX_MATRIX_FALLBACK_SENDS_IN_FLIGHT {
+                            if pending_fallback_sends.len() >= MAX_QUEUED_MATRIX_FALLBACK_SENDS {
+                                let _ = download_updates.send(format!(
+                                    "Matrix fallback send queue is full; request for {} from {} was not queued.",
+                                    shared.offer.filename, sender
+                                ));
+                                continue;
+                            }
+                            pending_fallback_sends.push_back(key.clone());
+                            fallback_queued_ids.insert(key);
+                            continue;
                         }
+                        let offer = shared.offer.clone();
+                        let path = shared.path.clone();
+                        fallback_inflight.insert(key.clone());
+                        let updates = download_updates.clone();
+                        let commands = command_sender.clone();
+                        tokio::spawn(async move {
+                            let success = match matrix_controller.send_p2p_matrix_fallback(
+                                &offer,
+                                &path,
+                                &room_id,
+                            ).await {
+                                Ok(()) => {
+                                    info!(%transfer_id, %sender, "fulfilled P2P fallback request through encrypted Matrix transfer");
+                                    true
+                                }
+                                Err(error) => {
+                                    let _ = updates.send(format!(
+                                        "Matrix fallback for {} requested by {} could not be sent: {error:#}",
+                                        offer.filename, sender
+                                    ));
+                                    warn!(%error, %transfer_id, %sender, "could not fulfill P2P fallback request");
+                                    false
+                                }
+                            };
+                            let _ = commands.send(Command::FallbackSendFinished {
+                                transfer_id,
+                                sender,
+                                room_id,
+                                success,
+                            }).await;
+                        });
                     }
                     Command::DiscoverProviders { offer } => {
                         if completed_transfer_ids.contains(&offer.transfer_id) {
                             let _ = transfer_updates.send(transfer::TransferProgress {
                                 transfer_id: offer.transfer_id.clone(),
+                                origin_room_id: None,
                                 filename: offer.filename.clone(),
                                 direction: transfer::TransferDirection::Incoming,
                                 phase: transfer::TransferPhase::Complete,
                                 completed_bytes: offer.total_bytes,
                                 total_bytes: offer.total_bytes,
                                 provider_count: None,
+                                sha256: None,
+                            });
+                            continue;
+                        }
+                        if should_defer_to_matrix_fallback(
+                            &offer.transfer_id,
+                            &fallback_pending_ids,
+                            false,
+                        ) {
+                            let _ = transfer_updates.send(transfer::TransferProgress {
+                                transfer_id: offer.transfer_id.clone(),
+                                origin_room_id: offer.origin_room_id.clone(),
+                                filename: offer.filename.clone(),
+                                direction: transfer::TransferDirection::Incoming,
+                                phase: transfer::TransferPhase::FallbackPending,
+                                completed_bytes: 0,
+                                total_bytes: offer.total_bytes,
+                                provider_count: None,
+                                sha256: None,
                             });
                             continue;
                         }
@@ -1760,12 +2279,14 @@ async fn run_node(
                             if pending_room_discoveries.len() >= MAX_PROVIDER_DISCOVERY_QUERIES {
                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
+                                    origin_room_id: None,
                                     filename: offer.filename.clone(),
                                     direction: transfer::TransferDirection::Incoming,
                                     phase: transfer::TransferPhase::DiscoveryFailed,
                                     completed_bytes: 0,
                                     total_bytes: offer.total_bytes,
                                     provider_count: None,
+                                    sha256: None,
                                 });
                                 let _ = download_updates.send(
                                     "Too many provider searches are queued while the Matrix room is changing.".to_owned()
@@ -1778,12 +2299,14 @@ async fn run_node(
                         if pending_discovery_queries.len() >= MAX_PROVIDER_DISCOVERY_QUERIES {
                             let _ = transfer_updates.send(transfer::TransferProgress {
                                 transfer_id: offer.transfer_id.clone(),
+                                origin_room_id: None,
                                 filename: offer.filename.clone(),
                                 direction: transfer::TransferDirection::Incoming,
                                 phase: transfer::TransferPhase::DiscoveryFailed,
                                 completed_bytes: 0,
                                 total_bytes: offer.total_bytes,
                                 provider_count: None,
+                                sha256: None,
                             });
                             let _ = download_updates.send(
                                 "Provider-search limit reached; wait for a lookup to finish before searching again.".to_owned()
@@ -1792,12 +2315,14 @@ async fn run_node(
                         }
                         let _ = transfer_updates.send(transfer::TransferProgress {
                             transfer_id: offer.transfer_id.clone(),
+                            origin_room_id: None,
                             filename: offer.filename.clone(),
                             direction: transfer::TransferDirection::Incoming,
                             phase: transfer::TransferPhase::Discovering,
                             completed_bytes: 0,
                             total_bytes: offer.total_bytes,
                             provider_count: None,
+                            sha256: None,
                         });
                         let query = swarm.behaviour_mut().kademlia.get_providers(
                             provider_key(&offer.sha256, offer.protocol_version),
@@ -1814,6 +2339,32 @@ async fn run_node(
                             info!(transfer_id = %offer.transfer_id, filename = %offer.filename, "ignored replayed P2P offer for an already completed transfer");
                             continue;
                         }
+                        if should_defer_to_matrix_fallback(
+                            &offer.transfer_id,
+                            &fallback_pending_ids,
+                            manual,
+                        ) {
+                            let _ = transfer_updates.send(transfer::TransferProgress {
+                                    transfer_id: offer.transfer_id.clone(),
+                                    origin_room_id: offer.origin_room_id.clone(),
+                                    filename: offer.filename.clone(),
+                                    direction: transfer::TransferDirection::Incoming,
+                                    phase: transfer::TransferPhase::FallbackPending,
+                                    completed_bytes: 0,
+                                    total_bytes: offer.total_bytes,
+                                    provider_count: None,
+                                    sha256: None,
+                                });
+                            continue;
+                        }
+                        if manual && fallback_pending_ids.remove(&offer.transfer_id).is_some() {
+                            if let Err(error) = save_pending_matrix_fallback_ids(
+                                &fallback_pending_ids_path,
+                                &fallback_pending_ids,
+                            ).await {
+                                warn!(%error, transfer_id = %offer.transfer_id, "could not persist manual P2P override");
+                            }
+                        }
                         if downloads.contains_key(&offer.transfer_id)
                             || pending_offer_queries.values().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id)
                             || pending_room_offers.iter().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id)
@@ -1825,12 +2376,14 @@ async fn run_node(
                         {
                             let _ = transfer_updates.send(transfer::TransferProgress {
                                 transfer_id: offer.transfer_id.clone(),
+                                origin_room_id: None,
                                 filename: offer.filename.clone(),
                                 direction: transfer::TransferDirection::Incoming,
                                 phase: transfer::TransferPhase::Failed,
                                 completed_bytes: 0,
                                 total_bytes: offer.total_bytes,
                                 provider_count: None,
+                                sha256: None,
                             });
                             let _ = download_updates.send(format!(
                                 "Download limit reached ({MAX_ACTIVE_P2P_DOWNLOADS} active); retry {} when another transfer finishes.",
@@ -1849,12 +2402,14 @@ async fn run_node(
                             {
                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
+                                    origin_room_id: None,
                                     filename: offer.filename.clone(),
                                     direction: transfer::TransferDirection::Incoming,
                                     phase: transfer::TransferPhase::Failed,
                                     completed_bytes: 0,
                                     total_bytes: offer.total_bytes,
                                     provider_count: None,
+                                    sha256: None,
                                 });
                                 let _ = download_updates.send(format!(
                                     "Legacy P2P v2 memory budget is full; retry {} after another legacy transfer finishes.",
@@ -1886,12 +2441,14 @@ async fn run_node(
                                             let _ = download_updates.send(format!("Finalized resumed download {} to {}", offer.filename, path.display()));
                                             let _ = transfer_updates.send(transfer::TransferProgress {
                                                 transfer_id: offer.transfer_id.clone(),
+                                                origin_room_id: None,
                                                 filename: offer.filename.clone(),
                                                 direction: transfer::TransferDirection::Incoming,
                                                 phase: transfer::TransferPhase::Complete,
                                                 completed_bytes: offer.total_bytes,
                                                 total_bytes: offer.total_bytes,
                                                 provider_count: None,
+                                                sha256: None,
                                             });
                                             continue;
                                         }
@@ -1915,12 +2472,14 @@ async fn run_node(
                         let _ = download_updates.send(format!("Looking for providers for {}…", offer.filename));
                         let _ = transfer_updates.send(transfer::TransferProgress {
                             transfer_id: offer.transfer_id.clone(),
+                            origin_room_id: None,
                             filename: offer.filename.clone(),
                             direction: transfer::TransferDirection::Incoming,
                             phase: transfer::TransferPhase::Discovering,
                             completed_bytes: 0,
                             total_bytes: offer.total_bytes,
                             provider_count: None,
+                            sha256: None,
                         });
                         let query = swarm.behaviour_mut().kademlia.get_providers(provider_key(&offer.sha256, offer.protocol_version));
                         pending_offer_queries.insert(query, (offer, attempt, manual));
@@ -2196,6 +2755,14 @@ async fn run_node(
                                             }
                                         }
                                     });
+                                }
+                                if let Some(controller) = matrix.clone() {
+                                    replay_pending_matrix_fallbacks(
+                                        controller,
+                                        fallback_pending_ids.values().cloned().collect(),
+                                        completed_transfer_ids.ids.clone(),
+                                        command_sender.clone(),
+                                    );
                                 }
                                 let _ = completed.send(());
                             }
@@ -2915,6 +3482,7 @@ async fn run_node(
                             if !download_in_progress {
                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
+                                    origin_room_id: None,
                                     filename: offer.filename.clone(),
                                     direction: transfer::TransferDirection::Incoming,
                                     // Keep showing that the query is still running while
@@ -2923,6 +3491,7 @@ async fn run_node(
                                     completed_bytes: 0,
                                     total_bytes: offer.total_bytes,
                                     provider_count: Some(count),
+                                    sha256: None,
                                 });
                             }
                         }
@@ -3000,12 +3569,14 @@ async fn run_node(
                                 ));
                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
+                                    origin_room_id: None,
                                     filename: offer.filename.clone(),
                                     direction: transfer::TransferDirection::Incoming,
                                     phase: transfer::TransferPhase::Transferring,
                                     completed_bytes,
                                     total_bytes: offer.total_bytes,
                                     provider_count: Some(provider_count),
+                                    sha256: None,
                                 });
                             }
                             let _ = attempt;
@@ -3021,6 +3592,7 @@ async fn run_node(
                             if !downloads.contains_key(&offer.transfer_id) {
                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
+                                    origin_room_id: None,
                                     filename: offer.filename.clone(),
                                     direction: transfer::TransferDirection::Incoming,
                                     phase: if count > 0 {
@@ -3031,6 +3603,7 @@ async fn run_node(
                                     completed_bytes: 0,
                                     total_bytes: offer.total_bytes,
                                     provider_count: Some(count),
+                                    sha256: None,
                                 });
                             }
                         }
@@ -3051,16 +3624,18 @@ async fn run_node(
                                 let _ = download_updates.send(format!("No provider found for {} after {} attempts.", offer.filename, MAX_LOOKUP_RETRIES));
                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
+                                    origin_room_id: None,
                                     filename: offer.filename.clone(),
                                     direction: transfer::TransferDirection::Incoming,
                                     phase: transfer::TransferPhase::Failed,
                                     completed_bytes: 0,
                                     total_bytes: offer.total_bytes,
                                     provider_count: Some(0),
+                                    sha256: None,
                                 });
                                 if !manual && offer.total_bytes <= transfer::MATRIX_MAX_FILE_SIZE as u64 {
                                     let _ = command_sender.send(Command::RequestMatrixFallback {
-                                        transfer_id: offer.transfer_id.clone(),
+                                        offer: offer.clone(),
                                     }).await;
                                 } else if !manual {
                                     let _ = download_updates.send(format!(
@@ -3085,12 +3660,14 @@ async fn run_node(
                             ));
                             let _ = transfer_updates.send(transfer::TransferProgress {
                                 transfer_id: offer.transfer_id.clone(),
+                                origin_room_id: None,
                                 filename: offer.filename.clone(),
                                 direction: transfer::TransferDirection::Incoming,
                                 phase: transfer::TransferPhase::DiscoveryFailed,
                                 completed_bytes: 0,
                                 total_bytes: offer.total_bytes,
                                 provider_count: None,
+                                sha256: None,
                             });
                         }
                         if let Some((offer, attempt, manual)) = pending_offer_queries.remove(&id) {
@@ -3108,12 +3685,14 @@ async fn run_node(
                                 ));
                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
+                                    origin_room_id: None,
                                     filename: offer.filename.clone(),
                                     direction: transfer::TransferDirection::Incoming,
                                     phase: transfer::TransferPhase::Discovering,
                                     completed_bytes: 0,
                                     total_bytes: offer.total_bytes,
                                     provider_count: None,
+                                    sha256: None,
                                 });
                                 let sender = command_sender.clone();
                                 tokio::spawn(async move {
@@ -3132,16 +3711,18 @@ async fn run_node(
                                 ));
                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
+                                    origin_room_id: None,
                                     filename: offer.filename.clone(),
                                     direction: transfer::TransferDirection::Incoming,
                                     phase: transfer::TransferPhase::DiscoveryFailed,
                                     completed_bytes: 0,
                                     total_bytes: offer.total_bytes,
                                     provider_count: None,
+                                    sha256: None,
                                 });
                                 if !manual && offer.total_bytes <= transfer::MATRIX_MAX_FILE_SIZE as u64 {
                                     let _ = command_sender.send(Command::RequestMatrixFallback {
-                                        transfer_id: offer.transfer_id.clone(),
+                                        offer: offer.clone(),
                                     }).await;
                                 } else if !manual {
                                     let _ = download_updates.send(format!(
@@ -3177,12 +3758,14 @@ async fn run_node(
                                                     let completed_bytes = completed_plaintext_bytes(&state.offer, &state.received_chunks);
                                                     let _ = transfer_updates.send(transfer::TransferProgress {
                                                         transfer_id: state.offer.transfer_id.clone(),
+                                                        origin_room_id: None,
                                                         filename: state.offer.filename.clone(),
                                                         direction: transfer::TransferDirection::Incoming,
                                                         phase: transfer::TransferPhase::Transferring,
                                                         completed_bytes,
                                                         total_bytes: state.offer.total_bytes,
                                                         provider_count: Some(state.providers.len()),
+                                                        sha256: None,
                                                     });
                                                 }
                                                 if complete {
@@ -3207,24 +3790,28 @@ async fn run_node(
                                                                 let _ = download_updates.send(format!("Downloaded {} from {} to {}", finished.offer.filename, pending.provider, path.display()));
                                                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                                                     transfer_id: finished.offer.transfer_id.clone(),
+                                                                    origin_room_id: None,
                                                                     filename: finished.offer.filename.clone(),
                                                                     direction: transfer::TransferDirection::Incoming,
                                                                     phase: transfer::TransferPhase::Complete,
                                                                     completed_bytes: finished.offer.total_bytes,
                                                                     total_bytes: finished.offer.total_bytes,
                                                                     provider_count: None,
+                                                                    sha256: None,
                                                                 });
                                                             }
                                                             Err(error) => {
                                                                 let _ = download_updates.send(format!("Download of {} failed verification/save: {error:#}", finished.offer.filename));
                                                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                                                     transfer_id: finished.offer.transfer_id.clone(),
+                                                                    origin_room_id: None,
                                                                     filename: finished.offer.filename.clone(),
                                                                     direction: transfer::TransferDirection::Incoming,
                                                                     phase: transfer::TransferPhase::Failed,
                                                                     completed_bytes: completed_plaintext_bytes(&finished.offer, &finished.received_chunks),
                                                                     total_bytes: finished.offer.total_bytes,
                                                                     provider_count: None,
+                                                                    sha256: None,
                                                                 });
                                                             }
                                                         }
@@ -3599,12 +4186,14 @@ fn retry_provider(
             ));
             let _ = context.transfer_updates.send(transfer::TransferProgress {
                 transfer_id: state.offer.transfer_id.clone(),
+                origin_room_id: None,
                 filename: state.offer.filename.clone(),
                 direction: transfer::TransferDirection::Incoming,
                 phase: transfer::TransferPhase::Transferring,
                 completed_bytes: completed_plaintext_bytes(&state.offer, &state.received_chunks),
                 total_bytes: state.offer.total_bytes,
                 provider_count: Some(state.providers.len()),
+                sha256: None,
             });
             start_next_batch(swarm, state, pending);
         } else {
@@ -3612,24 +4201,28 @@ fn retry_provider(
             if !active_requests {
                 let failed = transfer::TransferProgress {
                     transfer_id: state.offer.transfer_id.clone(),
+                    origin_room_id: None,
                     filename: state.offer.filename.clone(),
                     direction: transfer::TransferDirection::Incoming,
                     phase: transfer::TransferPhase::Failed,
                     completed_bytes: completed_plaintext_bytes(&state.offer, &state.received_chunks),
                     total_bytes: state.offer.total_bytes,
                     provider_count: Some(state.providers.len()),
+                    sha256: None,
                 };
                 let name = state.offer.filename.clone();
                 let automatic_fallback = !state.manual;
                 let fallback_allowed = automatic_fallback
                     && state.offer.total_bytes <= transfer::MATRIX_MAX_FILE_SIZE as u64;
+                let fallback_offer = state.offer.clone();
                 downloads.remove(transfer_id);
                 let _ = context.updates.send(format!("No usable providers remain for {name}; verified partial chunks remain resumable."));
                 if fallback_allowed {
                     let sender = context.command_sender.clone();
-                    let transfer_id = transfer_id.to_owned();
                     tokio::spawn(async move {
-                        let _ = sender.send(Command::RequestMatrixFallback { transfer_id }).await;
+                        let _ = sender.send(Command::RequestMatrixFallback {
+                            offer: fallback_offer,
+                        }).await;
                     });
                 } else if automatic_fallback {
                     let _ = context.updates.send(format!("Matrix fallback is unavailable for {name} because it exceeds the 512 MiB limit."));
@@ -3698,24 +4291,549 @@ async fn serve_file_request(
 }
 
 
-async fn load_completed_transfer_ids(path: &Path) -> Result<HashSet<String>> {
+const MAX_COMPLETED_TRANSFER_IDS: usize = 10_000;
+
+/// Bounded in-memory and on-disk receipts for completed or handed-off transfers.
+/// The ordered queue keeps the newest receipts while retaining the legacy JSON
+/// array format for migration from earlier releases.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CompletedTransferJournal {
+    ids: HashSet<String>,
+    insertion_order: VecDeque<String>,
+}
+
+impl CompletedTransferJournal {
+    fn contains(&self, transfer_id: &str) -> bool {
+        self.ids.contains(transfer_id)
+    }
+
+    fn insert(&mut self, transfer_id: String) -> bool {
+        if !self.ids.insert(transfer_id.clone()) {
+            return false;
+        }
+        self.insertion_order.push_back(transfer_id);
+        while self.insertion_order.len() > MAX_COMPLETED_TRANSFER_IDS {
+            if let Some(expired) = self.insertion_order.pop_front() {
+                self.ids.remove(&expired);
+            }
+        }
+        true
+    }
+}
+
+async fn load_completed_transfer_ids(path: &Path) -> Result<CompletedTransferJournal> {
     let bytes = match tokio::fs::read(path).await {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(CompletedTransferJournal::default()),
         Err(error) => return Err(error).context("could not read completed P2P transfer journal"),
     };
     let ids: Vec<String> = serde_json::from_slice(&bytes)
         .context("completed P2P transfer journal is not valid JSON")?;
-    Ok(ids
-        .into_iter()
-        .filter(|id| !id.trim().is_empty())
-        .collect())
+    let mut journal = CompletedTransferJournal::default();
+    for id in ids.into_iter().filter(|id| !id.trim().is_empty()) {
+        journal.insert(id);
+    }
+    Ok(journal)
 }
 
-async fn save_completed_transfer_ids(path: &Path, ids: &HashSet<String>) -> Result<()> {
-    let mut sorted_ids = ids.iter().cloned().collect::<Vec<_>>();
-    sorted_ids.sort_unstable();
-    let bytes = serde_json::to_vec_pretty(&sorted_ids)
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct PendingMatrixFallback {
+    transfer_id: String,
+    filename: String,
+    total_bytes: u64,
+    sha256: String,
+    #[serde(default)]
+    origin_room_id: Option<String>,
+}
+
+impl PendingMatrixFallback {
+    fn from_offer(offer: &FileOffer) -> Self {
+        Self {
+            transfer_id: offer.transfer_id.clone(),
+            filename: offer.filename.clone(),
+            total_bytes: offer.total_bytes,
+            sha256: offer.sha256.clone(),
+            origin_room_id: offer.origin_room_id.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum StoredPendingMatrixFallback {
+    Detailed(PendingMatrixFallback),
+    LegacyId(String),
+}
+
+fn fallback_update_matches(
+    expected: &PendingMatrixFallback,
+    update: &transfer::TransferProgress,
+) -> bool {
+    update.transfer_id == expected.transfer_id
+        && update.direction == transfer::TransferDirection::Incoming
+        && update.filename == expected.filename
+        && update.total_bytes == expected.total_bytes
+        && update.sha256.as_deref() == Some(expected.sha256.as_str())
+        && expected.origin_room_id.as_deref().is_some_and(|room_id| {
+            update.origin_room_id.as_deref() == Some(room_id)
+        })
+}
+
+fn installed_fallback_filename_matches(filename: &str, expected: &PendingMatrixFallback) -> bool {
+    let safe_name = Path::new(&expected.filename)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+        .unwrap_or("received-file.bin");
+    if filename == safe_name {
+        return true;
+    }
+
+    let name_path = Path::new(safe_name);
+    let stem = name_path.file_stem().and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty())
+        .unwrap_or("received-file");
+    let extension = name_path.extension().and_then(|value| value.to_str());
+    let digest_suffix: String = expected.sha256.chars().take(12).collect();
+    let deterministic_name = match extension {
+        Some(extension) => format!("{stem}-{digest_suffix}.{extension}"),
+        None => format!("{stem}-{digest_suffix}"),
+    };
+    if filename == deterministic_name {
+        return true;
+    }
+
+    let unique_prefix = format!("{stem}-{digest_suffix}-");
+    let Some(unique_name) = filename.strip_prefix(&unique_prefix) else {
+        return false;
+    };
+    let unique_id = match extension {
+        Some(extension) => {
+            let suffix = format!(".{extension}");
+            let Some(value) = unique_name.strip_suffix(&suffix) else {
+                return false;
+            };
+            value
+        }
+        None => unique_name,
+    };
+    uuid::Uuid::parse_str(unique_id).is_ok()
+}
+
+async fn recover_installed_matrix_fallbacks(
+    downloads_dir: &Path,
+    completed_path: &Path,
+    _pending_path: &Path,
+    completed: &mut CompletedTransferJournal,
+    pending: &mut HashMap<String, PendingMatrixFallback>,
+) -> Result<Vec<String>> {
+    if pending.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut directory = match tokio::fs::read_dir(downloads_dir).await {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).context("could not scan Downloads for completed Matrix fallbacks"),
+    };
+    let mut candidates = Vec::new();
+    while let Some(entry) = directory.next_entry().await
+        .context("could not enumerate Downloads while reconciling Matrix fallbacks")?
+    {
+        let is_file = match entry.file_type().await {
+            Ok(file_type) => file_type.is_file(),
+            Err(_) => false,
+        };
+        if !is_file {
+            continue;
+        }
+        let metadata = match entry.metadata().await {
+            Ok(metadata) => metadata,
+            Err(_) => continue,
+        };
+        candidates.push((
+            entry.file_name().to_string_lossy().into_owned(),
+            entry.path(),
+            metadata.len(),
+        ));
+    }
+
+    let mut recovered = HashSet::new();
+    for (filename, path, file_size) in &candidates {
+        // A candidate may satisfy several pending offers. Hash it only once,
+        // even if many transfer IDs refer to identical name/size/content.
+        let matching_offers = pending.iter()
+            .filter(|(_, expected)| {
+                *file_size == expected.total_bytes
+                    && installed_fallback_filename_matches(filename, expected)
+            })
+            .collect::<Vec<_>>();
+        if matching_offers.is_empty() {
+            continue;
+        }
+        match crate::provider_store::hash_file(path).await {
+            Ok(digest) => {
+                for (transfer_id, expected) in matching_offers {
+                    if digest.eq_ignore_ascii_case(&expected.sha256) {
+                        recovered.insert(transfer_id.clone());
+                    }
+                }
+            }
+            Err(error) => warn!(
+                %error,
+                path = %path.display(),
+                "could not verify candidate installed Matrix fallback"
+            ),
+        }
+    }
+    let mut recovered = recovered.into_iter().collect::<Vec<_>>();
+    recovered.sort_unstable();
+
+    if recovered.is_empty() {
+        return Ok(recovered);
+    }
+
+    let mut newly_completed = Vec::new();
+    for transfer_id in &recovered {
+        if completed.insert(transfer_id.clone()) {
+            newly_completed.push(transfer_id.clone());
+        }
+    }
+    if let Err(error) = save_completed_transfer_ids(completed_path, completed).await {
+        for transfer_id in newly_completed {
+            completed.ids.remove(&transfer_id);
+            completed.insertion_order.retain(|id| id != &transfer_id);
+        }
+        return Err(error).context("could not persist recovered Matrix fallback receipts");
+    }
+
+    // Keep recovered entries in the pending journal as a durable ACK outbox.
+    // The sender-side completion acknowledgement is the final transition; if
+    // the process exits before that post succeeds, startup will retry it.
+    Ok(recovered)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct FallbackAcknowledgementJournal {
+    keys: HashSet<(String, String, String)>,
+    insertion_order: VecDeque<(String, String, String)>,
+}
+
+impl FallbackAcknowledgementJournal {
+    fn contains(&self, transfer_id: &str, recipient: &str, room_id: &str) -> bool {
+        self.keys.contains(&(
+            transfer_id.to_owned(),
+            recipient.to_owned(),
+            room_id.to_owned(),
+        ))
+    }
+
+    fn insert(&mut self, transfer_id: String, recipient: String, room_id: String) -> bool {
+        let key = (transfer_id, recipient, room_id);
+        if !self.keys.insert(key.clone()) {
+            return false;
+        }
+        self.insertion_order.push_back(key);
+        while self.insertion_order.len() > MAX_FALLBACK_ACKNOWLEDGEMENTS {
+            if let Some(expired) = self.insertion_order.pop_front() {
+                self.keys.remove(&expired);
+            }
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct FallbackSendAttemptJournal {
+    attempts: HashMap<(String, String, String), u8>,
+    insertion_order: VecDeque<(String, String, String)>,
+}
+
+impl FallbackSendAttemptJournal {
+    fn attempts_for(&self, key: &(String, String, String)) -> u8 {
+        self.attempts.get(key).copied().unwrap_or(0)
+    }
+
+    fn record_attempt(&mut self, key: (String, String, String)) -> u8 {
+        let attempts = self.attempts_for(&key).saturating_add(1).min(MAX_FALLBACK_SEND_ATTEMPTS);
+        if self.attempts.contains_key(&key) {
+            self.insertion_order.retain(|entry| entry != &key);
+        } else {
+            while self.attempts.len() >= MAX_FALLBACK_SEND_HISTORY {
+                if let Some(expired) = self.insertion_order.pop_front() {
+                    self.attempts.remove(&expired);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.attempts.insert(key.clone(), attempts);
+        self.insertion_order.push_back(key);
+        attempts
+    }
+
+    fn remove(&mut self, key: &(String, String, String)) -> bool {
+        let removed = self.attempts.remove(key).is_some();
+        if removed {
+            self.insertion_order.retain(|entry| entry != key);
+        }
+        removed
+    }
+}
+
+async fn load_fallback_send_attempts(path: &Path) -> Result<FallbackSendAttemptJournal> {
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(FallbackSendAttemptJournal::default()),
+        Err(error) => return Err(error).context("could not read Matrix fallback send-attempt journal"),
+    };
+    let entries: Vec<(String, String, String, u8)> = serde_json::from_slice(&bytes)
+        .context("Matrix fallback send-attempt journal is not valid JSON")?;
+    let mut journal = FallbackSendAttemptJournal::default();
+    for (transfer_id, recipient, room_id, attempts) in entries {
+        if uuid::Uuid::parse_str(&transfer_id).is_ok()
+            && !recipient.trim().is_empty()
+            && recipient.len() <= 255
+            && !room_id.trim().is_empty()
+            && room_id.len() <= 255
+            && (1..=MAX_FALLBACK_SEND_ATTEMPTS).contains(&attempts)
+        {
+            for _ in 0..attempts {
+                journal.record_attempt((transfer_id.clone(), recipient.clone(), room_id.clone()));
+            }
+        }
+    }
+    Ok(journal)
+}
+
+async fn save_fallback_send_attempts(
+    path: &Path,
+    journal: &FallbackSendAttemptJournal,
+) -> Result<()> {
+    let mut entries = journal.insertion_order.iter().filter_map(|key| {
+        journal.attempts.get(key).map(|attempts| (
+            key.0.clone(),
+            key.1.clone(),
+            key.2.clone(),
+            *attempts,
+        ))
+    }).collect::<Vec<_>>();
+    // Each key appears once in insertion_order; sorting makes persistence stable.
+    entries.sort_unstable();
+    let bytes = serde_json::to_vec_pretty(&entries)
+        .context("could not serialize Matrix fallback send attempts")?;
+    let temporary = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+    tokio::fs::write(&temporary, bytes).await
+        .context("could not write Matrix fallback send-attempt journal")?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(error) = std::fs::set_permissions(
+            &temporary,
+            std::fs::Permissions::from_mode(0o600),
+        ) {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(error).context("could not restrict fallback send-attempt journal permissions");
+        }
+    }
+
+    #[cfg(windows)]
+    if tokio::fs::try_exists(path).await.unwrap_or(false) {
+        if let Err(error) = tokio::fs::remove_file(path).await {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(error).context("could not replace fallback send-attempt journal");
+        }
+    }
+
+    if let Err(error) = tokio::fs::rename(&temporary, path).await {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(error).context("could not atomically update fallback send-attempt journal");
+    }
+    Ok(())
+}
+
+fn fallback_send_recently_started(
+    last_sent: &HashMap<(String, String, String), Instant>,
+    key: &(String, String, String),
+    now: Instant,
+) -> bool {
+    last_sent.get(key).is_some_and(|sent| now.saturating_duration_since(*sent) < FALLBACK_SEND_COOLDOWN)
+}
+
+fn remember_fallback_send(
+    last_sent: &mut HashMap<(String, String, String), Instant>,
+    key: (String, String, String),
+    now: Instant,
+) {
+    if last_sent.len() >= MAX_FALLBACK_SEND_HISTORY && !last_sent.contains_key(&key)
+        && let Some(oldest) = last_sent.iter()
+            .min_by_key(|(_, sent)| *sent)
+            .map(|(oldest, _)| oldest.clone())
+    {
+        last_sent.remove(&oldest);
+    }
+    last_sent.insert(key, now);
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum StoredFallbackAcknowledgement {
+    RoomScoped((String, String, String)),
+    LegacyUnscoped((String, String)),
+}
+
+async fn load_fallback_acknowledgements(path: &Path) -> Result<FallbackAcknowledgementJournal> {
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(FallbackAcknowledgementJournal::default()),
+        Err(error) => return Err(error).context("could not read completed Matrix fallback acknowledgements"),
+    };
+    let entries: Vec<StoredFallbackAcknowledgement> = serde_json::from_slice(&bytes)
+        .context("completed Matrix fallback acknowledgement journal is not valid JSON")?;
+    let mut journal = FallbackAcknowledgementJournal::default();
+    for entry in entries {
+        match entry {
+            StoredFallbackAcknowledgement::RoomScoped((transfer_id, recipient, room_id))
+                if uuid::Uuid::parse_str(&transfer_id).is_ok()
+                    && !recipient.trim().is_empty()
+                    && recipient.len() <= 255
+                    && !room_id.trim().is_empty()
+                    && room_id.len() <= 255 =>
+            {
+                journal.insert(transfer_id, recipient, room_id);
+            }
+            StoredFallbackAcknowledgement::LegacyUnscoped((transfer_id, recipient)) => {
+                warn!(
+                    %transfer_id,
+                    %recipient,
+                    "ignored legacy Matrix fallback acknowledgement without room provenance"
+                );
+            }
+            _ => {}
+        }
+    }
+    Ok(journal)
+}
+
+async fn save_fallback_acknowledgements(
+    path: &Path,
+    journal: &FallbackAcknowledgementJournal,
+) -> Result<()> {
+    let mut entries = journal.insertion_order.iter().cloned().collect::<Vec<_>>();
+    entries.sort_unstable();
+    let bytes = serde_json::to_vec_pretty(&entries)
+        .context("could not serialize completed Matrix fallback acknowledgements")?;
+    let temporary = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+    tokio::fs::write(&temporary, bytes).await
+        .context("could not write completed Matrix fallback acknowledgement journal")?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(error) = std::fs::set_permissions(
+            &temporary,
+            std::fs::Permissions::from_mode(0o600),
+        ) {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(error).context("could not restrict fallback acknowledgement journal permissions");
+        }
+    }
+
+    #[cfg(windows)]
+    if tokio::fs::try_exists(path).await.unwrap_or(false) {
+        if let Err(error) = tokio::fs::remove_file(path).await {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(error).context("could not replace fallback acknowledgement journal");
+        }
+    }
+
+    if let Err(error) = tokio::fs::rename(&temporary, path).await {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(error).context("could not atomically update fallback acknowledgement journal");
+    }
+    Ok(())
+}
+
+async fn load_pending_matrix_fallback_ids(path: &Path) -> Result<HashMap<String, PendingMatrixFallback>> {
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(error) => return Err(error).context("could not read pending Matrix fallback journal"),
+    };
+    let entries: Vec<StoredPendingMatrixFallback> = serde_json::from_slice(&bytes)
+        .context("pending Matrix fallback journal is not valid JSON")?;
+    let mut pending = HashMap::new();
+    for stored in entries {
+        let entry = match stored {
+            StoredPendingMatrixFallback::Detailed(entry)
+                if uuid::Uuid::parse_str(&entry.transfer_id).is_ok()
+                    && entry.sha256.len() == 64
+                    && entry.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) => entry,
+            StoredPendingMatrixFallback::LegacyId(transfer_id) => {
+                if uuid::Uuid::parse_str(&transfer_id).is_ok() {
+                    warn!(
+                        %transfer_id,
+                        "ignored legacy pending Matrix fallback ID without an expected file digest"
+                    );
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        pending.insert(entry.transfer_id.clone(), entry);
+        if pending.len() >= MAX_PENDING_MATRIX_FALLBACKS {
+            break;
+        }
+    }
+    Ok(pending)
+}
+
+async fn save_pending_matrix_fallback_ids(
+    path: &Path,
+    ids: &HashMap<String, PendingMatrixFallback>,
+) -> Result<()> {
+    if ids.len() > MAX_PENDING_MATRIX_FALLBACKS {
+        bail!("pending Matrix fallback journal exceeds its configured capacity");
+    }
+    let mut ordered_entries = ids.values().cloned().collect::<Vec<_>>();
+    ordered_entries.sort_by(|left, right| left.transfer_id.cmp(&right.transfer_id));
+    let bytes = serde_json::to_vec_pretty(&ordered_entries)
+        .context("could not serialize pending Matrix fallback entries")?;
+    let temporary = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+    tokio::fs::write(&temporary, bytes).await
+        .context("could not write pending Matrix fallback journal")?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(error) = std::fs::set_permissions(
+            &temporary,
+            std::fs::Permissions::from_mode(0o600),
+        ) {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(error).context("could not restrict pending Matrix fallback journal permissions");
+        }
+    }
+
+    #[cfg(windows)]
+    if tokio::fs::try_exists(path).await.unwrap_or(false) {
+        if let Err(error) = tokio::fs::remove_file(path).await {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(error).context("could not replace pending Matrix fallback journal");
+        }
+    }
+
+    if let Err(error) = tokio::fs::rename(&temporary, path).await {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(error).context("could not atomically update pending Matrix fallback journal");
+    }
+    Ok(())
+}
+
+async fn save_completed_transfer_ids(path: &Path, ids: &CompletedTransferJournal) -> Result<()> {
+    let ordered_ids = ids.insertion_order.iter().cloned().collect::<Vec<_>>();
+    let bytes = serde_json::to_vec_pretty(&ordered_ids)
         .context("could not serialize completed P2P transfer IDs")?;
     let temporary = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
     tokio::fs::write(&temporary, bytes).await
@@ -3768,6 +4886,7 @@ mod tests {
         FileOffer {
             protocol_version: 2,
             transfer_id: transfer_id.to_owned(),
+            origin_room_id: None,
             filename: format!("{transfer_id}.bin"),
             total_bytes: encrypted_bytes.saturating_sub(16),
             encrypted_bytes,
@@ -3777,6 +4896,352 @@ mod tests {
             nonce_b64: String::new(),
             capability_b64: String::new(),
         }
+    }
+
+    #[test]
+    fn automatic_p2p_replay_waits_for_pending_matrix_fallback_but_manual_retry_overrides() {
+        let pending = HashMap::from([(
+            "pending-transfer".to_owned(),
+            PendingMatrixFallback {
+                transfer_id: "pending-transfer".to_owned(),
+                filename: "pending.bin".to_owned(),
+                total_bytes: 42,
+                sha256: "a".repeat(64),
+                origin_room_id: Some("!room-a:example.org".to_owned()),
+            },
+        )]);
+        assert!(should_defer_to_matrix_fallback("pending-transfer", &pending, false));
+        assert!(!should_defer_to_matrix_fallback("pending-transfer", &pending, true));
+        assert!(!should_defer_to_matrix_fallback("other-transfer", &pending, false));
+    }
+
+    #[test]
+    fn only_terminal_incoming_matrix_transfers_resolve_fallback_requests() {
+        let mut update = transfer::TransferProgress {
+            transfer_id: "fallback-transfer".to_owned(),
+            origin_room_id: None,
+            filename: "fallback.bin".to_owned(),
+            direction: transfer::TransferDirection::Incoming,
+            phase: transfer::TransferPhase::Transferring,
+            completed_bytes: 10,
+            total_bytes: 20,
+            provider_count: None,
+            sha256: None,
+        };
+        assert!(!is_terminal_matrix_receive(&update));
+        update.phase = transfer::TransferPhase::Complete;
+        assert!(is_terminal_matrix_receive(&update));
+        update.direction = transfer::TransferDirection::Outgoing;
+        assert!(!is_terminal_matrix_receive(&update));
+        update.direction = transfer::TransferDirection::Incoming;
+        update.phase = transfer::TransferPhase::Failed;
+        assert!(is_terminal_matrix_receive(&update));
+    }
+
+    #[test]
+    fn fallback_filename_recovery_matches_only_installer_name_variants() {
+        let expected = PendingMatrixFallback {
+            transfer_id: "fallback-transfer".to_owned(),
+            filename: "archive.tar.gz".to_owned(),
+            total_bytes: 20,
+            sha256: "0123456789abcdef".repeat(4),
+            origin_room_id: Some("!room-a:example.org".to_owned()),
+        };
+        assert!(installed_fallback_filename_matches("archive.tar.gz", &expected));
+        assert!(installed_fallback_filename_matches("archive.tar-0123456789ab.gz", &expected));
+        assert!(installed_fallback_filename_matches(
+            "archive.tar-0123456789ab-550e8400-e29b-41d4-a716-446655440000.gz",
+            &expected,
+        ));
+        assert!(!installed_fallback_filename_matches(
+            "archive.tar-0123456789ab-not-a-uuid.gz", &expected,
+        ));
+        assert!(!installed_fallback_filename_matches(
+            "archive.tar-ffffffffffff.gz", &expected,
+        ));
+        assert!(!installed_fallback_filename_matches("unrelated.bin", &expected));
+    }
+
+    #[tokio::test]
+    async fn startup_reconciles_an_installed_fallback_after_a_crash_before_receipt_save() {
+        use sha2::Digest as _;
+
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-fallback-recovery-{}", uuid::Uuid::new_v4()));
+        let downloads = directory.join("Downloads");
+        tokio::fs::create_dir_all(&downloads).await.expect("create test Downloads");
+        let bytes = b"verified fallback bytes";
+        let digest = hex::encode(sha2::Sha256::digest(bytes));
+        let expected = PendingMatrixFallback {
+            transfer_id: uuid::Uuid::new_v4().to_string(),
+            filename: "archive.bin".to_owned(),
+            total_bytes: bytes.len() as u64,
+            sha256: digest.clone(),
+            origin_room_id: Some("!room-a:example.org".to_owned()),
+        };
+        let installed_name = format!("archive-{digest}-550e8400-e29b-41d4-a716-446655440000.bin");
+        tokio::fs::write(downloads.join(&installed_name), bytes)
+            .await.expect("write already-installed fallback");
+
+        let completed_path = directory.join("completed-p2p-transfers.json");
+        let pending_path = directory.join("pending-matrix-fallbacks.json");
+        let mut completed = CompletedTransferJournal::default();
+        let mut pending = HashMap::from([(expected.transfer_id.clone(), expected.clone())]);
+
+        let recovered = recover_installed_matrix_fallbacks(
+            &downloads, &completed_path, &pending_path, &mut completed, &mut pending,
+        ).await.expect("reconcile installed fallback");
+
+        assert_eq!(recovered, vec![expected.transfer_id.clone()]);
+        assert!(completed.contains(&expected.transfer_id));
+        assert!(pending.contains_key(&expected.transfer_id), "the ACK outbox must survive file recovery");
+        let reloaded_completed = load_completed_transfer_ids(&completed_path)
+            .await.expect("reload completed receipt");
+        let reloaded_pending = load_pending_matrix_fallback_ids(&pending_path)
+            .await.expect("reload pending journal");
+        assert!(reloaded_completed.contains(&expected.transfer_id));
+        assert!(reloaded_pending.contains_key(&expected.transfer_id), "restart must still be able to send the completion acknowledgement");
+
+        tokio::fs::remove_dir_all(directory).await.expect("remove recovery test directory");
+    }
+
+    #[tokio::test]
+    async fn startup_reconciliation_rejects_same_name_and_size_with_wrong_digest() {
+        use sha2::Digest as _;
+
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-fallback-recovery-mismatch-{}", uuid::Uuid::new_v4()));
+        let downloads = directory.join("Downloads");
+        tokio::fs::create_dir_all(&downloads).await.expect("create test Downloads");
+        let expected_bytes = b"expected-payload";
+        let wrong_bytes = b"XXXXXXXXXXXXXXXX";
+        assert_eq!(expected_bytes.len(), wrong_bytes.len());
+        let digest = hex::encode(sha2::Sha256::digest(expected_bytes));
+        let expected = PendingMatrixFallback {
+            transfer_id: uuid::Uuid::new_v4().to_string(),
+            filename: "archive.bin".to_owned(),
+            total_bytes: expected_bytes.len() as u64,
+            sha256: digest,
+            origin_room_id: Some("!room-a:example.org".to_owned()),
+        };
+        tokio::fs::write(downloads.join("archive.bin"), wrong_bytes)
+            .await.expect("write mismatched file");
+
+        let completed_path = directory.join("completed-p2p-transfers.json");
+        let pending_path = directory.join("pending-matrix-fallbacks.json");
+        let mut completed = CompletedTransferJournal::default();
+        let mut pending = HashMap::from([(expected.transfer_id.clone(), expected.clone())]);
+        let recovered = recover_installed_matrix_fallbacks(
+            &downloads, &completed_path, &pending_path, &mut completed, &mut pending,
+        ).await.expect("reconcile mismatched fallback");
+
+        assert!(recovered.is_empty());
+        assert!(!completed.contains(&expected.transfer_id));
+        assert!(pending.contains_key(&expected.transfer_id));
+        tokio::fs::remove_dir_all(directory).await.expect("remove mismatch test directory");
+    }
+
+    #[test]
+    fn fallback_acknowledgements_are_scoped_to_transfer_recipient_and_room() {
+        let mut journal = FallbackAcknowledgementJournal::default();
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+
+        assert!(journal.insert(
+            transfer_id.clone(),
+            "@alice:example.org".to_owned(),
+            "!room-a:example.org".to_owned(),
+        ));
+        assert!(journal.contains(&transfer_id, "@alice:example.org", "!room-a:example.org"));
+        assert!(!journal.contains(&transfer_id, "@bob:example.org", "!room-a:example.org"));
+        assert!(!journal.contains(&transfer_id, "@alice:example.org", "!room-b:example.org"));
+        assert!(!journal.insert(
+            transfer_id.clone(),
+            "@alice:example.org".to_owned(),
+            "!room-a:example.org".to_owned(),
+        ));
+
+        assert!(journal.insert(
+            transfer_id.clone(),
+            "@alice:example.org".to_owned(),
+            "!room-b:example.org".to_owned(),
+        ));
+        assert!(journal.contains(&transfer_id, "@alice:example.org", "!room-b:example.org"));
+    }
+
+    #[tokio::test]
+    async fn legacy_unscoped_fallback_acknowledgements_do_not_suppress_any_room() {
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-legacy-fallback-acks-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.expect("create test directory");
+        let path = directory.join("completed-matrix-fallback-acks.json");
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+
+        // Prior preview records contained only transfer ID and recipient. They
+        // cannot safely suppress a fallback send in a room whose identity is unknown.
+        tokio::fs::write(
+            &path,
+            serde_json::to_vec(&vec![(transfer_id.clone(), "@alice:example.org".to_owned())])
+                .expect("serialize legacy acknowledgements"),
+        ).await.expect("write legacy acknowledgement journal");
+        let loaded = load_fallback_acknowledgements(&path)
+            .await.expect("load legacy acknowledgement journal");
+        assert!(!loaded.contains(&transfer_id, "@alice:example.org", "!room-a:example.org"));
+        assert!(!loaded.contains(&transfer_id, "@alice:example.org", "!room-b:example.org"));
+
+        let mut scoped = FallbackAcknowledgementJournal::default();
+        scoped.insert(
+            transfer_id.clone(),
+            "@alice:example.org".to_owned(),
+            "!room-a:example.org".to_owned(),
+        );
+        save_fallback_acknowledgements(&path, &scoped)
+            .await.expect("save room-scoped acknowledgement");
+        let reloaded = load_fallback_acknowledgements(&path)
+            .await.expect("reload room-scoped acknowledgement");
+        assert!(reloaded.contains(&transfer_id, "@alice:example.org", "!room-a:example.org"));
+        assert!(!reloaded.contains(&transfer_id, "@alice:example.org", "!room-b:example.org"));
+
+        tokio::fs::remove_dir_all(directory).await.expect("remove test directory");
+    }
+
+    #[test]
+    fn fallback_acknowledgement_journal_is_bounded() {
+        let mut journal = FallbackAcknowledgementJournal::default();
+        for index in 0..=MAX_FALLBACK_ACKNOWLEDGEMENTS {
+            journal.insert(
+                uuid::Uuid::new_v4().to_string(),
+                format!("@user-{index}:example.org"),
+                format!("!room-{index}:example.org"),
+            );
+        }
+
+        assert_eq!(journal.keys.len(), MAX_FALLBACK_ACKNOWLEDGEMENTS);
+        assert_eq!(journal.insertion_order.len(), MAX_FALLBACK_ACKNOWLEDGEMENTS);
+    }
+
+    #[test]
+    fn fallback_sender_cooldown_prevents_duplicate_sends_until_retry_window() {
+        let now = Instant::now();
+        let key = (
+            "transfer-id".to_owned(),
+            "@peer:example.org".to_owned(),
+            "!room:example.org".to_owned(),
+        );
+        let mut last_sent = HashMap::new();
+
+        assert!(!fallback_send_recently_started(&last_sent, &key, now));
+        remember_fallback_send(&mut last_sent, key.clone(), now);
+        assert!(fallback_send_recently_started(&last_sent, &key, now));
+        assert!(fallback_send_recently_started(
+            &last_sent,
+            &key,
+            now + FALLBACK_SEND_COOLDOWN - Duration::from_millis(1),
+        ));
+        assert!(!fallback_send_recently_started(
+            &last_sent,
+            &key,
+            now + FALLBACK_SEND_COOLDOWN,
+        ));
+    }
+
+    #[test]
+    fn fallback_completion_requires_the_original_digest_size_and_filename() {
+        let expected = PendingMatrixFallback {
+            transfer_id: "fallback-transfer".to_owned(),
+            filename: "archive.bin".to_owned(),
+            total_bytes: 20,
+            sha256: "a".repeat(64),
+            origin_room_id: Some("!room-a:example.org".to_owned()),
+        };
+        let mut update = transfer::TransferProgress {
+            transfer_id: expected.transfer_id.clone(),
+            origin_room_id: Some("!room-a:example.org".to_owned()),
+            filename: expected.filename.clone(),
+            direction: transfer::TransferDirection::Incoming,
+            phase: transfer::TransferPhase::Complete,
+            completed_bytes: expected.total_bytes,
+            total_bytes: expected.total_bytes,
+            provider_count: None,
+            sha256: Some(expected.sha256.clone()),
+        };
+        assert!(fallback_update_matches(&expected, &update));
+
+        update.sha256 = Some("b".repeat(64));
+        assert!(!fallback_update_matches(&expected, &update));
+        update.sha256 = Some(expected.sha256.clone());
+        update.total_bytes += 1;
+        assert!(!fallback_update_matches(&expected, &update));
+        update.total_bytes = expected.total_bytes;
+        update.filename = "different.bin".to_owned();
+        assert!(!fallback_update_matches(&expected, &update));
+        update.filename = expected.filename.clone();
+        update.direction = transfer::TransferDirection::Outgoing;
+        assert!(!fallback_update_matches(&expected, &update));
+        update.direction = transfer::TransferDirection::Incoming;
+        update.sha256 = None;
+        assert!(!fallback_update_matches(&expected, &update));
+        update.sha256 = Some(expected.sha256.clone());
+        update.origin_room_id = Some("!room-b:example.org".to_owned());
+        assert!(!fallback_update_matches(&expected, &update));
+    }
+
+    #[tokio::test]
+    async fn pending_matrix_fallback_journal_round_trips_expected_file_metadata() {
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-fallback-journal-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.expect("create test directory");
+        let path = directory.join("pending-matrix-fallbacks.json");
+        let first = uuid::Uuid::new_v4().to_string();
+        let second = uuid::Uuid::new_v4().to_string();
+        let first_entry = PendingMatrixFallback {
+            transfer_id: first.clone(),
+            filename: "first.bin".to_owned(),
+            total_bytes: 100,
+            sha256: "a".repeat(64),
+            origin_room_id: Some("!room-a:example.org".to_owned()),
+        };
+        let second_entry = PendingMatrixFallback {
+            transfer_id: second.clone(),
+            filename: "second.bin".to_owned(),
+            total_bytes: 200,
+            sha256: "b".repeat(64),
+            origin_room_id: Some("!room-b:example.org".to_owned()),
+        };
+        let entries = HashMap::from([
+            (first.clone(), first_entry.clone()),
+            (second.clone(), second_entry.clone()),
+        ]);
+
+        save_pending_matrix_fallback_ids(&path, &entries).await.expect("save pending metadata");
+        let loaded = load_pending_matrix_fallback_ids(&path).await.expect("load pending metadata");
+        assert_eq!(loaded, entries);
+
+        // Older preview builds stored bare IDs; those are deliberately ignored
+        // because they cannot prove that the received file matches the P2P offer.
+        tokio::fs::write(&path, serde_json::to_vec(&vec![
+            first.clone(),
+            "not-a-transfer-id".to_owned(),
+            second.clone(),
+        ]).expect("serialize legacy test journal")).await.expect("write legacy journal");
+        let loaded = load_pending_matrix_fallback_ids(&path).await.expect("load legacy journal");
+        assert!(loaded.is_empty());
+
+        tokio::fs::remove_dir_all(directory).await.expect("remove test directory");
+    }
+
+    #[test]
+    fn completed_transfer_journal_retains_only_the_newest_receipts() {
+        let mut journal = CompletedTransferJournal::default();
+        for index in 0..(MAX_COMPLETED_TRANSFER_IDS + 2) {
+            journal.insert(format!("transfer-{index}"));
+        }
+
+        assert_eq!(journal.ids.len(), MAX_COMPLETED_TRANSFER_IDS);
+        assert_eq!(journal.insertion_order.len(), MAX_COMPLETED_TRANSFER_IDS);
+        assert!(!journal.contains("transfer-0"));
+        assert!(!journal.contains("transfer-1"));
+        assert!(journal.contains(&format!("transfer-{MAX_COMPLETED_TRANSFER_IDS}")));
+        assert!(journal.contains(&format!("transfer-{}", MAX_COMPLETED_TRANSFER_IDS + 1)));
     }
 
     #[test]
@@ -3972,6 +5437,7 @@ mod tests {
         let offer = FileOffer {
             protocol_version: 3,
             transfer_id: transfer_id.clone(),
+            origin_room_id: None,
             filename: "partial-batch.bin".to_owned(),
             total_bytes: plaintext.len() as u64,
             encrypted_bytes: plaintext.len() as u64 + (2 * crate::crypto::GCM_TAG_LEN) as u64,
@@ -4062,6 +5528,7 @@ mod tests {
         let offer = FileOffer {
             protocol_version: 3,
             transfer_id: transfer_id.clone(),
+            origin_room_id: None,
             filename: "three-node.bin".to_owned(),
             total_bytes: plaintext.len() as u64,
             encrypted_bytes,
@@ -4220,10 +5687,9 @@ mod tests {
             .join(format!("thematrix-transfer-journal-{}", uuid::Uuid::new_v4()));
         tokio::fs::create_dir_all(&directory).await.expect("create temp directory");
         let path = directory.join("completed-p2p-transfers.json");
-        let expected = HashSet::from([
-            "transfer-a".to_owned(),
-            "transfer-b".to_owned(),
-        ]);
+        let mut expected = CompletedTransferJournal::default();
+        expected.insert("transfer-a".to_owned());
+        expected.insert("transfer-b".to_owned());
 
         save_completed_transfer_ids(&path, &expected)
             .await
@@ -4245,7 +5711,7 @@ mod tests {
         let actual = load_completed_transfer_ids(&path)
             .await
             .expect("a missing journal is a normal first-run state");
-        assert!(actual.is_empty());
+        assert!(actual.ids.is_empty());
     }
     #[test]
     fn incremental_provider_results_are_distinct_and_exclude_the_local_peer() {
@@ -4264,6 +5730,7 @@ mod tests {
         let offer = FileOffer {
             protocol_version: 3,
             transfer_id: "provider-merge-test".to_owned(),
+            origin_room_id: None,
             filename: "providers.bin".to_owned(),
             total_bytes: 1,
             encrypted_bytes: 17,
