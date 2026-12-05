@@ -1674,7 +1674,7 @@ async fn run_node(
     let mut pending_fallback_sends = VecDeque::<(String, String, String)>::new();
     let mut fallback_retry_scheduled = HashSet::<(String, String, String)>::new();
     let mut fallback_ack_retry_scheduled = HashSet::<String>::new();
-    let mut fallback_last_sent = HashMap::<(String, String), Instant>::new();
+    let mut fallback_last_sent = HashMap::<(String, String, String), Instant>::new();
     if let Some(controller) = matrix.as_ref() {
         replay_pending_matrix_fallbacks(
             controller.clone(),
@@ -4731,6 +4731,7 @@ mod tests {
                 filename: "pending.bin".to_owned(),
                 total_bytes: 42,
                 sha256: "a".repeat(64),
+                origin_room_id: Some("!room-a:example.org".to_owned()),
             },
         )]);
         assert!(should_defer_to_matrix_fallback("pending-transfer", &pending, false));
@@ -4767,6 +4768,7 @@ mod tests {
             filename: "archive.tar.gz".to_owned(),
             total_bytes: 20,
             sha256: "0123456789abcdef".repeat(4),
+            origin_room_id: Some("!room-a:example.org".to_owned()),
         };
         assert!(installed_fallback_filename_matches("archive.tar.gz", &expected));
         assert!(installed_fallback_filename_matches("archive.tar-0123456789ab.gz", &expected));
@@ -4798,6 +4800,7 @@ mod tests {
             filename: "archive.bin".to_owned(),
             total_bytes: bytes.len() as u64,
             sha256: digest.clone(),
+            origin_room_id: Some("!room-a:example.org".to_owned()),
         };
         let installed_name = format!("archive-{digest}-550e8400-e29b-41d4-a716-446655440000.bin");
         tokio::fs::write(downloads.join(&installed_name), bytes)
@@ -4842,6 +4845,7 @@ mod tests {
             filename: "archive.bin".to_owned(),
             total_bytes: expected_bytes.len() as u64,
             sha256: digest,
+            origin_room_id: Some("!room-a:example.org".to_owned()),
         };
         tokio::fs::write(downloads.join("archive.bin"), wrong_bytes)
             .await.expect("write mismatched file");
@@ -4861,17 +4865,30 @@ mod tests {
     }
 
     #[test]
-    fn fallback_acknowledgements_are_scoped_to_transfer_and_recipient() {
+    fn fallback_acknowledgements_are_scoped_to_transfer_recipient_and_room() {
         let mut journal = FallbackAcknowledgementJournal::default();
         let transfer_id = uuid::Uuid::new_v4().to_string();
 
-        assert!(journal.insert(transfer_id.clone(), "@alice:example.org".to_owned()));
-        assert!(journal.contains(&transfer_id, "@alice:example.org"));
-        assert!(!journal.contains(&transfer_id, "@bob:example.org"));
-        assert!(!journal.insert(transfer_id.clone(), "@alice:example.org".to_owned()));
+        assert!(journal.insert(
+            transfer_id.clone(),
+            "@alice:example.org".to_owned(),
+            "!room-a:example.org".to_owned(),
+        ));
+        assert!(journal.contains(&transfer_id, "@alice:example.org", "!room-a:example.org"));
+        assert!(!journal.contains(&transfer_id, "@bob:example.org", "!room-a:example.org"));
+        assert!(!journal.contains(&transfer_id, "@alice:example.org", "!room-b:example.org"));
+        assert!(!journal.insert(
+            transfer_id.clone(),
+            "@alice:example.org".to_owned(),
+            "!room-a:example.org".to_owned(),
+        ));
 
-        assert!(journal.insert(transfer_id.clone(), "@bob:example.org".to_owned()));
-        assert!(journal.contains(&transfer_id, "@bob:example.org"));
+        assert!(journal.insert(
+            transfer_id.clone(),
+            "@alice:example.org".to_owned(),
+            "!room-b:example.org".to_owned(),
+        ));
+        assert!(journal.contains(&transfer_id, "@alice:example.org", "!room-b:example.org"));
     }
 
     #[test]
@@ -4881,6 +4898,7 @@ mod tests {
             journal.insert(
                 uuid::Uuid::new_v4().to_string(),
                 format!("@user-{index}:example.org"),
+                format!("!room-{index}:example.org"),
             );
         }
 
@@ -4891,7 +4909,11 @@ mod tests {
     #[test]
     fn fallback_sender_cooldown_prevents_duplicate_sends_until_retry_window() {
         let now = Instant::now();
-        let key = ("transfer-id".to_owned(), "@peer:example.org".to_owned());
+        let key = (
+            "transfer-id".to_owned(),
+            "@peer:example.org".to_owned(),
+            "!room:example.org".to_owned(),
+        );
         let mut last_sent = HashMap::new();
 
         assert!(!fallback_send_recently_started(&last_sent, &key, now));
@@ -4958,12 +4980,14 @@ mod tests {
             filename: "first.bin".to_owned(),
             total_bytes: 100,
             sha256: "a".repeat(64),
+            origin_room_id: Some("!room-a:example.org".to_owned()),
         };
         let second_entry = PendingMatrixFallback {
             transfer_id: second.clone(),
             filename: "second.bin".to_owned(),
             total_bytes: 200,
             sha256: "b".repeat(64),
+            origin_room_id: Some("!room-b:example.org".to_owned()),
         };
         let entries = HashMap::from([
             (first.clone(), first_entry.clone()),
