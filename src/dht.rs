@@ -2089,22 +2089,22 @@ async fn run_node(
                         result: kad::QueryResult::GetProviders(Err(error)),
                         ..
                     })) => {
-                        if let Some((offer, _)) = pending_discovery_queries.remove(&id) {
-                            if !downloads.contains_key(&offer.transfer_id) {
-                                let _ = download_updates.send(format!(
-                                    "Provider discovery for {} failed: {error}",
-                                    offer.filename
-                                ));
-                                let _ = transfer_updates.send(transfer::TransferProgress {
-                                    transfer_id: offer.transfer_id.clone(),
-                                    filename: offer.filename.clone(),
-                                    direction: transfer::TransferDirection::Incoming,
-                                    phase: transfer::TransferPhase::DiscoveryFailed,
-                                    completed_bytes: 0,
-                                    total_bytes: offer.total_bytes,
-                                    provider_count: None,
-                                });
-                            }
+                        if let Some((offer, _)) = pending_discovery_queries.remove(&id)
+                            && !downloads.contains_key(&offer.transfer_id)
+                        {
+                            let _ = download_updates.send(format!(
+                                "Provider discovery for {} failed: {error}",
+                                offer.filename
+                            ));
+                            let _ = transfer_updates.send(transfer::TransferProgress {
+                                transfer_id: offer.transfer_id.clone(),
+                                filename: offer.filename.clone(),
+                                direction: transfer::TransferDirection::Incoming,
+                                phase: transfer::TransferPhase::DiscoveryFailed,
+                                completed_bytes: 0,
+                                total_bytes: offer.total_bytes,
+                                provider_count: None,
+                            });
                         }
                         if let Some((offer, attempt, manual)) = pending_offer_queries.remove(&id) {
                             if completed_transfer_ids.contains(&offer.transfer_id)
