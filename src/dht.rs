@@ -508,6 +508,30 @@ struct DownloadState {
     manual: bool,
 }
 
+/// Merge one incremental Kademlia result into a transfer's distinct remote
+/// provider set. Returns true only when a new remote provider was added.
+fn merge_provider_results(
+    state: &mut DownloadState,
+    providers: &HashSet<libp2p::PeerId>,
+    address_map: &HashMap<libp2p::PeerId, Vec<Multiaddr>>,
+    local_peer_id: &libp2p::PeerId,
+    blocked_peer_ids: &HashSet<String>,
+) -> bool {
+    let previous_count = state.providers.len();
+    for provider in providers {
+        if provider == local_peer_id || blocked_peer_ids.contains(&provider.to_string()) {
+            continue;
+        }
+        if !state.providers.contains(provider) {
+            state.providers.push(*provider);
+        }
+        if let Some(addresses) = address_map.get(provider) {
+            state.provider_addresses.insert(*provider, addresses.clone());
+        }
+    }
+    state.providers.len() > previous_count
+}
+
 struct PendingFileRequest {
     transfer_id: String,
     provider: libp2p::PeerId,
@@ -807,6 +831,12 @@ struct WorkerChannels {
     transfer_updates: broadcast::Sender<transfer::TransferProgress>,
 }
 
+struct RetryProviderContext {
+    updates: broadcast::Sender<String>,
+    transfer_updates: broadcast::Sender<transfer::TransferProgress>,
+    command_sender: mpsc::Sender<Command>,
+}
+
 
 /// When enabled, only peers admitted through verified Matrix room discovery or
 /// explicit operator bootstrap entries may connect to this relay node. The gate
@@ -904,6 +934,11 @@ async fn run_node(
         transfer_updates,
         relay_server_enabled,
     } = channels;
+    let retry_context = RetryProviderContext {
+        updates: download_updates.clone(),
+        transfer_updates: transfer_updates.clone(),
+        command_sender: command_sender.clone(),
+    };
 
     // Reuse a stable libp2p identity so Matrix announcements remain bound to
     // the same peer across application restarts.
@@ -1303,6 +1338,15 @@ async fn run_node(
                         {
                             continue;
                         }
+                        let _ = transfer_updates.send(transfer::TransferProgress {
+                            transfer_id: offer.transfer_id.clone(),
+                            filename: offer.filename.clone(),
+                            direction: transfer::TransferDirection::Incoming,
+                            phase: transfer::TransferPhase::Discovering,
+                            completed_bytes: 0,
+                            total_bytes: offer.total_bytes,
+                            provider_count: None,
+                        });
                         let query = swarm.behaviour_mut().kademlia.get_providers(
                             provider_key(&offer.sha256, offer.protocol_version),
                         );
@@ -1360,6 +1404,12 @@ async fn run_node(
                         if downloads.contains_key(&offer.transfer_id) || pending_offer_queries.values().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id) {
                             continue;
                         }
+                        // A user may start a download while a standalone availability
+                        // query is still running. Retire that query's UI bookkeeping so
+                        // a late result cannot overwrite the active transfer status.
+                        pending_discovery_queries.retain(|_, (pending, _)| {
+                            pending.transfer_id != offer.transfer_id
+                        });
                         let _ = download_updates.send(format!("Looking for providers for {}…", offer.filename));
                         let _ = transfer_updates.send(transfer::TransferProgress {
                             transfer_id: offer.transfer_id.clone(),
@@ -1487,6 +1537,47 @@ async fn run_node(
                                 peer_connection_details.remove(&peer_id.to_string());
                                 let _ = peer_connection_details_tx.send(peer_connection_details.clone());
                                 let _ = swarm.disconnect_peer_id(peer_id);
+                                swarm.behaviour_mut().kademlia.remove_peer(&peer_id);
+                                // Retire availability lookups that may already include
+                                // this peer; an open Downloads window will re-query using
+                                // the updated trust list.
+                                pending_discovery_queries.clear();
+
+                                let affected_transfers: Vec<String> = downloads.iter()
+                                    .filter(|&(transfer_id, state)| {
+                                        state.providers.contains(&peer_id)
+                                            || pending_requests.values().any(|request| {
+                                                request.transfer_id == *transfer_id && request.provider == peer_id
+                                            })
+                                    })
+                                    .map(|(transfer_id, _)| transfer_id.clone())
+                                    .collect();
+                                for transfer_id in affected_transfers {
+                                    let blocked_request = pending_requests.values()
+                                        .find(|request| {
+                                            request.transfer_id == transfer_id && request.provider == peer_id
+                                        })
+                                        .map(|request| PendingFileRequest {
+                                            transfer_id: transfer_id.clone(),
+                                            provider: peer_id,
+                                            first_chunk: request.first_chunk,
+                                            chunk_count: request.chunk_count,
+                                        })
+                                        .unwrap_or(PendingFileRequest {
+                                            transfer_id,
+                                            provider: peer_id,
+                                            first_chunk: 0,
+                                            chunk_count: 0,
+                                        });
+                                    retry_provider(
+                                        &mut swarm,
+                                        &mut downloads,
+                                        &mut pending_requests,
+                                        blocked_request,
+                                        &retry_context,
+                                        "blocked locally",
+                                    );
+                                }
                             } else if !peer_directory.set_trust(
                                 &peer_id.to_string(),
                                 crate::peer_manager::TrustLevel::Trusted,
@@ -1831,9 +1922,12 @@ async fn run_node(
                         result: kad::QueryResult::GetProviders(Ok(kad::GetProvidersOk::FoundProviders { providers, .. })),
                         ..
                     })) => {
+                        let blocked_provider_ids = peer_directory.blocked_peer_ids();
                         if let Some((offer, found)) = pending_discovery_queries.get_mut(&id) {
                             for provider in &providers {
-                                if provider != swarm.local_peer_id() {
+                                if provider != swarm.local_peer_id()
+                                    && !blocked_provider_ids.contains(&provider.to_string())
+                                {
                                     found.insert(*provider);
                                 }
                             }
@@ -1845,11 +1939,9 @@ async fn run_node(
                                     transfer_id: offer.transfer_id.clone(),
                                     filename: offer.filename.clone(),
                                     direction: transfer::TransferDirection::Incoming,
-                                    phase: if count > 0 {
-                                        transfer::TransferPhase::Available
-                                    } else {
-                                        transfer::TransferPhase::Discovering
-                                    },
+                                    // Keep showing that the query is still running while
+                                    // publishing the cumulative provider count.
+                                    phase: transfer::TransferPhase::Discovering,
                                     completed_bytes: 0,
                                     total_bytes: offer.total_bytes,
                                     provider_count: Some(count),
@@ -1857,6 +1949,21 @@ async fn run_node(
                             }
                         }
                         if let Some((offer, attempt, manual)) = pending_offer_queries.get_mut(&id) {
+                            // The final chunk can complete before Kademlia finishes
+                            // streaming provider records. Do not recreate a completed
+                            // DownloadState or schedule duplicate requests for it.
+                            if completed_transfer_ids.contains(&offer.transfer_id) {
+                                continue;
+                            }
+                            // Do not create an empty DownloadState when Kademlia only
+                            // reports the local node (or no remote peers). The terminal
+                            // query event must still be able to retry or report zero.
+                            if !providers.iter().any(|provider| {
+                                provider != swarm.local_peer_id()
+                                    && !blocked_provider_ids.contains(&provider.to_string())
+                            }) {
+                                continue;
+                            }
                             let records = swarm.behaviour_mut().kademlia.store_mut().providers(&provider_key(&offer.sha256, offer.protocol_version));
                             let address_map: HashMap<libp2p::PeerId, Vec<Multiaddr>> = records
                                 .into_iter()
@@ -1895,22 +2002,23 @@ async fn run_node(
                             let Some(entry) = downloads.get_mut(&offer.transfer_id) else {
                                 continue;
                             };
-                            for provider in providers {
-                                if provider != *swarm.local_peer_id() && !entry.providers.contains(&provider) {
-                                    entry.providers.push(provider);
-                                }
-                                if let Some(addresses) = address_map.get(&provider) {
-                                    entry.provider_addresses.insert(provider, addresses.clone());
-                                }
-                            }
-                            if !entry.providers.is_empty()
-                                && pending_requests.values().all(|request| request.transfer_id != offer.transfer_id)
-                            {
+                            if merge_provider_results(
+                                entry,
+                                &providers,
+                                &address_map,
+                                swarm.local_peer_id(),
+                                &blocked_provider_ids,
+                            ) {
+                                let provider_count = entry.providers.len();
+                                // Kademlia may stream provider results over several
+                                // query-progress events. Publish every increase, not
+                                // just the first batch, and let the scheduler use newly
+                                // discovered peers as soon as slots become available.
                                 start_next_batch(&mut swarm, entry, &mut pending_requests);
                                 let completed_bytes = completed_plaintext_bytes(&entry.offer, &entry.received_chunks);
                                 let _ = download_updates.send(format!(
-                                    "Found {} provider(s) for {}; resuming direct download…",
-                                    entry.providers.len(), offer.filename
+                                    "Discovered {provider_count} provider(s) for {}; updating parallel download…",
+                                    offer.filename
                                 ));
                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
@@ -1919,7 +2027,7 @@ async fn run_node(
                                     phase: transfer::TransferPhase::Transferring,
                                     completed_bytes,
                                     total_bytes: offer.total_bytes,
-                                    provider_count: Some(entry.providers.len()),
+                                    provider_count: Some(provider_count),
                                 });
                             }
                             let _ = attempt;
@@ -1949,14 +2057,19 @@ async fn run_node(
                             }
                         }
                         if let Some((offer, attempt, manual)) = pending_offer_queries.remove(&id) {
-                            if !downloads.contains_key(&offer.transfer_id) && attempt < MAX_LOOKUP_RETRIES {
+                            if !completed_transfer_ids.contains(&offer.transfer_id)
+                                && !downloads.contains_key(&offer.transfer_id)
+                                && attempt < MAX_LOOKUP_RETRIES
+                            {
                                 let _ = download_updates.send(format!("No provider found for {}; retrying discovery ({}/{})…", offer.filename, attempt + 1, MAX_LOOKUP_RETRIES));
                                 let sender = command_sender.clone();
                                 tokio::spawn(async move {
                                     tokio::time::sleep(LOOKUP_RETRY_DELAY).await;
                                     let _ = sender.send(Command::DownloadOffer { offer, attempt: attempt + 1, manual }).await;
                                 });
-                            } else if !downloads.contains_key(&offer.transfer_id) {
+                            } else if !completed_transfer_ids.contains(&offer.transfer_id)
+                                && !downloads.contains_key(&offer.transfer_id)
+                            {
                                 let _ = download_updates.send(format!("No provider found for {} after {} attempts.", offer.filename, MAX_LOOKUP_RETRIES));
                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
@@ -1966,6 +2079,87 @@ async fn run_node(
                                     completed_bytes: 0,
                                     total_bytes: offer.total_bytes,
                                     provider_count: Some(0),
+                                });
+                                if !manual && offer.total_bytes <= transfer::MATRIX_MAX_FILE_SIZE as u64 {
+                                    let _ = command_sender.send(Command::RequestMatrixFallback {
+                                        transfer_id: offer.transfer_id.clone(),
+                                    }).await;
+                                } else if !manual {
+                                    let _ = download_updates.send(format!(
+                                        "Matrix fallback is unavailable for {} because it exceeds the 512 MiB Matrix transfer limit.",
+                                        offer.filename
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Kademlia(kad::Event::OutboundQueryProgressed {
+                        id,
+                        result: kad::QueryResult::GetProviders(Err(error)),
+                        ..
+                    })) => {
+                        if let Some((offer, _)) = pending_discovery_queries.remove(&id)
+                            && !downloads.contains_key(&offer.transfer_id)
+                        {
+                            let _ = download_updates.send(format!(
+                                "Provider discovery for {} failed: {error}",
+                                offer.filename
+                            ));
+                            let _ = transfer_updates.send(transfer::TransferProgress {
+                                transfer_id: offer.transfer_id.clone(),
+                                filename: offer.filename.clone(),
+                                direction: transfer::TransferDirection::Incoming,
+                                phase: transfer::TransferPhase::DiscoveryFailed,
+                                completed_bytes: 0,
+                                total_bytes: offer.total_bytes,
+                                provider_count: None,
+                            });
+                        }
+                        if let Some((offer, attempt, manual)) = pending_offer_queries.remove(&id) {
+                            if completed_transfer_ids.contains(&offer.transfer_id)
+                                || downloads.contains_key(&offer.transfer_id)
+                            {
+                                // A transfer may have completed or acquired a usable
+                                // provider while this lookup was still in flight.
+                            } else if attempt < MAX_LOOKUP_RETRIES {
+                                let _ = download_updates.send(format!(
+                                    "Provider lookup for {} failed ({error}); retrying discovery ({}/{})…",
+                                    offer.filename,
+                                    attempt + 1,
+                                    MAX_LOOKUP_RETRIES
+                                ));
+                                let _ = transfer_updates.send(transfer::TransferProgress {
+                                    transfer_id: offer.transfer_id.clone(),
+                                    filename: offer.filename.clone(),
+                                    direction: transfer::TransferDirection::Incoming,
+                                    phase: transfer::TransferPhase::Discovering,
+                                    completed_bytes: 0,
+                                    total_bytes: offer.total_bytes,
+                                    provider_count: None,
+                                });
+                                let sender = command_sender.clone();
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(LOOKUP_RETRY_DELAY).await;
+                                    let _ = sender.send(Command::DownloadOffer {
+                                        offer,
+                                        attempt: attempt + 1,
+                                        manual,
+                                    }).await;
+                                });
+                            } else {
+                                let _ = download_updates.send(format!(
+                                    "Provider lookup for {} failed after {} attempts: {error}",
+                                    offer.filename,
+                                    MAX_LOOKUP_RETRIES
+                                ));
+                                let _ = transfer_updates.send(transfer::TransferProgress {
+                                    transfer_id: offer.transfer_id.clone(),
+                                    filename: offer.filename.clone(),
+                                    direction: transfer::TransferDirection::Incoming,
+                                    phase: transfer::TransferPhase::DiscoveryFailed,
+                                    completed_bytes: 0,
+                                    total_bytes: offer.total_bytes,
+                                    provider_count: None,
                                 });
                                 if !manual && offer.total_bytes <= transfer::MATRIX_MAX_FILE_SIZE as u64 {
                                     let _ = command_sender.send(Command::RequestMatrixFallback {
@@ -2063,11 +2257,11 @@ async fn run_node(
                                             }
                                             Err(error) => {
                                                 warn!(%error, provider = %pending.provider, "provider response failed validation or disk write");
-                                                retry_provider(&mut swarm, &mut downloads, &mut pending_requests, pending, &download_updates, &transfer_updates, &command_sender);
+                                                retry_provider(&mut swarm, &mut downloads, &mut pending_requests, pending, &retry_context, "request failed");
                                             }
                                         }
                                     } else {
-                                        retry_provider(&mut swarm, &mut downloads, &mut pending_requests, pending, &download_updates, &transfer_updates, &command_sender);
+                                        retry_provider(&mut swarm, &mut downloads, &mut pending_requests, pending, &retry_context, "request failed");
                                     }
                                 }
                             }
@@ -2085,9 +2279,8 @@ async fn run_node(
                                 &mut downloads,
                                 &mut pending_requests,
                                 pending,
-                                &download_updates,
-                                &transfer_updates,
-                                &command_sender,
+                                &retry_context,
+                                "request failed",
                             );
                         }
                     }
@@ -2373,9 +2566,8 @@ fn retry_provider(
     downloads: &mut HashMap<String, DownloadState>,
     pending: &mut HashMap<request_response::OutboundRequestId, PendingFileRequest>,
     failed_request: PendingFileRequest,
-    updates: &broadcast::Sender<String>,
-    transfer_updates: &broadcast::Sender<transfer::TransferProgress>,
-    command_sender: &mpsc::Sender<Command>,
+    context: &RetryProviderContext,
+    reason: &str,
 ) {
     let transfer_id = failed_request.transfer_id.as_str();
     let failed_provider = failed_request.provider;
@@ -2399,10 +2591,19 @@ fn retry_provider(
         state.next_chunk = 0;
 
         if !state.providers.is_empty() {
-            let _ = updates.send(format!(
-                "Provider {failed_provider} failed; continuing {} across remaining providers…",
+            let _ = context.updates.send(format!(
+                "Provider {failed_provider} is no longer usable ({reason}); continuing {} across remaining providers…",
                 state.offer.filename
             ));
+            let _ = context.transfer_updates.send(transfer::TransferProgress {
+                transfer_id: state.offer.transfer_id.clone(),
+                filename: state.offer.filename.clone(),
+                direction: transfer::TransferDirection::Incoming,
+                phase: transfer::TransferPhase::Transferring,
+                completed_bytes: completed_plaintext_bytes(&state.offer, &state.received_chunks),
+                total_bytes: state.offer.total_bytes,
+                provider_count: Some(state.providers.len()),
+            });
             start_next_batch(swarm, state, pending);
         } else {
             let active_requests = pending.values().any(|request| request.transfer_id == transfer_id);
@@ -2421,17 +2622,17 @@ fn retry_provider(
                 let fallback_allowed = automatic_fallback
                     && state.offer.total_bytes <= transfer::MATRIX_MAX_FILE_SIZE as u64;
                 downloads.remove(transfer_id);
-                let _ = updates.send(format!("All providers failed for {name}; verified partial chunks remain resumable."));
+                let _ = context.updates.send(format!("No usable providers remain for {name}; verified partial chunks remain resumable."));
                 if fallback_allowed {
-                    let sender = command_sender.clone();
+                    let sender = context.command_sender.clone();
                     let transfer_id = transfer_id.to_owned();
                     tokio::spawn(async move {
                         let _ = sender.send(Command::RequestMatrixFallback { transfer_id }).await;
                     });
                 } else if automatic_fallback {
-                    let _ = updates.send(format!("Matrix fallback is unavailable for {name} because it exceeds the 512 MiB limit."));
+                    let _ = context.updates.send(format!("Matrix fallback is unavailable for {name} because it exceeds the 512 MiB limit."));
                 }
-                let _ = transfer_updates.send(failed);
+                let _ = context.transfer_updates.send(failed);
             }
         }
     }
@@ -2884,4 +3085,71 @@ mod tests {
             .expect("a missing journal is a normal first-run state");
         assert!(actual.is_empty());
     }
+    #[test]
+    fn incremental_provider_results_are_distinct_and_exclude_the_local_peer() {
+        let local_peer = libp2p::PeerId::random();
+        let first_peer = libp2p::PeerId::random();
+        let second_peer = libp2p::PeerId::random();
+        let blocked_peer = libp2p::PeerId::random();
+        let first_address = vec!["/ip4/127.0.0.1/tcp/4101".parse::<Multiaddr>().expect("valid first address")];
+        let second_address = vec!["/ip4/127.0.0.1/tcp/4102".parse::<Multiaddr>().expect("valid second address")];
+        let address_map = HashMap::from([
+            (first_peer, first_address.clone()),
+            (second_peer, second_address.clone()),
+            (blocked_peer, vec!["/ip4/127.0.0.1/tcp/4103".parse::<Multiaddr>().expect("valid blocked address")]),
+        ]);
+        let blocked_peer_ids = HashSet::from([blocked_peer.to_string()]);
+        let offer = FileOffer {
+            protocol_version: 3,
+            transfer_id: "provider-merge-test".to_owned(),
+            filename: "providers.bin".to_owned(),
+            total_bytes: 1,
+            encrypted_bytes: 17,
+            total_chunks: 1,
+            sha256: "0".repeat(64),
+            key_b64: String::new(),
+            nonce_b64: String::new(),
+            capability_b64: String::new(),
+        };
+        let mut state = DownloadState {
+            offer,
+            providers: vec![first_peer],
+            provider_addresses: HashMap::from([(first_peer, first_address)]),
+            provider_index: 0,
+            next_chunk: 0,
+            ciphertext: None,
+            received_chunks: vec![false],
+            in_flight_chunks: HashSet::new(),
+            resume_files: None,
+            manual: true,
+        };
+
+        let incremental = HashSet::from([first_peer, second_peer, local_peer, blocked_peer]);
+        assert!(merge_provider_results(
+            &mut state,
+            &incremental,
+            &address_map,
+            &local_peer,
+            &blocked_peer_ids,
+        ));
+        assert_eq!(state.providers.len(), 2, "duplicate, local, and blocked IDs must not inflate the count");
+        assert!(state.providers.contains(&first_peer));
+        assert!(state.providers.contains(&second_peer));
+        assert!(!state.providers.contains(&local_peer));
+        assert!(!state.providers.contains(&blocked_peer));
+        assert_eq!(state.provider_addresses.get(&second_peer), Some(&second_address));
+
+        assert!(
+            !merge_provider_results(
+                &mut state,
+                &incremental,
+                &address_map,
+                &local_peer,
+                &blocked_peer_ids,
+            ),
+            "replaying an identical Kademlia result must not emit a second count increase"
+        );
+        assert_eq!(state.providers.len(), 2);
+    }
+
 }

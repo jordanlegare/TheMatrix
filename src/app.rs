@@ -328,6 +328,16 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
                 state.set_status("Automatically accepted a Matrix room invitation.".to_owned());
                 return Task::batch(vec![close_task, load_room_snapshot(state)]);
             }
+            if kind == WindowKind::Downloads
+                && let Some(dht) = state.dht.clone()
+            {
+                // Scan again after the window exists so offers arriving between the
+                // open action and this event cannot miss the live-discovery trigger.
+                return Task::batch(vec![
+                    close_task,
+                    Task::batch(provider_discovery_tasks(dht, p2p_offers(state))),
+                ]);
+            }
             close_task
         }
         Message::WindowClosed(id) => {
@@ -401,16 +411,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 tasks.push(open_window(WindowKind::Downloads, None));
             }
             if let Some(dht) = state.dht.clone() {
-                for offer in p2p_offers(state) {
-                    let dht = dht.clone();
-                    tasks.push(Task::perform(
-                        async move {
-                            dht.discover_providers(offer).await
-                                .map_err(|error| format!("{error:#}"))
-                        },
-                        Message::ProviderSearchQueued,
-                    ));
-                }
+                tasks.extend(provider_discovery_tasks(dht, p2p_offers(state)));
             } else {
                 state.set_status("Kademlia is not running; peer availability appears after P2P connects.".to_owned());
             }
@@ -496,13 +497,22 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             }, Message::PeerBlockUpdated);
         }
         Message::PeerBlockUpdated(result) => match result {
-            Ok((peer_id, true)) => {
-                state.blocked_peer_ids.insert(peer_id.clone());
-                state.set_status(format!("Blocked peer {peer_id}; future dials will be suppressed."));
-            }
-            Ok((peer_id, false)) => {
-                state.blocked_peer_ids.remove(&peer_id);
-                state.set_status(format!("Unblocked peer {peer_id}; it can be rediscovered."));
+            Ok((peer_id, blocked)) => {
+                if blocked {
+                    state.blocked_peer_ids.insert(peer_id.clone());
+                    state.set_status(format!("Blocked peer {peer_id}; future dials will be suppressed."));
+                } else {
+                    state.blocked_peer_ids.remove(&peer_id);
+                    state.set_status(format!("Unblocked peer {peer_id}; it can be rediscovered."));
+                }
+                if state.downloads_window.is_some()
+                    && let Some(dht) = state.dht.clone()
+                {
+                    // Blocking retires in-flight discovery queries and removes that
+                    // peer from active source sets; refresh current offer cards against
+                    // the updated local trust list. Unblocking can restore availability.
+                    return Task::batch(provider_discovery_tasks(dht, p2p_offers(state)));
+                }
             }
             Err(error) => return show_alert(state, "Could not update peer trust", &error),
         },
@@ -738,6 +748,11 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                         Message::DhtStarted,
                     ));
                 }
+                if state.downloads_window.is_some()
+                    && let Some(dht) = state.dht.clone()
+                {
+                    tasks.extend(provider_discovery_tasks(dht, p2p_offers(state)));
+                }
                 if !tasks.is_empty() {
                     return Task::batch(tasks);
                 }
@@ -796,6 +811,11 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                     } else {
                         "Kademlia discovery is running. Direct P2P is used when a peer is reachable; encrypted Matrix remains the fallback."
                     }.to_owned());
+                    if state.downloads_window.is_some()
+                        && let Some(dht) = state.dht.clone()
+                    {
+                        return Task::batch(provider_discovery_tasks(dht, p2p_offers(state)));
+                    }
                 }
                 Err(error) => {
                     state.dht_offline = false;
@@ -811,6 +831,11 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 Ok(()) => {
                     state.dht_offline = false;
                     state.set_status("Matrix discovery attached to the running P2P swarm. Cached providers and peers remain active.".to_owned());
+                    if state.downloads_window.is_some()
+                        && let Some(dht) = state.dht.clone()
+                    {
+                        return Task::batch(provider_discovery_tasks(dht, p2p_offers(state)));
+                    }
                 }
                 Err(error) => {
                     state.set_status(format!("P2P remains in offline mode; Matrix could not attach: {error}"));
@@ -819,6 +844,8 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         }
         Message::PollRoomUpdates => {
             let mut updates = Vec::new();
+            let mut auto_discover_offers = Vec::new();
+            let mut auto_discovered_ids = HashSet::new();
             if let Some(receiver) = state.room_events.as_mut() {
                 loop {
                     match receiver.try_recv() {
@@ -833,7 +860,20 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             for update in updates {
                 match update {
                     RoomUpdate::Timeline(entry) => {
-                        append_timeline_entry(&mut state.room_timeline, entry)
+                        let offer = if state.downloads_window.is_some() && entry.sender != state.user_id {
+                            match &entry.content {
+                                RoomTimelineContent::FileShared { p2p_offer: Some(offer), .. } => Some(offer.clone()),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if append_timeline_entry(&mut state.room_timeline, entry)
+                            && let Some(offer) = offer
+                            && auto_discovered_ids.insert(offer.transfer_id.clone())
+                        {
+                            auto_discover_offers.push(offer);
+                        }
                     }
                     RoomUpdate::Members(members) => state.room_members = members,
                     RoomUpdate::MemberPresence { user_id, presence } => {
@@ -938,6 +978,12 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             {
                 state.dht_error_reported = true;
                 return show_alert(state, "Kademlia worker stopped", &error);
+            }
+            if state.downloads_window.is_some()
+                && !auto_discover_offers.is_empty()
+                && let Some(dht) = state.dht.clone()
+            {
+                return Task::batch(provider_discovery_tasks(dht, auto_discover_offers));
             }
         }
         Message::SendChat => {
@@ -1198,9 +1244,9 @@ fn load_room_snapshot(state: &App) -> Task<Message> {
     )
 }
 
-fn append_timeline_entry(timeline: &mut Vec<RoomTimelineEntry>, entry: RoomTimelineEntry) {
+fn append_timeline_entry(timeline: &mut Vec<RoomTimelineEntry>, entry: RoomTimelineEntry) -> bool {
     if timeline.iter().any(|existing| existing.event_id == entry.event_id) {
-        return;
+        return false;
     }
     timeline.push(entry);
     const MAX_VISIBLE_EVENTS: usize = 500;
@@ -1208,6 +1254,7 @@ fn append_timeline_entry(timeline: &mut Vec<RoomTimelineEntry>, entry: RoomTimel
         let excess = timeline.len() - MAX_VISIBLE_EVENTS;
         timeline.drain(0..excess);
     }
+    true
 }
 
 pub fn view(state: &App, window_id: window::Id) -> Element<'_, Message> {
@@ -1515,7 +1562,7 @@ fn chat_view(state: &App) -> Element<'_, Message> {
     .spacing(8);
 
     let active_transfers = state.transfer_queue.iter().filter(|item| {
-        matches!(item.phase, TransferPhase::Preparing | TransferPhase::Discovering | TransferPhase::Transferring)
+        matches!(item.phase, TransferPhase::Preparing | TransferPhase::Transferring)
     }).count();
     let transfer_rows = state.transfer_queue.iter()
         .filter(|item| !matches!(item.phase, TransferPhase::Available | TransferPhase::Unavailable))
@@ -1531,6 +1578,7 @@ fn chat_view(state: &App) -> Element<'_, Message> {
             let phase = match item.phase {
                 TransferPhase::Preparing => "Preparing",
                 TransferPhase::Discovering => "Finding peers",
+                TransferPhase::DiscoveryFailed => "Peer search failed",
                 TransferPhase::Transferring => "Transferring",
                 TransferPhase::Available => "Available from peers",
                 TransferPhase::Unavailable => "No P2P providers",
@@ -1914,6 +1962,19 @@ fn p2p_offers(state: &App) -> Vec<FileOffer> {
     }).collect()
 }
 
+fn provider_discovery_tasks(dht: DhtHandle, offers: Vec<FileOffer>) -> Vec<Task<Message>> {
+    offers.into_iter().map(|offer| {
+        let dht = dht.clone();
+        Task::perform(
+            async move {
+                dht.discover_providers(offer).await
+                    .map_err(|error| format!("{error:#}"))
+            },
+            Message::ProviderSearchQueued,
+        )
+    }).collect()
+}
+
 fn p2p_offer_for_transfer(state: &App, transfer_id: &str) -> Option<FileOffer> {
     state.room_timeline.iter().find_map(|entry| match &entry.content {
         RoomTimelineContent::FileShared { p2p_offer: Some(offer), .. }
@@ -1948,12 +2009,17 @@ fn format_duration(seconds: u64) -> String {
     }
 }
 
+fn is_active_transfer_phase(phase: TransferPhase) -> bool {
+    matches!(phase, TransferPhase::Preparing | TransferPhase::Transferring)
+}
+
 fn downloads_view(state: &App) -> Element<'_, Message> {
-    let is_active = |phase: TransferPhase| matches!(
-        phase,
-        TransferPhase::Preparing | TransferPhase::Discovering | TransferPhase::Transferring
-    );
-    let active_count = state.transfer_queue.iter().filter(|item| is_active(item.phase)).count();
+    // Provider discovery is activity, but it is not yet a file transfer. Keep
+    // the transfer counter and progress list reserved for bytes being prepared
+    // or moved; the offer card reports its own live search state.
+    let active_count = state.transfer_queue.iter()
+        .filter(|item| is_active_transfer_phase(item.phase))
+        .count();
     let completed_count = state.transfer_queue.iter()
         .filter(|item| item.phase == TransferPhase::Complete).count();
     let failed_count = state.transfer_queue.iter()
@@ -1994,7 +2060,7 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
     };
 
     let active_rows = state.transfer_queue.iter()
-        .filter(|item| is_active(item.phase))
+        .filter(|item| is_active_transfer_phase(item.phase))
         .rev()
         .fold(column![], |list, item| {
             let ratio = if item.total_bytes == 0 {
@@ -2023,8 +2089,8 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                 ratio * 100.0
             );
             let peers = item.provider_count.map(|count| {
-                if count == 1 { "1 peer".to_owned() } else { format!("{count} peers") }
-            }).unwrap_or_else(|| "Peer count unavailable".to_owned());
+                if count == 1 { "1 provider".to_owned() } else { format!("{count} providers") }
+            }).unwrap_or_else(|| "Provider count unavailable".to_owned());
             let eta = transfer_eta_label(state, item);
             let progress_detail = if item.phase == TransferPhase::Transferring {
                 amount
@@ -2081,28 +2147,50 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
         let provider_count = progress.and_then(|item| item.provider_count);
         let phase = progress.map(|item| item.phase);
         let is_complete = phase == Some(TransferPhase::Complete);
-        let is_downloading = phase.is_some_and(is_active);
+        let is_discovering = phase == Some(TransferPhase::Discovering);
+        let is_search_failed = phase == Some(TransferPhase::DiscoveryFailed);
+        let is_downloading = phase.is_some_and(is_active_transfer_phase);
         let status = if is_complete {
             "DOWNLOADED".to_owned()
         } else if is_downloading {
-            "IN PROGRESS".to_owned()
+            "DOWNLOADING".to_owned()
+        } else if is_discovering {
+            match provider_count {
+                Some(count) if count > 0 => format!("SEARCHING · {count} FOUND"),
+                _ => "SEARCHING FOR PEERS".to_owned(),
+            }
+        } else if is_search_failed {
+            "PEER SEARCH FAILED".to_owned()
         } else {
             match provider_count {
-                Some(0) => "NO PEERS FOUND".to_owned(),
-                Some(1) => "AVAILABLE · 1 PEER".to_owned(),
-                Some(count) => format!("AVAILABLE · {count} PEERS"),
+                Some(0) => "NO PROVIDERS FOUND".to_owned(),
+                Some(1) => "ADVERTISED · 1 PROVIDER".to_owned(),
+                Some(count) => format!("ADVERTISED · {count} PROVIDERS"),
                 None => "AVAILABILITY NOT CHECKED".to_owned(),
             }
         };
         let status_detail = if is_complete {
             "This file is already in your completed transfers.".to_owned()
         } else if is_downloading {
-            "A transfer for this file is already running.".to_owned()
+            if provider_count.is_some() {
+                "A P2P transfer is running. Newly discovered providers will update the live count.".to_owned()
+            } else {
+                "A transfer is running, but this path does not expose a Kademlia provider count.".to_owned()
+            }
+        } else if is_discovering {
+            match provider_count {
+                Some(0) => "Searching Kademlia. No providers have been reported yet.".to_owned(),
+                Some(1) => "Searching Kademlia. One provider found so far; more may still be discovered.".to_owned(),
+                Some(count) => format!("Searching Kademlia. {count} providers found so far; more may still be discovered."),
+                None => "Searching Kademlia for peers advertising this file.".to_owned(),
+            }
+        } else if is_search_failed {
+            "Kademlia could not complete the provider lookup. Retry the search to check availability again.".to_owned()
         } else {
             match provider_count {
-                Some(0) => "No peers are advertising this file right now. Search again to refresh availability.".to_owned(),
-                Some(1) => "One remote peer currently advertises this file.".to_owned(),
-                Some(count) => format!("{count} remote peers currently advertise this file."),
+                Some(0) => "Kademlia returned no provider records for this file. Search again to refresh the result.".to_owned(),
+                Some(1) => "Kademlia lists one remote provider. Its live reachability is verified when a transfer is attempted.".to_owned(),
+                Some(count) => format!("Kademlia lists {count} remote providers. Their live reachability is verified as transfer requests succeed."),
                 None => "Check peer availability or start a download to search the network.".to_owned(),
             }
         };
@@ -2112,11 +2200,16 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                 .style(container::rounded_box)
                 .into()
         } else if is_downloading {
-            container(text("In progress").size(11))
+            container(text("Downloading").size(11))
                 .padding([7, 10])
                 .style(container::rounded_box)
                 .into()
-        } else if provider_count == Some(0) {
+        } else if is_discovering {
+            container(text("Searching…").size(11))
+                .padding([7, 10])
+                .style(container::rounded_box)
+                .into()
+        } else if is_search_failed || provider_count == Some(0) {
             button("Search again")
                 .on_press(Message::SearchProviders(offer.transfer_id.clone()))
                 .into()
@@ -2253,12 +2346,14 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
             row![
                 column![
                     text("Downloads").size(26),
-                    text("Manage P2P transfers and discover files shared by peers in this room.").size(12),
+                    text("Live P2P transfers, provider discovery, and files shared by peers in this room.").size(12),
                     row![
                         container(text(p2p_status).size(10))
                             .padding([5, 9])
                             .style(container::rounded_box),
-                        text(format!("{} peer-shared files", offers.len())).size(10),
+                        text(format!("{} connected P2P peers", state.connected_peer_ids.len())).size(10),
+                    text(format!("{} room peers announced", peers_count(&state.peer_ids_by_user))).size(10),
+                    text(format!("{} peer-shared files", offers.len())).size(10),
                     ]
                     .spacing(8)
                     .align_y(iced::Alignment::Center),
@@ -2434,6 +2529,57 @@ mod downloads_tests {
             nonce_b64: String::new(),
             capability_b64: String::new(),
         }
+    }
+
+    #[test]
+    fn timeline_append_only_reports_new_events_once() {
+        let mut timeline = Vec::new();
+        let entry = RoomTimelineEntry {
+            event_id: "$offer-event".to_owned(),
+            sender: "@peer:example.org".to_owned(),
+            content: RoomTimelineContent::FileShared {
+                filename: "sample.bin".to_owned(),
+                total_bytes: 5_000,
+                p2p_offer: Some(test_offer("timeline-offer")),
+            },
+        };
+
+        assert!(append_timeline_entry(&mut timeline, entry.clone()));
+        assert!(!append_timeline_entry(&mut timeline, entry));
+        assert_eq!(timeline.len(), 1);
+    }
+
+    #[test]
+    fn provider_discovery_is_not_counted_as_a_running_download() {
+        assert!(!is_active_transfer_phase(TransferPhase::Discovering));
+        assert!(!is_active_transfer_phase(TransferPhase::DiscoveryFailed));
+        assert!(is_active_transfer_phase(TransferPhase::Preparing));
+        assert!(is_active_transfer_phase(TransferPhase::Transferring));
+        assert!(!is_active_transfer_phase(TransferPhase::Available));
+    }
+
+    #[test]
+    fn transfer_queue_uses_the_latest_provider_count_for_each_transfer() {
+        let mut state = App::default();
+        let mut progress = TransferProgress {
+            transfer_id: "live-provider-count".to_owned(),
+            filename: "sample.bin".to_owned(),
+            direction: TransferDirection::Incoming,
+            phase: TransferPhase::Discovering,
+            completed_bytes: 0,
+            total_bytes: 5_000,
+            provider_count: None,
+        };
+        upsert_transfer_progress(&mut state, vec![progress.clone()]);
+        progress.provider_count = Some(1);
+        upsert_transfer_progress(&mut state, vec![progress.clone()]);
+        progress.phase = TransferPhase::Transferring;
+        progress.provider_count = Some(3);
+        upsert_transfer_progress(&mut state, vec![progress]);
+
+        assert_eq!(state.transfer_queue.len(), 1);
+        assert_eq!(state.transfer_queue[0].phase, TransferPhase::Transferring);
+        assert_eq!(state.transfer_queue[0].provider_count, Some(3));
     }
 
     #[test]
