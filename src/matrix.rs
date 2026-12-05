@@ -1492,6 +1492,23 @@ mod tests {
     }
 
     #[test]
+    fn fallback_request_and_completion_control_messages_parse_only_valid_ids() {
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let request = format!("{}{}", super::P2P_FALLBACK_REQUEST_PREFIX, transfer_id);
+        let completion = format!("{}{}", super::P2P_FALLBACK_COMPLETE_PREFIX, transfer_id);
+
+        assert_eq!(super::parse_p2p_fallback_request(&request), Some(transfer_id.clone()));
+        assert_eq!(super::parse_p2p_fallback_completion(&completion), Some(transfer_id));
+
+        assert!(super::parse_p2p_fallback_request(
+            &format!("{}not-a-uuid", super::P2P_FALLBACK_REQUEST_PREFIX),
+        ).is_none());
+        assert!(super::parse_p2p_fallback_completion(
+            &format!("{}not-a-uuid", super::P2P_FALLBACK_COMPLETE_PREFIX),
+        ).is_none());
+    }
+
+    #[test]
     fn maps_matrix_presence_without_conflating_unknown_with_offline() {
         assert_eq!(MemberPresence::from_matrix_state("online"), MemberPresence::Online);
         assert_eq!(MemberPresence::from_matrix_state("unavailable"), MemberPresence::Unavailable);
