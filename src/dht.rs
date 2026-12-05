@@ -3764,6 +3764,43 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use std::time::Duration;
 
+    fn v2_offer(transfer_id: &str, encrypted_bytes: u64) -> FileOffer {
+        FileOffer {
+            protocol_version: 2,
+            transfer_id: transfer_id.to_owned(),
+            filename: format!("{transfer_id}.bin"),
+            total_bytes: encrypted_bytes.saturating_sub(16),
+            encrypted_bytes,
+            total_chunks: 1,
+            sha256: "0".repeat(64),
+            key_b64: String::new(),
+            nonce_b64: String::new(),
+            capability_b64: String::new(),
+        }
+    }
+
+    #[test]
+    fn legacy_v2_memory_reservations_are_aggregate_and_deduplicated() {
+        let downloads = HashMap::new();
+        let pending_queries = HashMap::new();
+        let first = v2_offer("v2-a", 300 * 1024 * 1024);
+        let second = v2_offer("v2-b", 250 * 1024 * 1024);
+        let pending_room_offers = vec![
+            (first.clone(), 0, false),
+            (first, 0, false),
+            (second, 0, false),
+        ];
+
+        assert_eq!(
+            active_v2_buffer_bytes(&downloads, &pending_queries, &pending_room_offers),
+            550 * 1024 * 1024,
+        );
+        assert!(
+            active_v2_buffer_bytes(&downloads, &pending_queries, &pending_room_offers)
+                > transfer::MAX_P2P_V2_BUFFER_BYTES
+        );
+    }
+
     #[test]
     fn network_watch_snapshot_is_cleared_when_the_worker_stops() {
         let (network_tx, network_rx) = watch::channel(true);
