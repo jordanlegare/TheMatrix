@@ -2,6 +2,7 @@
 
 mod app;
 mod crypto;
+mod download_store;
 mod dht;
 mod discovery;
 mod matrix;

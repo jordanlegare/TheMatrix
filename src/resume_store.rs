@@ -1,13 +1,15 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use crate::transfer::FileOffer;
 
-const RESUME_VERSION: u8 = 1;
+const RESUME_VERSION: u8 = 2;
+pub const RESUME_CHECKPOINT_BYTES: u64 = 128 * 1024 * 1024;
 const HASH_BUFFER_SIZE: usize = 64 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -17,20 +19,53 @@ struct ResumeRecord {
     sha256: String,
     total_bytes: u64,
     total_chunks: u32,
+    /// Legacy version-1 JSON bitmap, accepted only while migrating old state.
+    #[serde(default, skip_serializing)]
     received_chunks: Vec<bool>,
+    /// Version-2 compact bitset. One bit represents one completed chunk.
+    #[serde(default)]
+    received_chunks_bits_b64: Option<String>,
 }
 
 pub struct ResumeFiles {
     pub partial_path: PathBuf,
     pub metadata_path: PathBuf,
     pub received_chunks: Vec<bool>,
+    /// Authenticated bytes not yet covered by the last durable bitmap checkpoint.
+    pub unsaved_bytes: u64,
 }
 
 fn safe_transfer_suffix(transfer_id: &str) -> String {
     hex::encode(Sha256::digest(transfer_id.as_bytes()))
 }
 
+fn encode_received_chunks(chunks: &[bool]) -> String {
+    let mut packed = vec![0_u8; chunks.len().div_ceil(8)];
+    for (index, received) in chunks.iter().enumerate() {
+        if *received {
+            packed[index / 8] |= 1 << (index % 8);
+        }
+    }
+    STANDARD.encode(packed)
+}
+
+fn decode_received_chunks(encoded: &str, count: usize) -> Option<Vec<bool>> {
+    let packed = STANDARD.decode(encoded).ok()?;
+    if packed.len() != count.div_ceil(8) {
+        return None;
+    }
+    if !count.is_multiple_of(8) {
+        let valid_bits = (1_u16 << (count % 8)) - 1;
+        if u16::from(*packed.last()?) & !valid_bits != 0 {
+            return None;
+        }
+    }
+    Some((0..count).map(|index| packed[index / 8] & (1 << (index % 8)) != 0).collect())
+}
+
 pub async fn prepare(downloads_dir: &Path, offer: &FileOffer) -> Result<ResumeFiles> {
+    crate::transfer::validate_file_offer(offer)
+        .context("cannot prepare resume state from an invalid transfer offer")?;
     tokio::fs::create_dir_all(downloads_dir).await
         .context("could not create download directory")?;
     let suffix = safe_transfer_suffix(&offer.transfer_id);
@@ -38,23 +73,26 @@ pub async fn prepare(downloads_dir: &Path, offer: &FileOffer) -> Result<ResumeFi
     let metadata_path = downloads_dir.join(format!(".thematrix-{suffix}.resume.json"));
     let mut received_chunks = vec![false; offer.total_chunks as usize];
 
-    if let Ok(bytes) = tokio::fs::read(&metadata_path).await {
-        match serde_json::from_slice::<ResumeRecord>(&bytes) {
-            Ok(record)
-                if record.version == RESUME_VERSION
-                    && record.transfer_id == offer.transfer_id
-                    && record.sha256 == offer.sha256
-                    && record.total_bytes == offer.total_bytes
-                    && record.total_chunks == offer.total_chunks
-                    && record.received_chunks.len() == offer.total_chunks as usize =>
-            {
-                if let Ok(metadata) = tokio::fs::metadata(&partial_path).await
-                    && metadata.len() == offer.total_bytes
-                {
-                    received_chunks = record.received_chunks;
-                }
+    if let Ok(bytes) = tokio::fs::read(&metadata_path).await
+        && let Ok(record) = serde_json::from_slice::<ResumeRecord>(&bytes)
+        && record.transfer_id == offer.transfer_id
+        && record.sha256 == offer.sha256
+        && record.total_bytes == offer.total_bytes
+        && record.total_chunks == offer.total_chunks
+    {
+        let saved_chunks = match record.version {
+            1 if record.received_chunks.len() == offer.total_chunks as usize => {
+                Some(record.received_chunks)
             }
-            _ => {}
+            2 => record.received_chunks_bits_b64.as_deref()
+                .and_then(|encoded| decode_received_chunks(encoded, offer.total_chunks as usize)),
+            _ => None,
+        };
+        if let Some(saved_chunks) = saved_chunks
+            && let Ok(metadata) = tokio::fs::metadata(&partial_path).await
+            && metadata.len() == offer.total_bytes
+        {
+            received_chunks = saved_chunks;
         }
     }
 
@@ -71,7 +109,7 @@ pub async fn prepare(downloads_dir: &Path, offer: &FileOffer) -> Result<ResumeFi
         received_chunks.fill(false);
     }
     restrict_file_permissions(&partial_path)?;
-    Ok(ResumeFiles { partial_path, metadata_path, received_chunks })
+    Ok(ResumeFiles { partial_path, metadata_path, received_chunks, unsaved_bytes: 0 })
 }
 
 pub async fn write_chunk(path: &Path, offset: u64, bytes: &[u8]) -> Result<()> {
@@ -82,19 +120,31 @@ pub async fn write_chunk(path: &Path, offset: u64, bytes: &[u8]) -> Result<()> {
     file.write_all(bytes).await
         .context("could not write authenticated transfer chunk")?;
     file.flush().await.context("could not flush authenticated transfer chunk")?;
-    // Data must reach stable storage before its completion bit is committed.
-    file.sync_data().await.context("could not sync authenticated transfer chunk")?;
+    // Stable-storage synchronization is batched by save_progress so a large
+    // transfer does not issue one fsync for every 24 KiB chunk.
     Ok(())
 }
 
-pub async fn save_progress(offer: &FileOffer, files: &ResumeFiles) -> Result<()> {
+pub async fn save_progress(offer: &FileOffer, files: &mut ResumeFiles) -> Result<()> {
+    // Commit data before committing the bitmap. A crash before this checkpoint
+    // may cause recent chunks to be fetched again, but can never mark unsynced
+    // bytes as durably received.
+    let partial_file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&files.partial_path)
+        .await
+        .context("could not open partial download for checkpoint synchronization")?;
+    partial_file.sync_data().await
+        .context("could not sync authenticated partial download before checkpoint")?;
+
     let record = ResumeRecord {
         version: RESUME_VERSION,
         transfer_id: offer.transfer_id.clone(),
         sha256: offer.sha256.clone(),
         total_bytes: offer.total_bytes,
         total_chunks: offer.total_chunks,
-        received_chunks: files.received_chunks.clone(),
+        received_chunks: Vec::new(),
+        received_chunks_bits_b64: Some(encode_received_chunks(&files.received_chunks)),
     };
     let bytes = serde_json::to_vec(&record).context("could not serialize resume state")?;
     let temporary = files.metadata_path.with_extension(format!("resume.{}.tmp", uuid::Uuid::new_v4()));
@@ -112,6 +162,7 @@ pub async fn save_progress(offer: &FileOffer, files: &ResumeFiles) -> Result<()>
         let _ = tokio::fs::remove_file(&temporary).await;
         return Err(error).context("could not atomically save resume state");
     }
+    files.unsaved_bytes = 0;
     Ok(())
 }
 
@@ -140,31 +191,12 @@ pub async fn finalize(downloads_dir: &Path, offer: &FileOffer, files: &mut Resum
         bail!("completed transfer SHA-256 does not match its manifest; partial download was reset for retry");
     }
 
-    let safe_name = Path::new(&offer.filename)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
-        .unwrap_or("received-file.bin");
-    let mut destination = downloads_dir.join(safe_name);
-    if tokio::fs::try_exists(&destination).await.unwrap_or(false) {
-        let stem = Path::new(safe_name).file_stem().and_then(|s| s.to_str()).unwrap_or("received-file");
-        let extension = Path::new(safe_name).extension().and_then(|s| s.to_str());
-        let renamed = match extension {
-            Some(ext) => format!("{stem}-{}.{}", &digest[..12], ext),
-            None => format!("{stem}-{}", &digest[..12]),
-        };
-        destination = downloads_dir.join(renamed);
-        if tokio::fs::try_exists(&destination).await.unwrap_or(false) {
-            let unique = uuid::Uuid::new_v4();
-            let renamed = match extension {
-                Some(ext) => format!("{stem}-{}-{unique}.{}", &digest[..12], ext),
-                None => format!("{stem}-{}-{unique}", &digest[..12]),
-            };
-            destination = downloads_dir.join(renamed);
-        }
-    }
-    tokio::fs::rename(&files.partial_path, &destination).await
-        .context("could not move verified streamed download into Downloads")?;
+    let destination = crate::download_store::install_verified_file(
+        &files.partial_path,
+        downloads_dir,
+        &offer.filename,
+        &digest,
+    ).await?;
     let _ = tokio::fs::remove_file(&files.metadata_path).await;
     Ok(destination)
 }
@@ -210,15 +242,17 @@ mod tests {
             encrypted_bytes: bytes.len() as u64 + 16,
             total_chunks: 1,
             sha256: hex::encode(Sha256::digest(bytes)),
-            key_b64: String::new(),
-            nonce_b64: String::new(),
-            capability_b64: String::new(),
+            key_b64: STANDARD.encode([0_u8; 32]),
+            nonce_b64: STANDARD.encode([0_u8; 4]),
+            capability_b64: STANDARD.encode([1_u8; 32]),
         };
 
         let mut files = prepare(&dir, &offer).await.expect("create resume state");
         write_chunk(&files.partial_path, 0, bytes).await.expect("write chunk");
         files.received_chunks[0] = true;
-        save_progress(&offer, &files).await.expect("persist bitmap");
+        files.unsaved_bytes = bytes.len() as u64;
+        save_progress(&offer, &mut files).await.expect("persist bitmap");
+        assert_eq!(files.unsaved_bytes, 0);
 
         let mut resumed = prepare(&dir, &offer).await.expect("reopen resume state");
         assert_eq!(resumed.received_chunks, vec![true]);
@@ -226,6 +260,53 @@ mod tests {
         assert_eq!(tokio::fs::read(&saved).await.expect("read result"), bytes);
 
         tokio::fs::remove_dir_all(&dir).await.expect("remove test directory");
+    }
+
+    #[test]
+    fn compact_resume_bitmap_round_trips_and_rejects_trailing_bits() {
+        let bits = vec![true, false, true, true, false, false, true, false, true, true, false];
+        let encoded = encode_received_chunks(&bits);
+        assert_eq!(decode_received_chunks(&encoded, bits.len()), Some(bits));
+        assert!(decode_received_chunks(&STANDARD.encode([0_u8, 0b0000_0010]), 9).is_none());
+    }
+
+    #[tokio::test]
+    async fn version_one_resume_bitmap_is_migrated() {
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-resume-v1-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.expect("create resume directory");
+        let offer = FileOffer {
+            protocol_version: 3,
+            transfer_id: "resume-v1-migration".to_owned(),
+            filename: "legacy-resume.bin".to_owned(),
+            total_bytes: 4,
+            encrypted_bytes: 20,
+            total_chunks: 1,
+            sha256: "a".repeat(64),
+            key_b64: STANDARD.encode([0_u8; 32]),
+            nonce_b64: STANDARD.encode([0_u8; 4]),
+            capability_b64: STANDARD.encode([1_u8; 32]),
+        };
+        let suffix = safe_transfer_suffix(&offer.transfer_id);
+        let partial_path = directory.join(format!(".thematrix-{suffix}.part"));
+        let metadata_path = directory.join(format!(".thematrix-{suffix}.resume.json"));
+        let partial = tokio::fs::File::create(&partial_path).await.expect("create partial file");
+        partial.set_len(offer.total_bytes).await.expect("size partial file");
+        let old_record = serde_json::json!({
+            "version": 1,
+            "transfer_id": offer.transfer_id.clone(),
+            "sha256": offer.sha256.clone(),
+            "total_bytes": offer.total_bytes,
+            "total_chunks": offer.total_chunks,
+            "received_chunks": [true]
+        });
+        tokio::fs::write(&metadata_path, serde_json::to_vec(&old_record).unwrap())
+            .await.expect("write old resume record");
+
+        let migrated = prepare(&directory, &offer).await.expect("migrate version-one state");
+        assert_eq!(migrated.received_chunks, vec![true]);
+        assert_eq!(migrated.unsaved_bytes, 0);
+        tokio::fs::remove_dir_all(&directory).await.expect("remove resume directory");
     }
 
     #[tokio::test]
@@ -239,13 +320,14 @@ mod tests {
             encrypted_bytes: 20,
             total_chunks: 1,
             sha256: "a".repeat(64),
-            key_b64: String::new(),
-            nonce_b64: String::new(),
-            capability_b64: String::new(),
+            key_b64: STANDARD.encode([0_u8; 32]),
+            nonce_b64: STANDARD.encode([0_u8; 4]),
+            capability_b64: STANDARD.encode([1_u8; 32]),
         };
         let files = prepare(&dir, &offer).await.expect("create first resume state");
         let changed = FileOffer { sha256: "b".repeat(64), ..offer.clone() };
-        let _ = save_progress(&changed, &files).await;
+        let mut files = files;
+        let _ = save_progress(&changed, &mut files).await;
         offer.sha256 = "c".repeat(64);
         let resumed = prepare(&dir, &offer).await.expect("reset mismatched state");
         assert_eq!(resumed.received_chunks, vec![false]);

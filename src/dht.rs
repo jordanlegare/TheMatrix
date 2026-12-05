@@ -37,6 +37,8 @@ use crate::{
 };
 
 pub const DEFAULT_LISTEN_PORT: u16 = 4001;
+const MAX_ACTIVE_P2P_DOWNLOADS: usize = 4;
+const MAX_PROVIDER_DISCOVERY_QUERIES: usize = 32;
 
 /// Resolve the configured TCP/UDP listener port once at startup.
 pub fn configured_listen_port() -> u16 {
@@ -363,6 +365,7 @@ async fn start_worker(
             .unwrap_or(false);
     tokio::fs::create_dir_all(&data_dir).await
         .context("could not create P2P application data directory")?;
+    restrict_data_directory_permissions(&data_dir)?;
 
     let (tx, rx) = mpsc::channel::<Command>(64);
     let (errors_tx, errors_rx) = watch::channel::<Option<String>>(None);
@@ -535,6 +538,49 @@ struct DownloadState {
     in_flight_chunks: HashSet<u32>,
     resume_files: Option<ResumeFiles>,
     manual: bool,
+}
+
+fn active_download_slots_used(
+    downloads: &HashMap<String, DownloadState>,
+    pending_offer_queries: &HashMap<kad::QueryId, (FileOffer, u8, bool)>,
+    pending_room_offers: &[(FileOffer, u8, bool)],
+) -> usize {
+    let mut transfer_ids = downloads.keys().cloned().collect::<HashSet<_>>();
+    transfer_ids.extend(
+        pending_offer_queries.values().map(|(offer, _, _)| offer.transfer_id.clone())
+    );
+    transfer_ids.extend(
+        pending_room_offers.iter().map(|(offer, _, _)| offer.transfer_id.clone())
+    );
+    transfer_ids.len()
+}
+
+fn active_v2_buffer_bytes(
+    downloads: &HashMap<String, DownloadState>,
+    pending_offer_queries: &HashMap<kad::QueryId, (FileOffer, u8, bool)>,
+    pending_room_offers: &[(FileOffer, u8, bool)],
+) -> u64 {
+    // Reservations follow transfer IDs across the lookup-to-download transition,
+    // so a query and its DownloadState are never counted twice.
+    let mut reservations = HashMap::<String, u64>::new();
+    for (transfer_id, state) in downloads {
+        if state.offer.protocol_version == 2 {
+            reservations.insert(transfer_id.clone(), state.offer.encrypted_bytes);
+        }
+    }
+    for (offer, _, _) in pending_offer_queries.values() {
+        if offer.protocol_version == 2 {
+            reservations.entry(offer.transfer_id.clone())
+                .or_insert(offer.encrypted_bytes);
+        }
+    }
+    for (offer, _, _) in pending_room_offers {
+        if offer.protocol_version == 2 {
+            reservations.entry(offer.transfer_id.clone())
+                .or_insert(offer.encrypted_bytes);
+        }
+    }
+    reservations.values().fold(0_u64, |total, bytes| total.saturating_add(*bytes))
 }
 
 /// Merge one incremental Kademlia result into a transfer's distinct remote
@@ -1691,10 +1737,6 @@ async fn run_node(
                         }
                     }
                     Command::DiscoverProviders { offer } => {
-                        if matrix.is_some() && active_room_id.is_none() {
-                            pending_room_discoveries.push(offer);
-                            continue;
-                        }
                         if completed_transfer_ids.contains(&offer.transfer_id) {
                             let _ = transfer_updates.send(transfer::TransferProgress {
                                 transfer_id: offer.transfer_id.clone(),
@@ -1710,7 +1752,42 @@ async fn run_node(
                         if downloads.contains_key(&offer.transfer_id)
                             || pending_offer_queries.values().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id)
                             || pending_discovery_queries.values().any(|(existing, _)| existing.transfer_id == offer.transfer_id)
+                            || pending_room_discoveries.iter().any(|existing| existing.transfer_id == offer.transfer_id)
                         {
+                            continue;
+                        }
+                        if matrix.is_some() && active_room_id.is_none() {
+                            if pending_room_discoveries.len() >= MAX_PROVIDER_DISCOVERY_QUERIES {
+                                let _ = transfer_updates.send(transfer::TransferProgress {
+                                    transfer_id: offer.transfer_id.clone(),
+                                    filename: offer.filename.clone(),
+                                    direction: transfer::TransferDirection::Incoming,
+                                    phase: transfer::TransferPhase::DiscoveryFailed,
+                                    completed_bytes: 0,
+                                    total_bytes: offer.total_bytes,
+                                    provider_count: None,
+                                });
+                                let _ = download_updates.send(
+                                    "Too many provider searches are queued while the Matrix room is changing.".to_owned()
+                                );
+                            } else {
+                                pending_room_discoveries.push(offer);
+                            }
+                            continue;
+                        }
+                        if pending_discovery_queries.len() >= MAX_PROVIDER_DISCOVERY_QUERIES {
+                            let _ = transfer_updates.send(transfer::TransferProgress {
+                                transfer_id: offer.transfer_id.clone(),
+                                filename: offer.filename.clone(),
+                                direction: transfer::TransferDirection::Incoming,
+                                phase: transfer::TransferPhase::DiscoveryFailed,
+                                completed_bytes: 0,
+                                total_bytes: offer.total_bytes,
+                                provider_count: None,
+                            });
+                            let _ = download_updates.send(
+                                "Provider-search limit reached; wait for a lookup to finish before searching again.".to_owned()
+                            );
                             continue;
                         }
                         let _ = transfer_updates.send(transfer::TransferProgress {
@@ -1733,12 +1810,61 @@ async fn run_node(
                         {
                             continue;
                         }
-                        if matrix.is_some() && active_room_id.is_none() {
-                            pending_room_offers.push((offer, attempt, manual));
-                            continue;
-                        }
                         if completed_transfer_ids.contains(&offer.transfer_id) {
                             info!(transfer_id = %offer.transfer_id, filename = %offer.filename, "ignored replayed P2P offer for an already completed transfer");
+                            continue;
+                        }
+                        if downloads.contains_key(&offer.transfer_id)
+                            || pending_offer_queries.values().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id)
+                            || pending_room_offers.iter().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id)
+                        {
+                            continue;
+                        }
+                        if active_download_slots_used(&downloads, &pending_offer_queries, &pending_room_offers)
+                            >= MAX_ACTIVE_P2P_DOWNLOADS
+                        {
+                            let _ = transfer_updates.send(transfer::TransferProgress {
+                                transfer_id: offer.transfer_id.clone(),
+                                filename: offer.filename.clone(),
+                                direction: transfer::TransferDirection::Incoming,
+                                phase: transfer::TransferPhase::Failed,
+                                completed_bytes: 0,
+                                total_bytes: offer.total_bytes,
+                                provider_count: None,
+                            });
+                            let _ = download_updates.send(format!(
+                                "Download limit reached ({MAX_ACTIVE_P2P_DOWNLOADS} active); retry {} when another transfer finishes.",
+                                offer.filename
+                            ));
+                            continue;
+                        }
+                        if offer.protocol_version == 2 {
+                            let reserved = active_v2_buffer_bytes(
+                                &downloads,
+                                &pending_offer_queries,
+                                &pending_room_offers,
+                            );
+                            if offer.encrypted_bytes
+                                > transfer::MAX_P2P_V2_BUFFER_BYTES.saturating_sub(reserved)
+                            {
+                                let _ = transfer_updates.send(transfer::TransferProgress {
+                                    transfer_id: offer.transfer_id.clone(),
+                                    filename: offer.filename.clone(),
+                                    direction: transfer::TransferDirection::Incoming,
+                                    phase: transfer::TransferPhase::Failed,
+                                    completed_bytes: 0,
+                                    total_bytes: offer.total_bytes,
+                                    provider_count: None,
+                                });
+                                let _ = download_updates.send(format!(
+                                    "Legacy P2P v2 memory budget is full; retry {} after another legacy transfer finishes.",
+                                    offer.filename
+                                ));
+                                continue;
+                            }
+                        }
+                        if matrix.is_some() && active_room_id.is_none() {
+                            pending_room_offers.push((offer, attempt, manual));
                             continue;
                         }
                         // A process may exit after persisting the final chunk bitmap
@@ -1779,9 +1905,6 @@ async fn run_node(
                         if !server_mode && bootstrap_ids.is_empty() && attempt == 0 {
                             // A client may still search for providers. Its lookup below
                             // uses the DHT routing information learned via Matrix peers.
-                        }
-                        if downloads.contains_key(&offer.transfer_id) || pending_offer_queries.values().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id) {
-                            continue;
                         }
                         // A user may start a download while a standalone availability
                         // query is still running. Retire that query's UI bookkeeping so
@@ -3156,6 +3279,18 @@ async fn run_node(
 }
 
 
+fn restrict_data_directory_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("could not restrict permissions on {}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 async fn load_or_create_identity(data_dir: &Path) -> Result<Keypair> {
     let path = data_dir.join("libp2p-identity.key");
     match tokio::fs::read(&path).await {
@@ -3340,6 +3475,7 @@ async fn accept_download_batch(
     }
 
     let mut newly_received = Vec::<usize>::new();
+    let mut newly_received_bytes = 0_u64;
     let mut processing_error = None;
 
     for (offset, chunk) in chunks.iter().enumerate() {
@@ -3353,6 +3489,7 @@ async fn accept_download_batch(
 
             if state.offer.protocol_version == 3 {
                 let plaintext = transfer::decrypt_p2p_chunk(&state.offer, chunk.index, &ciphertext)?;
+                let plaintext_len = plaintext.len() as u64;
                 let plaintext_offset = (chunk.index as u64)
                     .checked_mul(transfer::CHUNK_SIZE as u64)
                     .context("plaintext chunk offset overflow")?;
@@ -3363,6 +3500,7 @@ async fn accept_download_batch(
                     state.received_chunks[index] = true;
                     resume.received_chunks[index] = true;
                     newly_received.push(index);
+                    newly_received_bytes = newly_received_bytes.saturating_add(plaintext_len);
                 }
             } else {
                 if state.ciphertext.is_none() {
@@ -3393,18 +3531,27 @@ async fn accept_download_batch(
         }
     }
 
-    if let Some(resume) = state.resume_files.as_mut()
-        && let Err(error) = resume_store::save_progress(&state.offer, resume).await
-    {
-        // Do not claim a chunk is resumably complete unless the updated bitmap
-        // was durably committed. Its bytes can safely be requested again.
-        for index in newly_received {
-            state.received_chunks[index] = false;
-            resume.received_chunks[index] = false;
+    if let Some(resume) = state.resume_files.as_mut() {
+        let previous_unsaved_bytes = resume.unsaved_bytes;
+        resume.unsaved_bytes = resume.unsaved_bytes.saturating_add(newly_received_bytes);
+        let all_chunks_received = state.received_chunks.iter().all(|received| *received);
+        let checkpoint_due = resume.unsaved_bytes >= resume_store::RESUME_CHECKPOINT_BYTES
+            || all_chunks_received
+            || processing_error.is_some();
+        if checkpoint_due
+            && let Err(error) = resume_store::save_progress(&state.offer, resume).await
+        {
+            // Do not claim a chunk is resumably complete unless its bitmap was
+            // durably committed. The authenticated bytes remain safe to request again.
+            for index in newly_received {
+                state.received_chunks[index] = false;
+                resume.received_chunks[index] = false;
+            }
+            resume.unsaved_bytes = previous_unsaved_bytes;
+            state.next_chunk = state.received_chunks.iter().position(|received| !received)
+                .unwrap_or(state.offer.total_chunks as usize) as u32;
+            return Err(error);
         }
-        state.next_chunk = state.received_chunks.iter().position(|received| !received)
-            .unwrap_or(state.offer.total_chunks as usize) as u32;
-        return Err(error);
     }
 
     state.next_chunk = state.received_chunks.iter().position(|received| !received)
@@ -3616,6 +3763,43 @@ mod tests {
     use sha2::Digest as _;
     use std::collections::{HashMap, HashSet};
     use std::time::Duration;
+
+    fn v2_offer(transfer_id: &str, encrypted_bytes: u64) -> FileOffer {
+        FileOffer {
+            protocol_version: 2,
+            transfer_id: transfer_id.to_owned(),
+            filename: format!("{transfer_id}.bin"),
+            total_bytes: encrypted_bytes.saturating_sub(16),
+            encrypted_bytes,
+            total_chunks: 1,
+            sha256: "0".repeat(64),
+            key_b64: String::new(),
+            nonce_b64: String::new(),
+            capability_b64: String::new(),
+        }
+    }
+
+    #[test]
+    fn legacy_v2_memory_reservations_are_aggregate_and_deduplicated() {
+        let downloads = HashMap::new();
+        let pending_queries = HashMap::new();
+        let first = v2_offer("v2-a", 300 * 1024 * 1024);
+        let second = v2_offer("v2-b", 250 * 1024 * 1024);
+        let pending_room_offers = vec![
+            (first.clone(), 0, false),
+            (first, 0, false),
+            (second, 0, false),
+        ];
+
+        assert_eq!(
+            active_v2_buffer_bytes(&downloads, &pending_queries, &pending_room_offers),
+            550 * 1024 * 1024,
+        );
+        assert!(
+            active_v2_buffer_bytes(&downloads, &pending_queries, &pending_room_offers)
+                > transfer::MAX_P2P_V2_BUFFER_BYTES
+        );
+    }
 
     #[test]
     fn network_watch_snapshot_is_cleared_when_the_worker_stops() {

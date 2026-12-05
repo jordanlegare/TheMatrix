@@ -109,7 +109,7 @@ pub enum Message {
     RoomSnapshotLoaded(Result<RoomSnapshot, String>),
     PollRoomUpdates,
     SendChat,
-    ChatSent(Result<(), String>),
+    ChatSent { body: String, result: Result<(), String> },
     AutoDownloadChanged(bool),
     AutoDownloadSaved(Result<bool, String>),
     RelayModeChanged(bool),
@@ -1055,16 +1055,18 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             state.set_status("Sending encrypted Matrix room message…".to_owned());
             return Task::perform(
                 async move {
-                    controller
+                    let result = controller
                         .send_chat_message(&body)
                         .await
-                        .map_err(|error| format!("{error:#}"))
+                        .map_err(|error| format!("{error:#}"));
+                    (body, result)
                 },
-                Message::ChatSent,
+                |(body, result)| Message::ChatSent { body, result },
             );
         }
-        Message::ChatSent(result) => {
+        Message::ChatSent { body, result } => {
             if let Err(error) = result {
+                restore_failed_chat_draft(&mut state.chat_draft, body);
                 return show_alert(state, "Message could not be sent", &error);
             }
         }
@@ -1302,6 +1304,16 @@ fn load_room_snapshot(state: &App) -> Task<Message> {
         },
         Message::RoomSnapshotLoaded,
     )
+}
+
+fn restore_failed_chat_draft(current: &mut String, failed: String) {
+    // Preserve text typed while the send was in flight, without discarding the
+    // message that the server rejected.
+    if current.trim().is_empty() {
+        *current = failed;
+    } else if !failed.trim().is_empty() && current != &failed {
+        *current = format!("{failed}\n{current}");
+    }
 }
 
 fn append_timeline_entry(timeline: &mut Vec<RoomTimelineEntry>, entry: RoomTimelineEntry) -> bool {
@@ -2605,6 +2617,20 @@ mod downloads_tests {
             nonce_b64: String::new(),
             capability_b64: String::new(),
         }
+    }
+
+    #[test]
+    fn failed_chat_send_restores_draft_without_overwriting_new_input() {
+        let mut empty = String::new();
+        restore_failed_chat_draft(&mut empty, "retry this message".to_owned());
+        assert_eq!(empty, "retry this message");
+
+        let mut newer_text = "new message typed during send".to_owned();
+        restore_failed_chat_draft(&mut newer_text, "failed earlier message".to_owned());
+        assert_eq!(
+            newer_text,
+            "failed earlier message\nnew message typed during send"
+        );
     }
 
     #[test]

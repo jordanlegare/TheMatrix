@@ -63,11 +63,10 @@ impl PeerDirectory {
   if address.len()>MAX_ADDRESS_LEN{return false;}
   let Some(id)=peer_id_from_address(address) else{return false;};
   if self.is_blocked(&id){return false;}
-  if !self.records.contains_key(&id) && self.records.len()>=MAX_PEERS {
-   let oldest=self.records.values().filter(|record|record.trust!=TrustLevel::Blocked)
-    .min_by_key(|record|record.last_seen).map(|record|record.peer_id.clone());
-   if let Some(oldest)=oldest {self.records.remove(&oldest);} else {return false;}
-  }
+  // Do not evict a record without also removing its live Kademlia routes.
+  // The DHT worker owns that coordinated cleanup, so a full directory rejects
+  // new peers until normal lease expiry frees a slot.
+  if !self.records.contains_key(&id) && self.records.len()>=MAX_PEERS {return false;}
   let now=unix_time();
   let r=self.records.entry(id.clone()).or_insert_with(||PeerRecord{peer_id:id,addresses:vec![],first_seen:now,last_seen:now,expires_at:now.saturating_add(ttl),trust:TrustLevel::Unknown,explicit_bootstrap:false,last_connected:None,last_latency_ms:None,consecutive_failures:0,retry_after:None});
   r.last_seen=now;r.expires_at=now.saturating_add(ttl);if !r.addresses.iter().any(|a|a==address){if r.addresses.len()==MAX_ADDRESSES{r.addresses.remove(0);}r.addresses.push(address.to_owned());}true
@@ -76,11 +75,8 @@ impl PeerDirectory {
   if id.parse::<libp2p::PeerId>().is_err()||addresses.is_empty()||addresses.len()>MAX_ADDRESSES
    ||addresses.iter().any(|address|!valid_peer_address(address,id)){return false;}
   if self.is_blocked(id){return false;}
-  if !self.records.contains_key(id)&&self.records.len()>=MAX_PEERS{
-   let oldest=self.records.values().filter(|record|record.trust!=TrustLevel::Blocked)
-    .min_by_key(|record|record.last_seen).map(|record|record.peer_id.clone());
-   if let Some(oldest)=oldest{self.records.remove(&oldest);}else{return false;}
-  }
+  // Keep routing-table cleanup and peer-record eviction in the DHT worker.
+  if !self.records.contains_key(id)&&self.records.len()>=MAX_PEERS{return false;}
   let now=unix_time();
   let record=self.records.entry(id.to_owned()).or_insert_with(||PeerRecord{
    peer_id:id.to_owned(),addresses:Vec::new(),first_seen:now,last_seen:now,
@@ -124,11 +120,8 @@ impl PeerDirectory {
  }
  pub fn remember_block(&mut self,id:&str)->bool{
   if id.parse::<libp2p::PeerId>().is_err(){return false;}
-  if !self.records.contains_key(id) && self.records.len()>=MAX_PEERS {
-   let oldest=self.records.values().filter(|record|record.trust!=TrustLevel::Blocked)
-    .min_by_key(|record|record.last_seen).map(|record|record.peer_id.clone());
-   if let Some(oldest)=oldest {self.records.remove(&oldest);} else {return false;}
-  }
+  // Block policy must never evict another peer's lease/trust record.
+  if !self.records.contains_key(id) && self.records.len()>=MAX_PEERS {return false;}
   let now=unix_time();
   let r=self.records.entry(id.to_owned()).or_insert_with(||PeerRecord{peer_id:id.to_owned(),addresses:vec![],first_seen:now,last_seen:now,expires_at:now,trust:TrustLevel::Blocked,explicit_bootstrap:false,last_connected:None,last_latency_ms:None,consecutive_failures:0,retry_after:None});
   // Preserve an existing room lease (and addresses) while blocked. The block
@@ -199,6 +192,29 @@ pub fn retry_delay(failures:u32)->Duration{let e=failures.saturating_sub(1).min(
  assert!(loaded.is_blocked(&id));assert_eq!(loaded.records().count(),1);
  let _=fs::remove_dir_all(dir).await;
 }
+#[tokio::test]async fn full_peer_directory_rejects_new_records_without_evicting_existing_routes(){
+ let mut directory=PeerDirectory{path:PathBuf::from("unused"),records:HashMap::new()};
+ for _ in 0..MAX_PEERS {
+  let id=libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string();
+  let now=unix_time();
+  directory.records.insert(id.clone(),PeerRecord{
+   peer_id:id.clone(),
+   addresses:vec![format!("/ip4/203.0.113.1/tcp/4001/p2p/{id}")],
+   first_seen:now,last_seen:now,expires_at:u64::MAX,
+   trust:TrustLevel::Trusted,explicit_bootstrap:true,last_connected:None,
+   last_latency_ms:None,consecutive_failures:0,retry_after:None,
+  });
+ }
+ let original_ids=directory.records.keys().cloned().collect::<HashSet<_>>();
+ let new_id=libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string();
+ let new_address=format!("/ip4/203.0.113.2/tcp/4001/p2p/{new_id}");
+ assert!(!directory.remember(&new_address,600));
+ assert!(!directory.replace_addresses(&new_id,std::slice::from_ref(&new_address),600));
+ assert!(!directory.remember_block(&new_id));
+ assert_eq!(directory.records.len(),MAX_PEERS);
+ assert!(original_ids.iter().all(|id|directory.records.contains_key(id)));
+}
+
 #[test]fn remembers_valid_peer_multiaddresses(){
  let mut d=PeerDirectory{path:PathBuf::from("unused"),records:HashMap::new()};
  let key=libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string();

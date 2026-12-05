@@ -3,7 +3,7 @@ use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
     sync::Arc,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use anyhow::{Context, Result, bail};
@@ -34,13 +34,16 @@ pub const CHUNK_SIZE: usize = 24 * 1024;
 /// Bound resume bitmap and per-transfer metadata memory to a few MiB.
 pub const MAX_P2P_V3_CHUNKS: u32 = 4_194_304;
 pub const MATRIX_MAX_FILE_SIZE: usize = 512 * 1024 * 1024;
-/// NIST SP 800-38D limits one AES-GCM invocation to 2^39 - 256 plaintext bits.
-pub const MAX_P2P_FILE_SIZE: u64 = (1_u64 << 36) - 32;
+/// Legacy P2P v2 uses one whole-file buffer and therefore has a conservative
+/// receive limit. New P2P v3 is streamed to disk and has a separate chunk cap.
+pub const MAX_P2P_V2_FILE_SIZE: u64 = MATRIX_MAX_FILE_SIZE as u64;
+pub const MAX_P2P_V2_BUFFER_BYTES: u64 = MAX_P2P_V2_FILE_SIZE + GCM_TAG_LEN as u64;
 const MAX_ENCRYPTED_FILE_SIZE: usize = MATRIX_MAX_FILE_SIZE + GCM_TAG_LEN;
-const MAX_P2P_ENCRYPTED_FILE_SIZE: u64 = MAX_P2P_FILE_SIZE + GCM_TAG_LEN as u64;
 const MAX_CHUNKS: usize = MAX_ENCRYPTED_FILE_SIZE.div_ceil(CHUNK_SIZE);
 const LEGACY_MAX_CHUNKS: usize = MATRIX_MAX_FILE_SIZE.div_ceil(CHUNK_SIZE);
-const MAX_P2P_CHUNKS: u64 = MAX_P2P_ENCRYPTED_FILE_SIZE.div_ceil(CHUNK_SIZE as u64);
+const MAX_P2P_V2_CHUNKS: u64 = MAX_P2P_V2_BUFFER_BYTES.div_ceil(CHUNK_SIZE as u64);
+const MAX_ACTIVE_MATRIX_TRANSFERS: usize = 8;
+const MAX_MATRIX_RECEIVE_BUFFER_BYTES: u64 = MATRIX_MAX_FILE_SIZE as u64 + GCM_TAG_LEN as u64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileOffer {
@@ -188,6 +191,7 @@ struct IncomingTransfer {
 pub struct PacketReceiver {
     downloads_dir: PathBuf,
     transfers: Arc<Mutex<HashMap<String, IncomingTransfer>>>,
+    reserved_bytes: Arc<AtomicU64>,
     auto_download: Arc<AtomicBool>,
     transfer_updates: broadcast::Sender<TransferProgress>,
 }
@@ -201,6 +205,7 @@ impl PacketReceiver {
         Self {
             downloads_dir,
             transfers: Arc::new(Mutex::new(HashMap::new())),
+            reserved_bytes: Arc::new(AtomicU64::new(0)),
             auto_download: Arc::new(AtomicBool::new(auto_download)),
             transfer_updates,
         }
@@ -213,10 +218,57 @@ impl PacketReceiver {
     pub async fn set_auto_download(&self, enabled: bool) {
         self.auto_download.store(enabled, Ordering::Relaxed);
         if !enabled {
-            // Discard partial manifests/chunks so re-enabling never resumes a
-            // transfer that started while automatic downloads were disabled.
-            self.transfers.lock().await.clear();
+            // Release the reserved memory budget along with any active manifests,
+            // and publish terminal progress so the UI cannot leave stale rows in
+            // the "downloading" state after the user disables automatic downloads.
+            let mut transfers = self.transfers.lock().await;
+            let released = transfers.values()
+                .map(|state| state.buffer_len as u64)
+                .fold(0_u64, u64::saturating_add);
+            let abandoned = transfers.values().map(|state| TransferProgress {
+                transfer_id: state.transfer_id.clone(),
+                filename: state.filename.clone(),
+                direction: TransferDirection::Incoming,
+                phase: TransferPhase::Failed,
+                completed_bytes: state.received_bytes.min(state.total_bytes),
+                total_bytes: state.total_bytes,
+                provider_count: None,
+            }).collect::<Vec<_>>();
+            transfers.clear();
+            let _ = self.reserved_bytes.try_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |current| Some(current.saturating_sub(released)),
+            );
+            drop(transfers);
+            for update in abandoned {
+                let _ = self.transfer_updates.send(update);
+            }
         }
+    }
+
+    async fn register_incoming_transfer(&self, incoming: IncomingTransfer) -> Result<bool> {
+        let mut transfers = self.transfers.lock().await;
+        // Recheck while holding the map lock: disabling auto-download races
+        // with Matrix sync callbacks that began before the setting changed.
+        if !self.auto_download_enabled() {
+            return Ok(false);
+        }
+        if transfers.contains_key(&incoming.transfer_id) {
+            return Ok(false);
+        }
+        if transfers.len() >= MAX_ACTIVE_MATRIX_TRANSFERS {
+            bail!("too many concurrent Matrix file transfers are already active");
+        }
+
+        let reserve = incoming.buffer_len as u64;
+        let currently_reserved = self.reserved_bytes.load(Ordering::Relaxed);
+        if reserve > MAX_MATRIX_RECEIVE_BUFFER_BYTES.saturating_sub(currently_reserved) {
+            bail!("concurrent Matrix transfers exceed the local receive-memory budget");
+        }
+        self.reserved_bytes.fetch_add(reserve, Ordering::Relaxed);
+        transfers.insert(incoming.transfer_id.clone(), incoming);
+        Ok(true)
     }
 
     pub fn register(
@@ -263,6 +315,9 @@ impl PacketReceiver {
     }
 
     async fn accept_body(&self, body: &str) -> Result<()> {
+        if !self.auto_download_enabled() {
+            return Ok(());
+        }
         if body.len() > 64 * 1024 {
             bail!("TheMatrix packet exceeds the 64 KiB message limit");
         }
@@ -318,8 +373,9 @@ impl PacketReceiver {
                         total_bytes: incoming.total_bytes,
                         provider_count: None,
                     };
-                    self.transfers.lock().await.insert(transfer_id, incoming);
-                    let _ = self.transfer_updates.send(update);
+                    if self.register_incoming_transfer(incoming).await? {
+                        let _ = self.transfer_updates.send(update);
+                    }
                 }
                 WirePacket::ManifestV3 { .. } => {
                     // P2P v3 manifests are dispatched by the DHT worker, not
@@ -508,6 +564,7 @@ impl PacketReceiver {
     }
 
     async fn finish_transfer(&self, state: IncomingTransfer) -> Result<()> {
+        let reserved_bytes = state.buffer_len as u64;
         let pending = TransferProgress {
             transfer_id: state.transfer_id.clone(),
             filename: state.filename.clone(),
@@ -518,6 +575,11 @@ impl PacketReceiver {
             provider_count: None,
         };
         let result = self.finish_transfer_inner(state).await;
+        let _ = self.reserved_bytes.try_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |current| Some(current.saturating_sub(reserved_bytes)),
+        );
         let mut completed = pending;
         completed.phase = if result.is_ok() {
             TransferPhase::Complete
@@ -711,8 +773,8 @@ fn validate_v2_manifest(total_bytes: u64, encrypted_bytes: u64, total_chunks: u3
 }
 
 fn validate_p2p_manifest(total_bytes: u64, encrypted_bytes: u64, total_chunks: u32) -> Result<()> {
-    if total_bytes > MAX_P2P_FILE_SIZE {
-        bail!("P2P transfer exceeds the maximum size supported by one AES-256-GCM invocation");
+    if total_bytes > MAX_P2P_V2_FILE_SIZE {
+        bail!("legacy P2P v2 exceeds its safe whole-file memory-buffer limit");
     }
     let expected_encrypted = total_bytes
         .checked_add(GCM_TAG_LEN as u64)
@@ -722,7 +784,7 @@ fn validate_p2p_manifest(total_bytes: u64, encrypted_bytes: u64, total_chunks: u
     }
     let expected_chunks = encrypted_bytes.div_ceil(CHUNK_SIZE as u64);
     if total_chunks == 0
-        || total_chunks as u64 > MAX_P2P_CHUNKS
+        || total_chunks as u64 > MAX_P2P_V2_CHUNKS
         || total_chunks as u64 != expected_chunks
     {
         bail!("invalid P2P ciphertext chunk count in transfer manifest");
@@ -741,8 +803,8 @@ fn expected_chunk_len(encrypted_bytes: u64, index: usize) -> Result<usize> {
 }
 
 fn validate_p2p_size(size: u64) -> Result<()> {
-    if size > MAX_P2P_FILE_SIZE {
-        bail!("P2P transfer exceeds the maximum size supported by one AES-256-GCM invocation");
+    if size > MAX_P2P_V2_FILE_SIZE {
+        bail!("legacy P2P v2 exceeds its safe whole-file memory-buffer limit");
     }
     Ok(())
 }
@@ -1290,42 +1352,25 @@ async fn save_verified_bytes(
     }
 
     tokio::fs::create_dir_all(downloads_dir).await?;
-    let safe_name = Path::new(filename)
-        .file_name()
-        .and_then(OsStr::to_str)
-        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
-        .unwrap_or("received-file.bin");
-    let mut output = downloads_dir.join(safe_name);
-    if tokio::fs::try_exists(&output).await.unwrap_or(false) {
-        let stem = Path::new(safe_name)
-            .file_stem()
-            .and_then(OsStr::to_str)
-            .unwrap_or("received-file");
-        let extension = Path::new(safe_name).extension().and_then(OsStr::to_str);
-        let suffix = &digest[..12];
-        let renamed = match extension {
-            Some(ext) => format!("{stem}-{suffix}.{ext}"),
-            None => format!("{stem}-{suffix}"),
-        };
-        output = downloads_dir.join(renamed);
-        if tokio::fs::try_exists(&output).await.unwrap_or(false) {
-            let unique = uuid::Uuid::new_v4().to_string();
-            let renamed = match extension {
-                Some(ext) => format!("{stem}-{suffix}-{unique}.{ext}"),
-                None => format!("{stem}-{suffix}-{unique}"),
-            };
-            output = downloads_dir.join(renamed);
-        }
-    }
-
-    // Write a unique temporary file and rename only after full authentication,
-    // plaintext-length validation, and SHA-256 verification have succeeded.
+    // The unique temporary file is installed only after full authentication,
+    // plaintext-length validation, and SHA-256 verification. The installer
+    // reserves the final name without replacing concurrent downloads.
     let temporary = downloads_dir.join(format!(".thematrix-{}.part", uuid::Uuid::new_v4()));
     tokio::fs::write(&temporary, &bytes).await?;
-    if let Err(error) = tokio::fs::rename(&temporary, &output).await {
-        let _ = tokio::fs::remove_file(&temporary).await;
-        return Err(error).context("could not move verified transfer into the Downloads directory");
-    }
+    set_private_file_permissions(&temporary)?;
+    let temporary_file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&temporary)
+        .await
+        .context("could not open verified temporary download for synchronization")?;
+    temporary_file.sync_all().await
+        .context("could not sync verified temporary download before installation")?;
+    let output = crate::download_store::install_verified_file(
+        &temporary,
+        downloads_dir,
+        filename,
+        &digest,
+    ).await?;
     info!(path = %output.display(), "received, authenticated, and saved file transfer");
     Ok(output)
 }
@@ -1478,6 +1523,109 @@ mod tests {
     use super::*;
     use crate::crypto::{encrypt_file_in_place, generate_file_nonce};
     use sha2::Digest;
+
+    fn matrix_manifest_body(transfer_id: &str, total_bytes: u64) -> String {
+        let encrypted_bytes = total_bytes + GCM_TAG_LEN as u64;
+        let total_chunks = encrypted_bytes.div_ceil(CHUNK_SIZE as u64) as u32;
+        let packet = WirePacket::Manifest {
+            protocol_version: 2,
+            transfer_id: transfer_id.to_owned(),
+            filename: format!("{transfer_id}.bin"),
+            total_bytes,
+            encrypted_bytes,
+            total_chunks,
+            sha256: "0".repeat(64),
+            key_b64: STANDARD.encode([0_u8; 32]),
+            nonce_b64: STANDARD.encode([0_u8; 12]),
+            p2p: false,
+            capability_b64: None,
+        };
+        format!("{PACKET_PREFIX}{}", serde_json::to_string(&packet).expect("serialize Matrix manifest"))
+    }
+
+    #[tokio::test]
+    async fn matrix_receiver_bounds_active_transfers_and_releases_reservations() {
+        let (_updates_tx, updates_rx) = broadcast::channel(16);
+        let receiver = PacketReceiver::new(
+            std::env::temp_dir().join(format!("thematrix-matrix-budget-{}", uuid::Uuid::new_v4())),
+            true,
+            _updates_tx,
+        );
+        drop(updates_rx);
+
+        for index in 0..MAX_ACTIVE_MATRIX_TRANSFERS {
+            receiver.accept_body(&matrix_manifest_body(&format!("budget-{index}"), 0))
+                .await.expect("register bounded transfer");
+        }
+        assert_eq!(receiver.transfers.lock().await.len(), MAX_ACTIVE_MATRIX_TRANSFERS);
+        assert!(receiver.accept_body(&matrix_manifest_body("one-too-many", 0)).await.is_err());
+
+        receiver.set_auto_download(false).await;
+        assert!(receiver.transfers.lock().await.is_empty());
+        assert_eq!(receiver.reserved_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn disabling_matrix_auto_download_marks_partial_transfers_failed() {
+        let (updates_tx, mut updates_rx) = broadcast::channel(16);
+        let receiver = PacketReceiver::new(
+            std::env::temp_dir().join(format!("thematrix-matrix-disable-{}", uuid::Uuid::new_v4())),
+            true,
+            updates_tx,
+        );
+        receiver.accept_body(&matrix_manifest_body("disable-test", 12))
+            .await.expect("register transfer");
+        let started = updates_rx.recv().await.expect("receive initial transfer update");
+        assert_eq!(started.phase, TransferPhase::Transferring);
+
+        receiver.set_auto_download(false).await;
+        let stopped = updates_rx.recv().await.expect("receive terminal transfer update");
+        assert_eq!(stopped.transfer_id, "disable-test");
+        assert_eq!(stopped.phase, TransferPhase::Failed);
+        assert_eq!(stopped.completed_bytes, 0);
+        assert!(receiver.transfers.lock().await.is_empty());
+        assert_eq!(receiver.reserved_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn matrix_receiver_enforces_aggregate_buffer_budget_before_allocating() {
+        let (updates_tx, _) = broadcast::channel(16);
+        let receiver = PacketReceiver::new(
+            std::env::temp_dir().join(format!("thematrix-matrix-memory-{}", uuid::Uuid::new_v4())),
+            true,
+            updates_tx,
+        );
+        let large_size = 300_u64 * 1024 * 1024;
+        receiver.accept_body(&matrix_manifest_body("large-a", large_size))
+            .await.expect("first large transfer fits memory budget");
+        assert!(receiver.accept_body(&matrix_manifest_body("large-b", large_size)).await.is_err());
+        assert_eq!(
+            receiver.reserved_bytes.load(Ordering::Relaxed),
+            large_size + GCM_TAG_LEN as u64,
+        );
+        assert_eq!(receiver.transfers.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn duplicate_matrix_manifest_does_not_reset_the_existing_transfer() {
+        let (updates_tx, _) = broadcast::channel(16);
+        let receiver = PacketReceiver::new(
+            std::env::temp_dir().join(format!("thematrix-matrix-duplicate-{}", uuid::Uuid::new_v4())),
+            true,
+            updates_tx,
+        );
+        receiver.accept_body(&matrix_manifest_body("duplicate-id", 1))
+            .await.expect("register first manifest");
+        receiver.accept_body(&matrix_manifest_body("duplicate-id", 2))
+            .await.expect("ignore duplicate manifest");
+        let transfers = receiver.transfers.lock().await;
+        assert_eq!(transfers.len(), 1);
+        assert_eq!(transfers["duplicate-id"].total_bytes, 1);
+        assert_eq!(
+            receiver.reserved_bytes.load(Ordering::Relaxed),
+            1 + GCM_TAG_LEN as u64,
+        );
+    }
 
     #[tokio::test]
     async fn materialize_v3_provider_snapshot_verifies_before_matrix_fallback() {
@@ -1713,14 +1861,14 @@ mod tests {
     }
 
     #[test]
-    fn p2p_offer_accepts_files_larger_than_the_matrix_limit() {
-        let total_bytes = MATRIX_MAX_FILE_SIZE as u64 + 1;
-        let encrypted_bytes = total_bytes + GCM_TAG_LEN as u64;
+    fn legacy_p2p_v2_is_capped_at_its_whole_file_buffer_limit() {
+        let total_bytes = MAX_P2P_V2_FILE_SIZE;
+        let encrypted_bytes = MAX_P2P_V2_BUFFER_BYTES;
         let total_chunks = encrypted_bytes.div_ceil(CHUNK_SIZE as u64) as u32;
         let offer = FileOffer {
             protocol_version: 2,
-            transfer_id: "large-p2p-test".to_owned(),
-            filename: "large-file.bin".to_owned(),
+            transfer_id: "bounded-v2-test".to_owned(),
+            filename: "bounded-file.bin".to_owned(),
             total_bytes,
             encrypted_bytes,
             total_chunks,
@@ -1731,16 +1879,13 @@ mod tests {
         };
 
         assert!(validate_file_offer(&offer).is_ok());
-        assert!(validate_v2_manifest(total_bytes, encrypted_bytes, total_chunks).is_err());
-    }
-
-    #[test]
-    fn p2p_manifest_rejects_sizes_beyond_the_aes_gcm_invocation_limit() {
-        let total_bytes = MAX_P2P_FILE_SIZE + 1;
-        let encrypted_bytes = total_bytes + GCM_TAG_LEN as u64;
-        let total_chunks = encrypted_bytes.div_ceil(CHUNK_SIZE as u64) as u32;
-
-        assert!(validate_p2p_manifest(total_bytes, encrypted_bytes, total_chunks).is_err());
+        let oversized = FileOffer {
+            total_bytes: total_bytes + 1,
+            encrypted_bytes: encrypted_bytes + 1,
+            total_chunks: (encrypted_bytes + 1).div_ceil(CHUNK_SIZE as u64) as u32,
+            ..offer
+        };
+        assert!(validate_file_offer(&oversized).is_err());
     }
 
     #[test]
