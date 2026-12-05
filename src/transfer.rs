@@ -222,7 +222,7 @@ pub async fn create_downloaded_provider_snapshot(
     Ok(snapshot)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileOffer {
     #[serde(default = "default_file_offer_version")]
     pub protocol_version: u8,

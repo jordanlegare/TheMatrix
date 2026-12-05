@@ -22,7 +22,7 @@ use libp2p::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
-    io::{AsyncReadExt, AsyncSeekExt},
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
     sync::{broadcast, mpsc, oneshot, watch},
 };
 use tracing::{info, warn};
@@ -41,6 +41,9 @@ const MAX_ACTIVE_P2P_DOWNLOADS: usize = 4;
 const MAX_PENDING_MATRIX_FALLBACKS: usize = 1_000;
 const MAX_ACTIVE_PROVIDER_PUBLICATION_QUERIES: usize = 64;
 const MAX_PENDING_PROVIDER_PUBLICATIONS: usize = 10_000;
+const MAX_PENDING_DOWNLOAD_SEEDS: usize = 10_000;
+const MAX_ACTIVE_DOWNLOAD_SEED_JOBS: usize = 2;
+const MAX_DOWNLOAD_SEED_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_MATRIX_FALLBACK_SENDS_IN_FLIGHT: usize = 2;
 const MAX_QUEUED_MATRIX_FALLBACK_SENDS: usize = 128;
 const MAX_FALLBACK_SEND_HISTORY: usize = 1_000;
@@ -198,7 +201,7 @@ impl fmt::Debug for DhtHandle {
 #[derive(Debug)]
 enum Command {
     ProvideFile { offer: FileOffer, path: PathBuf, completed: oneshot::Sender<Result<()>> },
-    CompletedDownloadSeedingFinished { transfer_id: String },
+    CompletedDownloadSeedingFinished { transfer_id: String, success: bool },
     DiscoverProviders { offer: FileOffer },
     DownloadOffer { offer: FileOffer, attempt: u8, manual: bool },
     AddBootstrap(String),
@@ -1661,7 +1664,14 @@ async fn run_node(
         (FileOffer, HashSet<libp2p::PeerId>),
     > = HashMap::new();
     let mut downloads: HashMap<String, DownloadState> = HashMap::new();
-    let mut pending_download_seeds = HashSet::<String>::new();
+    let pending_download_seeds_path = data_dir.join("pending-download-seeds.json");
+    let mut pending_download_seeds = match PendingDownloadSeeds::load(pending_download_seeds_path.clone()).await {
+        Ok(journal) => journal,
+        Err(error) => {
+            warn!(%error, "could not load durable completed-download seed queue; new completions will still be queued");
+            PendingDownloadSeeds::empty(pending_download_seeds_path)
+        }
+    };
     let mut pending_requests: HashMap<request_response::OutboundRequestId, PendingFileRequest> =
         HashMap::new();
     let completed_transfer_ids_path = data_dir.join("completed-p2p-transfers.json");
@@ -1732,6 +1742,13 @@ async fn run_node(
     let fallback_timer = tokio::time::sleep(FALLBACK_AFTER);
     tokio::pin!(fallback_timer);
     let mut fallback_attempted = false;
+
+    if let Err(error) = pending_download_seeds.schedule(
+        &provided_files, &downloads_dir, &data_dir,
+        command_sender.clone(), download_updates.clone(),
+    ).await {
+        warn!(%error, "could not resume pending completed-download seed jobs at startup");
+    }
 
     if let Some(candidate) = candidate_address {
         // A candidate is deliberately not added as a confirmed external address.
@@ -1960,8 +1977,16 @@ async fn run_node(
                         }
                         let _ = completed.send(result);
                     }
-                    Command::CompletedDownloadSeedingFinished { transfer_id } => {
-                        pending_download_seeds.remove(&transfer_id);
+                    Command::CompletedDownloadSeedingFinished { transfer_id, success } => {
+                        if let Err(error) = pending_download_seeds.finish(&transfer_id, success).await {
+                            warn!(%error, %transfer_id, "could not update durable completed-download seed queue");
+                        }
+                        if let Err(error) = pending_download_seeds.schedule(
+                            &provided_files, &downloads_dir, &data_dir,
+                            command_sender.clone(), download_updates.clone(),
+                        ).await {
+                            warn!(%error, "could not schedule the next completed-download seed job");
+                        }
                     }
                     Command::RequestMatrixFallback { offer } => {
                         let transfer_id = offer.transfer_id.clone();
@@ -2050,6 +2075,22 @@ async fn run_node(
                         }
                         match update.phase {
                             transfer::TransferPhase::Complete => {
+                                let fallback_seed_queued = if let Some(offer) = pending_fallback_offers.get(&update.transfer_id).cloned() {
+                                    match pending_download_seeds.enqueue_and_schedule(
+                                        offer,
+                                        &provided_files,
+                                        &downloads_dir,
+                                        &data_dir,
+                                        command_sender.clone(),
+                                        download_updates.clone(),
+                                    ).await {
+                                        Ok(()) => true,
+                                        Err(error) => {
+                                            warn!(%error, transfer_id = %update.transfer_id, "could not persist completed Matrix fallback for automatic seeding");
+                                            false
+                                        }
+                                    }
+                                } else { false };
                                 let newly_completed = completed_transfer_ids.insert(update.transfer_id.clone());
                                 if let Err(error) = save_completed_transfer_ids(
                                     &completed_transfer_ids_path,
@@ -2088,33 +2129,9 @@ async fn run_node(
                                     "Matrix fallback for {} was received, authenticated, and saved.",
                                     update.filename
                                 ));
-                                if let Some(offer) = pending_fallback_offers.remove(&update.transfer_id) {
-                                    match crate::download_store::find_verified_existing_file(
-                                        &downloads_dir,
-                                        &offer.filename,
-                                        offer.total_bytes,
-                                        &offer.sha256,
-                                    ).await {
-                                        Ok(Some(path)) => start_completed_download_seeding(
-                                            &mut pending_download_seeds,
-                                            command_sender.clone(),
-                                            data_dir.clone(),
-                                            offer,
-                                            path,
-                                            download_updates.clone(),
-                                        ),
-                                        Ok(None) => warn!(
-                                            transfer_id = %update.transfer_id,
-                                            "verified Matrix fallback was not found in Downloads for provider seeding"
-                                        ),
-                                        Err(error) => warn!(
-                                            %error,
-                                            transfer_id = %update.transfer_id,
-                                            "could not locate verified Matrix fallback for provider seeding"
-                                        ),
-                                    }
-                                }
-                                let _ = transfer_updates.send(update);
+                                if fallback_seed_queued {
+                                    pending_fallback_offers.remove(&update.transfer_id);
+                                }                                let _ = transfer_updates.send(update);
                             }
                             transfer::TransferPhase::Failed => {
                                 fallback_pending_ids.remove(&update.transfer_id);
@@ -2460,38 +2477,18 @@ async fn run_node(
                             continue;
                         }
                         if completed_transfer_ids.contains(&offer.transfer_id) {
-                            // A crash can occur after the verified plaintext and
-                            // completion receipt are committed but before the
-                            // background provider snapshot is registered. Reconcile
-                            // that narrow window when the room replays the offer.
+                            // Replayed offers can repair a prior seed attempt without
+                            // depending on the room-history replay window for recovery.
                             if !provided_files.contains_key(&offer.transfer_id) {
-                                match crate::download_store::find_verified_existing_file(
+                                if let Err(error) = pending_download_seeds.enqueue_and_schedule(
+                                    offer.clone(),
+                                    &provided_files,
                                     &downloads_dir,
-                                    &offer.filename,
-                                    offer.total_bytes,
-                                    &offer.sha256,
+                                    &data_dir,
+                                    command_sender.clone(),
+                                    download_updates.clone(),
                                 ).await {
-                                    Ok(Some(path)) => {
-                                        info!(
-                                            transfer_id = %offer.transfer_id,
-                                            filename = %offer.filename,
-                                            "recovered completed download that had not yet been registered as a provider"
-                                        );
-                                        start_completed_download_seeding(
-                                            &mut pending_download_seeds,
-                                            command_sender.clone(),
-                                            data_dir.clone(),
-                                            offer.clone(),
-                                            path,
-                                            download_updates.clone(),
-                                        );
-                                    }
-                                    Ok(None) => {}
-                                    Err(error) => warn!(
-                                        %error,
-                                        transfer_id = %offer.transfer_id,
-                                        "could not reconcile completed download with missing provider registration"
-                                    ),
+                                    warn!(%error, transfer_id = %offer.transfer_id, "could not queue replayed completed download for seeding");
                                 }
                             }
                             info!(transfer_id = %offer.transfer_id, filename = %offer.filename, "ignored replayed P2P offer for an already completed transfer");
@@ -2594,7 +2591,17 @@ async fn run_node(
                             match resume_store::prepare(&downloads_dir, &offer).await {
                                 Ok(mut files) if files.received_chunks.iter().all(|received| *received) => {
                                     match resume_store::finalize(&downloads_dir, &offer, &mut files).await {
-                                        Ok(path) => {
+                                        Ok(_path) => {
+                                            if let Err(error) = pending_download_seeds.enqueue_and_schedule(
+                                                offer.clone(),
+                                                &provided_files,
+                                                &downloads_dir,
+                                                &data_dir,
+                                                command_sender.clone(),
+                                                download_updates.clone(),
+                                            ).await {
+                                                warn!(%error, transfer_id = %offer.transfer_id, "could not persist finalized download for automatic seeding");
+                                            }
                                             completed_transfer_ids.insert(offer.transfer_id.clone());
                                             if let Err(error) = save_completed_transfer_ids(
                                                 &completed_transfer_ids_path,
@@ -2614,14 +2621,7 @@ async fn run_node(
                                                 provider_count: None,
                                                 sha256: None,
                                             });
-                                            start_completed_download_seeding(
-                                                &mut pending_download_seeds,
-                                                command_sender.clone(),
-                                                data_dir.clone(),
-                                                offer.clone(),
-                                                path.clone(),
-                                                download_updates.clone(),
-                                            );
+                                            
                                             continue;
                                         }
                                         Err(error) => warn!(%error, transfer_id = %offer.transfer_id, "fully marked P2P partial could not be finalized; retrying missing chunks"),
@@ -3959,7 +3959,17 @@ async fn run_node(
                                                             }
                                                         };
                                                         match result {
-                                                            Ok(path) => {
+                                                            Ok(_path) => {
+                                                                if let Err(error) = pending_download_seeds.enqueue_and_schedule(
+                                                                    finished.offer.clone(),
+                                                                    &provided_files,
+                                                                    &downloads_dir,
+                                                                    &data_dir,
+                                                                    command_sender.clone(),
+                                                                    download_updates.clone(),
+                                                                ).await {
+                                                                    warn!(%error, transfer_id = %finished.offer.transfer_id, "could not persist completed download for automatic seeding");
+                                                                }
                                                                 completed_transfer_ids.insert(finished.offer.transfer_id.clone());
                                                                 if let Err(error) = save_completed_transfer_ids(&completed_transfer_ids_path, &completed_transfer_ids).await {
                                                                     warn!(%error, transfer_id = %finished.offer.transfer_id, "download succeeded but completed-transfer journal could not be saved; the offer may replay after restart");
@@ -3976,14 +3986,7 @@ async fn run_node(
                                                                     provider_count: None,
                                                                     sha256: None,
                                                                 });
-                                                                start_completed_download_seeding(
-                                                                    &mut pending_download_seeds,
-                                                                    command_sender.clone(),
-                                                                    data_dir.clone(),
-                                                                    finished.offer.clone(),
-                                                                    path.clone(),
-                                                                    download_updates.clone(),
-                                                                );
+                                                                
                                                             }
                                                             Err(error) => {
                                                                 let _ = download_updates.send(format!("Download of {} failed verification/save: {error:#}", finished.offer.filename));
@@ -4498,30 +4501,201 @@ async fn serve_file_request(
 }
 
 
-/// Start at most one snapshot/registration job for a transfer at a time.
-fn start_completed_download_seeding(
-    pending: &mut HashSet<String>,
-    command_sender: mpsc::Sender<Command>,
-    data_dir: PathBuf,
-    offer: FileOffer,
-    downloaded_path: PathBuf,
-    download_updates: broadcast::Sender<String>,
-) {
-    if pending.insert(offer.transfer_id.clone()) {
-        spawn_completed_download_seeding(
-            command_sender,
-            data_dir,
-            offer,
-            downloaded_path,
-            download_updates,
-        );
+/// Durable local outbox for verified downloads that still need a provider snapshot.
+///
+/// These records contain the original P2P key, nonce and transfer capability.
+/// Keep the file owner-only: it is equivalent to the local provider catalogue.
+struct PendingDownloadSeeds {
+    path: PathBuf,
+    entries: HashMap<String, FileOffer>,
+    queue: VecDeque<String>,
+    active: HashSet<String>,
+    /// Failed jobs remain durable for the next start, but are not retried in a
+    /// tight loop during the same application run.
+    attempted: HashSet<String>,
+}
+
+impl PendingDownloadSeeds {
+    fn empty(path: PathBuf) -> Self {
+        Self { path, entries: HashMap::new(), queue: VecDeque::new(), active: HashSet::new(), attempted: HashSet::new() }
+    }
+
+    async fn load(path: PathBuf) -> Result<Self> {
+        let bytes = match tokio::fs::read(&path).await {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::empty(path)),
+            Err(error) => return Err(error).context("could not read pending completed-download seed journal"),
+        };
+        if bytes.len() as u64 > MAX_DOWNLOAD_SEED_JOURNAL_BYTES {
+            bail!("pending completed-download seed journal exceeds its size limit");
+        }
+        let offers: Vec<FileOffer> = serde_json::from_slice(&bytes)
+            .context("pending completed-download seed journal is not valid JSON")?;
+        if offers.len() > MAX_PENDING_DOWNLOAD_SEEDS {
+            bail!("pending completed-download seed journal exceeds its entry limit");
+        }
+        let mut journal = Self::empty(path);
+        for offer in offers {
+            transfer::validate_file_offer(&offer)
+                .context("pending completed-download seed journal contains an invalid P2P manifest")?;
+            let transfer_id = offer.transfer_id.clone();
+            if let Some(previous) = journal.entries.get(&transfer_id) {
+                if previous != &offer {
+                    bail!("pending completed-download seed journal contains conflicting manifests for one transfer ID");
+                }
+            } else {
+                journal.entries.insert(transfer_id, offer);
+            }
+        }
+        let mut ids = journal.entries.keys().cloned().collect::<Vec<_>>();
+        ids.sort_unstable();
+        journal.queue = VecDeque::from(ids);
+        Ok(journal)
+    }
+
+    async fn persist(&self) -> Result<()> {
+        if let Some(parent) = self.path.parent() {
+            tokio::fs::create_dir_all(parent).await.context("could not create pending seed journal directory")?;
+        }
+        let mut offers = self.entries.values().cloned().collect::<Vec<_>>();
+        offers.sort_by(|left, right| left.transfer_id.cmp(&right.transfer_id));
+        let bytes = serde_json::to_vec_pretty(&offers).context("could not serialize pending completed-download seed journal")?;
+        if bytes.len() as u64 > MAX_DOWNLOAD_SEED_JOURNAL_BYTES {
+            bail!("pending completed-download seed journal would exceed its size limit");
+        }
+        let temporary = self.path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&temporary).await.context("could not create temporary pending seed journal")?;
+        if let Err(error) = file.write_all(&bytes).await {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(error).context("could not write pending completed-download seed journal");
+        }
+        if let Err(error) = file.sync_all().await {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(error).context("could not sync pending completed-download seed journal");
+        }
+        drop(file);
+
+        #[cfg(windows)]
+        if tokio::fs::try_exists(&self.path).await.unwrap_or(false) {
+            if let Err(error) = tokio::fs::remove_file(&self.path).await {
+                let _ = tokio::fs::remove_file(&temporary).await;
+                return Err(error).context("could not replace pending completed-download seed journal");
+            }
+        }
+        if let Err(error) = tokio::fs::rename(&temporary, &self.path).await {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(error).context("could not atomically install pending completed-download seed journal");
+        }
+        #[cfg(unix)]
+        if let Some(parent) = self.path.parent() {
+            let directory = tokio::fs::File::open(parent).await.context("could not open pending seed journal directory for synchronization")?;
+            directory.sync_all().await.context("could not sync pending seed journal directory after rename")?;
+        }
+        Ok(())
+    }
+
+    async fn enqueue(&mut self, offer: FileOffer) -> Result<()> {
+        transfer::validate_file_offer(&offer).context("refusing to queue an invalid completed-download manifest")?;
+        let transfer_id = offer.transfer_id.clone();
+        if let Some(existing) = self.entries.get(&transfer_id) {
+            if existing != &offer {
+                bail!("refusing to replace a pending seed with a different manifest for the same transfer ID");
+            }
+            if !self.active.contains(&transfer_id) && !self.attempted.contains(&transfer_id) && !self.queue.contains(&transfer_id) {
+                self.queue.push_back(transfer_id);
+            }
+            return Ok(());
+        }
+        if self.entries.len() >= MAX_PENDING_DOWNLOAD_SEEDS {
+            bail!("pending completed-download seed queue reached its {}-entry limit", MAX_PENDING_DOWNLOAD_SEEDS);
+        }
+        self.entries.insert(transfer_id.clone(), offer);
+        if let Err(error) = self.persist().await {
+            self.entries.remove(&transfer_id);
+            return Err(error);
+        }
+        self.queue.push_back(transfer_id);
+        Ok(())
+    }
+
+    async fn enqueue_and_schedule(
+        &mut self,
+        offer: FileOffer,
+        provided_files: &HashMap<String, SharedFile>,
+        downloads_dir: &Path,
+        data_dir: &Path,
+        command_sender: mpsc::Sender<Command>,
+        download_updates: broadcast::Sender<String>,
+    ) -> Result<()> {
+        self.enqueue(offer).await?;
+        self.schedule(provided_files, downloads_dir, data_dir, command_sender, download_updates).await
+    }
+
+    async fn finish(&mut self, transfer_id: &str, success: bool) -> Result<()> {
+        self.active.remove(transfer_id);
+        if !success { return Ok(()); }
+        let Some(offer) = self.entries.remove(transfer_id) else {
+            self.attempted.remove(transfer_id);
+            return Ok(());
+        };
+        self.queue.retain(|queued| queued != transfer_id);
+        if let Err(error) = self.persist().await {
+            self.entries.insert(transfer_id.to_owned(), offer);
+            return Err(error);
+        }
+        self.attempted.remove(transfer_id);
+        Ok(())
+    }
+
+    async fn schedule(
+        &mut self,
+        provided_files: &HashMap<String, SharedFile>,
+        downloads_dir: &Path,
+        data_dir: &Path,
+        command_sender: mpsc::Sender<Command>,
+        download_updates: broadcast::Sender<String>,
+    ) -> Result<()> {
+        let mut journal_changed = false;
+        while self.active.len() < MAX_ACTIVE_DOWNLOAD_SEED_JOBS {
+            let Some(transfer_id) = self.queue.pop_front() else { break; };
+            if self.active.contains(&transfer_id) || self.attempted.contains(&transfer_id) { continue; }
+            let Some(offer) = self.entries.get(&transfer_id).cloned() else { continue; };
+            if provided_files.contains_key(&transfer_id) {
+                self.entries.remove(&transfer_id);
+                self.attempted.remove(&transfer_id);
+                journal_changed = true;
+                continue;
+            }
+            match crate::download_store::find_verified_existing_file(downloads_dir, &offer.filename, offer.total_bytes, &offer.sha256).await {
+                Ok(Some(path)) => {
+                    self.active.insert(transfer_id.clone());
+                    self.attempted.insert(transfer_id);
+                    spawn_completed_download_seeding(command_sender.clone(), data_dir.to_path_buf(), offer, path, download_updates.clone());
+                }
+                Ok(None) => {
+                    warn!(%transfer_id, filename = %offer.filename, "dropping pending seed because the exact verified download is no longer installed");
+                    self.entries.remove(&transfer_id);
+                    self.attempted.remove(&transfer_id);
+                    journal_changed = true;
+                }
+                Err(error) => {
+                    self.queue.push_front(transfer_id);
+                    if journal_changed { self.persist().await.context("could not persist pruned pending seed journal")?; }
+                    return Err(error).context("could not locate a verified completed download for seeding");
+                }
+            }
+        }
+        if journal_changed { self.persist().await.context("could not persist pruned pending seed journal")?; }
+        Ok(())
     }
 }
 
-/// Turn every successfully installed P2P download into a provider on this
-/// node. Snapshot creation runs off the swarm task; registration is routed back
-/// through the normal provider command so catalog persistence and Kademlia
-/// announcement follow the same path as manually shared files.
+/// Reconstruct and register provider snapshots away from the swarm event loop.
+/// Failed jobs remain in the durable journal and are retried at the next start.
 fn spawn_completed_download_seeding(
     command_sender: mpsc::Sender<Command>,
     data_dir: PathBuf,
@@ -4531,74 +4705,37 @@ fn spawn_completed_download_seeding(
 ) {
     tokio::spawn(async move {
         let transfer_id = offer.transfer_id.clone();
-        match transfer::create_downloaded_provider_snapshot(
-            &data_dir,
-            &offer,
-            &downloaded_path,
-        ).await {
+        let mut success = false;
+        match transfer::create_downloaded_provider_snapshot(&data_dir, &offer, &downloaded_path).await {
             Err(error) => {
-                warn!(
-                    %error,
-                    transfer_id = %transfer_id,
-                    filename = %offer.filename,
-                    "completed P2P download could not be prepared for seeding"
-                );
-                let _ = download_updates.send(format!(
-                    "Downloaded {}, but this peer could not prepare a seed: {error:#}",
-                    offer.filename
-                ));
+                warn!(%error, transfer_id = %transfer_id, filename = %offer.filename, "completed P2P download could not be prepared for seeding");
+                let _ = download_updates.send(format!("Downloaded {}, but this peer could not prepare a seed: {error:#}", offer.filename));
             }
             Ok(snapshot) => {
                 let (completed, result) = oneshot::channel();
-                match command_sender.send(Command::ProvideFile {
-                    offer: offer.clone(),
-                    path: snapshot.clone(),
-                    completed,
-                }).await {
+                match command_sender.send(Command::ProvideFile { offer: offer.clone(), path: snapshot.clone(), completed }).await {
                     Err(error) => {
-                        warn!(
-                            %error,
-                            transfer_id = %transfer_id,
-                            "DHT worker stopped before registering the completed download as a provider"
-                        );
-                        if let Err(cleanup_error) = tokio::fs::remove_file(&snapshot).await
-                            && cleanup_error.kind() != ErrorKind::NotFound
-                        {
+                        warn!(%error, transfer_id = %transfer_id, "DHT worker stopped before registering the completed download as a provider");
+                        if let Err(cleanup_error) = tokio::fs::remove_file(&snapshot).await && cleanup_error.kind() != ErrorKind::NotFound {
                             warn!(%cleanup_error, path = %snapshot.display(), "could not remove unregistered completed-download snapshot");
                         }
                     }
                     Ok(()) => match result.await {
                         Ok(Ok(())) => {
-                            info!(
-                                transfer_id = %transfer_id,
-                                filename = %offer.filename,
-                                "completed P2P download is now a local provider"
-                            );
-                            let _ = download_updates.send(format!(
-                                "Now seeding {} as a P2P provider.",
-                                offer.filename
-                            ));
+                            success = true;
+                            info!(transfer_id = %transfer_id, filename = %offer.filename, "completed P2P download is now a local provider");
+                            let _ = download_updates.send(format!("Now seeding {} as a P2P provider.", offer.filename));
                         }
-                        Ok(Err(error)) => warn!(
-                            %error,
-                            transfer_id = %transfer_id,
-                            filename = %offer.filename,
-                            "could not register completed P2P download as a provider"
-                        ),
-                        Err(error) => warn!(
-                            %error,
-                            transfer_id = %offer.transfer_id,
-                            filename = %offer.filename,
-                            "provider registration ended before confirming completed-download seeding"
-                        ),
+                        Ok(Err(error)) => {
+                            warn!(%error, transfer_id = %transfer_id, filename = %offer.filename, "could not register completed P2P download as a provider");
+                            let _ = download_updates.send(format!("Downloaded {}, but provider registration failed: {error:#}", offer.filename));
+                        }
+                        Err(error) => warn!(%error, transfer_id = %offer.transfer_id, filename = %offer.filename, "provider registration ended before confirming completed-download seeding"),
                     },
                 }
             }
         }
-
-        let _ = command_sender.send(Command::CompletedDownloadSeedingFinished {
-            transfer_id,
-        }).await;
+        let _ = command_sender.send(Command::CompletedDownloadSeedingFinished { transfer_id, success }).await;
     });
 }
 
@@ -5197,6 +5334,64 @@ mod tests {
     use sha2::Digest as _;
     use std::collections::{HashMap, HashSet};
     use std::time::Duration;
+
+    fn seed_offer(transfer_id: &str, digest: &str) -> FileOffer {
+        FileOffer {
+            protocol_version: 3,
+            transfer_id: transfer_id.to_owned(),
+            origin_room_id: Some("!seed-room:example.org".to_owned()),
+            filename: "seeded.bin".to_owned(),
+            total_bytes: 5,
+            encrypted_bytes: 21,
+            total_chunks: 1,
+            sha256: digest.to_owned(),
+            key_b64: base64::engine::general_purpose::STANDARD.encode([7_u8; 32]),
+            nonce_b64: base64::engine::general_purpose::STANDARD.encode([8_u8; 4]),
+            capability_b64: base64::engine::general_purpose::STANDARD.encode([9_u8; 32]),
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_completed_download_seeds_survive_restart_with_manifest_secrets() {
+        let directory = std::env::temp_dir().join(format!("thematrix-pending-seeds-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.expect("create seed journal directory");
+        let path = directory.join("pending-download-seeds.json");
+        let offer = seed_offer("durable-seed-transfer", &"a".repeat(64));
+        let mut journal = PendingDownloadSeeds::load(path.clone()).await.expect("load empty journal");
+        journal.enqueue(offer.clone()).await.expect("persist pending seed");
+        let restored = PendingDownloadSeeds::load(path.clone()).await.expect("reload pending seed");
+        assert_eq!(restored.entries.get(&offer.transfer_id), Some(&offer));
+        assert!(restored.queue.contains(&offer.transfer_id));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).expect("inspect seed journal").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "manifest keys and capabilities must be owner-only");
+        }
+        tokio::fs::remove_dir_all(directory).await.expect("remove seed journal directory");
+    }
+
+    #[tokio::test]
+    async fn pending_completed_download_seeds_reject_conflicts_and_enforce_capacity() {
+        let directory = std::env::temp_dir().join(format!("thematrix-pending-seeds-bounds-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.expect("create seed journal directory");
+        let path = directory.join("pending-download-seeds.json");
+        let offer = seed_offer("same-transfer", &"a".repeat(64));
+        let conflicting = seed_offer("same-transfer", &"b".repeat(64));
+        let mut journal = PendingDownloadSeeds::load(path.clone()).await.expect("load empty journal");
+        journal.enqueue(offer.clone()).await.expect("persist first manifest");
+        assert!(journal.enqueue(conflicting).await.is_err());
+        assert_eq!(journal.entries.get("same-transfer"), Some(&offer));
+        let mut full = PendingDownloadSeeds::empty(path.clone());
+        for index in 0..MAX_PENDING_DOWNLOAD_SEEDS {
+            let id = format!("capacity-{index}");
+            full.entries.insert(id.clone(), seed_offer(&id, &"c".repeat(64)));
+            full.queue.push_back(id);
+        }
+        assert!(full.enqueue(seed_offer("capacity-overflow", &"d".repeat(64))).await.is_err());
+        assert_eq!(full.entries.len(), MAX_PENDING_DOWNLOAD_SEEDS);
+        tokio::fs::remove_dir_all(directory).await.expect("remove seed journal directory");
+    }
 
     fn v2_offer(transfer_id: &str, encrypted_bytes: u64) -> FileOffer {
         FileOffer {
