@@ -1303,6 +1303,15 @@ async fn run_node(
                         {
                             continue;
                         }
+                        let _ = transfer_updates.send(transfer::TransferProgress {
+                            transfer_id: offer.transfer_id.clone(),
+                            filename: offer.filename.clone(),
+                            direction: transfer::TransferDirection::Incoming,
+                            phase: transfer::TransferPhase::Discovering,
+                            completed_bytes: 0,
+                            total_bytes: offer.total_bytes,
+                            provider_count: None,
+                        });
                         let query = swarm.behaviour_mut().kademlia.get_providers(
                             provider_key(&offer.sha256, offer.protocol_version),
                         );
@@ -1360,6 +1369,12 @@ async fn run_node(
                         if downloads.contains_key(&offer.transfer_id) || pending_offer_queries.values().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id) {
                             continue;
                         }
+                        // A user may start a download while a standalone availability
+                        // query is still running. Retire that query's UI bookkeeping so
+                        // a late result cannot overwrite the active transfer status.
+                        pending_discovery_queries.retain(|_, (pending, _)| {
+                            pending.transfer_id != offer.transfer_id
+                        });
                         let _ = download_updates.send(format!("Looking for providers for {}…", offer.filename));
                         let _ = transfer_updates.send(transfer::TransferProgress {
                             transfer_id: offer.transfer_id.clone(),
@@ -1895,6 +1910,7 @@ async fn run_node(
                             let Some(entry) = downloads.get_mut(&offer.transfer_id) else {
                                 continue;
                             };
+                            let previous_provider_count = entry.providers.len();
                             for provider in providers {
                                 if provider != *swarm.local_peer_id() && !entry.providers.contains(&provider) {
                                     entry.providers.push(provider);
@@ -1903,14 +1919,17 @@ async fn run_node(
                                     entry.provider_addresses.insert(provider, addresses.clone());
                                 }
                             }
-                            if !entry.providers.is_empty()
-                                && pending_requests.values().all(|request| request.transfer_id != offer.transfer_id)
-                            {
+                            let provider_count = entry.providers.len();
+                            if provider_count > previous_provider_count {
+                                // Kademlia may stream provider results over several
+                                // query-progress events. Publish every increase, not
+                                // just the first batch, and let the scheduler use newly
+                                // discovered peers as soon as slots become available.
                                 start_next_batch(&mut swarm, entry, &mut pending_requests);
                                 let completed_bytes = completed_plaintext_bytes(&entry.offer, &entry.received_chunks);
                                 let _ = download_updates.send(format!(
-                                    "Found {} provider(s) for {}; resuming direct download…",
-                                    entry.providers.len(), offer.filename
+                                    "Discovered {provider_count} provider(s) for {}; updating parallel download…",
+                                    offer.filename
                                 ));
                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
@@ -1919,7 +1938,7 @@ async fn run_node(
                                     phase: transfer::TransferPhase::Transferring,
                                     completed_bytes,
                                     total_bytes: offer.total_bytes,
-                                    provider_count: Some(entry.providers.len()),
+                                    provider_count: Some(provider_count),
                                 });
                             }
                             let _ = attempt;
@@ -2403,6 +2422,15 @@ fn retry_provider(
                 "Provider {failed_provider} failed; continuing {} across remaining providers…",
                 state.offer.filename
             ));
+            let _ = transfer_updates.send(transfer::TransferProgress {
+                transfer_id: state.offer.transfer_id.clone(),
+                filename: state.offer.filename.clone(),
+                direction: transfer::TransferDirection::Incoming,
+                phase: transfer::TransferPhase::Transferring,
+                completed_bytes: completed_plaintext_bytes(&state.offer, &state.received_chunks),
+                total_bytes: state.offer.total_bytes,
+                provider_count: Some(state.providers.len()),
+            });
             start_next_batch(swarm, state, pending);
         } else {
             let active_requests = pending.values().any(|request| request.transfer_id == transfer_id);
