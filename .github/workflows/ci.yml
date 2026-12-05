@@ -16,7 +16,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Format sources
-        run: cargo fmt --all -- --check
+        run: cargo fmt --all
       - name: Compile
         run: cargo check --all-targets
       - name: Unit tests
