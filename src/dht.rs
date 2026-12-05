@@ -538,6 +538,51 @@ struct PendingFileRequest {
     chunk_count: u32,
 }
 
+fn peer_is_allowed_in_active_overlay(
+    peer_id: &libp2p::PeerId,
+    matrix_attached: bool,
+    active_room_peer_ids: &HashSet<libp2p::PeerId>,
+    peer_directory: &PeerDirectory,
+) -> bool {
+    !peer_directory.is_blocked(&peer_id.to_string())
+        && (!matrix_attached
+            || active_room_peer_ids.contains(peer_id)
+            || peer_directory.is_trusted(&peer_id.to_string()))
+}
+
+fn pending_requests_for_peer(
+    peer_id: libp2p::PeerId,
+    downloads: &HashMap<String, DownloadState>,
+    pending: &HashMap<request_response::OutboundRequestId, PendingFileRequest>,
+) -> Vec<PendingFileRequest> {
+    let mut transfer_ids: HashSet<String> = downloads.iter()
+        .filter(|(_, state)| state.providers.contains(&peer_id))
+        .map(|(transfer_id, _)| transfer_id.clone())
+        .collect();
+    transfer_ids.extend(
+        pending.values()
+            .filter(|request| request.provider == peer_id)
+            .map(|request| request.transfer_id.clone()),
+    );
+
+    transfer_ids.into_iter().map(|transfer_id| {
+        pending.values()
+            .find(|request| request.transfer_id == transfer_id && request.provider == peer_id)
+            .map(|request| PendingFileRequest {
+                transfer_id: transfer_id.clone(),
+                provider: peer_id,
+                first_chunk: request.first_chunk,
+                chunk_count: request.chunk_count,
+            })
+            .unwrap_or(PendingFileRequest {
+                transfer_id,
+                provider: peer_id,
+                first_chunk: 0,
+                chunk_count: 0,
+            })
+    }).collect()
+}
+
 type UpnpGateway = igd_next::aio::Gateway<igd_next::aio::tokio::Tokio>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
