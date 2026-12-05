@@ -749,7 +749,15 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 for entry in pending_updates {
                     append_timeline_entry(&mut state.room_timeline, entry);
                 }
+                // A live offer can arrive while the history snapshot is loading.
+                // Rebuild from the authoritative history first, then reapply those
+                // pending live updates so a full inventory cannot evict newer offers.
+                let pending_offers = std::mem::take(&mut state.peer_offers);
+                state.peer_offers.clear();
                 for offer in snapshot.offers {
+                    upsert_room_offer(&mut state.peer_offers, offer);
+                }
+                for offer in pending_offers {
                     upsert_room_offer(&mut state.peer_offers, offer);
                 }
 
