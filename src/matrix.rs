@@ -24,7 +24,7 @@ use matrix_sdk::{
     },
     store::RoomLoadSettings,
 };
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, Mutex};
 use tracing::{error, info, warn};
 
 use crate::{
@@ -128,6 +128,7 @@ pub struct MatrixController {
     member_presence: Arc<RwLock<HashMap<String, MemberPresence>>>,
     room_peer_tracker: Arc<RwLock<RoomPeerTracker>>,
     dht_announcement_targets: Arc<RwLock<Option<DhtAnnouncementTargets>>>,
+    tracker_update_lock: Arc<Mutex<()>>,
     room_updates: broadcast::Sender<RoomUpdate>,
     transfer_updates: broadcast::Sender<transfer::TransferProgress>,
     packet_receiver: PacketReceiver,
@@ -203,6 +204,7 @@ impl MatrixController {
         let member_presence = Arc::new(RwLock::new(HashMap::<String, MemberPresence>::new()));
         let room_peer_tracker = Arc::new(RwLock::new(RoomPeerTracker::default()));
         let dht_announcement_targets = Arc::new(RwLock::new(None));
+        let tracker_update_lock = Arc::new(Mutex::new(()));
         let room_id = Arc::new(RwLock::new(None));
         let (room_updates, _) = broadcast::channel(256);
         let (transfer_updates, _) = broadcast::channel(256);
@@ -263,6 +265,7 @@ impl MatrixController {
         let membership_data_dir = data_dir.clone();
         let membership_tracker = room_peer_tracker.clone();
         let membership_dht_targets = dht_announcement_targets.clone();
+        let membership_update_lock = tracker_update_lock.clone();
         client.add_event_handler(
             move |_event: SyncRoomMemberEvent, room: matrix_sdk::room::Room| {
                 let active_room = membership_room.clone();
@@ -272,7 +275,9 @@ impl MatrixController {
                 let directory = membership_data_dir.clone();
                 let tracker = membership_tracker.clone();
                 let dht_targets = membership_dht_targets.clone();
+                let update_lock = membership_update_lock.clone();
                 async move {
+                    let _guard = update_lock.lock().await;
                     let selected_room = active_room.read().ok().and_then(|id| id.clone());
                     if selected_room.as_deref() != Some(room.room_id()) {
                         return;
@@ -418,6 +423,7 @@ impl MatrixController {
             packet_receiver,
             room_peer_tracker,
             dht_announcement_targets,
+            tracker_update_lock,
             data_dir,
             downloads_dir,
         })
