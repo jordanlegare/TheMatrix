@@ -176,7 +176,7 @@ pub struct DhtHandle {
     blocked_peer_ids: watch::Receiver<HashSet<String>>,
     peer_connection_details: watch::Receiver<HashMap<String, (bool, u64)>>,
     download_updates: broadcast::Sender<String>,
-    transfer_updates: broadcast::Sender<transfer::TransferProgress>,
+    transfer_updates: transfer::TransferUpdateHub,
 }
 
 impl fmt::Debug for DhtHandle {
@@ -230,6 +230,10 @@ impl DhtHandle {
         &self,
     ) -> broadcast::Receiver<transfer::TransferProgress> {
         self.transfer_updates.subscribe()
+    }
+
+    pub fn transfer_status_snapshot(&self) -> Vec<(std::time::Instant, transfer::TransferProgress)> {
+        self.transfer_updates.snapshot()
     }
 
     pub fn is_connected_to_network(&self) -> bool {
@@ -375,7 +379,7 @@ async fn start_worker(
     let (blocked_peer_ids_tx, blocked_peer_ids_rx) = watch::channel(HashSet::<String>::new());
     let (peer_connection_details_tx, peer_connection_details_rx) = watch::channel(HashMap::<String, (bool, u64)>::new());
     let (download_updates, _) = broadcast::channel::<String>(128);
-    let (transfer_updates, _) = broadcast::channel::<transfer::TransferProgress>(128);
+    let transfer_updates = transfer::TransferUpdateHub::new(128);
 
     if let Some(controller) = matrix.as_ref() {
         spawn_matrix_bridges(controller.clone(), tx.clone());
@@ -970,12 +974,12 @@ struct WorkerChannels {
     blocked_peer_ids_tx: watch::Sender<HashSet<String>>,
     peer_connection_details_tx: watch::Sender<HashMap<String, (bool, u64)>>,
     download_updates: broadcast::Sender<String>,
-    transfer_updates: broadcast::Sender<transfer::TransferProgress>,
+    transfer_updates: transfer::TransferUpdateHub,
 }
 
 struct RetryProviderContext {
     updates: broadcast::Sender<String>,
-    transfer_updates: broadcast::Sender<transfer::TransferProgress>,
+    transfer_updates: transfer::TransferUpdateHub,
     command_sender: mpsc::Sender<Command>,
 }
 
