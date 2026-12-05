@@ -3799,6 +3799,13 @@ async fn run_node(
                                                                     provider_count: None,
                                                                     sha256: None,
                                                                 });
+                                                                spawn_completed_download_seeding(
+                                                                    command_sender.clone(),
+                                                                    data_dir.clone(),
+                                                                    finished.offer.clone(),
+                                                                    path.clone(),
+                                                                    download_updates.clone(),
+                                                                );
                                                             }
                                                             Err(error) => {
                                                                 let _ = download_updates.send(format!("Download of {} failed verification/save: {error:#}", finished.offer.filename));
@@ -4289,6 +4296,88 @@ async fn serve_file_request(
         error: None,
     }
 }
+
+
+/// Turn every successfully installed P2P download into a provider on this
+/// node. Snapshot creation runs off the swarm task; registration is routed back
+/// through the normal provider command so catalog persistence and Kademlia
+/// announcement follow the same path as manually shared files.
+fn spawn_completed_download_seeding(
+    command_sender: mpsc::Sender<Command>,
+    data_dir: PathBuf,
+    offer: FileOffer,
+    downloaded_path: PathBuf,
+    download_updates: broadcast::Sender<String>,
+) {
+    tokio::spawn(async move {
+        let snapshot = match transfer::create_downloaded_provider_snapshot(
+            &data_dir,
+            &offer,
+            &downloaded_path,
+        ).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                warn!(
+                    %error,
+                    transfer_id = %offer.transfer_id,
+                    filename = %offer.filename,
+                    "completed P2P download could not be prepared for seeding"
+                );
+                let _ = download_updates.send(format!(
+                    "Downloaded {}, but this peer could not prepare a seed: {error:#}",
+                    offer.filename
+                ));
+                return;
+            }
+        };
+
+        let (completed, result) = oneshot::channel();
+        if let Err(error) = command_sender.send(Command::ProvideFile {
+            offer: offer.clone(),
+            path: snapshot.clone(),
+            completed,
+        }).await {
+            warn!(
+                %error,
+                transfer_id = %offer.transfer_id,
+                "DHT worker stopped before registering the completed download as a provider"
+            );
+            if let Err(cleanup_error) = tokio::fs::remove_file(&snapshot).await
+                && cleanup_error.kind() != ErrorKind::NotFound
+            {
+                warn!(%cleanup_error, path = %snapshot.display(), "could not remove unregistered completed-download snapshot");
+            }
+            return;
+        }
+
+        match result.await {
+            Ok(Ok(())) => {
+                info!(
+                    transfer_id = %offer.transfer_id,
+                    filename = %offer.filename,
+                    "completed P2P download is now a local provider"
+                );
+                let _ = download_updates.send(format!(
+                    "Now seeding {} as a P2P provider.",
+                    offer.filename
+                ));
+            }
+            Ok(Err(error)) => warn!(
+                %error,
+                transfer_id = %offer.transfer_id,
+                filename = %offer.filename,
+                "could not register completed P2P download as a provider"
+            ),
+            Err(error) => warn!(
+                %error,
+                transfer_id = %offer.transfer_id,
+                filename = %offer.filename,
+                "provider registration ended before confirming completed-download seeding"
+            ),
+        }
+    });
+}
+
 
 
 const MAX_COMPLETED_TRANSFER_IDS: usize = 10_000;
@@ -5509,6 +5598,79 @@ mod tests {
         assert_eq!(&partial[..transfer::CHUNK_SIZE], &plaintext[..transfer::CHUNK_SIZE]);
 
         tokio::fs::remove_dir_all(&directory).await.expect("remove test directory");
+    }
+
+    #[tokio::test]
+    async fn completed_download_is_persisted_and_served_as_a_new_provider() -> Result<()> {
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-completed-seed-{}", uuid::Uuid::new_v4()));
+        let downloads = directory.join("Downloads");
+        tokio::fs::create_dir_all(&downloads).await?;
+        let plaintext = (0..(transfer::CHUNK_SIZE + 37))
+            .map(|index| (index % 241) as u8)
+            .collect::<Vec<_>>();
+        let digest = hex::encode(sha2::Sha256::digest(&plaintext));
+        let (key, nonce_prefix) = crate::crypto::generate_transfer_material()?;
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let total_chunks = 2;
+        let offer = FileOffer {
+            protocol_version: 3,
+            transfer_id: transfer_id.clone(),
+            origin_room_id: None,
+            filename: "republished.bin".to_owned(),
+            total_bytes: plaintext.len() as u64,
+            encrypted_bytes: plaintext.len() as u64
+                + total_chunks as u64 * crate::crypto::GCM_TAG_LEN as u64,
+            total_chunks,
+            sha256: digest.clone(),
+            key_b64: base64::engine::general_purpose::STANDARD.encode(key.0),
+            nonce_b64: base64::engine::general_purpose::STANDARD.encode(nonce_prefix),
+            capability_b64: base64::engine::general_purpose::STANDARD.encode([9_u8; 32]),
+        };
+        let downloaded_path = downloads.join(&offer.filename);
+        tokio::fs::write(&downloaded_path, &plaintext).await?;
+
+        let snapshot = transfer::create_downloaded_provider_snapshot(
+            &directory,
+            &offer,
+            &downloaded_path,
+        ).await?;
+        let mut catalog = ProviderCatalog::load(&directory).await?;
+        catalog.register(offer.clone(), &snapshot).await?;
+
+        // Restore through the same durable catalog path used on application
+        // startup, then serve chunks from the restored provider snapshot.
+        let mut restored_catalog = ProviderCatalog::load(&directory).await?;
+        let restored = restored_catalog.restore().await;
+        assert_eq!(restored.len(), 1);
+        let files = restored.into_iter()
+            .map(|(offer, path)| {
+                (offer.transfer_id.clone(), SharedFile { offer, path })
+            })
+            .collect::<HashMap<_, _>>();
+        let response = serve_file_request(
+            &files,
+            libp2p::PeerId::random(),
+            FileRequest {
+                protocol_version: 3,
+                sha256: digest,
+                transfer_id: transfer_id.clone(),
+                capability_b64: offer.capability_b64.clone(),
+                first_chunk: 0,
+                chunk_count: total_chunks,
+            },
+        ).await;
+        assert!(response.error.is_none(), "new provider rejected a valid request: {:?}", response.error);
+        assert_eq!(response.chunks.len(), total_chunks as usize);
+
+        let mut reconstructed = Vec::new();
+        for chunk in response.chunks {
+            let ciphertext = transfer::validate_offer_chunk(&offer, &chunk)?;
+            reconstructed.extend(transfer::decrypt_p2p_chunk(&offer, chunk.index, &ciphertext)?);
+        }
+        assert_eq!(reconstructed, plaintext);
+        tokio::fs::remove_dir_all(&directory).await?;
+        Ok(())
     }
 
     #[tokio::test]
