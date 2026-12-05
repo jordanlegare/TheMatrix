@@ -39,6 +39,8 @@ use crate::{
 pub const DEFAULT_LISTEN_PORT: u16 = 4001;
 const MAX_ACTIVE_P2P_DOWNLOADS: usize = 4;
 const MAX_PENDING_MATRIX_FALLBACKS: usize = 1_000;
+const MAX_ACTIVE_PROVIDER_PUBLICATION_QUERIES: usize = 64;
+const MAX_PENDING_PROVIDER_PUBLICATIONS: usize = 10_000;
 const MAX_MATRIX_FALLBACK_SENDS_IN_FLIGHT: usize = 2;
 const MAX_QUEUED_MATRIX_FALLBACK_SENDS: usize = 128;
 const MAX_FALLBACK_SEND_HISTORY: usize = 1_000;
@@ -1619,6 +1621,8 @@ async fn run_node(
         .iter()
         .map(|(offer, _)| (offer.sha256.clone(), offer.protocol_version))
         .collect();
+    pending_providers.sort_unstable();
+    pending_providers.dedup();
     let mut pending_provider_queries: HashMap<kad::QueryId, (String, u8)> = HashMap::new();
     let mut provider_retry_timer = tokio::time::interval(Duration::from_secs(30));
     provider_retry_timer.tick().await;
@@ -1884,20 +1888,26 @@ async fn run_node(
                             provider_catalog.register(offer.clone(), &path).await
                                 .context("could not persist encrypted P2P provider snapshot")?;
                             provided_files.insert(transfer_id, SharedFile { offer, path });
-                            if server_mode && (nat_is_public || active_relay_address.is_some()) {
+                            if server_mode && (nat_is_public || active_relay_address.is_some())
+                                && pending_provider_queries.len() < MAX_ACTIVE_PROVIDER_PUBLICATION_QUERIES
+                            {
                                 match swarm.behaviour_mut().kademlia.start_providing(provider_key(&digest, protocol_version)) {
                                     Ok(query) => {
                                         pending_provider_queries.insert(query, (digest.clone(), protocol_version));
                                         info!(?query, %digest, protocol_version, "announced P2P file provider in Kademlia");
                                     }
                                     Err(error) => {
-                                        pending_providers.push((digest.clone(), protocol_version));
+                                        queue_pending_provider(&mut pending_providers, (digest.clone(), protocol_version));
                                         warn!(%error, %digest, protocol_version, "provider announcement queued for retry");
                                     }
                                 }
-                            } else if !pending_providers.contains(&(digest.clone(), protocol_version)) {
-                                pending_providers.push((digest.clone(), protocol_version));
-                                info!(%digest, protocol_version, "queued file provider until this node becomes a Kademlia server");
+                            } else if queue_pending_provider(&mut pending_providers, (digest.clone(), protocol_version)) {
+                                info!(
+                                    %digest,
+                                    protocol_version,
+                                    queued = pending_providers.len(),
+                                    "queued file provider until a Kademlia publication slot is available"
+                                );
                             }
                             Ok(())
                         }.await;
@@ -3482,6 +3492,13 @@ async fn run_node(
                     })) => {
                         if let Some((digest, protocol_version)) = pending_provider_queries.remove(&id) {
                             info!(%digest, protocol_version, "Kademlia provider announcement completed");
+                            if server_mode && (nat_is_public || active_relay_address.is_some()) {
+                                publish_pending_providers(
+                                    &mut swarm,
+                                    &mut pending_providers,
+                                    &mut pending_provider_queries,
+                                );
+                            }
                         }
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Kademlia(kad::Event::OutboundQueryProgressed {
@@ -3490,9 +3507,7 @@ async fn run_node(
                         ..
                     })) => {
                         if let Some(provider) = pending_provider_queries.remove(&id) {
-                            if !pending_providers.contains(&provider) {
-                                pending_providers.push(provider.clone());
-                            }
+                            queue_pending_provider(&mut pending_providers, provider.clone());
                             warn!(%error, digest = %provider.0, protocol_version = provider.1, "Kademlia provider publication failed; retry queued");
                         }
                     }
