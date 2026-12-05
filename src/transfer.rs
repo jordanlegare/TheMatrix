@@ -1782,15 +1782,19 @@ mod tests {
             true,
             updates,
         );
-        receiver.accept_body(&matrix_manifest_body("disable-test", 12))
-            .await.expect("register transfer");
+        receiver.accept_body_from_room(
+            &matrix_manifest_body("disable-test", 12),
+            Some("!origin-room:example.org".to_owned()),
+        ).await.expect("register transfer");
         let started = updates_rx.recv().await.expect("receive initial transfer update");
         assert_eq!(started.phase, TransferPhase::Transferring);
+        assert_eq!(started.origin_room_id.as_deref(), Some("!origin-room:example.org"));
 
         receiver.set_auto_download(false).await;
         let stopped = updates_rx.recv().await.expect("receive terminal transfer update");
         assert_eq!(stopped.transfer_id, "disable-test");
         assert_eq!(stopped.phase, TransferPhase::Failed);
+        assert_eq!(stopped.origin_room_id.as_deref(), Some("!origin-room:example.org"));
         assert_eq!(stopped.completed_bytes, 0);
         assert!(receiver.transfers.lock().await.is_empty());
         assert_eq!(receiver.reserved_bytes.load(Ordering::Relaxed), 0);
