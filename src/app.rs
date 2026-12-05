@@ -1307,10 +1307,12 @@ fn load_room_snapshot(state: &App) -> Task<Message> {
 }
 
 fn restore_failed_chat_draft(current: &mut String, failed: String) {
-    // Preserve text typed while the send was in flight; restore the failed
-    // submission only when the composer is still empty.
+    // Preserve text typed while the send was in flight, without discarding the
+    // message that the server rejected.
     if current.trim().is_empty() {
         *current = failed;
+    } else if !failed.trim().is_empty() && current != &failed {
+        *current = format!("{failed}\n{current}");
     }
 }
 
@@ -2625,7 +2627,10 @@ mod downloads_tests {
 
         let mut newer_text = "new message typed during send".to_owned();
         restore_failed_chat_draft(&mut newer_text, "failed earlier message".to_owned());
-        assert_eq!(newer_text, "new message typed during send");
+        assert_eq!(
+            newer_text,
+            "failed earlier message\nnew message typed during send"
+        );
     }
 
     #[test]
