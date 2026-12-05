@@ -789,7 +789,7 @@ pub fn parse_p2p_offer(body: &str) -> Option<FileOffer> {
                 capability_b64,
             } if chunk_size as usize == CHUNK_SIZE => FileOffer {
                 protocol_version: 3,
-                transfer_id, filename, total_bytes, encrypted_bytes, total_chunks,
+                transfer_id, origin_room_id: None, filename, total_bytes, encrypted_bytes, total_chunks,
                 sha256, key_b64, nonce_b64: nonce_prefix_b64, capability_b64,
             },
             _ => return None,
@@ -816,6 +816,7 @@ pub fn parse_p2p_offer(body: &str) -> Option<FileOffer> {
         } => FileOffer {
             protocol_version,
             transfer_id,
+            origin_room_id: None,
             filename,
             total_bytes,
             encrypted_bytes,
@@ -1869,6 +1870,7 @@ mod tests {
         let offer = FileOffer {
             protocol_version: 3,
             transfer_id,
+            origin_room_id: None,
             filename: "fallback-payload.bin".to_owned(),
             total_bytes: plaintext.len() as u64,
             encrypted_bytes: ciphertext.len() as u64,
@@ -2070,6 +2072,7 @@ mod tests {
         let offer = FileOffer {
             protocol_version: 3,
             transfer_id,
+            origin_room_id: None,
             filename: "empty.bin".to_owned(),
             total_bytes: 0,
             encrypted_bytes: GCM_TAG_LEN as u64,
@@ -2140,6 +2143,7 @@ mod tests {
         let offer = FileOffer {
             protocol_version: 2,
             transfer_id,
+            origin_room_id: None,
             filename: "round-trip.bin".to_owned(),
             total_bytes: original.len() as u64,
             encrypted_bytes: encrypted_bytes as u64,
