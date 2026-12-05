@@ -958,6 +958,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             let mut updates = Vec::new();
             let mut auto_discover_offers = Vec::new();
             let mut auto_discovered_ids = HashSet::new();
+            let mut invited_member_joined = false;
             let mut room_updates_lagged = false;
             if let Some(receiver) = state.room_events.as_mut() {
                 loop {
@@ -993,7 +994,10 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                         }
                     }
                     RoomUpdate::PeerSnapshot(peers) => replace_room_peer_snapshot(state, peers),
-                    RoomUpdate::Members(members) => state.room_members = members,
+                    RoomUpdate::Members(members) => {
+                        invited_member_joined |= has_invited_member_joined(&state.room_members, &members);
+                        state.room_members = members;
+                    },
                     RoomUpdate::MemberPresence { user_id, presence } => {
                         if let Some(member) = state.room_members.iter_mut().find(|member| member.user_id == user_id) {
                             member.presence = presence;
@@ -1041,6 +1045,13 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                         );
                     }
                 }
+            }
+
+            if invited_member_joined {
+                state.set_status(
+                    "An invited member joined. Refreshing signed P2P announcements and local peer trust.",
+                );
+                return load_room_snapshot(state);
             }
 
             if let Some(dht) = state.dht.as_ref() {
@@ -2101,6 +2112,15 @@ fn relay_server_status(enabled: bool, relay_bytes: u64) -> String {
     }
 }
 
+fn has_invited_member_joined(previous: &[RoomMemberInfo], current: &[RoomMemberInfo]) -> bool {
+    current.iter().any(|member| {
+        member.membership == "joined"
+            && previous.iter().any(|previous| {
+                previous.user_id == member.user_id && previous.membership == "invited"
+            })
+    })
+}
+
 fn peers_count(peers: &HashMap<String, HashSet<String>>) -> usize {
     peers.values().map(HashSet::len).sum()
 }
@@ -2128,6 +2148,38 @@ fn diagnostics_report(state: &App) -> String {
             else { "announced".to_owned() };
         let caps = state.peer_capabilities_by_id.get(peer_id).map(|v| v.join(", ")).unwrap_or_default();
         report.push_str(&format!("{user_id} / {peer_id} / {status} / {caps}\n"));
+    }
+    report.push_str("\nLive P2P connections (Peer ID / Matrix association / route):\n");
+    let mut live_peer_ids = state.connected_peer_ids.iter().collect::<Vec<_>>();
+    live_peer_ids.sort();
+    for peer_id in live_peer_ids {
+        let owners = state.peer_ids_by_user.iter()
+            .filter(|(_, ids)| ids.contains(peer_id))
+            .map(|(user_id, _)| user_id.as_str())
+            .collect::<Vec<_>>();
+        let association = if owners.is_empty() {
+            "(not mapped to a current room announcement)".to_owned()
+        } else {
+            owners.join(", ")
+        };
+        let route = state.peer_connection_details.get(peer_id)
+            .map(|(relayed, elapsed)| format!(
+                "{} · established in {elapsed} ms",
+                if *relayed { "relayed" } else { "direct" }
+            ))
+            .unwrap_or_else(|| "route details unavailable".to_owned());
+        report.push_str(&format!("{peer_id} / {association} / {route}\n"));
+    }
+    let announced_without_connection = state.peer_ids_by_user.iter()
+        .flat_map(|(user_id, ids)| ids.iter().map(move |peer_id| (user_id, peer_id)))
+        .filter(|(_, peer_id)| {
+            !state.connected_peer_ids.contains(*peer_id)
+                && !state.blocked_peer_ids.contains(*peer_id)
+        })
+        .collect::<Vec<_>>();
+    report.push_str("\nRoom-announced peers without an active P2P session:\n");
+    for (user_id, peer_id) in announced_without_connection {
+        report.push_str(&format!("{user_id} / {peer_id}\n"));
     }
     report.push_str("\nRecent application activity (newest first):\n");
     for entry in state.event_log.iter().rev().take(200) {
@@ -2965,6 +3017,42 @@ mod downloads_tests {
 
         state.blocked_peer_ids.insert(peer_id.to_owned());
         assert_eq!(network_peer_status(&state, peer_id), "BLOCKED");
+    }
+
+    #[test]
+    fn newly_joined_invitee_triggers_room_history_replay() {
+        let previous = vec![RoomMemberInfo {
+            user_id: "@invitee:example.org".to_owned(),
+            display_name: "Invitee".to_owned(),
+            membership: "invited".to_owned(),
+            trusted: true,
+            presence: MemberPresence::Unknown,
+        }];
+        let joined = vec![RoomMemberInfo {
+            user_id: "@invitee:example.org".to_owned(),
+            display_name: "Invitee".to_owned(),
+            membership: "joined".to_owned(),
+            trusted: true,
+            presence: MemberPresence::Unknown,
+        }];
+
+        assert!(has_invited_member_joined(&previous, &joined));
+        assert!(!has_invited_member_joined(&joined, &joined));
+        assert!(!has_invited_member_joined(&[], &joined));
+    }
+
+    #[test]
+    fn diagnostics_exposes_connected_peer_ids_not_mapped_to_room_announcements() {
+        let mut state = App::default();
+        state.peer_ids_by_user.insert(
+            "@peer:example.org".to_owned(),
+            HashSet::from(["announced-old-id".to_owned()]),
+        );
+        state.connected_peer_ids.insert("live-new-id".to_owned());
+
+        let report = diagnostics_report(&state);
+        assert!(report.contains("live-new-id / (not mapped to a current room announcement)"));
+        assert!(report.contains("@peer:example.org / announced-old-id"));
     }
 
     #[test]

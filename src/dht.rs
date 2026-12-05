@@ -871,6 +871,62 @@ fn peer_is_allowed_in_active_overlay(
             || peer_directory.is_trusted(&peer_id.to_string()))
 }
 
+fn connected_peer_snapshot(
+    connected_peers: impl IntoIterator<Item = libp2p::PeerId>,
+    matrix_attached: bool,
+    active_room_peer_ids: &HashSet<libp2p::PeerId>,
+    peer_directory: &PeerDirectory,
+) -> HashSet<String> {
+    connected_peers
+        .into_iter()
+        .filter(|peer_id| {
+            peer_is_allowed_in_active_overlay(
+                peer_id,
+                matrix_attached,
+                active_room_peer_ids,
+                peer_directory,
+            )
+        })
+        .map(|peer_id| peer_id.to_string())
+        .collect()
+}
+
+// This helper deliberately publishes three coordinated watch channels from one authoritative snapshot.
+#[allow(clippy::too_many_arguments)]
+fn refresh_connection_watch_state(
+    connected_peers: impl IntoIterator<Item = libp2p::PeerId>,
+    matrix_attached: bool,
+    active_room_peer_ids: &HashSet<libp2p::PeerId>,
+    peer_directory: &PeerDirectory,
+    connected_peer_ids: &mut HashSet<String>,
+    peer_connection_details: &mut HashMap<String, (bool, u64)>,
+    peer_connection_routes: &mut HashMap<
+        libp2p::PeerId,
+        HashMap<ConnectionId, (bool, u64)>,
+    >,
+    network_available_tx: &watch::Sender<bool>,
+    connected_peer_ids_tx: &watch::Sender<HashSet<String>>,
+    peer_connection_details_tx: &watch::Sender<HashMap<String, (bool, u64)>>,
+) {
+    let snapshot = connected_peer_snapshot(
+        connected_peers,
+        matrix_attached,
+        active_room_peer_ids,
+        peer_directory,
+    );
+    *connected_peer_ids = snapshot.clone();
+
+    // Route metadata is only meaningful while the corresponding peer remains
+    // in the authoritative live snapshot. A peer can remain connected even if
+    // route metadata was lost, so its ID must still be published as connected.
+    peer_connection_details.retain(|peer_id, _| snapshot.contains(peer_id));
+    peer_connection_routes.retain(|peer_id, _| snapshot.contains(&peer_id.to_string()));
+
+    let _ = network_available_tx.send(!snapshot.is_empty());
+    let _ = connected_peer_ids_tx.send(snapshot);
+    let _ = peer_connection_details_tx.send(peer_connection_details.clone());
+}
+
 fn remember_active_room_announcement(
     peer_id: libp2p::PeerId,
     announcement: &discovery::VerifiedAnnouncement,
@@ -1321,6 +1377,13 @@ impl BootstrapRouting<'_> {
         let complete_addresses: Vec<String> = parsed.iter()
             .map(|(address, _)| address.clone()).collect();
         if !self.peer_directory.replace_addresses(&announcement.peer_id, &complete_addresses, ttl) {
+            return Ok(None);
+        }
+        // This announcement has already been signature-checked and is only
+        // delivered by Matrix for a locally authorized user who is joined in
+        // the selected room. Record trust locally without creating a permanent
+        // operator-added bootstrap exception.
+        if !self.peer_directory.mark_room_trusted(&announcement.peer_id) {
             return Ok(None);
         }
 
@@ -1828,10 +1891,29 @@ async fn run_node(
     peer_cache_timer.tick().await;
     let mut reconnect_timer = tokio::time::interval(Duration::from_secs(20));
     reconnect_timer.tick().await;
+    // Periodic reconciliation is a safety net for state changes caused by
+    // commands (room replacement, block/unblock, shutdown) as well as swarm
+    // events. The Swarm's established-peer iterator is the source of truth.
+    let mut connection_snapshot_timer = tokio::time::interval(Duration::from_secs(1));
+    connection_snapshot_timer.tick().await;
 
     let mut shutdown_ack = None;
     loop {
         tokio::select! {
+            _ = connection_snapshot_timer.tick() => {
+                refresh_connection_watch_state(
+                    swarm.connected_peers().cloned(),
+                    matrix.is_some(),
+                    &active_room_peer_ids,
+                    &peer_directory,
+                    &mut connected_peer_ids,
+                    &mut peer_connection_details,
+                    &mut peer_connection_routes,
+                    &network_available_tx,
+                    &connected_peer_ids_tx,
+                    &peer_connection_details_tx,
+                );
+            }
             _ = peer_cache_timer.tick() => {
                 let now = unix_time();
                 let expired_peers = peer_directory.expired_untrusted_peer_ids(now);
@@ -1885,7 +1967,7 @@ async fn run_node(
                 if removed_connection {
                     let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
                     let _ = peer_connection_details_tx.send(peer_connection_details.clone());
-                    let _ = network_available_tx.send(swarm.connected_peers().next().is_some());
+                    let _ = network_available_tx.send(!connected_peer_ids.is_empty());
                 }
             }
             _ = provider_retry_timer.tick(), if server_mode && !pending_providers.is_empty() => {
@@ -2970,7 +3052,7 @@ async fn run_node(
                                     if removed_connection {
                                         let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
                                         let _ = peer_connection_details_tx.send(peer_connection_details.clone());
-                                        let _ = network_available_tx.send(swarm.connected_peers().next().is_some());
+                                        let _ = network_available_tx.send(!connected_peer_ids.is_empty());
                                     }
                                     if let Err(error) = peer_directory.save().await {
                                         warn!(%error, %room_id, "could not persist old-room peer revocations");
@@ -3125,7 +3207,7 @@ async fn run_node(
                                 if removed_connection {
                                     let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
                                     let _ = peer_connection_details_tx.send(peer_connection_details.clone());
-                                    let _ = network_available_tx.send(swarm.connected_peers().next().is_some());
+                                    let _ = network_available_tx.send(!connected_peer_ids.is_empty());
                                 }
 
                                 // Offers and explicit availability requests can arrive
@@ -3230,7 +3312,7 @@ async fn run_node(
                                             peer_connection_details.remove(&peer_id.to_string());
                                             let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
                                             let _ = peer_connection_details_tx.send(peer_connection_details.clone());
-                                            let _ = network_available_tx.send(swarm.connected_peers().next().is_some());
+                                            let _ = network_available_tx.send(!connected_peer_ids.is_empty());
                                             for failed_request in pending_requests_for_peer(
                                                 peer_id,
                                                 &downloads,
@@ -3520,7 +3602,7 @@ async fn run_node(
                             if removed_connection {
                                 let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
                                 let _ = peer_connection_details_tx.send(peer_connection_details.clone());
-                                let _ = network_available_tx.send(swarm.connected_peers().next().is_some());
+                                let _ = network_available_tx.send(!connected_peer_ids.is_empty());
                             }
                             if let Err(error) = peer_directory.save().await {
                                 warn!(%error, "could not persist offline peer revocations during Matrix attachment");
@@ -3606,6 +3688,27 @@ async fn run_node(
                             // After Matrix is attached, room membership and signed
                             // announcements are the allow-list for the libp2p overlay.
                             // This also rejects dials that finish after a withdrawal.
+                            let blocked = peer_directory.is_blocked(&peer_id.to_string());
+                            let room_member = active_room_peer_ids.contains(&peer_id);
+                            let trusted = peer_directory.is_trusted(&peer_id.to_string());
+                            let reason = if blocked {
+                                "locally blocked"
+                            } else if matrix.is_some() && !room_member && !trusted {
+                                "not announced in the active Matrix room or explicitly trusted"
+                            } else {
+                                "not admitted by the active P2P policy"
+                            };
+                            let _ = download_updates.send(format!(
+                                "Rejected P2P connection from {peer_id}: {reason}."
+                            ));
+                            tracing::warn!(
+                                %peer_id,
+                                blocked,
+                                room_member,
+                                trusted,
+                                matrix_attached = matrix.is_some(),
+                                "rejected P2P connection by active overlay policy"
+                            );
                             let _ = swarm.disconnect_peer_id(peer_id);
                             continue;
                         }
@@ -3673,7 +3776,7 @@ async fn run_node(
                                 let _ = swarm.behaviour_mut().kademlia.bootstrap();
                             }
                         }
-                        let _ = network_available_tx.send(swarm.connected_peers().next().is_some());
+                        let _ = network_available_tx.send(!connected_peer_ids.is_empty());
                     }
                     libp2p::swarm::SwarmEvent::NewListenAddr { address, .. } => {
                         info!(%address, "DHT transport is listening");
@@ -6138,6 +6241,100 @@ mod tests {
             Some(relay_route)
         );
         assert_eq!(preferred_connection_details(std::iter::empty()), None);
+    }
+
+    #[tokio::test]
+    async fn connected_peer_snapshot_reconciles_only_live_authorized_overlay_peers() {
+        let directory_path = std::env::temp_dir()
+            .join(format!("thematrix-connection-snapshot-{}", uuid::Uuid::new_v4()));
+        let mut directory = PeerDirectory::load(&directory_path)
+            .await.expect("load connection snapshot peer directory");
+        let room_peer = libp2p::identity::Keypair::generate_ed25519()
+            .public().to_peer_id();
+        let trusted_peer = libp2p::identity::Keypair::generate_ed25519()
+            .public().to_peer_id();
+        let unknown_peer = libp2p::identity::Keypair::generate_ed25519()
+            .public().to_peer_id();
+        let blocked_peer = libp2p::identity::Keypair::generate_ed25519()
+            .public().to_peer_id();
+
+        for (peer_id, port) in [
+            (&room_peer, 4101),
+            (&trusted_peer, 4102),
+            (&unknown_peer, 4103),
+            (&blocked_peer, 4104),
+        ] {
+            let address = format!("/ip4/127.0.0.1/tcp/{port}/p2p/{peer_id}");
+            assert!(directory.remember(&address, discovery::ANNOUNCEMENT_TTL_SECS));
+        }
+        assert!(directory.mark_explicit_bootstrap(&trusted_peer.to_string()));
+        assert!(directory.remember_block(&blocked_peer.to_string()));
+
+        let active_room = HashSet::from([room_peer, blocked_peer]);
+        let live = vec![room_peer, trusted_peer, unknown_peer, blocked_peer];
+        let matrix_snapshot = connected_peer_snapshot(
+            live.clone(),
+            true,
+            &active_room,
+            &directory,
+        );
+        assert_eq!(
+            matrix_snapshot,
+            HashSet::from([room_peer.to_string(), trusted_peer.to_string()]),
+        );
+
+        // Offline mode may retain an unexpired cached peer, but the durable
+        // local block remains authoritative in either mode.
+        let offline_snapshot = connected_peer_snapshot(
+            live,
+            false,
+            &HashSet::new(),
+            &directory,
+        );
+        assert_eq!(
+            offline_snapshot,
+            HashSet::from([
+                room_peer.to_string(),
+                trusted_peer.to_string(),
+                unknown_peer.to_string(),
+            ]),
+        );
+        let _ = tokio::fs::remove_dir_all(directory_path).await;
+    }
+
+    #[tokio::test]
+    async fn automatically_room_trusted_peers_do_not_bypass_current_room_membership() {
+        let directory_path = std::env::temp_dir()
+            .join(format!("thematrix-room-scoped-trust-{}", uuid::Uuid::new_v4()));
+        let mut directory = PeerDirectory::load(&directory_path)
+            .await.expect("load room-scoped trust directory");
+        let peer_id = libp2p::identity::Keypair::generate_ed25519()
+            .public().to_peer_id();
+        let address = format!("/ip4/203.0.113.21/tcp/4001/p2p/{peer_id}");
+        assert!(directory.replace_addresses(
+            &peer_id.to_string(),
+            std::slice::from_ref(&address),
+            discovery::ANNOUNCEMENT_TTL_SECS,
+        ));
+        assert!(directory.mark_room_trusted(&peer_id.to_string()));
+        assert!(directory.is_room_trusted(&peer_id.to_string()));
+        assert!(!directory.is_trusted(&peer_id.to_string()));
+
+        let no_active_room_peers = HashSet::new();
+        assert!(!peer_is_allowed_in_active_overlay(
+            &peer_id, true, &no_active_room_peers, &directory,
+        ));
+
+        let active_room = HashSet::from([peer_id]);
+        assert!(peer_is_allowed_in_active_overlay(
+            &peer_id, true, &active_room, &directory,
+        ));
+
+        assert!(directory.withdraw(&peer_id.to_string()));
+        assert!(!peer_is_allowed_in_active_overlay(
+            &peer_id, true, &HashSet::new(), &directory,
+        ));
+        let _ = tokio::fs::remove_dir_all(directory_path).await;
     }
 
     #[tokio::test]
