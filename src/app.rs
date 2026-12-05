@@ -919,30 +919,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             for update in updates {
                 match update {
                     RoomUpdate::Timeline(entry) => {
-                        let inventory_offer = if entry.sender != state.user_id {
-                            match &entry.content {
-                                RoomTimelineContent::FileShared { p2p_offer: Some(offer), .. } => {
-                                    Some(RoomFileOffer {
-                                        sender: entry.sender.clone(),
-                                        offer: offer.clone(),
-                                    })
-                                }
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        };
-                        if append_timeline_entry(&mut state.room_timeline, entry)
-                            && let Some(item) = inventory_offer
-                        {
-                            let offer = item.offer.clone();
-                            upsert_room_offer(&mut state.peer_offers, item);
-                            if state.downloads_window.is_some()
-                                && auto_discovered_ids.insert(offer.transfer_id.clone())
-                            {
-                                auto_discover_offers.push(offer);
-                            }
-                        }
+                        append_timeline_entry(&mut state.room_timeline, entry);
                     }
                     RoomUpdate::PeerOffer { sender, offer } => {
                         let item = RoomFileOffer { sender, offer };
