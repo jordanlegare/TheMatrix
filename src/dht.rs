@@ -2336,6 +2336,39 @@ async fn run_node(
                             continue;
                         }
                         if completed_transfer_ids.contains(&offer.transfer_id) {
+                            // A crash can occur after the verified plaintext and
+                            // completion receipt are committed but before the
+                            // background provider snapshot is registered. Reconcile
+                            // that narrow window when the room replays the offer.
+                            if !provided_files.contains_key(&offer.transfer_id) {
+                                match crate::download_store::find_verified_existing_file(
+                                    &downloads_dir,
+                                    &offer.filename,
+                                    offer.total_bytes,
+                                    &offer.sha256,
+                                ).await {
+                                    Ok(Some(path)) => {
+                                        info!(
+                                            transfer_id = %offer.transfer_id,
+                                            filename = %offer.filename,
+                                            "recovered completed download that had not yet been registered as a provider"
+                                        );
+                                        spawn_completed_download_seeding(
+                                            command_sender.clone(),
+                                            data_dir.clone(),
+                                            offer.clone(),
+                                            path,
+                                            download_updates.clone(),
+                                        );
+                                    }
+                                    Ok(None) => {}
+                                    Err(error) => warn!(
+                                        %error,
+                                        transfer_id = %offer.transfer_id,
+                                        "could not reconcile completed download with missing provider registration"
+                                    ),
+                                }
+                            }
                             info!(transfer_id = %offer.transfer_id, filename = %offer.filename, "ignored replayed P2P offer for an already completed transfer");
                             continue;
                         }
