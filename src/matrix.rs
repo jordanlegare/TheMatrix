@@ -136,8 +136,8 @@ struct RoomPeerTracker {
 struct DhtAnnouncementTargets {
     peers: mpsc::Sender<discovery::RoomPeerUpdate>,
     offers: mpsc::Sender<transfer::FileOffer>,
-    fallback_requests: mpsc::Sender<(String, String)>,
-    fallback_completions: mpsc::Sender<(String, String)>,
+    fallback_requests: mpsc::Sender<(String, String, String)>,
+    fallback_completions: mpsc::Sender<(String, String, String)>,
 }
 
 #[derive(Clone)]
@@ -676,43 +676,70 @@ impl MatrixController {
 
     pub async fn send_dht_announcement(&self, message: &str) -> Result<()> {
         let room_id = self.current_room_id()?;
+        self.send_dht_announcement_in_room(&room_id, message).await
+    }
+
+    async fn send_dht_announcement_in_room(
+        &self,
+        room_id: &OwnedRoomId,
+        message: &str,
+    ) -> Result<()> {
         // This is an internal control-plane send from the DHT worker. Do not
         // refresh room membership here: membership reconciliation can wait for
         // an acknowledgement from that same worker, creating a worker/lock
         // cycle that stalls chat sends and prevents shutdown from leaving the room.
-        let room = self.client.get_room(&room_id).context("selected room is not available")?;
+        let room = self.client.get_room(room_id).context("target Matrix room is not available")?;
         room.enable_encryption().await?;
         room.send(RoomMessageEventContent::text_plain(message.to_owned()))
             .await
-            .context("could not publish the DHT bootstrap announcement to the encrypted Matrix room")?;
+            .context("could not publish the DHT control message to its originating encrypted Matrix room")?;
         Ok(())
     }
 
-    pub async fn request_matrix_fallback(&self, transfer_id: &str) -> Result<()> {
+    fn fallback_target_room(&self, room_id: Option<&str>) -> Result<OwnedRoomId> {
+        match room_id {
+            Some(room_id) => room_id.parse::<OwnedRoomId>()
+                .context("fallback control message has an invalid origin room ID"),
+            None => self.current_room_id(),
+        }
+    }
+
+    pub async fn request_matrix_fallback(
+        &self,
+        transfer_id: &str,
+        origin_room_id: Option<&str>,
+    ) -> Result<()> {
         if uuid::Uuid::parse_str(transfer_id).is_err() {
             bail!("invalid transfer ID in Matrix fallback request");
         }
+        let room_id = self.fallback_target_room(origin_room_id)?;
         let body = format!("{P2P_FALLBACK_REQUEST_PREFIX}{transfer_id}");
-        self.send_dht_announcement(&body).await
+        self.send_dht_announcement_in_room(&room_id, &body).await
     }
 
-    pub async fn acknowledge_matrix_fallback(&self, transfer_id: &str) -> Result<()> {
+    pub async fn acknowledge_matrix_fallback(
+        &self,
+        transfer_id: &str,
+        origin_room_id: Option<&str>,
+    ) -> Result<()> {
         if uuid::Uuid::parse_str(transfer_id).is_err() {
             bail!("invalid transfer ID in Matrix fallback completion acknowledgement");
         }
+        let room_id = self.fallback_target_room(origin_room_id)?;
         let body = format!("{P2P_FALLBACK_COMPLETE_PREFIX}{transfer_id}");
-        self.send_dht_announcement(&body).await
+        self.send_dht_announcement_in_room(&room_id, &body).await
     }
 
     pub async fn send_p2p_matrix_fallback(
         &self,
         offer: &transfer::FileOffer,
         encrypted_snapshot: &Path,
+        origin_room_id: &str,
     ) -> Result<()> {
         if offer.total_bytes > transfer::MATRIX_MAX_FILE_SIZE as u64 {
             bail!("Matrix fallback is limited to 512 MiB; this P2P transfer is too large");
         }
-        let room_id = self.current_room_id()?;
+        let room_id = self.fallback_target_room(Some(origin_room_id))?;
         self.ensure_all_members_authorized(&room_id).await?;
         let plaintext = transfer::materialize_p2p_snapshot(
             &self.data_dir,
@@ -786,8 +813,8 @@ impl MatrixController {
         &self,
         peers: mpsc::Sender<discovery::RoomPeerUpdate>,
         offers: mpsc::Sender<transfer::FileOffer>,
-        fallback_requests: mpsc::Sender<(String, String)>,
-        fallback_completions: mpsc::Sender<(String, String)>,
+        fallback_requests: mpsc::Sender<(String, String, String)>,
+        fallback_completions: mpsc::Sender<(String, String, String)>,
     ) {
         let targets = DhtAnnouncementTargets {
             peers: peers.clone(),
@@ -884,14 +911,23 @@ impl MatrixController {
                     } else if self_user_id.as_deref() != Some(user_id.as_str())
                         && let Some(transfer_id) = parse_p2p_fallback_request(body)
                     {
-                        let _ = fallback_requests.send((transfer_id, user_id)).await;
+                        let _ = fallback_requests.send((
+                            transfer_id,
+                            user_id,
+                            room.room_id().to_string(),
+                        )).await;
                     } else if self_user_id.as_deref() != Some(user_id.as_str())
                         && let Some(transfer_id) = parse_p2p_fallback_completion(body)
                     {
-                        let _ = fallback_completions.send((transfer_id, user_id)).await;
+                        let _ = fallback_completions.send((
+                            transfer_id,
+                            user_id,
+                            room.room_id().to_string(),
+                        )).await;
                     } else if self_user_id.as_deref() != Some(user_id.as_str())
-                        && let Some(offer) = transfer::parse_p2p_offer(body)
+                        && let Some(mut offer) = transfer::parse_p2p_offer(body)
                     {
+                        offer.origin_room_id = Some(room.room_id().to_string());
                         let _ = room_updates.send(RoomUpdate::PeerOffer {
                             sender: user_id,
                             offer: offer.clone(),
@@ -1009,15 +1045,16 @@ impl MatrixController {
                 } else if own_user.as_deref() != Some(user_id.as_str())
                     && let Some(transfer_id) = parse_p2p_fallback_request(body)
                 {
-                    replayed_fallback_requests.push((transfer_id, user_id));
+                    replayed_fallback_requests.push((transfer_id, user_id, room_id.to_string()));
                 } else if own_user.as_deref() != Some(user_id.as_str())
                     && let Some(transfer_id) = parse_p2p_fallback_completion(body)
                 {
-                    replayed_fallback_completions.push((transfer_id, user_id));
+                    replayed_fallback_completions.push((transfer_id, user_id, room_id.to_string()));
                 } else if own_user.as_deref() != Some(user_id.as_str())
-                    && let Some(offer) = transfer::parse_p2p_offer(body)
+                    && let Some(mut offer) = transfer::parse_p2p_offer(body)
                     && seen_transfers.insert(offer.transfer_id.clone())
                 {
+                    offer.origin_room_id = Some(room_id.to_string());
                     replayed_offers.push(RoomFileOffer {
                         sender: user_id,
                         offer,
@@ -1068,18 +1105,18 @@ impl MatrixController {
 
             // A completion acknowledgement supersedes a stale request in this
             // same history window; do not re-send a fallback already received.
-            replayed_fallback_requests.retain(|(transfer_id, sender)| {
-                !replayed_fallback_completions.iter().any(|(completed_id, completed_sender)| {
-                    completed_id == transfer_id && completed_sender == sender
+            replayed_fallback_requests.retain(|(transfer_id, sender, request_room)| {
+                !replayed_fallback_completions.iter().any(|(completed_id, completed_sender, completed_room)| {
+                    completed_id == transfer_id && completed_sender == sender && completed_room == request_room
                 })
             });
-            for (transfer_id, sender) in replayed_fallback_requests {
-                if targets.fallback_requests.send((transfer_id, sender)).await.is_err() {
+            for (transfer_id, sender, request_room) in replayed_fallback_requests {
+                if targets.fallback_requests.send((transfer_id, sender, request_room)).await.is_err() {
                     break;
                 }
             }
-            for (transfer_id, sender) in replayed_fallback_completions {
-                if targets.fallback_completions.send((transfer_id, sender)).await.is_err() {
+            for (transfer_id, sender, request_room) in replayed_fallback_completions {
+                if targets.fallback_completions.send((transfer_id, sender, request_room)).await.is_err() {
                     break;
                 }
             }
