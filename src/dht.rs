@@ -386,7 +386,7 @@ async fn start_worker(
     let worker_transfer_updates = transfer_updates.clone();
     let worker_command_sender = tx.clone();
     tokio::spawn(async move {
-        if let Err(error) = run_node(
+        let result = run_node(
             listen_port,
             matrix,
             data_dir,
@@ -405,15 +405,15 @@ async fn start_worker(
                 transfer_updates: worker_transfer_updates.clone(),
             },
         )
-        .await
-        {
+        .await;
+        clear_network_watch_state(
+            &worker_network_status,
+            &worker_connected_peers,
+            &worker_connection_details,
+            &worker_bootstrap_address,
+        );
+        if let Err(error) = result {
             let message = format!("{error:#}");
-            clear_network_watch_state(
-                &worker_network_status,
-                &worker_connected_peers,
-                &worker_connection_details,
-                &worker_bootstrap_address,
-            );
             let _ = worker_errors.send(Some(message.clone()));
             let _ = worker_updates.send(format!("Kademlia worker stopped: {message}"));
             warn!(error = %message, "DHT worker stopped");
