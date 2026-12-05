@@ -857,7 +857,7 @@ impl MatrixController {
         // Refreshing membership also withdraws peers owned by users who left or
         // were removed since the last sync. It seeds the current joined-user set
         // before any historical message can be considered authoritative.
-        let members = self.refresh_room_members(&room).await?;
+        let members = self.refresh_room_members_locked(&room).await?;
         let targets = self.dht_announcement_targets
             .read()
             .map_err(|_| anyhow::anyhow!("DHT announcement target lock poisoned"))?
@@ -981,6 +981,16 @@ impl MatrixController {
     }
 
     async fn refresh_room_members(
+        &self,
+        room: &matrix_sdk::room::Room,
+    ) -> Result<Vec<RoomMemberInfo>> {
+        let _guard = self.tracker_update_lock.lock().await;
+        self.refresh_room_members_locked(room).await
+    }
+
+    // Caller must hold tracker_update_lock. Replay, invitation, and member-sync
+    // paths all use this same serialized membership reconciliation.
+    async fn refresh_room_members_locked(
         &self,
         room: &matrix_sdk::room::Room,
     ) -> Result<Vec<RoomMemberInfo>> {
