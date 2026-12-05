@@ -1646,6 +1646,9 @@ async fn run_node(
                 let Some(command) = command else { break; };
                 match command {
                     Command::ProvideFile { offer, path, completed } => {
+                        // Keep an independent path for cleanup if registration fails;
+                        // the async registration path moves the owned path on success.
+                        let cleanup_path = path.clone();
                         let result: Result<()> = async {
                             let digest = offer.sha256.clone();
                             let protocol_version = offer.protocol_version;
@@ -1675,9 +1678,9 @@ async fn run_node(
                             // The caller created this uniquely named encrypted snapshot
                             // for this registration attempt. Do not leave it orphaned
                             // when the persistent catalog rejects or cannot save it.
-                            if let Err(cleanup_error) = tokio::fs::remove_file(&path).await {
+                            if let Err(cleanup_error) = tokio::fs::remove_file(&cleanup_path).await {
                                 if cleanup_error.kind() != ErrorKind::NotFound {
-                                    warn!(%cleanup_error, path = %path.display(), "could not remove unregistered provider snapshot");
+                                    warn!(%cleanup_error, path = %cleanup_path.display(), "could not remove unregistered provider snapshot");
                                 }
                             }
                         }
