@@ -2156,6 +2156,25 @@ async fn run_node(
                                     if restored.is_some() {
                                         active_room_peer_ids.insert(peer_id);
                                     }
+                                } else if peer_directory.is_explicit_bootstrap(&peer_id.to_string()) {
+                                    let cached_addresses = peer_directory.records()
+                                        .find(|record| record.peer_id == peer_id.to_string())
+                                        .map(|record| record.addresses.clone())
+                                        .unwrap_or_default();
+                                    for address in cached_addresses {
+                                        BootstrapRouting {
+                                            swarm: &mut swarm,
+                                            peer_directory: &mut peer_directory,
+                                            bootstrap_ids: &mut bootstrap_ids,
+                                            bootstrap_addresses: &mut bootstrap_addresses,
+                                            relay_addresses: &mut relay_addresses,
+                                            relay_reservations: &mut relay_reservations,
+                                        }.add_address(
+                                            &address,
+                                            discovery::ANNOUNCEMENT_TTL_SECS,
+                                            false,
+                                        )?;
+                                    }
                                 }
                             }
                             let blocked_snapshot = peer_directory.blocked_peer_ids();
