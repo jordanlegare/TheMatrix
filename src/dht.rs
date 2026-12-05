@@ -1526,6 +1526,49 @@ async fn run_node(
                                 peer_connection_details.remove(&peer_id.to_string());
                                 let _ = peer_connection_details_tx.send(peer_connection_details.clone());
                                 let _ = swarm.disconnect_peer_id(peer_id);
+                                swarm.behaviour_mut().kademlia.remove_peer(&peer_id);
+                                // Retire availability lookups that may already include
+                                // this peer; an open Downloads window will re-query using
+                                // the updated trust list.
+                                pending_discovery_queries.clear();
+
+                                let affected_transfers: Vec<String> = downloads.iter()
+                                    .filter_map(|(transfer_id, state)| {
+                                        (state.providers.contains(&peer_id)
+                                            || pending_requests.values().any(|request| {
+                                                request.transfer_id == *transfer_id && request.provider == peer_id
+                                            }))
+                                        .then(|| transfer_id.clone())
+                                    })
+                                    .collect();
+                                for transfer_id in affected_transfers {
+                                    let blocked_request = pending_requests.values()
+                                        .find(|request| {
+                                            request.transfer_id == transfer_id && request.provider == peer_id
+                                        })
+                                        .map(|request| PendingFileRequest {
+                                            transfer_id: transfer_id.clone(),
+                                            provider: peer_id,
+                                            first_chunk: request.first_chunk,
+                                            chunk_count: request.chunk_count,
+                                        })
+                                        .unwrap_or(PendingFileRequest {
+                                            transfer_id,
+                                            provider: peer_id,
+                                            first_chunk: 0,
+                                            chunk_count: 0,
+                                        });
+                                    retry_provider(
+                                        &mut swarm,
+                                        &mut downloads,
+                                        &mut pending_requests,
+                                        blocked_request,
+                                        &download_updates,
+                                        &transfer_updates,
+                                        &command_sender,
+                                        "blocked locally",
+                                    );
+                                }
                             } else if !peer_directory.set_trust(
                                 &peer_id.to_string(),
                                 crate::peer_manager::TrustLevel::Trusted,
@@ -2205,11 +2248,11 @@ async fn run_node(
                                             }
                                             Err(error) => {
                                                 warn!(%error, provider = %pending.provider, "provider response failed validation or disk write");
-                                                retry_provider(&mut swarm, &mut downloads, &mut pending_requests, pending, &download_updates, &transfer_updates, &command_sender);
+                                                retry_provider(&mut swarm, &mut downloads, &mut pending_requests, pending, &download_updates, &transfer_updates, &command_sender, "request failed");
                                             }
                                         }
                                     } else {
-                                        retry_provider(&mut swarm, &mut downloads, &mut pending_requests, pending, &download_updates, &transfer_updates, &command_sender);
+                                        retry_provider(&mut swarm, &mut downloads, &mut pending_requests, pending, &download_updates, &transfer_updates, &command_sender, "request failed");
                                     }
                                 }
                             }
@@ -2230,6 +2273,7 @@ async fn run_node(
                                 &download_updates,
                                 &transfer_updates,
                                 &command_sender,
+                                "request failed",
                             );
                         }
                     }
@@ -2518,6 +2562,7 @@ fn retry_provider(
     updates: &broadcast::Sender<String>,
     transfer_updates: &broadcast::Sender<transfer::TransferProgress>,
     command_sender: &mpsc::Sender<Command>,
+    reason: &str,
 ) {
     let transfer_id = failed_request.transfer_id.as_str();
     let failed_provider = failed_request.provider;
@@ -2542,7 +2587,7 @@ fn retry_provider(
 
         if !state.providers.is_empty() {
             let _ = updates.send(format!(
-                "Provider {failed_provider} failed; continuing {} across remaining providers…",
+                "Provider {failed_provider} is no longer usable ({reason}); continuing {} across remaining providers…",
                 state.offer.filename
             ));
             let _ = transfer_updates.send(transfer::TransferProgress {
@@ -2572,7 +2617,7 @@ fn retry_provider(
                 let fallback_allowed = automatic_fallback
                     && state.offer.total_bytes <= transfer::MATRIX_MAX_FILE_SIZE as u64;
                 downloads.remove(transfer_id);
-                let _ = updates.send(format!("All providers failed for {name}; verified partial chunks remain resumable."));
+                let _ = updates.send(format!("No usable providers remain for {name}; verified partial chunks remain resumable."));
                 if fallback_allowed {
                     let sender = command_sender.clone();
                     let transfer_id = transfer_id.to_owned();
