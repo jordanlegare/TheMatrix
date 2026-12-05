@@ -1467,7 +1467,7 @@ async fn run_node(
         Ok(ids) => ids,
         Err(error) => {
             warn!(%error, "could not load completed P2P transfer journal; previously received offers may be replayed");
-            HashSet::new()
+            CompletedTransferJournal::default()
         }
     };
     let mut fallback_served_ids = HashSet::<String>::new();
@@ -3703,13 +3703,17 @@ const MAX_COMPLETED_TRANSFER_IDS: usize = 10_000;
 /// Bounded in-memory and on-disk receipts for completed or handed-off transfers.
 /// The ordered queue keeps the newest receipts while retaining the legacy JSON
 /// array format for migration from earlier releases.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 struct CompletedTransferJournal {
     ids: HashSet<String>,
     insertion_order: VecDeque<String>,
 }
 
 impl CompletedTransferJournal {
+    fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
     fn contains(&self, transfer_id: &str) -> bool {
         self.ids.contains(transfer_id)
     }
@@ -4265,10 +4269,9 @@ mod tests {
             .join(format!("thematrix-transfer-journal-{}", uuid::Uuid::new_v4()));
         tokio::fs::create_dir_all(&directory).await.expect("create temp directory");
         let path = directory.join("completed-p2p-transfers.json");
-        let expected = HashSet::from([
-            "transfer-a".to_owned(),
-            "transfer-b".to_owned(),
-        ]);
+        let mut expected = CompletedTransferJournal::default();
+        expected.insert("transfer-a".to_owned());
+        expected.insert("transfer-b".to_owned());
 
         save_completed_transfer_ids(&path, &expected)
             .await
