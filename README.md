@@ -1,8 +1,20 @@
-# TheMatrix
+# TheMatrix — BETA
 
-TheMatrix is an experimental Rust desktop application for sharing files through end-to-end encrypted Matrix rooms. Its Iced desktop UI uses the Matrix Rust SDK for login, room membership, chat, synchronization, and room encryption. A libp2p overlay provides peer discovery and an optional peer-to-peer file-data path.
+TheMatrix is a Rust desktop application for sharing files through end-to-end encrypted Matrix rooms. Its Iced desktop UI uses the Matrix Rust SDK for login, room membership, chat, synchronization, and room encryption. A libp2p overlay provides peer discovery and an optional peer-to-peer file-data path.
 
-> **Project status: alpha prototype.** The application and its network protocol are still evolving. Automated coverage includes separate-process IPv4/IPv6 QUIC connectivity, protocol-level multi-chunk authenticated request/response, relay-circuit request/response, Kademlia provider restoration after process restart, and Docker NAT/relay scenarios (including a cone-NAT DCUtR upgrade and restrictive-NAT relay fallback). Separate-process tests use a dedicated protocol probe; they do **not** yet exercise the complete production P2P v3 file-offer, provider scheduling, and disk-resume pipeline across processes. Production transfer logic also has unit and in-process multi-swarm coverage. These tests are not a substitute for broad deployment testing or an independent security audit. Do not rely on it for high-value or highly sensitive data.
+> **Project status: BETA (pre-release).** Core room, discovery, P2P transfer, recovery, and seeding workflows are implemented and covered by automated tests, but the application and its protocols are still evolving. The separate-process suite covers IPv4/IPv6 QUIC, authenticated chunk request/response, provider restart, relay circuits, and specific Docker NAT/relay topologies. It uses a dedicated protocol probe; it does **not** yet exercise the complete production P2P v3 offer, provider scheduling, disk-resume, and seeding pipeline across independent application processes. Production transfer logic has unit and in-process multi-swarm coverage. BETA is a maturity label, not a security certification: there has been no independent security audit, broad consumer-router testing, or production-readiness review. Keep independent backups and do not rely on TheMatrix as the sole copy of valuable or highly sensitive data.
+
+## Contents
+
+- [Implemented features](#what-is-implemented)
+- [Quick start](#quick-start)
+- [File sharing and transfer architecture](#how-file-sharing-works)
+- [Matrix rooms and access control](#matrix-rooms-members-and-invitations)
+- [NAT traversal and peer discovery](#nat-traversal-and-libp2p-discovery)
+- [Build, run, and test](#build-and-run)
+- [Local data and backups](#local-application-data)
+- [Security model and limitations](#security-model-and-current-limitations)
+- [Detailed architecture notes](docs/matrix-peer-discovery.md) · [Network resilience guide](docs/network-resilience.md)
 
 ## What is implemented
 
@@ -16,6 +28,8 @@ TheMatrix is an experimental Rust desktop application for sharing files through 
 - Automatic startup of the libp2p discovery worker after a room is selected.
 - Kademlia provider discovery, TCP and QUIC transports, AutoNAT reachability checks, Circuit Relay v2, and DCUtR hole punching.
 - Streaming P2P protocol v3 with independently authenticated 24 KiB chunks, disk-backed receive state, restart resume, and parallel provider requests.
+- Same-session recovery controls: provider searches can be repeated, and failed downloads can be retried while preserving authenticated, durably checkpointed v3 chunks.
+- Automatic seeding of successfully verified P2P downloads, a durable pending-seed handoff, and a per-file **Stop seeding** action in the Downloads window. Stopping a seed removes this device's provider registration and encrypted serving snapshot without deleting the local plaintext download.
 - Persistent encrypted provider snapshots with integrity-checked restoration and automatic Kademlia re-advertisement after restart.
 - Opt-in Circuit Relay v2 server mode from the login-screen checkbox, with bounded reservation/circuit budgets and room-discovery admission enabled by default.
 - Signed peer announcements advertise the complete current set of direct, QUIC, and relay addresses. The active encrypted Matrix room is the authoritative peer registry: each record is bound to the actual Matrix event sender and the libp2p public key, replayed as a replaceable room snapshot, and maintained with live signed announcements and withdrawals.
@@ -25,9 +39,31 @@ TheMatrix is an experimental Rust desktop application for sharing files through 
 
 The application presents one active Matrix room at a time. A restored Matrix session does not restore the selected room; select or join a room after signing in. Previous Matrix memberships may remain joined, but they are not part of the selected room's libp2p peer set. Changing rooms replaces the peer tracker with a fresh snapshot from the newly selected room.
 
+## Quick start
+
+1. Build and launch the desktop client using the [development build](#development-build) instructions below.
+2. Sign in with a Matrix account on a homeserver that supports end-to-end encrypted rooms.
+3. Create a private encrypted room or join an existing room. The selected room becomes the peer-discovery scope for this client.
+4. Review the room member list and local sender authorization. Joined members are automatically added to the local sender allow-list; an invitee is not treated as a joined peer until they actually join.
+5. To receive files automatically from approved senders, enable **Automatically download verified files**. It is off by default. With it disabled, Matrix file packets are not processed automatically, but Matrix synchronization and room-offer visibility continue.
+6. Open **Downloads** to review peer-shared offers, provider availability, active transfers, completed downloads, failures, and locally seeded files. Use **Download** for a manual receive, **Search again** to refresh provider availability, and **Retry download** after a failed attempt.
+7. Share a file from the chat composer. The client chooses P2P v3 when its DHT worker has a connected libp2p peer; otherwise it uses the Matrix message-transfer path. A confirmation explains that eligible room devices can obtain the transfer key.
+8. Verified P2P downloads are automatically prepared as local seeds. In **Downloads → Seeding**, use **Stop seeding** on an individual card to stop serving that copy while keeping the local downloaded file.
+9. Use **Network** to inspect peer connectivity, add a trusted bootstrap multiaddress, or block/unblock a peer. Use **Activity** to review recent operations and export diagnostics.
+
+This is a pre-release workflow: provider availability, direct connectivity, and relay reachability depend on other peers and the network path. A listed provider is not a guarantee that a transfer will succeed.
+
 ## How file sharing works
 
 Matrix is used for room communication, transfer offers, and peer-address announcements. File bytes use one of two paths, selected when the sender shares the file.
+
+| Path | When it is selected | Data handling | Important constraint |
+| --- | --- | --- | --- |
+| Matrix message transfer | The sender has no connected libp2p peer when sharing | Whole-file AES-GCM; ciphertext is packetized into Matrix messages and buffered by the receiver | 512 MiB limit; sender and receiver use whole-file memory buffers |
+| P2P v3 | The sender has a connected libp2p peer when sharing | Independently authenticated chunks, immutable encrypted provider snapshot, disk-backed receive and restart resume | Bounded by the v3 chunk-count limit, available storage, and network reachability |
+| Matrix fallback | An automatic P2P attempt exhausts its provider options and the transfer fits the Matrix limit | Original sender reconstructs and verifies its retained P2P snapshot, then sends the file over Matrix using the original transfer ID | 512 MiB limit; sender must still have the provider snapshot and be able to access the originating room |
+
+The initial routing choice is made when the sender shares the file; the application does not silently migrate an already-started Matrix message transfer into P2P. Automatic P2P fallback is a separate recovery workflow described below.
 
 ### Matrix file transfer
 
@@ -43,6 +79,8 @@ When the sender has a running DHT worker, new P2P shares use protocol v3:
 4. The sender advertises the SHA-256 provider key and posts a v3 manifest inside the encrypted Matrix room. The manifest contains the transfer ID, file lengths, chunk count and size, plaintext digest, key, nonce prefix, and random transfer capability.
 
 After a received P2P file is verified and installed, the client automatically prepares a local encrypted provider snapshot. The seed handoff is recorded in the owner-only `pending-download-seeds.json` journal before the completion receipt is committed; the entry is removed only after the provider catalogue confirms registration. Pending jobs are recovered at application startup and matched to an installed download by filename, exact size, and SHA-256, so recovery does not depend on the original offer remaining inside the room-history replay window. A completed Matrix fallback is queued as well when its original P2P manifest is available to the running client. The journal contains the original transfer key and capability, is bounded to 10,000 entries, and is stored with owner-only permissions.
+
+**Managing local seeds:** the Downloads window has a separate **Seeding** list that shows verified files this device currently registers as P2P providers. Use **Stop seeding** on a file's card to remove that transfer from the local provider catalogue, stop its Kademlia provider advertisement when no other local transfer needs the same content key, and delete its encrypted serving snapshot. The downloaded plaintext remains in Downloads. Kademlia provider records are distributed state, so remote peers can temporarily retain an older provider result until it expires; after stopping, this device no longer serves the removed transfer. A separate transfer of the same content can continue to be seeded independently.
 
 Each v3 chunk has its own 16-byte AES-GCM authentication tag. Associated data binds the protocol version, transfer ID, total plaintext length, chunk count, whole-file digest, chunk index, and chunk plaintext length. A receiver authenticates a chunk before writing its plaintext to a restricted temporary file. The receiver persists a chunk-completion bitmap and can resume missing chunks after restart. After all chunks arrive, it hashes the partial file from disk and only then renames it into Downloads. The receive path does not allocate a full-file ciphertext or plaintext buffer.
 
@@ -170,6 +208,27 @@ Manually entered bootstrap multiaddresses are an explicit local trust override. 
 
 The bootstrap-address field in the chat window displays the latest address reported by the local worker. It is a selectable text field for copying or pasting the multiaddress.
 
+## Automated verification and beta readiness
+
+The GitHub Actions workflow currently runs:
+
+1. `cargo fmt --all`
+2. `cargo check --all-targets`
+3. `cargo test --bins`
+4. Docker image builds for the separate-process P2P peer and NAT-router fixtures
+5. `cargo test --test p2p_process -- --test-threads=1 --nocapture` under a 12-minute timeout
+6. `cargo clippy --all-targets -- -D warnings`
+
+The test layers cover different things:
+
+- Unit tests exercise packet and manifest validation, authentication, duplicate handling, bounded receive budgets, download installation, resume metadata, provider persistence, fallback journals, and peer trust policy.
+- In-process multi-swarm tests exercise the production P2P v2/v3 chunk-serving and receive logic, including more than one provider.
+- Separate OS processes exercise direct IPv4/IPv6 QUIC, authenticated multi-chunk request/response, provider rediscovery after restart, relay-circuit data transfer, and specific Docker NAT/relay arrangements.
+
+The separate-process fixture still uses a dedicated protocol probe, not the complete production application orchestration. Therefore CI does not yet prove a full production v3 download and resume across separate TheMatrix processes. Automated NAT coverage is representative, not exhaustive. A passing pipeline is a useful regression gate, not a release certification or a substitute for testing on the networks and operating systems where the client will be used.
+
+See [`.github/workflows/ci.yml`](.github/workflows/ci.yml) for the exact pipeline and [`docs/network-resilience.md`](docs/network-resilience.md) for the remaining transport verification matrix.
+
 ## Build and run
 
 ### Requirements
@@ -236,6 +295,16 @@ The default console filter suppresses two noisy low-level Matrix SDK targets: **
 RUST_LOG=debug cargo run
 ~~~
 
+## Troubleshooting
+
+- **No P2P providers appear:** confirm the offer is in the currently selected encrypted room and that the sender/peers are joined and authorized. A provider search result is an advertisement, not proof of reachability; direct TCP/QUIC can be blocked by a host firewall, router, double NAT, CGNAT, or ISP policy. A reachable relay peer may still provide a path.
+- **P2P is waiting for peers:** open **Network** and inspect the announced peer list, active connections, and advertised address. A manual bootstrap address is a local trust override; enter it only when you trust the peer and can validate its multiaddress.
+- **A transfer fails after making progress:** use **Retry download** while the offer remains in the room inventory. P2P v3 can reuse authenticated chunks that reached a durable resume checkpoint. Recently written chunks after the last checkpoint may need to be downloaded again.
+- **A Matrix fallback is pending:** the original sender must reconnect to the originating room and still retain its encrypted provider snapshot. Matrix fallback is unavailable for files larger than 512 MiB.
+- **A file does not start receiving automatically:** automatic downloads are off by default and are limited to locally authorized senders in the selected room. Enabling the setting is not a per-file approval; eligible file packets begin processing automatically.
+- **A copied bootstrap address changes:** the local advertised address can change when AutoNAT or relay reachability changes. Copy the current value from the chat header or Network window rather than relying on an older address.
+- **File drag-and-drop does not work on Wayland:** use **Browse…** in the file-share panel; the current Iced file-drop events are not exposed on Wayland.
+
 ## Local application data
 
 The application stores its data under the operating-system local application-data directory selected by the Rust dirs crate. Common locations include:
@@ -285,11 +354,3 @@ When migrating an older **peer-directory.json**, records whose legacy trust leve
 ## License
 
 The repository is licensed under [The Unlicense](LICENSE).
-
-### Managing completed-download seeding
-
-Verified P2P downloads are advertised to other peers automatically. The Downloads
-window includes a **Seeding** list with a per-file **Stop seeding** action. Stopping
-a seed removes its provider-catalogue entry and encrypted serving snapshot, while
-keeping the downloaded plaintext file in the Downloads folder. A different seeded
-transfer with the same content remains advertised until its own seed is stopped.
