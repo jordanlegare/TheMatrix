@@ -42,6 +42,7 @@ const MAX_PENDING_MATRIX_FALLBACKS: usize = 1_000;
 const MAX_MATRIX_FALLBACK_SENDS_IN_FLIGHT: usize = 2;
 const MAX_QUEUED_MATRIX_FALLBACK_SENDS: usize = 128;
 const MAX_FALLBACK_SEND_HISTORY: usize = 1_000;
+const MAX_FALLBACK_SEND_ATTEMPTS: u8 = 3;
 const FALLBACK_SEND_COOLDOWN: Duration = Duration::from_secs(30);
 const FALLBACK_ACK_RETRY_DELAY: Duration = Duration::from_secs(10);
 const MAX_FALLBACK_ACKNOWLEDGEMENTS: usize = 10_000;
@@ -4540,6 +4541,116 @@ impl FallbackAcknowledgementJournal {
         }
         true
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct FallbackSendAttemptJournal {
+    attempts: HashMap<(String, String, String), u8>,
+    insertion_order: VecDeque<(String, String, String)>,
+}
+
+impl FallbackSendAttemptJournal {
+    fn attempts_for(&self, key: &(String, String, String)) -> u8 {
+        self.attempts.get(key).copied().unwrap_or(0)
+    }
+
+    fn record_attempt(&mut self, key: (String, String, String)) -> u8 {
+        let attempts = self.attempts_for(&key).saturating_add(1).min(MAX_FALLBACK_SEND_ATTEMPTS);
+        if self.attempts.contains_key(&key) {
+            self.insertion_order.retain(|entry| entry != &key);
+        } else {
+            while self.attempts.len() >= MAX_FALLBACK_SEND_HISTORY {
+                if let Some(expired) = self.insertion_order.pop_front() {
+                    self.attempts.remove(&expired);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.attempts.insert(key.clone(), attempts);
+        self.insertion_order.push_back(key);
+        attempts
+    }
+
+    fn remove(&mut self, key: &(String, String, String)) -> bool {
+        let removed = self.attempts.remove(key).is_some();
+        if removed {
+            self.insertion_order.retain(|entry| entry != key);
+        }
+        removed
+    }
+}
+
+async fn load_fallback_send_attempts(path: &Path) -> Result<FallbackSendAttemptJournal> {
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(FallbackSendAttemptJournal::default()),
+        Err(error) => return Err(error).context("could not read Matrix fallback send-attempt journal"),
+    };
+    let entries: Vec<(String, String, String, u8)> = serde_json::from_slice(&bytes)
+        .context("Matrix fallback send-attempt journal is not valid JSON")?;
+    let mut journal = FallbackSendAttemptJournal::default();
+    for (transfer_id, recipient, room_id, attempts) in entries {
+        if uuid::Uuid::parse_str(&transfer_id).is_ok()
+            && !recipient.trim().is_empty()
+            && recipient.len() <= 255
+            && !room_id.trim().is_empty()
+            && room_id.len() <= 255
+            && (1..=MAX_FALLBACK_SEND_ATTEMPTS).contains(&attempts)
+        {
+            for _ in 0..attempts {
+                journal.record_attempt((transfer_id.clone(), recipient.clone(), room_id.clone()));
+            }
+        }
+    }
+    Ok(journal)
+}
+
+async fn save_fallback_send_attempts(
+    path: &Path,
+    journal: &FallbackSendAttemptJournal,
+) -> Result<()> {
+    let mut entries = journal.insertion_order.iter().filter_map(|key| {
+        journal.attempts.get(key).map(|attempts| (
+            key.0.clone(),
+            key.1.clone(),
+            key.2.clone(),
+            *attempts,
+        ))
+    }).collect::<Vec<_>>();
+    // Each key appears once in insertion_order; sorting makes persistence stable.
+    entries.sort_unstable();
+    let bytes = serde_json::to_vec_pretty(&entries)
+        .context("could not serialize Matrix fallback send attempts")?;
+    let temporary = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+    tokio::fs::write(&temporary, bytes).await
+        .context("could not write Matrix fallback send-attempt journal")?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(error) = std::fs::set_permissions(
+            &temporary,
+            std::fs::Permissions::from_mode(0o600),
+        ) {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(error).context("could not restrict fallback send-attempt journal permissions");
+        }
+    }
+
+    #[cfg(windows)]
+    if tokio::fs::try_exists(path).await.unwrap_or(false) {
+        if let Err(error) = tokio::fs::remove_file(path).await {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(error).context("could not replace fallback send-attempt journal");
+        }
+    }
+
+    if let Err(error) = tokio::fs::rename(&temporary, path).await {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(error).context("could not atomically update fallback send-attempt journal");
+    }
+    Ok(())
 }
 
 fn fallback_send_recently_started(
