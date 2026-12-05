@@ -3725,10 +3725,6 @@ struct CompletedTransferJournal {
 }
 
 impl CompletedTransferJournal {
-    fn is_empty(&self) -> bool {
-        self.ids.is_empty()
-    }
-
     fn contains(&self, transfer_id: &str) -> bool {
         self.ids.contains(transfer_id)
     }
@@ -4308,7 +4304,7 @@ mod tests {
         let actual = load_completed_transfer_ids(&path)
             .await
             .expect("a missing journal is a normal first-run state");
-        assert!(actual.is_empty());
+        assert!(actual.ids.is_empty());
     }
     #[test]
     fn incremental_provider_results_are_distinct_and_exclude_the_local_peer() {
