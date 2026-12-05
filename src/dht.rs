@@ -1815,13 +1815,15 @@ async fn run_node(
                         }
                         match update.phase {
                             transfer::TransferPhase::Complete => {
-                                completed_transfer_ids.insert(update.transfer_id.clone());
+                                let newly_completed = completed_transfer_ids.insert(update.transfer_id.clone());
                                 if let Err(error) = save_completed_transfer_ids(
                                     &completed_transfer_ids_path,
                                     &completed_transfer_ids,
                                 ).await {
-                                    completed_transfer_ids.ids.remove(&update.transfer_id);
-                                    completed_transfer_ids.insertion_order.retain(|id| id != &update.transfer_id);
+                                    if newly_completed {
+                                        completed_transfer_ids.ids.remove(&update.transfer_id);
+                                        completed_transfer_ids.insertion_order.retain(|id| id != &update.transfer_id);
+                                    }
                                     warn!(%error, transfer_id = %update.transfer_id, "could not persist completed Matrix fallback receipt");
                                     continue;
                                 }
@@ -1903,6 +1905,18 @@ async fn run_node(
                         }
                     }
                     Command::DiscoverProviders { offer } => {
+                        if completed_transfer_ids.contains(&offer.transfer_id) {
+                            let _ = transfer_updates.send(transfer::TransferProgress {
+                                transfer_id: offer.transfer_id.clone(),
+                                filename: offer.filename.clone(),
+                                direction: transfer::TransferDirection::Incoming,
+                                phase: transfer::TransferPhase::Complete,
+                                completed_bytes: offer.total_bytes,
+                                total_bytes: offer.total_bytes,
+                                provider_count: None,
+                            });
+                            continue;
+                        }
                         if should_defer_to_matrix_fallback(
                             &offer.transfer_id,
                             &fallback_pending_ids,
@@ -1914,18 +1928,6 @@ async fn run_node(
                                 direction: transfer::TransferDirection::Incoming,
                                 phase: transfer::TransferPhase::FallbackPending,
                                 completed_bytes: 0,
-                                total_bytes: offer.total_bytes,
-                                provider_count: None,
-                            });
-                            continue;
-                        }
-                        if completed_transfer_ids.contains(&offer.transfer_id) {
-                            let _ = transfer_updates.send(transfer::TransferProgress {
-                                transfer_id: offer.transfer_id.clone(),
-                                filename: offer.filename.clone(),
-                                direction: transfer::TransferDirection::Incoming,
-                                phase: transfer::TransferPhase::Complete,
-                                completed_bytes: offer.total_bytes,
                                 total_bytes: offer.total_bytes,
                                 provider_count: None,
                             });
