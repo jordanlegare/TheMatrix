@@ -235,7 +235,7 @@ impl PacketReceiver {
                 provider_count: None,
             }).collect::<Vec<_>>();
             transfers.clear();
-            let _ = self.reserved_bytes.fetch_update(
+            let _ = self.reserved_bytes.try_update(
                 Ordering::Relaxed,
                 Ordering::Relaxed,
                 |current| Some(current.saturating_sub(released)),
@@ -575,7 +575,7 @@ impl PacketReceiver {
             provider_count: None,
         };
         let result = self.finish_transfer_inner(state).await;
-        let _ = self.reserved_bytes.fetch_update(
+        let _ = self.reserved_bytes.try_update(
             Ordering::Relaxed,
             Ordering::Relaxed,
             |current| Some(current.saturating_sub(reserved_bytes)),
