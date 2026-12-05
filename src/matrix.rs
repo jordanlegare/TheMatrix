@@ -33,9 +33,6 @@ use crate::{
     transfer::{self, PacketReceiver},
 };
 
-const DHT_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_BOOTSTRAP/1 ";
-const DHT_RELAY_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_RELAY/1 ";
-const DHT_CANDIDATE_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_CANDIDATE/1 ";
 const P2P_FALLBACK_REQUEST_PREFIX: &str = "THEMATRIX_P2P_FALLBACK/1 REQUEST ";
 const MAX_ROOM_HISTORY_REPLAY_PAGES: usize = 25;
 const ROOM_HISTORY_REPLAY_PAGE_SIZE: u32 = 100;
@@ -109,12 +106,28 @@ pub enum RoomUpdate {
     InvitationJoinFailed { room_id: String, error: String },
 }
 
+#[derive(Clone, Default)]
+struct RoomPeerTracker {
+    room_id: Option<String>,
+    joined_users: HashSet<String>,
+    peer_ids_by_user: HashMap<String, HashSet<String>>,
+}
+
+#[derive(Clone)]
+struct DhtAnnouncementTargets {
+    peers: mpsc::Sender<discovery::RoomPeerUpdate>,
+    offers: mpsc::Sender<transfer::FileOffer>,
+    fallback_requests: mpsc::Sender<(String, String)>,
+}
+
 #[derive(Clone)]
 pub struct MatrixController {
     client: Client,
     room_id: Arc<RwLock<Option<OwnedRoomId>>>,
     authorized_users: Arc<RwLock<HashMap<String, bool>>>,
     member_presence: Arc<RwLock<HashMap<String, MemberPresence>>>,
+    room_peer_tracker: Arc<RwLock<RoomPeerTracker>>,
+    dht_announcement_targets: Arc<RwLock<Option<DhtAnnouncementTargets>>>,
     room_updates: broadcast::Sender<RoomUpdate>,
     transfer_updates: broadcast::Sender<transfer::TransferProgress>,
     packet_receiver: PacketReceiver,
@@ -188,6 +201,8 @@ impl MatrixController {
         };
         let authorized_users = Arc::new(RwLock::new(authorized));
         let member_presence = Arc::new(RwLock::new(HashMap::<String, MemberPresence>::new()));
+        let room_peer_tracker = Arc::new(RwLock::new(RoomPeerTracker::default()));
+        let dht_announcement_targets = Arc::new(RwLock::new(None));
         let room_id = Arc::new(RwLock::new(None));
         let (room_updates, _) = broadcast::channel(256);
         let (transfer_updates, _) = broadcast::channel(256);
@@ -246,6 +261,8 @@ impl MatrixController {
         let membership_authorized = authorized_users.clone();
         let membership_presence = member_presence.clone();
         let membership_data_dir = data_dir.clone();
+        let membership_tracker = room_peer_tracker.clone();
+        let membership_dht_targets = dht_announcement_targets.clone();
         client.add_event_handler(
             move |_event: SyncRoomMemberEvent, room: matrix_sdk::room::Room| {
                 let active_room = membership_room.clone();
@@ -253,6 +270,8 @@ impl MatrixController {
                 let allowed = membership_authorized.clone();
                 let presences = membership_presence.clone();
                 let directory = membership_data_dir.clone();
+                let tracker = membership_tracker.clone();
+                let dht_targets = membership_dht_targets.clone();
                 async move {
                     let selected_room = active_room.read().ok().and_then(|id| id.clone());
                     if selected_room.as_deref() != Some(room.room_id()) {
@@ -260,6 +279,16 @@ impl MatrixController {
                     }
                     match collect_room_members(&room, &allowed, &presences, &directory).await {
                         Ok(members) => {
+                            let withdrawals = reconcile_room_peer_members(
+                                &tracker,
+                                room.room_id().as_str(),
+                                &members,
+                            );
+                            publish_membership_withdrawals(
+                                &dht_targets,
+                                room.room_id().as_str(),
+                                withdrawals,
+                            ).await;
                             let _ = updates.send(RoomUpdate::Members(members));
                         }
                         Err(error) => warn!(%error, "could not refresh Matrix room members"),
@@ -387,6 +416,8 @@ impl MatrixController {
             room_updates,
             transfer_updates,
             packet_receiver,
+            room_peer_tracker,
+            dht_announcement_targets,
             data_dir,
             downloads_dir,
         })
@@ -462,6 +493,7 @@ impl MatrixController {
         let room_id = self.current_room_id()?;
         let room = self.client.get_room(&room_id).context("selected room is not available")?;
         let members = self.refresh_room_members(&room).await?;
+        self.replay_dht_announcements().await?;
 
         // Matrix returns a backwards-paginated chunk newest-first. Reverse it for
         // normal top-to-bottom conversation order in the desktop window.
