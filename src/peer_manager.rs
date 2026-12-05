@@ -65,6 +65,35 @@ impl PeerDirectory {
   let r=self.records.entry(id.clone()).or_insert_with(||PeerRecord{peer_id:id,addresses:vec![],first_seen:now,last_seen:now,expires_at:now.saturating_add(ttl),trust:TrustLevel::Unknown,last_connected:None,last_latency_ms:None,consecutive_failures:0,retry_after:None});
   r.last_seen=now;r.expires_at=now.saturating_add(ttl);if !r.addresses.iter().any(|a|a==address){if r.addresses.len()==MAX_ADDRESSES{r.addresses.remove(0);}r.addresses.push(address.to_owned());}true
  }
+ pub fn replace_addresses(&mut self,id:&str,addresses:&[String],ttl:u64)->bool{
+  if id.parse::<libp2p::PeerId>().is_err()||addresses.is_empty()||addresses.len()>MAX_ADDRESSES
+   ||addresses.iter().any(|address|!valid_peer_address(address,id)){return false;}
+  if self.is_blocked(id){return false;}
+  if !self.records.contains_key(id)&&self.records.len()>=MAX_PEERS{
+   let oldest=self.records.values().filter(|record|record.trust!=TrustLevel::Blocked)
+    .min_by_key(|record|record.last_seen).map(|record|record.peer_id.clone());
+   if let Some(oldest)=oldest{self.records.remove(&oldest);}else{return false;}
+  }
+  let now=unix_time();
+  let record=self.records.entry(id.to_owned()).or_insert_with(||PeerRecord{
+   peer_id:id.to_owned(),addresses:Vec::new(),first_seen:now,last_seen:now,
+   expires_at:now.saturating_add(ttl),trust:TrustLevel::Unknown,last_connected:None,
+   last_latency_ms:None,consecutive_failures:0,retry_after:None
+  });
+  let mut unique=Vec::new();
+  for address in addresses{
+   if !unique.contains(address){unique.push(address.clone());}
+  }
+  record.addresses=unique;
+  record.last_seen=now;
+  record.expires_at=now.saturating_add(ttl);
+  record.retry_after=None;
+  true
+ }
+ pub fn untrusted_peer_ids(&self)->Vec<String>{
+  self.records.values().filter(|record|record.trust==TrustLevel::Unknown)
+   .map(|record|record.peer_id.clone()).collect()
+ }
  pub fn withdraw(&mut self,id:&str)->bool{
   if self.is_blocked(id){return false;}
   self.records.remove(id).is_some()
