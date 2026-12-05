@@ -1771,6 +1771,8 @@ async fn run_node(
                             discovery::RoomPeerUpdate::Snapshot { room_id, announcements } => {
                                 let now = unix_time();
                                 let mut next_peer_ids = HashSet::new();
+                                let mut next_peer_owners = HashMap::new();
+                                let mut next_peer_announcements = HashMap::new();
                                 for announcement in &announcements {
                                     if announcement.kind != discovery::AnnouncementKind::Announce
                                         || announcement.expires_at <= now
@@ -1780,9 +1782,17 @@ async fn run_node(
                                     let Ok(peer_id) = announcement.peer_id.parse::<libp2p::PeerId>() else {
                                         continue;
                                     };
-                                    if peer_id == *swarm.local_peer_id()
-                                        || peer_directory.is_blocked(&announcement.peer_id)
-                                    {
+                                    if peer_id == *swarm.local_peer_id() {
+                                        continue;
+                                    }
+                                    // Remember the signed room state even when a
+                                    // local block prevents it from becoming an active
+                                    // route. An explicit unblock can then restore this
+                                    // still-valid room record without waiting for the
+                                    // remote's next periodic announcement.
+                                    next_peer_owners.insert(peer_id, announcement.matrix_user_id.clone());
+                                    next_peer_announcements.insert(peer_id, announcement.clone());
+                                    if peer_directory.is_blocked(&announcement.peer_id) {
                                         continue;
                                     }
                                     next_peer_ids.insert(peer_id);
@@ -1836,17 +1846,20 @@ async fn run_node(
 
                                 active_room_id = Some(room_id.clone());
                                 active_room_peer_ids.clear();
-                                active_room_peer_owners.clear();
-                                active_room_announcements.clear();
+                                active_room_peer_owners = next_peer_owners;
+                                active_room_announcements = next_peer_announcements;
 
                                 // Apply the complete signed address list for every
-                                // currently announced peer. The DHT cache is a lease
-                                // mirror of this room snapshot, not an independent
-                                // authority for Matrix-connected operation.
+                                // currently announced and locally unblocked peer. The
+                                // DHT cache is a lease mirror of this room snapshot,
+                                // not an independent authority for Matrix-connected operation.
                                 for announcement in announcements {
                                     let Ok(peer_id) = announcement.peer_id.parse::<libp2p::PeerId>() else {
                                         continue;
                                     };
+                                    if peer_directory.is_blocked(&announcement.peer_id) {
+                                        continue;
+                                    }
                                     let applied = (BootstrapRouting {
                                         swarm: &mut swarm,
                                         peer_directory: &mut peer_directory,
@@ -1857,8 +1870,6 @@ async fn run_node(
                                     }).replace_room_announcement(&announcement, now);
                                     if let Some(peer_id) = applied.ok().flatten() {
                                         active_room_peer_ids.insert(peer_id);
-                                        active_room_peer_owners.insert(peer_id, announcement.matrix_user_id.clone());
-                                        active_room_announcements.insert(peer_id, announcement);
                                     }
                                 }
 
