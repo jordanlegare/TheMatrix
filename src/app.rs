@@ -1991,9 +1991,12 @@ fn format_duration(seconds: u64) -> String {
 }
 
 fn downloads_view(state: &App) -> Element<'_, Message> {
+    // Provider discovery is activity, but it is not yet a file transfer. Keep
+    // the transfer counter and progress list reserved for bytes being prepared
+    // or moved; the offer card reports its own live search state.
     let is_active = |phase: TransferPhase| matches!(
         phase,
-        TransferPhase::Preparing | TransferPhase::Discovering | TransferPhase::Transferring
+        TransferPhase::Preparing | TransferPhase::Transferring
     );
     let active_count = state.transfer_queue.iter().filter(|item| is_active(item.phase)).count();
     let completed_count = state.transfer_queue.iter()
@@ -2065,8 +2068,8 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                 ratio * 100.0
             );
             let peers = item.provider_count.map(|count| {
-                if count == 1 { "1 peer".to_owned() } else { format!("{count} peers") }
-            }).unwrap_or_else(|| "Peer count unavailable".to_owned());
+                if count == 1 { "1 provider".to_owned() } else { format!("{count} providers") }
+            }).unwrap_or_else(|| "Provider count pending".to_owned());
             let eta = transfer_eta_label(state, item);
             let progress_detail = if item.phase == TransferPhase::Transferring {
                 amount
@@ -2123,28 +2126,33 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
         let provider_count = progress.and_then(|item| item.provider_count);
         let phase = progress.map(|item| item.phase);
         let is_complete = phase == Some(TransferPhase::Complete);
+        let is_discovering = phase == Some(TransferPhase::Discovering);
         let is_downloading = phase.is_some_and(is_active);
         let status = if is_complete {
             "DOWNLOADED".to_owned()
         } else if is_downloading {
-            "IN PROGRESS".to_owned()
+            "DOWNLOADING".to_owned()
+        } else if is_discovering {
+            "SEARCHING FOR PEERS".to_owned()
         } else {
             match provider_count {
                 Some(0) => "NO PEERS FOUND".to_owned(),
-                Some(1) => "AVAILABLE · 1 PEER".to_owned(),
-                Some(count) => format!("AVAILABLE · {count} PEERS"),
+                Some(1) => "AVAILABLE · 1 PROVIDER".to_owned(),
+                Some(count) => format!("AVAILABLE · {count} PROVIDERS"),
                 None => "AVAILABILITY NOT CHECKED".to_owned(),
             }
         };
         let status_detail = if is_complete {
             "This file is already in your completed transfers.".to_owned()
         } else if is_downloading {
-            "A transfer for this file is already running.".to_owned()
+            "A file transfer is running. Newly discovered providers will be added to the live count.".to_owned()
+        } else if is_discovering {
+            "Searching Kademlia for peers advertising this file.".to_owned()
         } else {
             match provider_count {
                 Some(0) => "No peers are advertising this file right now. Search again to refresh availability.".to_owned(),
-                Some(1) => "One remote peer currently advertises this file.".to_owned(),
-                Some(count) => format!("{count} remote peers currently advertise this file."),
+                Some(1) => "One remote provider currently advertises this file.".to_owned(),
+                Some(count) => format!("{count} remote providers currently advertise this file."),
                 None => "Check peer availability or start a download to search the network.".to_owned(),
             }
         };
@@ -2154,7 +2162,12 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                 .style(container::rounded_box)
                 .into()
         } else if is_downloading {
-            container(text("In progress").size(11))
+            container(text("Downloading").size(11))
+                .padding([7, 10])
+                .style(container::rounded_box)
+                .into()
+        } else if is_discovering {
+            container(text("Searching…").size(11))
                 .padding([7, 10])
                 .style(container::rounded_box)
                 .into()
@@ -2295,7 +2308,7 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
             row![
                 column![
                     text("Downloads").size(26),
-                    text("Manage P2P transfers and discover files shared by peers in this room.").size(12),
+                    text("Live P2P transfers, provider discovery, and files shared by peers in this room.").size(12),
                     row![
                         container(text(p2p_status).size(10))
                             .padding([5, 9])
