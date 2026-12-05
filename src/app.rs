@@ -921,11 +921,12 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                     RoomUpdate::Timeline(entry) => {
                         append_timeline_entry(&mut state.room_timeline, entry);
                     }
-                    RoomUpdate::PeerOffer { sender, offer } => {
+                    RoomUpdate::PeerOffer { sender, offer, historical } => {
                         let item = RoomFileOffer { sender, offer };
                         let discovered = item.offer.clone();
                         upsert_room_offer(&mut state.peer_offers, item);
-                        if state.downloads_window.is_some()
+                        if !historical
+                            && state.downloads_window.is_some()
                             && auto_discovered_ids.insert(discovered.transfer_id.clone())
                         {
                             auto_discover_offers.push(discovered);
@@ -1057,7 +1058,10 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 && !auto_discover_offers.is_empty()
                 && let Some(dht) = state.dht.clone()
             {
-                return Task::batch(provider_discovery_tasks(dht, auto_discover_offers));
+                return Task::batch(provider_discovery_tasks(
+                    dht,
+                    auto_discover_offers.into_iter().rev().collect(),
+                ));
             }
         }
         Message::SendChat => {
@@ -2069,7 +2073,7 @@ fn upsert_room_offer(offers: &mut Vec<RoomFileOffer>, item: RoomFileOffer) -> bo
 }
 
 fn p2p_offers(state: &App) -> Vec<FileOffer> {
-    state.peer_offers.iter().map(|item| item.offer.clone()).collect()
+    state.peer_offers.iter().rev().map(|item| item.offer.clone()).collect()
 }
 
 fn provider_discovery_tasks(dht: DhtHandle, offers: Vec<FileOffer>) -> Vec<Task<Message>> {
@@ -2811,7 +2815,15 @@ mod downloads_tests {
 
         assert!(upsert_room_offer(&mut state.peer_offers, item.clone()));
         assert!(!upsert_room_offer(&mut state.peer_offers, item));
-        assert!(state.room_timeline.is_empty());
+        state.room_timeline.push(RoomTimelineEntry {
+            event_id: "$untrusted-timeline-offer".to_owned(),
+            sender: "@unapproved:example.org".to_owned(),
+            content: RoomTimelineContent::FileShared {
+                filename: "unapproved.bin".to_owned(),
+                total_bytes: 5_000,
+                p2p_offer: Some(test_offer("unapproved-transfer")),
+            },
+        });
 
         let offers = p2p_offers(&state);
         assert_eq!(offers.len(), 1);
