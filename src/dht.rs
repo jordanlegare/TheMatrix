@@ -515,10 +515,11 @@ fn merge_provider_results(
     providers: &HashSet<libp2p::PeerId>,
     address_map: &HashMap<libp2p::PeerId, Vec<Multiaddr>>,
     local_peer_id: &libp2p::PeerId,
+    blocked_peer_ids: &HashSet<String>,
 ) -> bool {
     let previous_count = state.providers.len();
     for provider in providers {
-        if provider == local_peer_id {
+        if provider == local_peer_id || blocked_peer_ids.contains(&provider.to_string()) {
             continue;
         }
         if !state.providers.contains(provider) {
@@ -1869,9 +1870,12 @@ async fn run_node(
                         result: kad::QueryResult::GetProviders(Ok(kad::GetProvidersOk::FoundProviders { providers, .. })),
                         ..
                     })) => {
+                        let blocked_provider_ids = peer_directory.blocked_peer_ids();
                         if let Some((offer, found)) = pending_discovery_queries.get_mut(&id) {
                             for provider in &providers {
-                                if provider != swarm.local_peer_id() {
+                                if provider != swarm.local_peer_id()
+                                    && !blocked_provider_ids.contains(&provider.to_string())
+                                {
                                     found.insert(*provider);
                                 }
                             }
@@ -1902,7 +1906,10 @@ async fn run_node(
                             // Do not create an empty DownloadState when Kademlia only
                             // reports the local node (or no remote peers). The terminal
                             // query event must still be able to retry or report zero.
-                            if !providers.iter().any(|provider| provider != swarm.local_peer_id()) {
+                            if !providers.iter().any(|provider| {
+                                provider != swarm.local_peer_id()
+                                    && !blocked_provider_ids.contains(&provider.to_string())
+                            }) {
                                 continue;
                             }
                             let records = swarm.behaviour_mut().kademlia.store_mut().providers(&provider_key(&offer.sha256, offer.protocol_version));
@@ -1943,7 +1950,13 @@ async fn run_node(
                             let Some(entry) = downloads.get_mut(&offer.transfer_id) else {
                                 continue;
                             };
-                            if merge_provider_results(entry, &providers, &address_map, swarm.local_peer_id()) {
+                            if merge_provider_results(
+                                entry,
+                                &providers,
+                                &address_map,
+                                swarm.local_peer_id(),
+                                &blocked_provider_ids,
+                            ) {
                                 let provider_count = entry.providers.len();
                                 // Kademlia may stream provider results over several
                                 // query-progress events. Publish every increase, not
