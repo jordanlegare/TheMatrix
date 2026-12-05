@@ -4512,7 +4512,7 @@ async fn recover_installed_matrix_fallbacks(
     Ok(recovered)
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct FallbackAcknowledgementJournal {
     keys: HashSet<(String, String, String)>,
     insertion_order: VecDeque<(String, String, String)>,
