@@ -4670,6 +4670,7 @@ mod tests {
         FileOffer {
             protocol_version: 2,
             transfer_id: transfer_id.to_owned(),
+            origin_room_id: None,
             filename: format!("{transfer_id}.bin"),
             total_bytes: encrypted_bytes.saturating_sub(16),
             encrypted_bytes,
@@ -5154,6 +5155,7 @@ mod tests {
         let offer = FileOffer {
             protocol_version: 3,
             transfer_id: transfer_id.clone(),
+            origin_room_id: None,
             filename: "partial-batch.bin".to_owned(),
             total_bytes: plaintext.len() as u64,
             encrypted_bytes: plaintext.len() as u64 + (2 * crate::crypto::GCM_TAG_LEN) as u64,
@@ -5244,6 +5246,7 @@ mod tests {
         let offer = FileOffer {
             protocol_version: 3,
             transfer_id: transfer_id.clone(),
+            origin_room_id: None,
             filename: "three-node.bin".to_owned(),
             total_bytes: plaintext.len() as u64,
             encrypted_bytes,
@@ -5445,6 +5448,7 @@ mod tests {
         let offer = FileOffer {
             protocol_version: 3,
             transfer_id: "provider-merge-test".to_owned(),
+            origin_room_id: None,
             filename: "providers.bin".to_owned(),
             total_bytes: 1,
             encrypted_bytes: 17,
