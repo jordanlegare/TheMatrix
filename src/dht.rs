@@ -831,6 +831,12 @@ struct WorkerChannels {
     transfer_updates: broadcast::Sender<transfer::TransferProgress>,
 }
 
+struct RetryProviderContext {
+    updates: broadcast::Sender<String>,
+    transfer_updates: broadcast::Sender<transfer::TransferProgress>,
+    command_sender: mpsc::Sender<Command>,
+}
+
 
 /// When enabled, only peers admitted through verified Matrix room discovery or
 /// explicit operator bootstrap entries may connect to this relay node. The gate
@@ -928,6 +934,11 @@ async fn run_node(
         transfer_updates,
         relay_server_enabled,
     } = channels;
+    let retry_context = RetryProviderContext {
+        updates: download_updates.clone(),
+        transfer_updates: transfer_updates.clone(),
+        command_sender: command_sender.clone(),
+    };
 
     // Reuse a stable libp2p identity so Matrix announcements remain bound to
     // the same peer across application restarts.
@@ -1533,13 +1544,13 @@ async fn run_node(
                                 pending_discovery_queries.clear();
 
                                 let affected_transfers: Vec<String> = downloads.iter()
-                                    .filter_map(|(transfer_id, state)| {
-                                        (state.providers.contains(&peer_id)
+                                    .filter(|&(transfer_id, state)| {
+                                        state.providers.contains(&peer_id)
                                             || pending_requests.values().any(|request| {
                                                 request.transfer_id == *transfer_id && request.provider == peer_id
-                                            }))
-                                        .then(|| transfer_id.clone())
+                                            })
                                     })
+                                    .map(|(transfer_id, _)| transfer_id.clone())
                                     .collect();
                                 for transfer_id in affected_transfers {
                                     let blocked_request = pending_requests.values()
@@ -1563,9 +1574,7 @@ async fn run_node(
                                         &mut downloads,
                                         &mut pending_requests,
                                         blocked_request,
-                                        &download_updates,
-                                        &transfer_updates,
-                                        &command_sender,
+                                        &retry_context,
                                         "blocked locally",
                                     );
                                 }
@@ -2248,11 +2257,11 @@ async fn run_node(
                                             }
                                             Err(error) => {
                                                 warn!(%error, provider = %pending.provider, "provider response failed validation or disk write");
-                                                retry_provider(&mut swarm, &mut downloads, &mut pending_requests, pending, &download_updates, &transfer_updates, &command_sender, "request failed");
+                                                retry_provider(&mut swarm, &mut downloads, &mut pending_requests, pending, &retry_context, "request failed");
                                             }
                                         }
                                     } else {
-                                        retry_provider(&mut swarm, &mut downloads, &mut pending_requests, pending, &download_updates, &transfer_updates, &command_sender, "request failed");
+                                        retry_provider(&mut swarm, &mut downloads, &mut pending_requests, pending, &retry_context, "request failed");
                                     }
                                 }
                             }
@@ -2270,9 +2279,7 @@ async fn run_node(
                                 &mut downloads,
                                 &mut pending_requests,
                                 pending,
-                                &download_updates,
-                                &transfer_updates,
-                                &command_sender,
+                                &retry_context,
                                 "request failed",
                             );
                         }
@@ -2559,9 +2566,7 @@ fn retry_provider(
     downloads: &mut HashMap<String, DownloadState>,
     pending: &mut HashMap<request_response::OutboundRequestId, PendingFileRequest>,
     failed_request: PendingFileRequest,
-    updates: &broadcast::Sender<String>,
-    transfer_updates: &broadcast::Sender<transfer::TransferProgress>,
-    command_sender: &mpsc::Sender<Command>,
+    context: &RetryProviderContext,
     reason: &str,
 ) {
     let transfer_id = failed_request.transfer_id.as_str();
@@ -2586,11 +2591,11 @@ fn retry_provider(
         state.next_chunk = 0;
 
         if !state.providers.is_empty() {
-            let _ = updates.send(format!(
+            let _ = context.updates.send(format!(
                 "Provider {failed_provider} is no longer usable ({reason}); continuing {} across remaining providers…",
                 state.offer.filename
             ));
-            let _ = transfer_updates.send(transfer::TransferProgress {
+            let _ = context.transfer_updates.send(transfer::TransferProgress {
                 transfer_id: state.offer.transfer_id.clone(),
                 filename: state.offer.filename.clone(),
                 direction: transfer::TransferDirection::Incoming,
@@ -2617,17 +2622,17 @@ fn retry_provider(
                 let fallback_allowed = automatic_fallback
                     && state.offer.total_bytes <= transfer::MATRIX_MAX_FILE_SIZE as u64;
                 downloads.remove(transfer_id);
-                let _ = updates.send(format!("No usable providers remain for {name}; verified partial chunks remain resumable."));
+                let _ = context.updates.send(format!("No usable providers remain for {name}; verified partial chunks remain resumable."));
                 if fallback_allowed {
-                    let sender = command_sender.clone();
+                    let sender = context.command_sender.clone();
                     let transfer_id = transfer_id.to_owned();
                     tokio::spawn(async move {
                         let _ = sender.send(Command::RequestMatrixFallback { transfer_id }).await;
                     });
                 } else if automatic_fallback {
-                    let _ = updates.send(format!("Matrix fallback is unavailable for {name} because it exceeds the 512 MiB limit."));
+                    let _ = context.updates.send(format!("Matrix fallback is unavailable for {name} because it exceeds the 512 MiB limit."));
                 }
-                let _ = transfer_updates.send(failed);
+                let _ = context.transfer_updates.send(failed);
             }
         }
     }
