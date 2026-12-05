@@ -1021,6 +1021,9 @@ impl BootstrapRouting<'_> {
             }
         }
         self.swarm.behaviour_mut().kademlia.remove_peer(&peer_id);
+        if let Some(admission) = self.swarm.behaviour_mut().peer_admission.as_mut() {
+            admission.disallow_peer(peer_id);
+        }
         let _ = self.swarm.disconnect_peer_id(peer_id);
         true
     }
@@ -1787,9 +1790,11 @@ async fn run_node(
                                     continue;
                                 }
                                 let current_owner = active_room_peer_owners.get(&peer_id);
-                                if current_owner.is_some_and(|owner| owner != &announcement.matrix_user_id) {
+                                if let Some(owner) = current_owner
+                                    && owner != &announcement.matrix_user_id
+                                {
                                     warn!(%peer_id, announced_by = %announcement.matrix_user_id,
-                                        current_owner = %current_owner.unwrap_or(&String::new()),
+                                        current_owner = %owner,
                                         "ignored Matrix peer update that conflicts with the active room owner");
                                     continue;
                                 }
@@ -2077,7 +2082,14 @@ async fn run_node(
             event = swarm.select_next_some() => {
                 match event {
                     libp2p::swarm::SwarmEvent::ConnectionEstablished { peer_id, endpoint, established_in, .. } => {
-                        if peer_directory.is_blocked(&peer_id.to_string()) {
+                        if peer_directory.is_blocked(&peer_id.to_string())
+                            || (matrix.is_some()
+                                && !peer_directory.is_trusted(&peer_id.to_string())
+                                && !active_room_peer_ids.contains(&peer_id))
+                        {
+                            // After Matrix is attached, room membership and signed
+                            // announcements are the allow-list for the libp2p overlay.
+                            // This also rejects dials that finish after a withdrawal.
                             let _ = swarm.disconnect_peer_id(peer_id);
                             continue;
                         }
