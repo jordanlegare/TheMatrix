@@ -179,6 +179,7 @@ pub struct App {
     dht_offline: bool,
     dht_attaching: bool,
     room_transition_pending: bool,
+    room_selection_changed: bool,
     shutting_down: bool,
 }
 
@@ -236,6 +237,7 @@ impl Default for App {
             dht_offline: false,
             dht_attaching: false,
             room_transition_pending: false,
+            room_selection_changed: false,
             shutting_down: false,
         }
     }
@@ -342,6 +344,7 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
                 // to its encrypted chat instead of asking the user to join manually.
                 state.room_id = room_id.clone();
                 state.room_id_copy_field = room_id;
+                state.room_selection_changed = true;
                 state.set_status("Automatically accepted a Matrix room invitation.".to_owned());
                 return Task::batch(vec![close_task, load_room_snapshot(state)]);
             }
@@ -673,6 +676,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             match result {
                 Ok(room_id) => {
                     state.room_id = room_id;
+                    state.room_selection_changed = true;
                     state.set_status("Private encrypted Matrix room created and selected.".to_owned());
                     return load_room_snapshot(state);
                 }
@@ -710,6 +714,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             }
             match result {
                 Ok(()) => {
+                    state.room_selection_changed = true;
                     state.set_status("Joined the selected room. Matrix E2EE is enabled.".to_owned());
                     return load_room_snapshot(state);
                 }
@@ -730,13 +735,16 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 }
 
                 let mut tasks = Vec::new();
-                if !state.dht_offline && let Some(dht) = state.dht.clone() {
-                    tasks.push(Task::perform(
-                        async move {
-                            dht.announce_peer().await.map_err(|error| format!("{error:#}"))
-                        },
-                        Message::RoomPeerAnnouncementPublished,
-                    ));
+                if state.room_selection_changed {
+                    state.room_selection_changed = false;
+                    if !state.dht_offline && let Some(dht) = state.dht.clone() {
+                        tasks.push(Task::perform(
+                            async move {
+                                dht.announce_peer().await.map_err(|error| format!("{error:#}"))
+                            },
+                            Message::RoomPeerAnnouncementPublished,
+                        ));
+                    }
                 }
                 if state.chat_window.is_none() {
                     tasks.push(open_window(
@@ -936,6 +944,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                         state.peer_connection_details.clear();
                         state.room_id = room_id.clone();
                         state.room_id_copy_field = room_id;
+                        state.room_selection_changed = true;
                         state.set_status("Automatically accepted the invitation and switched to the new encrypted room.".to_owned());
                         return load_room_snapshot(state);
                     }
