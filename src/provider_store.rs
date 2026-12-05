@@ -136,12 +136,22 @@ impl ProviderCatalog {
             bail!("encrypted provider snapshot length does not match its manifest");
         }
         let ciphertext_sha256 = hash_file(snapshot).await?;
-        self.entries.insert(offer.transfer_id.clone(), ProviderEntry {
+        let transfer_id = offer.transfer_id.clone();
+        let previous = self.entries.insert(transfer_id.clone(), ProviderEntry {
             offer,
             cache_file,
             ciphertext_sha256,
         });
-        self.save().await
+        if let Err(error) = self.save().await {
+            // Keep the in-memory view aligned with the last durable catalog.
+            if let Some(previous) = previous {
+                self.entries.insert(transfer_id, previous);
+            } else {
+                self.entries.remove(&transfer_id);
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub async fn save(&self) -> Result<()> {
