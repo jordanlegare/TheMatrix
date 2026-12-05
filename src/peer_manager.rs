@@ -177,4 +177,40 @@ pub fn retry_delay(failures:u32)->Duration{let e=failures.saturating_sub(1).min(
  let address=format!("/ip4/127.0.0.1/tcp/4001/p2p/{key}");
  assert!(d.remember(&address,600));assert_eq!(d.records().count(),1);
 }
+#[test]fn room_peer_snapshot_replaces_old_addresses_instead_of_accumulating_them(){
+ let mut d=PeerDirectory{path:PathBuf::from("unused"),records:HashMap::new()};
+ let key=libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string();
+ let old=format!("/ip4/203.0.113.1/tcp/4001/p2p/{key}");
+ let direct=format!("/ip4/203.0.113.2/tcp/4001/p2p/{key}");
+ let quic=format!("/ip6/2001:db8::2/udp/4001/quic-v1/p2p/{key}");
+ assert!(d.remember(&old,600));
+ assert!(d.replace_addresses(&key,&[direct.clone(),quic.clone()],900));
+ let record=d.records().find(|record|record.peer_id==key).expect("room peer record");
+ assert_eq!(record.addresses,vec![direct,quic]);
+ assert!(!record.addresses.contains(&old));
+}
+#[test]fn unknown_room_peer_leases_expire_but_explicit_trust_survives(){
+ let mut d=PeerDirectory{path:PathBuf::from("unused"),records:HashMap::new()};
+ let key=libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string();
+ let address=format!("/ip4/203.0.113.3/tcp/4001/p2p/{key}");
+ let now=unix_time();
+ assert!(d.replace_addresses(&key,&[address.clone()],10));
+ assert_eq!(d.expired_untrusted_peer_ids(now+11),vec![key.clone()]);
+ assert_eq!(d.expire(now+11),1);
+ assert_eq!(d.records().count(),0);
+
+ assert!(d.remember(&address,10));
+ assert!(d.set_trust(&key,TrustLevel::Trusted));
+ assert_eq!(d.expire(now+100),0);
+ assert!(d.is_trusted(&key));
+}
+#[test]fn blocked_room_peer_cannot_be_reintroduced_by_a_new_snapshot(){
+ let mut d=PeerDirectory{path:PathBuf::from("unused"),records:HashMap::new()};
+ let key=libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string();
+ let address=format!("/ip4/203.0.113.4/tcp/4001/p2p/{key}");
+ assert!(d.remember(&address,600));
+ assert!(d.remember_block(&key));
+ assert!(!d.replace_addresses(&key,&[address],900));
+ assert!(d.is_blocked(&key));
+}
 }
