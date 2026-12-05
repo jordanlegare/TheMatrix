@@ -92,6 +92,9 @@ pub struct FileOffer {
     #[serde(default = "default_file_offer_version")]
     pub protocol_version: u8,
     pub transfer_id: String,
+    /// Local Matrix room that supplied this offer; not part of the wire manifest.
+    #[serde(default)]
+    pub origin_room_id: Option<String>,
     pub filename: String,
     /// Original plaintext size.
     pub total_bytes: u64,
