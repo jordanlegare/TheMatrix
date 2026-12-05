@@ -3265,6 +3265,60 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use std::time::Duration;
 
+    #[test]
+    fn Matrix_room_membership_is_the_provider_allow_list_unless_locally_trusted() {
+        let peer_id = libp2p::identity::Keypair::generate_ed25519().public().to_peer_id();
+        let address = format!("/ip4/203.0.113.20/tcp/4001/p2p/{peer_id}");
+        let mut directory = PeerDirectory {
+            path: PathBuf::from("unused"),
+            records: HashMap::new(),
+        };
+        assert!(directory.remember(&address, discovery::ANNOUNCEMENT_TTL_SECS));
+
+        let active_room = HashSet::new();
+        assert!(peer_is_allowed_in_active_overlay(
+            &peer_id,
+            false,
+            &active_room,
+            &directory,
+        ));
+        assert!(!peer_is_allowed_in_active_overlay(
+            &peer_id,
+            true,
+            &active_room,
+            &directory,
+        ));
+
+        let room_peers = HashSet::from([peer_id]);
+        assert!(peer_is_allowed_in_active_overlay(
+            &peer_id,
+            true,
+            &room_peers,
+            &directory,
+        ));
+
+        assert!(directory.set_trust(
+            &peer_id.to_string(),
+            crate::peer_manager::TrustLevel::Blocked,
+        ));
+        assert!(!peer_is_allowed_in_active_overlay(
+            &peer_id,
+            true,
+            &room_peers,
+            &directory,
+        ));
+        assert!(directory.set_trust(
+            &peer_id.to_string(),
+            crate::peer_manager::TrustLevel::Trusted,
+        ));
+        assert!(peer_is_allowed_in_active_overlay(
+            &peer_id,
+            true,
+            &active_room,
+            &directory,
+        ));
+    }
+
     type TestFileTransfer = request_response::json::Behaviour<FileRequest, FileResponse>;
 
     async fn test_file_swarm() -> Result<(libp2p::Swarm<TestFileTransfer>, Multiaddr)> {
