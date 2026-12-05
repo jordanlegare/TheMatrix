@@ -2624,7 +2624,31 @@ async fn run_node(
                                             );
                                             continue;
                                         }
-                                        Err(error) => warn!(%error, transfer_id = %offer.transfer_id, "fully marked P2P partial could not be finalized; retrying missing chunks"),
+                                        Err(error) => {
+                                            warn!(%error, transfer_id = %offer.transfer_id, "fully marked P2P partial could not be finalized");
+                                            // A storage/install error does not make the already-authenticated
+                                            // chunks missing. Do not launch a provider query with an all-true
+                                            // bitmap (which has no chunks to schedule); expose a terminal
+                                            // failure so the user can retry after fixing the local issue.
+                                            if files.received_chunks.iter().all(|received| *received) {
+                                                let _ = download_updates.send(format!(
+                                                    "Could not finish saving {}: {error:#}. Retry the download after resolving the Downloads storage issue.",
+                                                    offer.filename
+                                                ));
+                                                let _ = transfer_updates.send(transfer::TransferProgress {
+                                                    transfer_id: offer.transfer_id.clone(),
+                                                    origin_room_id: offer.origin_room_id.clone(),
+                                                    filename: offer.filename.clone(),
+                                                    direction: transfer::TransferDirection::Incoming,
+                                                    phase: transfer::TransferPhase::Failed,
+                                                    completed_bytes: offer.total_bytes,
+                                                    total_bytes: offer.total_bytes,
+                                                    provider_count: None,
+                                                    sha256: Some(offer.sha256.clone()),
+                                                });
+                                                continue;
+                                            }
+                                        },
                                     }
                                 }
                                 Ok(_) => {}
@@ -3699,6 +3723,10 @@ async fn run_node(
                                         Ok(files) => Some(files),
                                         Err(error) => {
                                             warn!(%error, transfer_id = %offer.transfer_id, "could not prepare disk-backed P2P resume state");
+                                            let _ = download_updates.send(format!(
+                                                "Could not prepare the resumable download for {}: {error:#}. Check the Downloads directory, then retry the download.",
+                                                offer.filename
+                                            ));
                                             continue;
                                         }
                                     }
