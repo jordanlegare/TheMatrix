@@ -2132,6 +2132,16 @@ async fn run_node(
                         }).await;
                     }
                     Command::FallbackCompleted { transfer_id, sender, room_id } => {
+                        let acknowledgement_key = (transfer_id.clone(), sender.clone(), room_id.clone());
+                        if !fallback_send_attempts.contains_attempt_for(&acknowledgement_key) {
+                            warn!(
+                                %transfer_id,
+                                %sender,
+                                %room_id,
+                                "ignored unsolicited Matrix fallback completion acknowledgement without a prior send attempt"
+                            );
+                            continue;
+                        }
                         let previous_acknowledgements = fallback_acknowledgements.clone();
                         if fallback_acknowledgements.insert(
                             transfer_id.clone(),
@@ -4586,6 +4596,10 @@ struct FallbackSendAttemptJournal {
 }
 
 impl FallbackSendAttemptJournal {
+    fn contains_attempt_for(&self, key: &(String, String, String)) -> bool {
+        self.attempts_for(key) > 0
+    }
+
     fn attempts_for(&self, key: &(String, String, String)) -> u8 {
         self.attempts.get(key).copied().unwrap_or(0)
     }
@@ -5153,6 +5167,26 @@ mod tests {
 
         assert_eq!(journal.keys.len(), MAX_FALLBACK_ACKNOWLEDGEMENTS);
         assert_eq!(journal.insertion_order.len(), MAX_FALLBACK_ACKNOWLEDGEMENTS);
+    }
+
+    #[test]
+    fn fallback_acknowledgement_requires_a_send_attempt_for_that_recipient_and_room() {
+        let mut journal = FallbackSendAttemptJournal::default();
+        let key = (
+            uuid::Uuid::new_v4().to_string(),
+            "@alice:example.org".to_owned(),
+            "!room-a:example.org".to_owned(),
+        );
+        let other_room = (key.0.clone(), key.1.clone(), "!room-b:example.org".to_owned());
+        let other_recipient = (key.0.clone(), "@bob:example.org".to_owned(), key.2.clone());
+
+        assert!(!journal.contains_attempt_for(&key));
+        assert!(!journal.contains_attempt_for(&other_room));
+        assert!(!journal.contains_attempt_for(&other_recipient));
+        journal.record_attempt(key.clone());
+        assert!(journal.contains_attempt_for(&key));
+        assert!(!journal.contains_attempt_for(&other_room));
+        assert!(!journal.contains_attempt_for(&other_recipient));
     }
 
     #[test]
