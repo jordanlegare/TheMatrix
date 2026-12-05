@@ -1889,9 +1889,6 @@ async fn run_node(
                                 // DHT cache is a lease mirror of this room snapshot,
                                 // not an independent authority for Matrix-connected operation.
                                 for announcement in announcements {
-                                    let Ok(peer_id) = announcement.peer_id.parse::<libp2p::PeerId>() else {
-                                        continue;
-                                    };
                                     if peer_directory.is_blocked(&announcement.peer_id) {
                                         continue;
                                     }
