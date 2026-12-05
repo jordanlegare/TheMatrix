@@ -6,7 +6,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
     path::{Path, PathBuf},
     io::ErrorKind,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -39,6 +39,11 @@ use crate::{
 pub const DEFAULT_LISTEN_PORT: u16 = 4001;
 const MAX_ACTIVE_P2P_DOWNLOADS: usize = 4;
 const MAX_PENDING_MATRIX_FALLBACKS: usize = 1_000;
+const MAX_MATRIX_FALLBACK_SENDS_IN_FLIGHT: usize = 2;
+const MAX_QUEUED_MATRIX_FALLBACK_SENDS: usize = 128;
+const MAX_FALLBACK_SEND_HISTORY: usize = 1_000;
+const FALLBACK_SEND_COOLDOWN: Duration = Duration::from_secs(30);
+const MAX_FALLBACK_ACKNOWLEDGEMENTS: usize = 10_000;
 const MAX_PROVIDER_DISCOVERY_QUERIES: usize = 32;
 
 /// Resolve the configured TCP/UDP listener port once at startup.
@@ -4218,6 +4223,114 @@ async fn recover_installed_matrix_fallbacks(
     }
 
     Ok(recovered)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FallbackAcknowledgementJournal {
+    keys: HashSet<(String, String)>,
+    insertion_order: VecDeque<(String, String)>,
+}
+
+impl FallbackAcknowledgementJournal {
+    fn contains(&self, transfer_id: &str, recipient: &str) -> bool {
+        self.keys.contains(&(transfer_id.to_owned(), recipient.to_owned()))
+    }
+
+    fn insert(&mut self, transfer_id: String, recipient: String) -> bool {
+        let key = (transfer_id, recipient);
+        if !self.keys.insert(key.clone()) {
+            return false;
+        }
+        self.insertion_order.push_back(key);
+        while self.insertion_order.len() > MAX_FALLBACK_ACKNOWLEDGEMENTS {
+            if let Some(expired) = self.insertion_order.pop_front() {
+                self.keys.remove(&expired);
+            }
+        }
+        true
+    }
+}
+
+fn fallback_send_recently_started(
+    last_sent: &HashMap<(String, String), Instant>,
+    key: &(String, String),
+    now: Instant,
+) -> bool {
+    last_sent.get(key).is_some_and(|sent| now.saturating_duration_since(*sent) < FALLBACK_SEND_COOLDOWN)
+}
+
+fn remember_fallback_send(
+    last_sent: &mut HashMap<(String, String), Instant>,
+    key: (String, String),
+    now: Instant,
+) {
+    if last_sent.len() >= MAX_FALLBACK_SEND_HISTORY && !last_sent.contains_key(&key)
+        && let Some(oldest) = last_sent.iter()
+            .min_by_key(|(_, sent)| *sent)
+            .map(|(oldest, _)| oldest.clone())
+    {
+        last_sent.remove(&oldest);
+    }
+    last_sent.insert(key, now);
+}
+
+async fn load_fallback_acknowledgements(path: &Path) -> Result<FallbackAcknowledgementJournal> {
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(FallbackAcknowledgementJournal::default()),
+        Err(error) => return Err(error).context("could not read completed Matrix fallback acknowledgements"),
+    };
+    let entries: Vec<(String, String)> = serde_json::from_slice(&bytes)
+        .context("completed Matrix fallback acknowledgement journal is not valid JSON")?;
+    let mut journal = FallbackAcknowledgementJournal::default();
+    for (transfer_id, recipient) in entries {
+        if uuid::Uuid::parse_str(&transfer_id).is_ok()
+            && !recipient.trim().is_empty()
+            && recipient.len() <= 255
+        {
+            journal.insert(transfer_id, recipient);
+        }
+    }
+    Ok(journal)
+}
+
+async fn save_fallback_acknowledgements(
+    path: &Path,
+    journal: &FallbackAcknowledgementJournal,
+) -> Result<()> {
+    let mut entries = journal.insertion_order.iter().cloned().collect::<Vec<_>>();
+    entries.sort_unstable();
+    let bytes = serde_json::to_vec_pretty(&entries)
+        .context("could not serialize completed Matrix fallback acknowledgements")?;
+    let temporary = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+    tokio::fs::write(&temporary, bytes).await
+        .context("could not write completed Matrix fallback acknowledgement journal")?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(error) = std::fs::set_permissions(
+            &temporary,
+            std::fs::Permissions::from_mode(0o600),
+        ) {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(error).context("could not restrict fallback acknowledgement journal permissions");
+        }
+    }
+
+    #[cfg(windows)]
+    if tokio::fs::try_exists(path).await.unwrap_or(false) {
+        if let Err(error) = tokio::fs::remove_file(path).await {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(error).context("could not replace fallback acknowledgement journal");
+        }
+    }
+
+    if let Err(error) = tokio::fs::rename(&temporary, path).await {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(error).context("could not atomically update fallback acknowledgement journal");
+    }
+    Ok(())
 }
 
 async fn load_pending_matrix_fallback_ids(path: &Path) -> Result<HashMap<String, PendingMatrixFallback>> {
