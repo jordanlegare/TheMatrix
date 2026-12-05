@@ -4820,6 +4820,55 @@ mod tests {
     }
 
     #[test]
+    fn fallback_acknowledgements_are_scoped_to_transfer_and_recipient() {
+        let mut journal = FallbackAcknowledgementJournal::default();
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+
+        assert!(journal.insert(transfer_id.clone(), "@alice:example.org".to_owned()));
+        assert!(journal.contains(&transfer_id, "@alice:example.org"));
+        assert!(!journal.contains(&transfer_id, "@bob:example.org"));
+        assert!(!journal.insert(transfer_id.clone(), "@alice:example.org".to_owned()));
+
+        assert!(journal.insert(transfer_id.clone(), "@bob:example.org".to_owned()));
+        assert!(journal.contains(&transfer_id, "@bob:example.org"));
+    }
+
+    #[test]
+    fn fallback_acknowledgement_journal_is_bounded() {
+        let mut journal = FallbackAcknowledgementJournal::default();
+        for index in 0..=MAX_FALLBACK_ACKNOWLEDGEMENTS {
+            journal.insert(
+                uuid::Uuid::new_v4().to_string(),
+                format!("@user-{index}:example.org"),
+            );
+        }
+
+        assert_eq!(journal.keys.len(), MAX_FALLBACK_ACKNOWLEDGEMENTS);
+        assert_eq!(journal.insertion_order.len(), MAX_FALLBACK_ACKNOWLEDGEMENTS);
+    }
+
+    #[test]
+    fn fallback_sender_cooldown_prevents_duplicate_sends_until_retry_window() {
+        let now = Instant::now();
+        let key = ("transfer-id".to_owned(), "@peer:example.org".to_owned());
+        let mut last_sent = HashMap::new();
+
+        assert!(!fallback_send_recently_started(&last_sent, &key, now));
+        remember_fallback_send(&mut last_sent, key.clone(), now);
+        assert!(fallback_send_recently_started(&last_sent, &key, now));
+        assert!(fallback_send_recently_started(
+            &last_sent,
+            &key,
+            now + FALLBACK_SEND_COOLDOWN - Duration::from_millis(1),
+        ));
+        assert!(!fallback_send_recently_started(
+            &last_sent,
+            &key,
+            now + FALLBACK_SEND_COOLDOWN,
+        ));
+    }
+
+    #[test]
     fn fallback_completion_requires_the_original_digest_size_and_filename() {
         let expected = PendingMatrixFallback {
             transfer_id: "fallback-transfer".to_owned(),
