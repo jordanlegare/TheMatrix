@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 /// Install a fully verified temporary file without ever replacing an existing
 /// download. Prefer a same-filesystem hard link (atomic and no-clobber); fall
