@@ -33,6 +33,9 @@ use crate::{
     transfer::{self, PacketReceiver},
 };
 
+const DHT_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_BOOTSTRAP/1 ";
+const DHT_RELAY_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_RELAY/1 ";
+const DHT_CANDIDATE_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_CANDIDATE/1 ";
 const P2P_FALLBACK_REQUEST_PREFIX: &str = "THEMATRIX_P2P_FALLBACK/1 REQUEST ";
 const MAX_ROOM_HISTORY_REPLAY_PAGES: usize = 25;
 const ROOM_HISTORY_REPLAY_PAGE_SIZE: u32 = 100;
@@ -1132,31 +1135,6 @@ fn parse_p2p_fallback_request(body: &str) -> Option<String> {
     uuid::Uuid::parse_str(transfer_id).ok().map(|id| id.to_string())
 }
 
-fn parse_dht_room_event(body: &str, matrix_sender: &str) -> Option<(String, Option<String>)> {
-    if let Some(announcement) = discovery::verify_announcement(body, matrix_sender) {
-        return Some(announcement);
-    }
-
-    // Read legacy announcements during the migration window. New clients only
-    // publish signed discovery envelopes, while old clients can still seed them.
-    let payload = body
-        .strip_prefix(DHT_ANNOUNCEMENT_PREFIX)
-        .or_else(|| body.strip_prefix(DHT_RELAY_ANNOUNCEMENT_PREFIX))
-        .or_else(|| body.strip_prefix(DHT_CANDIDATE_ANNOUNCEMENT_PREFIX))?;
-    let line = payload.lines().next()?.trim();
-
-    if let Some(peer_id) = line.strip_prefix("OFFLINE ") {
-        let peer_id = peer_id.trim();
-        return (!peer_id.is_empty()).then(|| (peer_id.to_owned(), None));
-    }
-
-    let (_, peer_id) = line.rsplit_once("/p2p/")?;
-    if peer_id.is_empty() {
-        return None;
-    }
-    Some((peer_id.to_owned(), Some(line.to_owned())))
-}
-
 fn timeline_entry(event_id: String, sender: String, body: &str) -> Option<RoomTimelineEntry> {
     if let Some((filename, total_bytes)) = transfer::file_manifest(body) {
         // Retain the validated P2P offer for explicit downloads from the UI.
@@ -1279,8 +1257,34 @@ fn set_private_file_permissions(path: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MemberPresence, parse_dht_room_event};
-    const LEGACY_SENDER: &str = "@alice:example.org";
+    use super::{
+        MemberPresence, RoomMemberInfo, RoomPeerTracker, reconcile_room_peer_members,
+        record_room_peer_announcement,
+    };
+    use crate::discovery::{AnnouncementKind, VerifiedAnnouncement};
+    use std::{collections::{HashMap, HashSet}, sync::{Arc, RwLock}};
+
+    fn member(user_id: &str, joined: bool) -> RoomMemberInfo {
+        RoomMemberInfo {
+            user_id: user_id.to_owned(),
+            display_name: user_id.to_owned(),
+            membership: if joined { "joined" } else { "invited" }.to_owned(),
+            trusted: true,
+            presence: MemberPresence::Unknown,
+        }
+    }
+
+    fn announcement(user_id: &str, peer_id: &str) -> VerifiedAnnouncement {
+        VerifiedAnnouncement {
+            matrix_user_id: user_id.to_owned(),
+            peer_id: peer_id.to_owned(),
+            kind: AnnouncementKind::Announce,
+            addresses: vec![format!("/ip4/127.0.0.1/tcp/4001/p2p/{peer_id}")],
+            capabilities: vec!["kad".to_owned(), "file-transfer".to_owned()],
+            issued_at: 1,
+            expires_at: 901,
+        }
+    }
 
     #[test]
     fn maps_matrix_presence_without_conflating_unknown_with_offline() {
@@ -1291,59 +1295,86 @@ mod tests {
     }
 
     #[test]
-    fn parses_bootstrap_announcement() {
-        let address = "/ip4/203.0.113.10/tcp/4001/p2p/12D3KooWExamplePeerId";
-        let body = format!("THEMATRIX_DHT_BOOTSTRAP/1 {address}\nbootstrap node");
+    fn room_membership_revocation_withdraws_all_peer_ids_for_departed_user() {
+        let tracker = Arc::new(RwLock::new(RoomPeerTracker {
+            room_id: Some("!room:example.org".to_owned()),
+            joined_users: HashSet::from(["@alice:example.org".to_owned(), "@bob:example.org".to_owned()]),
+            peer_ids_by_user: HashMap::from([
+                ("@alice:example.org".to_owned(), HashSet::from(["peer-a".to_owned(), "peer-b".to_owned()])),
+                ("@bob:example.org".to_owned(), HashSet::from(["peer-c".to_owned()])),
+            ]),
+        }));
+
+        let withdrawn = reconcile_room_peer_members(
+            &tracker,
+            "!room:example.org",
+            &[member("@alice:example.org", true), member("@bob:example.org", false)],
+        );
+        let withdrawn_ids: HashSet<_> = withdrawn.into_iter().map(|record| record.peer_id).collect();
+        assert_eq!(withdrawn_ids, HashSet::from(["peer-c".to_owned()]));
         assert_eq!(
-            parse_dht_room_event(&body, LEGACY_SENDER),
-            Some(("12D3KooWExamplePeerId".to_owned(), Some(address.to_owned())))
+            tracker.read().expect("tracker lock").peer_ids_by_user.keys().cloned().collect::<HashSet<_>>(),
+            HashSet::from(["@alice:example.org".to_owned()])
         );
     }
 
     #[test]
-    fn parses_bootstrap_withdrawal() {
-        let body = "THEMATRIX_DHT_BOOTSTRAP/1 OFFLINE 12D3KooWExamplePeerId\nnode stopped";
+    fn switching_rooms_withdraws_every_peer_from_the_previous_room() {
+        let tracker = Arc::new(RwLock::new(RoomPeerTracker {
+            room_id: Some("!old:example.org".to_owned()),
+            joined_users: HashSet::from(["@alice:example.org".to_owned()]),
+            peer_ids_by_user: HashMap::from([
+                ("@alice:example.org".to_owned(), HashSet::from(["peer-a".to_owned(), "peer-b".to_owned()])),
+            ]),
+        }));
+
+        let withdrawn = reconcile_room_peer_members(
+            &tracker,
+            "!new:example.org",
+            &[member("@alice:example.org", true)],
+        );
+        let withdrawn_ids: HashSet<_> = withdrawn.into_iter().map(|record| record.peer_id).collect();
+        assert_eq!(withdrawn_ids, HashSet::from(["peer-a".to_owned(), "peer-b".to_owned()]));
+        let state = tracker.read().expect("tracker lock");
+        assert_eq!(state.room_id.as_deref(), Some("!new:example.org"));
+        assert!(state.peer_ids_by_user.is_empty());
+    }
+
+    #[test]
+    fn peer_events_are_accepted_only_for_a_joined_user_in_the_selected_room() {
+        let tracker = Arc::new(RwLock::new(RoomPeerTracker {
+            room_id: Some("!room:example.org".to_owned()),
+            joined_users: HashSet::from(["@alice:example.org".to_owned()]),
+            peer_ids_by_user: HashMap::new(),
+        }));
+        let mut record = announcement("@alice:example.org", "peer-a");
+        record_room_peer_announcement(&tracker, "!other:example.org", &record);
+        record_room_peer_announcement(&tracker, "!room:example.org", &record);
+        record.matrix_user_id = "@mallory:example.org".to_owned();
+        record_room_peer_announcement(&tracker, "!room:example.org", &record);
+
         assert_eq!(
-            parse_dht_room_event(body, LEGACY_SENDER),
-            Some(("12D3KooWExamplePeerId".to_owned(), None))
+            tracker.read().expect("tracker lock").peer_ids_by_user,
+            HashMap::from([("@alice:example.org".to_owned(), HashSet::from(["peer-a".to_owned()]))])
         );
     }
 
     #[test]
-    fn parses_relay_announcement_with_circuit_multiaddr() {
-        let address = "/ip4/203.0.113.20/tcp/4001/p2p/12D3KooWRelayPeer/p2p-circuit/p2p/12D3KooWClientPeer";
-        let body = format!("THEMATRIX_DHT_RELAY/1 {address}\nrelay fallback");
+    fn signed_withdrawal_removes_only_the_announced_peer() {
+        let tracker = Arc::new(RwLock::new(RoomPeerTracker {
+            room_id: Some("!room:example.org".to_owned()),
+            joined_users: HashSet::from(["@alice:example.org".to_owned()]),
+            peer_ids_by_user: HashMap::from([
+                ("@alice:example.org".to_owned(), HashSet::from(["peer-a".to_owned(), "peer-b".to_owned()])),
+            ]),
+        }));
+        let mut withdrawal = announcement("@alice:example.org", "peer-a");
+        withdrawal.kind = AnnouncementKind::Withdraw;
+        withdrawal.addresses.clear();
+        record_room_peer_announcement(&tracker, "!room:example.org", &withdrawal);
         assert_eq!(
-            parse_dht_room_event(&body, LEGACY_SENDER),
-            Some(("12D3KooWClientPeer".to_owned(), Some(address.to_owned())))
-        );
-    }
-
-    #[test]
-    fn relay_announcement_withdrawal_uses_peer_id() {
-        let body = "THEMATRIX_DHT_RELAY/1 OFFLINE 12D3KooWExamplePeerId\nnode stopped";
-        assert_eq!(
-            parse_dht_room_event(body, LEGACY_SENDER),
-            Some(("12D3KooWExamplePeerId".to_owned(), None))
-        );
-    }
-
-    #[test]
-    fn parses_candidate_announcement_as_a_dialable_peer() {
-        let address = "/ip4/203.0.113.30/tcp/4001/p2p/12D3KooWCandidatePeer";
-        let body = format!("THEMATRIX_DHT_CANDIDATE/1 {address}\ncandidate only");
-        assert_eq!(
-            parse_dht_room_event(&body, LEGACY_SENDER),
-            Some(("12D3KooWCandidatePeer".to_owned(), Some(address.to_owned())))
-        );
-    }
-
-    #[test]
-    fn ignores_invalid_bootstrap_messages() {
-        assert_eq!(parse_dht_room_event("ordinary room message", LEGACY_SENDER), None);
-        assert_eq!(
-            parse_dht_room_event("THEMATRIX_DHT_BOOTSTRAP/1 not-a-multiaddress", LEGACY_SENDER),
-            None
+            tracker.read().expect("tracker lock").peer_ids_by_user["@alice:example.org"],
+            HashSet::from(["peer-b".to_owned()])
         );
     }
 }
