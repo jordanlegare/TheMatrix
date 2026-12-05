@@ -2091,6 +2091,15 @@ async fn run_node(
                                         }
                                     }
                                 } else { false };
+                                if pending_fallback_offers.contains_key(&update.transfer_id)
+                                    && !fallback_seed_queued
+                                {
+                                    warn!(
+                                        transfer_id = %update.transfer_id,
+                                        "leaving completed Matrix fallback unacknowledged because its P2P seed handoff was not persisted"
+                                    );
+                                    continue;
+                                }
                                 let newly_completed = completed_transfer_ids.insert(update.transfer_id.clone());
                                 if let Err(error) = save_completed_transfer_ids(
                                     &completed_transfer_ids_path,
@@ -2378,6 +2387,18 @@ async fn run_node(
                     }
                     Command::DiscoverProviders { offer } => {
                         if completed_transfer_ids.contains(&offer.transfer_id) {
+                            if !provided_files.contains_key(&offer.transfer_id) {
+                                if let Err(error) = pending_download_seeds.enqueue_and_schedule(
+                                    offer.clone(),
+                                    &provided_files,
+                                    &downloads_dir,
+                                    &data_dir,
+                                    command_sender.clone(),
+                                    download_updates.clone(),
+                                ).await {
+                                    warn!(%error, transfer_id = %offer.transfer_id, "could not repair completed download's automatic seed registration");
+                                }
+                            }
                             let _ = transfer_updates.send(transfer::TransferProgress {
                                 transfer_id: offer.transfer_id.clone(),
                                 origin_room_id: None,
@@ -2475,6 +2496,59 @@ async fn run_node(
                             && !matrix.as_ref().map(|controller| controller.auto_download_enabled()).unwrap_or(offline_auto_download)
                         {
                             continue;
+                        }
+                        if !completed_transfer_ids.contains(&offer.transfer_id)
+                            && !provided_files.contains_key(&offer.transfer_id)
+                        {
+                            match crate::download_store::find_verified_existing_file(
+                                &downloads_dir,
+                                &offer.filename,
+                                offer.total_bytes,
+                                &offer.sha256,
+                            ).await {
+                                Ok(Some(_path)) => {
+                                    if let Err(error) = pending_download_seeds.enqueue_and_schedule(
+                                        offer.clone(),
+                                        &provided_files,
+                                        &downloads_dir,
+                                        &data_dir,
+                                        command_sender.clone(),
+                                        download_updates.clone(),
+                                    ).await {
+                                        warn!(%error, transfer_id = %offer.transfer_id, "verified completed file is installed but its seed handoff could not be persisted; leaving the offer eligible for replay");
+                                        continue;
+                                    }
+                                    completed_transfer_ids.insert(offer.transfer_id.clone());
+                                    if let Err(error) = save_completed_transfer_ids(
+                                        &completed_transfer_ids_path,
+                                        &completed_transfer_ids,
+                                    ).await {
+                                        warn!(%error, transfer_id = %offer.transfer_id, "recovered completed download but could not persist its receipt");
+                                    }
+                                    let _ = download_updates.send(format!(
+                                        "Recovered completed download {} and resumed automatic seeding.",
+                                        offer.filename
+                                    ));
+                                    let _ = transfer_updates.send(transfer::TransferProgress {
+                                        transfer_id: offer.transfer_id.clone(),
+                                        origin_room_id: offer.origin_room_id.clone(),
+                                        filename: offer.filename.clone(),
+                                        direction: transfer::TransferDirection::Incoming,
+                                        phase: transfer::TransferPhase::Complete,
+                                        completed_bytes: offer.total_bytes,
+                                        total_bytes: offer.total_bytes,
+                                        provider_count: None,
+                                        sha256: Some(offer.sha256.clone()),
+                                    });
+                                    continue;
+                                }
+                                Ok(None) => {}
+                                Err(error) => warn!(
+                                    %error,
+                                    transfer_id = %offer.transfer_id,
+                                    "could not check for a completed file left before its completion receipt"
+                                ),
+                            }
                         }
                         if completed_transfer_ids.contains(&offer.transfer_id) {
                             // Replayed offers can repair a prior seed attempt without
@@ -2591,7 +2665,7 @@ async fn run_node(
                             match resume_store::prepare(&downloads_dir, &offer).await {
                                 Ok(mut files) if files.received_chunks.iter().all(|received| *received) => {
                                     match resume_store::finalize(&downloads_dir, &offer, &mut files).await {
-                                        Ok(_path) => {
+                                        Ok(path) => {
                                             if let Err(error) = pending_download_seeds.enqueue_and_schedule(
                                                 offer.clone(),
                                                 &provided_files,
@@ -2601,6 +2675,22 @@ async fn run_node(
                                                 download_updates.clone(),
                                             ).await {
                                                 warn!(%error, transfer_id = %offer.transfer_id, "could not persist finalized download for automatic seeding");
+                                                let _ = download_updates.send(format!(
+                                                    "Download {} is verified, but automatic seeding could not be queued; its room offer will be replayed for recovery.",
+                                                    offer.filename
+                                                ));
+                                                let _ = transfer_updates.send(transfer::TransferProgress {
+                                                    transfer_id: offer.transfer_id.clone(),
+                                                    origin_room_id: offer.origin_room_id.clone(),
+                                                    filename: offer.filename.clone(),
+                                                    direction: transfer::TransferDirection::Incoming,
+                                                    phase: transfer::TransferPhase::Complete,
+                                                    completed_bytes: offer.total_bytes,
+                                                    total_bytes: offer.total_bytes,
+                                                    provider_count: None,
+                                                    sha256: Some(offer.sha256.clone()),
+                                                });
+                                                continue;
                                             }
                                             completed_transfer_ids.insert(offer.transfer_id.clone());
                                             if let Err(error) = save_completed_transfer_ids(
@@ -3959,7 +4049,7 @@ async fn run_node(
                                                             }
                                                         };
                                                         match result {
-                                                            Ok(_path) => {
+                                                            Ok(path) => {
                                                                 if let Err(error) = pending_download_seeds.enqueue_and_schedule(
                                                                     finished.offer.clone(),
                                                                     &provided_files,
@@ -3969,6 +4059,22 @@ async fn run_node(
                                                                     download_updates.clone(),
                                                                 ).await {
                                                                     warn!(%error, transfer_id = %finished.offer.transfer_id, "could not persist completed download for automatic seeding");
+                                                                    let _ = download_updates.send(format!(
+                                                                        "Download {} is verified, but automatic seeding could not be queued; its room offer will be replayed for recovery.",
+                                                                        finished.offer.filename
+                                                                    ));
+                                                                    let _ = transfer_updates.send(transfer::TransferProgress {
+                                                                        transfer_id: finished.offer.transfer_id.clone(),
+                                                                        origin_room_id: finished.offer.origin_room_id.clone(),
+                                                                        filename: finished.offer.filename.clone(),
+                                                                        direction: transfer::TransferDirection::Incoming,
+                                                                        phase: transfer::TransferPhase::Complete,
+                                                                        completed_bytes: finished.offer.total_bytes,
+                                                                        total_bytes: finished.offer.total_bytes,
+                                                                        provider_count: None,
+                                                                        sha256: Some(finished.offer.sha256.clone()),
+                                                                    });
+                                                                    continue;
                                                                 }
                                                                 completed_transfer_ids.insert(finished.offer.transfer_id.clone());
                                                                 if let Err(error) = save_completed_transfer_ids(&completed_transfer_ids_path, &completed_transfer_ids).await {
@@ -4631,8 +4737,18 @@ impl PendingDownloadSeeds {
         command_sender: mpsc::Sender<Command>,
         download_updates: broadcast::Sender<String>,
     ) -> Result<()> {
+        let transfer_id = offer.transfer_id.clone();
         self.enqueue(offer).await?;
-        self.schedule(provided_files, downloads_dir, data_dir, command_sender, download_updates).await
+        if let Err(error) = self.schedule(
+            provided_files,
+            downloads_dir,
+            data_dir,
+            command_sender,
+            download_updates,
+        ).await {
+            warn!(%error, %transfer_id, "pending completed-download seed is durable but could not be scheduled immediately");
+        }
+        Ok(())
     }
 
     async fn finish(&mut self, transfer_id: &str, success: bool) -> Result<()> {
