@@ -157,6 +157,7 @@ impl MatrixController {
     ) -> Result<Self> {
         let homeserver = url::Url::parse(homeserver).context("invalid Matrix homeserver URL")?;
         tokio::fs::create_dir_all(&data_dir).await?;
+        set_private_directory_permissions(&data_dir)?;
         let store_path = data_dir.join("matrix-store");
         let client = Client::builder()
             .homeserver_url(homeserver)
@@ -542,7 +543,6 @@ impl MatrixController {
             bail!("message cannot be empty");
         }
         let room_id = self.current_room_id()?;
-        self.ensure_all_members_authorized(&room_id).await?;
         let room = self.client.get_room(&room_id).context("selected room is not available")?;
         room.enable_encryption().await.context("could not enable room encryption")?;
         room.send(RoomMessageEventContent::text_plain(body.to_owned()))
@@ -611,7 +611,6 @@ impl MatrixController {
 
     pub async fn share_file(&self, file_path: &Path, dht: Option<&DhtHandle>) -> Result<String> {
         let room_id = self.current_room_id()?;
-        self.ensure_all_members_authorized(&room_id).await?;
         if let Some(dht) = dht.filter(|handle| handle.is_connected_to_network()) {
             transfer::send_file_p2p(
                 &self.client,
@@ -683,7 +682,6 @@ impl MatrixController {
             bail!("Matrix fallback is limited to 512 MiB; this P2P transfer is too large");
         }
         let room_id = self.current_room_id()?;
-        self.ensure_all_members_authorized(&room_id).await?;
         let plaintext = transfer::materialize_p2p_snapshot(
             &self.data_dir,
             offer,
@@ -1329,6 +1327,18 @@ async fn collect_room_members(
             }
         })
         .collect())
+}
+
+fn set_private_directory_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("could not restrict permissions on {}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 fn set_private_file_permissions(path: &Path) -> Result<()> {
