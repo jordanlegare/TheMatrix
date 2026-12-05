@@ -488,9 +488,10 @@ fn spawn_matrix_bridges(controller: MatrixController, command_sender: mpsc::Send
         }
     });
 
+    let fallback_commands = command_sender.clone();
     tokio::spawn(async move {
         while let Some((transfer_id, sender)) = fallback_rx.recv().await {
-            if command_sender.send(Command::FallbackRequested { transfer_id, sender }).await.is_err() { break; }
+            if fallback_commands.send(Command::FallbackRequested { transfer_id, sender }).await.is_err() { break; }
         }
     });
 
