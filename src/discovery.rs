@@ -210,21 +210,6 @@ pub fn verify_announcement_details(
 /// Capabilities this client understands for protocol v1.
 pub const SUPPORTED_CAPABILITIES: &[&str] = &["kad", "file-transfer", "relay", "quic"];
 
-/// Return the authenticated intersection between the remote announcement and
-/// this implementation's feature set. Unknown optional capabilities are
-/// ignored; Kademlia remains mandatory for discovery announcements.
-pub fn negotiated_capabilities(body: &str, matrix_sender: &str) -> Option<Vec<String>> {
-    let announcement = verify_announcement_details(body, matrix_sender)?;
-    if announcement.kind != AnnouncementKind::Announce || !announcement.lease_is_active() {
-        return Some(Vec::new());
-    }
-    Some(
-        announcement.capabilities.into_iter()
-            .filter(|capability| SUPPORTED_CAPABILITIES.contains(&capability.as_str()))
-            .collect(),
-    )
-}
-
 fn unix_time() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
