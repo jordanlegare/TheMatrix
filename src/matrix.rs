@@ -978,6 +978,16 @@ impl MatrixController {
             &self.member_presence,
             &self.data_dir,
         ).await?;
+        let withdrawals = reconcile_room_peer_members(
+            &self.room_peer_tracker,
+            room.room_id().as_str(),
+            &members,
+        );
+        publish_membership_withdrawals(
+            &self.dht_announcement_targets,
+            room.room_id().as_str(),
+            withdrawals,
+        ).await;
         let _ = self.room_updates.send(RoomUpdate::Members(members.clone()));
         Ok(members)
     }
@@ -1006,6 +1016,114 @@ impl MatrixController {
             .map_err(|_| anyhow::anyhow!("room state lock poisoned"))?
             .clone()
             .context("create or join an encrypted Matrix room first")
+    }
+}
+
+fn negotiated_peer_capabilities(announcement: &discovery::VerifiedAnnouncement) -> Vec<String> {
+    announcement.capabilities.iter()
+        .filter(|capability| discovery::SUPPORTED_CAPABILITIES.contains(&capability.as_str()))
+        .cloned()
+        .collect()
+}
+
+fn reconcile_room_peer_members(
+    tracker: &Arc<RwLock<RoomPeerTracker>>,
+    room_id: &str,
+    members: &[RoomMemberInfo],
+) -> Vec<discovery::VerifiedAnnouncement> {
+    let joined_users: HashSet<String> = members.iter()
+        .filter(|member| member.membership == "joined")
+        .map(|member| member.user_id.clone())
+        .collect();
+    let Ok(mut tracker) = tracker.write() else {
+        return Vec::new();
+    };
+    let mut withdrawn = Vec::new();
+
+    if tracker.room_id.as_deref() != Some(room_id) {
+        for (user_id, peer_ids) in tracker.peer_ids_by_user.drain() {
+            withdrawn.extend(peer_ids.into_iter().map(|peer_id| {
+                discovery::VerifiedAnnouncement::membership_withdrawal(
+                    user_id.clone(),
+                    peer_id,
+                )
+            }));
+        }
+    } else {
+        let departed_users: Vec<String> = tracker.peer_ids_by_user.keys()
+            .filter(|user_id| !joined_users.contains(*user_id))
+            .cloned()
+            .collect();
+        for user_id in departed_users {
+            if let Some(peer_ids) = tracker.peer_ids_by_user.remove(&user_id) {
+                withdrawn.extend(peer_ids.into_iter().map(|peer_id| {
+                    discovery::VerifiedAnnouncement::membership_withdrawal(
+                        user_id.clone(),
+                        peer_id,
+                    )
+                }));
+            }
+        }
+    }
+
+    tracker.room_id = Some(room_id.to_owned());
+    tracker.joined_users = joined_users;
+    withdrawn
+}
+
+fn record_room_peer_announcement(
+    tracker: &Arc<RwLock<RoomPeerTracker>>,
+    room_id: &str,
+    announcement: &discovery::VerifiedAnnouncement,
+) {
+    let Ok(mut tracker) = tracker.write() else {
+        return;
+    };
+    if tracker.room_id.as_deref() != Some(room_id)
+        || !tracker.joined_users.contains(&announcement.matrix_user_id)
+    {
+        return;
+    }
+
+    match announcement.kind {
+        discovery::AnnouncementKind::Announce => {
+            tracker.peer_ids_by_user
+                .entry(announcement.matrix_user_id.clone())
+                .or_default()
+                .insert(announcement.peer_id.clone());
+        }
+        discovery::AnnouncementKind::Withdraw => {
+            if let Some(peer_ids) = tracker.peer_ids_by_user.get_mut(&announcement.matrix_user_id) {
+                peer_ids.remove(&announcement.peer_id);
+                if peer_ids.is_empty() {
+                    tracker.peer_ids_by_user.remove(&announcement.matrix_user_id);
+                }
+            }
+        }
+    }
+}
+
+async fn publish_membership_withdrawals(
+    targets: &Arc<RwLock<Option<DhtAnnouncementTargets>>>,
+    room_id: &str,
+    withdrawals: Vec<discovery::VerifiedAnnouncement>,
+) {
+    if withdrawals.is_empty() {
+        return;
+    }
+    let sender = targets.read().ok().and_then(|targets| {
+        targets.as_ref().map(|targets| targets.peers.clone())
+    });
+    let Some(sender) = sender else {
+        return;
+    };
+    for announcement in withdrawals {
+        if sender.send(discovery::RoomPeerUpdate::Event {
+            room_id: room_id.to_owned(),
+            announcement,
+        }).await.is_err() {
+            break;
+        }
     }
 }
 
