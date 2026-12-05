@@ -654,7 +654,10 @@ impl MatrixController {
 
     pub async fn send_dht_announcement(&self, message: &str) -> Result<()> {
         let room_id = self.current_room_id()?;
-        self.ensure_all_members_authorized(&room_id).await?;
+        // This is an internal control-plane send from the DHT worker. Do not
+        // refresh room membership here: membership reconciliation can wait for
+        // an acknowledgement from that same worker, creating a worker/lock
+        // cycle that stalls chat sends and prevents shutdown from leaving the room.
         let room = self.client.get_room(&room_id).context("selected room is not available")?;
         room.enable_encryption().await?;
         room.send(RoomMessageEventContent::text_plain(message.to_owned()))
