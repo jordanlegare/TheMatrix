@@ -6,6 +6,18 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// Install a fully verified temporary file without ever replacing an existing
 /// download. Prefer a same-filesystem hard link (atomic and no-clobber); fall
 /// back to create_new plus a streamed copy on filesystems that do not support it.
+fn restrict_download_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("could not restrict permissions on {}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 pub async fn install_verified_file(
     temporary: &Path,
     downloads_dir: &Path,
@@ -15,6 +27,9 @@ pub async fn install_verified_file(
     tokio::fs::create_dir_all(downloads_dir)
         .await
         .context("could not create Downloads directory")?;
+    // Every output is decrypted plaintext. Restrict the source before creating
+    // a hard link so the final destination inherits owner-only permissions.
+    restrict_download_permissions(temporary)?;
 
     let safe_name = Path::new(filename)
         .file_name()
@@ -65,6 +80,10 @@ pub async fn install_verified_file(
                     .await
                 {
                     Ok(mut output) => {
+                        if let Err(error) = restrict_download_permissions(&destination) {
+                            let _ = tokio::fs::remove_file(&destination).await;
+                            return Err(error);
+                        }
                         let copy_result = async {
                             let mut input = tokio::fs::File::open(temporary)
                                 .await
@@ -129,6 +148,18 @@ mod tests {
         let second_path = second_result.expect("install second payload");
 
         assert_ne!(first_path, second_path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&first_path).expect("inspect first file").permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(&second_path).expect("inspect second file").permissions().mode() & 0o777,
+                0o600
+            );
+        }
         let first_saved = tokio::fs::read(&first_path).await.expect("read first saved file");
         let second_saved = tokio::fs::read(&second_path).await.expect("read second saved file");
         assert!(
