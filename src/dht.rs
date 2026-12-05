@@ -1,7 +1,7 @@
 #![allow(unreachable_code)]
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fmt,
     net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
     path::{Path, PathBuf},
@@ -3698,24 +3698,54 @@ async fn serve_file_request(
 }
 
 
-async fn load_completed_transfer_ids(path: &Path) -> Result<HashSet<String>> {
+const MAX_COMPLETED_TRANSFER_IDS: usize = 10_000;
+
+/// Bounded in-memory and on-disk receipts for completed or handed-off transfers.
+/// The ordered queue keeps the newest receipts while retaining the legacy JSON
+/// array format for migration from earlier releases.
+#[derive(Debug, Default)]
+struct CompletedTransferJournal {
+    ids: HashSet<String>,
+    insertion_order: VecDeque<String>,
+}
+
+impl CompletedTransferJournal {
+    fn contains(&self, transfer_id: &str) -> bool {
+        self.ids.contains(transfer_id)
+    }
+
+    fn insert(&mut self, transfer_id: String) -> bool {
+        if !self.ids.insert(transfer_id.clone()) {
+            return false;
+        }
+        self.insertion_order.push_back(transfer_id);
+        while self.insertion_order.len() > MAX_COMPLETED_TRANSFER_IDS {
+            if let Some(expired) = self.insertion_order.pop_front() {
+                self.ids.remove(&expired);
+            }
+        }
+        true
+    }
+}
+
+async fn load_completed_transfer_ids(path: &Path) -> Result<CompletedTransferJournal> {
     let bytes = match tokio::fs::read(path).await {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(CompletedTransferJournal::default()),
         Err(error) => return Err(error).context("could not read completed P2P transfer journal"),
     };
     let ids: Vec<String> = serde_json::from_slice(&bytes)
         .context("completed P2P transfer journal is not valid JSON")?;
-    Ok(ids
-        .into_iter()
-        .filter(|id| !id.trim().is_empty())
-        .collect())
+    let mut journal = CompletedTransferJournal::default();
+    for id in ids.into_iter().filter(|id| !id.trim().is_empty()) {
+        journal.insert(id);
+    }
+    Ok(journal)
 }
 
-async fn save_completed_transfer_ids(path: &Path, ids: &HashSet<String>) -> Result<()> {
-    let mut sorted_ids = ids.iter().cloned().collect::<Vec<_>>();
-    sorted_ids.sort_unstable();
-    let bytes = serde_json::to_vec_pretty(&sorted_ids)
+async fn save_completed_transfer_ids(path: &Path, ids: &CompletedTransferJournal) -> Result<()> {
+    let ordered_ids = ids.insertion_order.iter().cloned().collect::<Vec<_>>();
+    let bytes = serde_json::to_vec_pretty(&ordered_ids)
         .context("could not serialize completed P2P transfer IDs")?;
     let temporary = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
     tokio::fs::write(&temporary, bytes).await
@@ -3777,6 +3807,21 @@ mod tests {
             nonce_b64: String::new(),
             capability_b64: String::new(),
         }
+    }
+
+    #[test]
+    fn completed_transfer_journal_retains_only_the_newest_receipts() {
+        let mut journal = CompletedTransferJournal::default();
+        for index in 0..(MAX_COMPLETED_TRANSFER_IDS + 2) {
+            journal.insert(format!("transfer-{index}"));
+        }
+
+        assert_eq!(journal.ids.len(), MAX_COMPLETED_TRANSFER_IDS);
+        assert_eq!(journal.insertion_order.len(), MAX_COMPLETED_TRANSFER_IDS);
+        assert!(!journal.contains("transfer-0"));
+        assert!(!journal.contains("transfer-1"));
+        assert!(journal.contains(&format!("transfer-{MAX_COMPLETED_TRANSFER_IDS}")));
+        assert!(journal.contains(&format!("transfer-{}", MAX_COMPLETED_TRANSFER_IDS + 1)));
     }
 
     #[test]
