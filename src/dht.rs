@@ -4562,23 +4562,41 @@ fn remember_fallback_send(
     last_sent.insert(key, now);
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum StoredFallbackAcknowledgement {
+    RoomScoped((String, String, String)),
+    LegacyUnscoped((String, String)),
+}
+
 async fn load_fallback_acknowledgements(path: &Path) -> Result<FallbackAcknowledgementJournal> {
     let bytes = match tokio::fs::read(path).await {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(FallbackAcknowledgementJournal::default()),
         Err(error) => return Err(error).context("could not read completed Matrix fallback acknowledgements"),
     };
-    let entries: Vec<(String, String, String)> = serde_json::from_slice(&bytes)
+    let entries: Vec<StoredFallbackAcknowledgement> = serde_json::from_slice(&bytes)
         .context("completed Matrix fallback acknowledgement journal is not valid JSON")?;
     let mut journal = FallbackAcknowledgementJournal::default();
-    for (transfer_id, recipient, room_id) in entries {
-        if uuid::Uuid::parse_str(&transfer_id).is_ok()
-            && !recipient.trim().is_empty()
-            && recipient.len() <= 255
-            && !room_id.trim().is_empty()
-            && room_id.len() <= 255
-        {
-            journal.insert(transfer_id, recipient, room_id);
+    for entry in entries {
+        match entry {
+            StoredFallbackAcknowledgement::RoomScoped((transfer_id, recipient, room_id))
+                if uuid::Uuid::parse_str(&transfer_id).is_ok()
+                    && !recipient.trim().is_empty()
+                    && recipient.len() <= 255
+                    && !room_id.trim().is_empty()
+                    && room_id.len() <= 255 =>
+            {
+                journal.insert(transfer_id, recipient, room_id);
+            }
+            StoredFallbackAcknowledgement::LegacyUnscoped((transfer_id, recipient)) => {
+                warn!(
+                    %transfer_id,
+                    %recipient,
+                    "ignored legacy Matrix fallback acknowledgement without room provenance"
+                );
+            }
+            _ => {}
         }
     }
     Ok(journal)
