@@ -1742,7 +1742,6 @@ async fn run_node(
                             discovery::RoomPeerUpdate::Snapshot { room_id, announcements } => {
                                 let now = unix_time();
                                 let mut next_peer_ids = HashSet::new();
-                                let mut next_peer_owners = HashMap::new();
                                 for announcement in &announcements {
                                     if announcement.kind != discovery::AnnouncementKind::Announce
                                         || announcement.expires_at <= now
@@ -1758,7 +1757,6 @@ async fn run_node(
                                         continue;
                                     }
                                     next_peer_ids.insert(peer_id);
-                                    next_peer_owners.insert(peer_id, announcement.matrix_user_id.clone());
                                 }
 
                                 // Remove peers from the old room and cached unknown
@@ -1771,6 +1769,23 @@ async fn run_node(
                                         && !next_peer_ids.contains(&peer_id)
                                     {
                                         stale_peer_ids.insert(peer_id);
+                                    }
+                                }
+                                // Connections and in-flight dials established before
+                                // the Matrix snapshot may not yet have peer-cache records.
+                                for peer_id_text in connected_peer_ids.iter() {
+                                    if let Ok(peer_id) = peer_id_text.parse::<libp2p::PeerId>()
+                                        && !next_peer_ids.contains(&peer_id)
+                                        && !peer_directory.is_trusted(peer_id_text)
+                                    {
+                                        stale_peer_ids.insert(peer_id);
+                                    }
+                                }
+                                for peer_id in &bootstrap_ids {
+                                    if !next_peer_ids.contains(peer_id)
+                                        && !peer_directory.is_trusted(&peer_id.to_string())
+                                    {
+                                        stale_peer_ids.insert(*peer_id);
                                     }
                                 }
                                 let mut removed_connection = false;
