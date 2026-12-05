@@ -118,6 +118,7 @@ pub enum TransferPhase {
     Transferring,
     Available,
     Unavailable,
+    FallbackPending,
     Offered,
     Complete,
     Failed,
