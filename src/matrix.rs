@@ -63,6 +63,13 @@ pub struct RoomFileOffer {
     pub offer: transfer::FileOffer,
 }
 
+#[derive(Debug, Clone)]
+pub struct RoomPeerInfo {
+    pub user_id: String,
+    pub peer_id: String,
+    pub capabilities: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InviteStatus {
     Invited,
@@ -109,7 +116,8 @@ pub struct RoomSnapshot {
 #[derive(Debug, Clone)]
 pub enum RoomUpdate {
     Timeline(RoomTimelineEntry),
-    PeerOffer { sender: String, offer: transfer::FileOffer, historical: bool },
+    PeerOffer { sender: String, offer: transfer::FileOffer },
+    PeerSnapshot(Vec<RoomPeerInfo>),
     Members(Vec<RoomMemberInfo>),
     MemberPresence { user_id: String, presence: MemberPresence },
     PeerAnnouncement { user_id: String, peer_id: String, online: bool, capabilities: Vec<String> },
@@ -867,7 +875,6 @@ impl MatrixController {
                         let _ = room_updates.send(RoomUpdate::PeerOffer {
                             sender: user_id,
                             offer: offer.clone(),
-                            historical: false,
                         });
                         if packet_receiver.auto_download_enabled() {
                             let _ = offers.send(offer).await;
@@ -979,12 +986,6 @@ impl MatrixController {
                             .or_default().insert(announcement.peer_id.clone());
                         announcements.push(announcement.clone());
                     }
-                    let _ = self.room_updates.send(RoomUpdate::PeerAnnouncement {
-                        user_id,
-                        peer_id: announcement.peer_id.clone(),
-                        online,
-                        capabilities,
-                    });
                 } else if own_user.as_deref() != Some(user_id.as_str())
                     && let Some(transfer_id) = parse_p2p_fallback_request(body)
                 {
@@ -1012,6 +1013,12 @@ impl MatrixController {
         // The pages were read newest-first. Keep the inventory in chronological
         // order so later live offers can evict the oldest entries from its front.
         replayed_offers.reverse();
+
+        let peer_snapshot = announcements.iter().map(|announcement| RoomPeerInfo {
+            user_id: announcement.matrix_user_id.clone(),
+            peer_id: announcement.peer_id.clone(),
+            capabilities: negotiated_peer_capabilities(announcement),
+        }).collect::<Vec<_>>();
 
         // This is a replacement, not an additive replay. A selected-room change
         // must remove peers left over from the previous room before dialing the
@@ -1049,13 +1056,9 @@ impl MatrixController {
             }
         }
 
-        for item in &replayed_offers {
-            let _ = self.room_updates.send(RoomUpdate::PeerOffer {
-                sender: item.sender.clone(),
-                offer: item.offer.clone(),
-                historical: true,
-            });
-        }
+        // Replace the UI's peer list in one event. Replaying hundreds of signed
+        // announcements individually can overflow the 256-event broadcast ring.
+        let _ = self.room_updates.send(RoomUpdate::PeerSnapshot(peer_snapshot));
         Ok((members, replayed_offers))
     }
 
