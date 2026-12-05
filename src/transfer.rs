@@ -143,7 +143,9 @@ pub struct TransferProgress {
     pub sha256: Option<String>,
 }
 
-const MAX_TRANSFER_STATUS_SNAPSHOT: usize = 120;
+// Keep enough terminal Matrix receive receipts for the bounded fallback outbox
+// so a lagging DHT bridge can still recover completion acknowledgements.
+const MAX_TRANSFER_STATUS_SNAPSHOT: usize = 1_024;
 
 /// Broadcasts low-latency transfer progress while retaining a bounded latest
 /// state per transfer so consumers can recover after broadcast lag.
