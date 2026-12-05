@@ -1139,6 +1139,7 @@ pub async fn send_file_p2p_v2(
     let offer = FileOffer {
         protocol_version: 2,
         transfer_id: transfer_id.clone(),
+        origin_room_id: None,
         filename,
         total_bytes,
         encrypted_bytes,
@@ -1267,6 +1268,7 @@ pub async fn send_file_p2p(
     let offer = FileOffer {
         protocol_version: 3,
         transfer_id: transfer_id.clone(),
+        origin_room_id: None,
         filename: filename.clone(),
         total_bytes,
         encrypted_bytes,
@@ -1897,6 +1899,7 @@ mod tests {
         let offer = FileOffer {
             protocol_version: 3,
             transfer_id: "v3-manifest-roundtrip".to_owned(),
+            origin_room_id: None,
             filename: "two-chunks.bin".to_owned(),
             total_bytes,
             encrypted_bytes,
@@ -2029,6 +2032,7 @@ mod tests {
         let offer = FileOffer {
             protocol_version: 3,
             transfer_id: transfer_id.clone(),
+            origin_room_id: None,
             filename: "stream.bin".to_owned(),
             total_bytes: plaintext.len() as u64,
             encrypted_bytes: plaintext.len() as u64 + GCM_TAG_LEN as u64,
@@ -2165,6 +2169,7 @@ mod tests {
         let offer = FileOffer {
             protocol_version: 2,
             transfer_id: "bounded-v2-test".to_owned(),
+            origin_room_id: None,
             filename: "bounded-file.bin".to_owned(),
             total_bytes,
             encrypted_bytes,
