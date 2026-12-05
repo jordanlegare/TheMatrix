@@ -555,6 +555,34 @@ fn active_download_slots_used(
     transfer_ids.len()
 }
 
+fn active_v2_buffer_bytes(
+    downloads: &HashMap<String, DownloadState>,
+    pending_offer_queries: &HashMap<kad::QueryId, (FileOffer, u8, bool)>,
+    pending_room_offers: &[(FileOffer, u8, bool)],
+) -> u64 {
+    // Reservations follow transfer IDs across the lookup-to-download transition,
+    // so a query and its DownloadState are never counted twice.
+    let mut reservations = HashMap::<String, u64>::new();
+    for (transfer_id, state) in downloads {
+        if state.offer.protocol_version == 2 {
+            reservations.insert(transfer_id.clone(), state.offer.encrypted_bytes);
+        }
+    }
+    for (offer, _, _) in pending_offer_queries.values() {
+        if offer.protocol_version == 2 {
+            reservations.entry(offer.transfer_id.clone())
+                .or_insert(offer.encrypted_bytes);
+        }
+    }
+    for (offer, _, _) in pending_room_offers {
+        if offer.protocol_version == 2 {
+            reservations.entry(offer.transfer_id.clone())
+                .or_insert(offer.encrypted_bytes);
+        }
+    }
+    reservations.values().fold(0_u64, |total, bytes| total.saturating_add(*bytes))
+}
+
 /// Merge one incremental Kademlia result into a transfer's distinct remote
 /// provider set. Returns true only when a new remote provider was added.
 fn merge_provider_results(
@@ -1809,6 +1837,31 @@ async fn run_node(
                                 offer.filename
                             ));
                             continue;
+                        }
+                        if offer.protocol_version == 2 {
+                            let reserved = active_v2_buffer_bytes(
+                                &downloads,
+                                &pending_offer_queries,
+                                &pending_room_offers,
+                            );
+                            if offer.encrypted_bytes
+                                > transfer::MAX_P2P_V2_BUFFER_BYTES.saturating_sub(reserved)
+                            {
+                                let _ = transfer_updates.send(transfer::TransferProgress {
+                                    transfer_id: offer.transfer_id.clone(),
+                                    filename: offer.filename.clone(),
+                                    direction: transfer::TransferDirection::Incoming,
+                                    phase: transfer::TransferPhase::Failed,
+                                    completed_bytes: 0,
+                                    total_bytes: offer.total_bytes,
+                                    provider_count: None,
+                                });
+                                let _ = download_updates.send(format!(
+                                    "Legacy P2P v2 memory budget is full; retry {} after another legacy transfer finishes.",
+                                    offer.filename
+                                ));
+                                continue;
+                            }
                         }
                         if matrix.is_some() && active_room_id.is_none() {
                             pending_room_offers.push((offer, attempt, manual));
