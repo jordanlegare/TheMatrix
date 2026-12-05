@@ -792,8 +792,9 @@ impl PacketReceiver {
                         provider_count: None,
                         sha256: None,
                     };
-                    self.transfers.lock().await.insert(transfer_id, incoming);
-                    let _ = self.transfer_updates.send(update);
+                    if self.register_incoming_transfer(incoming).await? {
+                        let _ = self.transfer_updates.send(update);
+                    }
                 }
                 LegacyWirePacket::Chunk {
                     transfer_id,
@@ -1890,6 +1891,25 @@ mod tests {
         format!("{PACKET_PREFIX}{}", serde_json::to_string(&packet).expect("serialize Matrix manifest"))
     }
 
+    fn legacy_matrix_manifest_body(transfer_id: &str, total_bytes: u64) -> String {
+        let total_chunks = (total_bytes as usize).max(1).div_ceil(CHUNK_SIZE) as u32;
+        let packet = LegacyWirePacket::Manifest {
+            transfer_id: transfer_id.to_owned(),
+            filename: format!("{transfer_id}.bin"),
+            total_bytes,
+            total_chunks,
+            sha256: "0".repeat(64),
+            key_b64: STANDARD.encode([0_u8; 32]),
+            nonce_prefix_b64: STANDARD.encode([0_u8; 4]),
+            p2p: false,
+            capability_b64: None,
+        };
+        format!(
+            "{LEGACY_PACKET_PREFIX}{}",
+            serde_json::to_string(&packet).expect("serialize legacy Matrix manifest")
+        )
+    }
+
     #[tokio::test]
     async fn matrix_receiver_bounds_active_transfers_and_releases_reservations() {
         let updates = TransferUpdateHub::new(16);
@@ -1909,6 +1929,64 @@ mod tests {
         receiver.set_auto_download(false).await;
         assert!(receiver.transfers.lock().await.is_empty());
         assert_eq!(receiver.reserved_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn legacy_matrix_manifests_obey_the_active_transfer_limit() {
+        let receiver = PacketReceiver::new(
+            std::env::temp_dir().join(format!("thematrix-legacy-active-{}", uuid::Uuid::new_v4())),
+            true,
+            TransferUpdateHub::new(16),
+        );
+
+        for index in 0..MAX_ACTIVE_MATRIX_TRANSFERS {
+            receiver.accept_body(&legacy_matrix_manifest_body(&format!("legacy-{index}"), 0))
+                .await.expect("register legacy transfer within active limit");
+        }
+        assert_eq!(receiver.transfers.lock().await.len(), MAX_ACTIVE_MATRIX_TRANSFERS);
+        assert!(receiver.accept_body(&legacy_matrix_manifest_body("legacy-over-limit", 0)).await.is_err());
+
+        receiver.set_auto_download(false).await;
+        assert!(receiver.transfers.lock().await.is_empty());
+        assert_eq!(receiver.reserved_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn legacy_matrix_manifests_obey_the_aggregate_memory_budget() {
+        let receiver = PacketReceiver::new(
+            std::env::temp_dir().join(format!("thematrix-legacy-memory-{}", uuid::Uuid::new_v4())),
+            true,
+            TransferUpdateHub::new(16),
+        );
+        // These manifests reserve logical receive capacity but do not allocate
+        // their full-file buffers until authenticated chunks arrive.
+        let large_size = 300_u64 * 1024 * 1024;
+        receiver.accept_body(&legacy_matrix_manifest_body("legacy-large-a", large_size))
+            .await.expect("first legacy transfer fits the shared budget");
+        assert!(receiver.accept_body(&legacy_matrix_manifest_body("legacy-large-b", large_size)).await.is_err());
+        assert_eq!(receiver.transfers.lock().await.len(), 1);
+        assert_eq!(receiver.reserved_bytes.load(Ordering::Relaxed), large_size);
+
+        receiver.set_auto_download(false).await;
+        assert_eq!(receiver.reserved_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn duplicate_legacy_matrix_manifests_do_not_replace_reserved_receive_state() {
+        let receiver = PacketReceiver::new(
+            std::env::temp_dir().join(format!("thematrix-legacy-duplicate-{}", uuid::Uuid::new_v4())),
+            true,
+            TransferUpdateHub::new(16),
+        );
+        receiver.accept_body(&legacy_matrix_manifest_body("legacy-duplicate", 17))
+            .await.expect("register original legacy transfer");
+        receiver.accept_body(&legacy_matrix_manifest_body("legacy-duplicate", 29))
+            .await.expect("ignore duplicate legacy transfer ID");
+
+        let transfers = receiver.transfers.lock().await;
+        assert_eq!(transfers.len(), 1);
+        assert_eq!(transfers["legacy-duplicate"].total_bytes, 17);
+        assert_eq!(receiver.reserved_bytes.load(Ordering::Relaxed), 17);
     }
 
     #[tokio::test]
