@@ -1947,10 +1947,10 @@ async fn run_node(
                             // The caller created this uniquely named encrypted snapshot
                             // for this registration attempt. Do not leave it orphaned
                             // when the persistent catalog rejects or cannot save it.
-                            if let Err(cleanup_error) = tokio::fs::remove_file(&cleanup_path).await {
-                                if cleanup_error.kind() != ErrorKind::NotFound {
-                                    warn!(%cleanup_error, path = %cleanup_path.display(), "could not remove unregistered provider snapshot");
-                                }
+                            if let Err(cleanup_error) = tokio::fs::remove_file(&cleanup_path).await
+                                && cleanup_error.kind() != ErrorKind::NotFound
+                            {
+                                warn!(%cleanup_error, path = %cleanup_path.display(), "could not remove unregistered provider snapshot");
                             }
                         }
                         let _ = completed.send(result);
@@ -2444,13 +2444,14 @@ async fn run_node(
                                 });
                             continue;
                         }
-                        if manual && fallback_pending_ids.remove(&offer.transfer_id).is_some() {
-                            if let Err(error) = save_pending_matrix_fallback_ids(
+                        if manual
+                            && fallback_pending_ids.remove(&offer.transfer_id).is_some()
+                            && let Err(error) = save_pending_matrix_fallback_ids(
                                 &fallback_pending_ids_path,
                                 &fallback_pending_ids,
-                            ).await {
-                                warn!(%error, transfer_id = %offer.transfer_id, "could not persist manual P2P override");
-                            }
+                            ).await
+                        {
+                            warn!(%error, transfer_id = %offer.transfer_id, "could not persist manual P2P override");
                         }
                         if downloads.contains_key(&offer.transfer_id)
                             || pending_offer_queries.values().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id)
