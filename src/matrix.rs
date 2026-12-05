@@ -1048,7 +1048,7 @@ impl MatrixController {
         publish_room_peer_withdrawals(&self.room_updates, &withdrawals);
         publish_membership_withdrawals(
             &self.dht_announcement_targets,
-            room.room_id().as_str(),
+            room.room_id().as_ref(),
             withdrawals,
         ).await;
         let _ = self.room_updates.send(RoomUpdate::Members(members.clone()));
