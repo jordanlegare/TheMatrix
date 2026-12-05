@@ -1900,7 +1900,7 @@ async fn run_node(
         tokio::select! {
             _ = connection_snapshot_timer.tick() => {
                 refresh_connection_watch_state(
-                    swarm.connected_peers(),
+                    swarm.connected_peers().cloned(),
                     matrix.is_some(),
                     &active_room_peer_ids,
                     &peer_directory,
