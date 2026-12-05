@@ -930,10 +930,7 @@ impl BootstrapRouting<'_> {
         }
 
         if self.peer_directory.remember(address, ttl) && manually_trusted {
-            self.peer_directory.set_trust(
-                &peer_id.to_string(),
-                crate::peer_manager::TrustLevel::Trusted,
-            );
+            self.peer_directory.mark_explicit_bootstrap(&peer_id.to_string());
         }
         if let Some(admission) = self.swarm.behaviour_mut().peer_admission.as_mut() {
             admission.allow_peer(peer_id);
@@ -2139,10 +2136,10 @@ async fn run_node(
                                 }
                             } else {
                                 let room_announcement = active_room_announcements.get(&peer_id).cloned();
-                                let restored_trust = if room_announcement.is_some() {
-                                    crate::peer_manager::TrustLevel::Unknown
-                                } else {
+                                let restored_trust = if peer_directory.is_explicit_bootstrap(&peer_id.to_string()) {
                                     crate::peer_manager::TrustLevel::Trusted
+                                } else {
+                                    crate::peer_manager::TrustLevel::Unknown
                                 };
                                 if !peer_directory.set_trust(&peer_id.to_string(), restored_trust) {
                                     anyhow::bail!("peer trust record was not found");
