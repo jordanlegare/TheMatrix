@@ -2129,6 +2129,10 @@ async fn run_node(
                                 if !peer_directory.remember_block(&peer_id.to_string()) {
                                     anyhow::bail!("peer trust directory is full; remove old blocks before adding another");
                                 }
+                                // Keep the signed room record for a later unblock,
+                                // but do not treat it as an active room member while
+                                // the local block policy is in force.
+                                active_room_peer_ids.remove(&peer_id);
                                 bootstrap_ids.retain(|known| *known != peer_id);
                                 active_room_peer_ids.remove(&peer_id);
                                 if let Some(admission) = swarm.behaviour_mut().peer_admission.as_mut() {
