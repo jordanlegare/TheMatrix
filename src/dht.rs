@@ -1935,6 +1935,7 @@ async fn run_node(
                             Ok(()) => {
                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: transfer_id.clone(),
+                                    origin_room_id: None,
                                     filename: offer.filename.clone(),
                                     direction: transfer::TransferDirection::Incoming,
                                     phase: transfer::TransferPhase::FallbackPending,
@@ -2216,6 +2217,7 @@ async fn run_node(
                         if completed_transfer_ids.contains(&offer.transfer_id) {
                             let _ = transfer_updates.send(transfer::TransferProgress {
                                 transfer_id: offer.transfer_id.clone(),
+                                origin_room_id: None,
                                 filename: offer.filename.clone(),
                                 direction: transfer::TransferDirection::Incoming,
                                 phase: transfer::TransferPhase::Complete,
@@ -2233,6 +2235,7 @@ async fn run_node(
                         ) {
                             let _ = transfer_updates.send(transfer::TransferProgress {
                                 transfer_id: offer.transfer_id.clone(),
+                                origin_room_id: None,
                                 filename: offer.filename.clone(),
                                 direction: transfer::TransferDirection::Incoming,
                                 phase: transfer::TransferPhase::FallbackPending,
@@ -2254,6 +2257,7 @@ async fn run_node(
                             if pending_room_discoveries.len() >= MAX_PROVIDER_DISCOVERY_QUERIES {
                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
+                                    origin_room_id: None,
                                     filename: offer.filename.clone(),
                                     direction: transfer::TransferDirection::Incoming,
                                     phase: transfer::TransferPhase::DiscoveryFailed,
@@ -2273,6 +2277,7 @@ async fn run_node(
                         if pending_discovery_queries.len() >= MAX_PROVIDER_DISCOVERY_QUERIES {
                             let _ = transfer_updates.send(transfer::TransferProgress {
                                 transfer_id: offer.transfer_id.clone(),
+                                origin_room_id: None,
                                 filename: offer.filename.clone(),
                                 direction: transfer::TransferDirection::Incoming,
                                 phase: transfer::TransferPhase::DiscoveryFailed,
@@ -2288,6 +2293,7 @@ async fn run_node(
                         }
                         let _ = transfer_updates.send(transfer::TransferProgress {
                             transfer_id: offer.transfer_id.clone(),
+                            origin_room_id: None,
                             filename: offer.filename.clone(),
                             direction: transfer::TransferDirection::Incoming,
                             phase: transfer::TransferPhase::Discovering,
@@ -2318,6 +2324,7 @@ async fn run_node(
                         ) {
                             let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
+                                    origin_room_id: None,
                                     filename: offer.filename.clone(),
                                     direction: transfer::TransferDirection::Incoming,
                                     phase: transfer::TransferPhase::FallbackPending,
@@ -2347,6 +2354,7 @@ async fn run_node(
                         {
                             let _ = transfer_updates.send(transfer::TransferProgress {
                                 transfer_id: offer.transfer_id.clone(),
+                                origin_room_id: None,
                                 filename: offer.filename.clone(),
                                 direction: transfer::TransferDirection::Incoming,
                                 phase: transfer::TransferPhase::Failed,
@@ -2372,6 +2380,7 @@ async fn run_node(
                             {
                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
+                                    origin_room_id: None,
                                     filename: offer.filename.clone(),
                                     direction: transfer::TransferDirection::Incoming,
                                     phase: transfer::TransferPhase::Failed,
@@ -2410,6 +2419,7 @@ async fn run_node(
                                             let _ = download_updates.send(format!("Finalized resumed download {} to {}", offer.filename, path.display()));
                                             let _ = transfer_updates.send(transfer::TransferProgress {
                                                 transfer_id: offer.transfer_id.clone(),
+                                                origin_room_id: None,
                                                 filename: offer.filename.clone(),
                                                 direction: transfer::TransferDirection::Incoming,
                                                 phase: transfer::TransferPhase::Complete,
@@ -2440,6 +2450,7 @@ async fn run_node(
                         let _ = download_updates.send(format!("Looking for providers for {}…", offer.filename));
                         let _ = transfer_updates.send(transfer::TransferProgress {
                             transfer_id: offer.transfer_id.clone(),
+                            origin_room_id: None,
                             filename: offer.filename.clone(),
                             direction: transfer::TransferDirection::Incoming,
                             phase: transfer::TransferPhase::Discovering,
@@ -3449,6 +3460,7 @@ async fn run_node(
                             if !download_in_progress {
                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
+                                    origin_room_id: None,
                                     filename: offer.filename.clone(),
                                     direction: transfer::TransferDirection::Incoming,
                                     // Keep showing that the query is still running while
@@ -3535,6 +3547,7 @@ async fn run_node(
                                 ));
                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
+                                    origin_room_id: None,
                                     filename: offer.filename.clone(),
                                     direction: transfer::TransferDirection::Incoming,
                                     phase: transfer::TransferPhase::Transferring,
@@ -3557,6 +3570,7 @@ async fn run_node(
                             if !downloads.contains_key(&offer.transfer_id) {
                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
+                                    origin_room_id: None,
                                     filename: offer.filename.clone(),
                                     direction: transfer::TransferDirection::Incoming,
                                     phase: if count > 0 {
@@ -3588,6 +3602,7 @@ async fn run_node(
                                 let _ = download_updates.send(format!("No provider found for {} after {} attempts.", offer.filename, MAX_LOOKUP_RETRIES));
                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
+                                    origin_room_id: None,
                                     filename: offer.filename.clone(),
                                     direction: transfer::TransferDirection::Incoming,
                                     phase: transfer::TransferPhase::Failed,
@@ -3623,6 +3638,7 @@ async fn run_node(
                             ));
                             let _ = transfer_updates.send(transfer::TransferProgress {
                                 transfer_id: offer.transfer_id.clone(),
+                                origin_room_id: None,
                                 filename: offer.filename.clone(),
                                 direction: transfer::TransferDirection::Incoming,
                                 phase: transfer::TransferPhase::DiscoveryFailed,
@@ -3647,6 +3663,7 @@ async fn run_node(
                                 ));
                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
+                                    origin_room_id: None,
                                     filename: offer.filename.clone(),
                                     direction: transfer::TransferDirection::Incoming,
                                     phase: transfer::TransferPhase::Discovering,
@@ -3672,6 +3689,7 @@ async fn run_node(
                                 ));
                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
+                                    origin_room_id: None,
                                     filename: offer.filename.clone(),
                                     direction: transfer::TransferDirection::Incoming,
                                     phase: transfer::TransferPhase::DiscoveryFailed,
@@ -3718,6 +3736,7 @@ async fn run_node(
                                                     let completed_bytes = completed_plaintext_bytes(&state.offer, &state.received_chunks);
                                                     let _ = transfer_updates.send(transfer::TransferProgress {
                                                         transfer_id: state.offer.transfer_id.clone(),
+                                                        origin_room_id: None,
                                                         filename: state.offer.filename.clone(),
                                                         direction: transfer::TransferDirection::Incoming,
                                                         phase: transfer::TransferPhase::Transferring,
@@ -3749,6 +3768,7 @@ async fn run_node(
                                                                 let _ = download_updates.send(format!("Downloaded {} from {} to {}", finished.offer.filename, pending.provider, path.display()));
                                                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                                                     transfer_id: finished.offer.transfer_id.clone(),
+                                                                    origin_room_id: None,
                                                                     filename: finished.offer.filename.clone(),
                                                                     direction: transfer::TransferDirection::Incoming,
                                                                     phase: transfer::TransferPhase::Complete,
@@ -3762,6 +3782,7 @@ async fn run_node(
                                                                 let _ = download_updates.send(format!("Download of {} failed verification/save: {error:#}", finished.offer.filename));
                                                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                                                     transfer_id: finished.offer.transfer_id.clone(),
+                                                                    origin_room_id: None,
                                                                     filename: finished.offer.filename.clone(),
                                                                     direction: transfer::TransferDirection::Incoming,
                                                                     phase: transfer::TransferPhase::Failed,
@@ -4143,6 +4164,7 @@ fn retry_provider(
             ));
             let _ = context.transfer_updates.send(transfer::TransferProgress {
                 transfer_id: state.offer.transfer_id.clone(),
+                origin_room_id: None,
                 filename: state.offer.filename.clone(),
                 direction: transfer::TransferDirection::Incoming,
                 phase: transfer::TransferPhase::Transferring,
@@ -4157,6 +4179,7 @@ fn retry_provider(
             if !active_requests {
                 let failed = transfer::TransferProgress {
                     transfer_id: state.offer.transfer_id.clone(),
+                    origin_room_id: None,
                     filename: state.offer.filename.clone(),
                     direction: transfer::TransferDirection::Incoming,
                     phase: transfer::TransferPhase::Failed,
@@ -4743,6 +4766,7 @@ mod tests {
     fn only_terminal_incoming_matrix_transfers_resolve_fallback_requests() {
         let mut update = transfer::TransferProgress {
             transfer_id: "fallback-transfer".to_owned(),
+            origin_room_id: None,
             filename: "fallback.bin".to_owned(),
             direction: transfer::TransferDirection::Incoming,
             phase: transfer::TransferPhase::Transferring,
@@ -4941,6 +4965,7 @@ mod tests {
         };
         let mut update = transfer::TransferProgress {
             transfer_id: expected.transfer_id.clone(),
+            origin_room_id: None,
             filename: expected.filename.clone(),
             direction: transfer::TransferDirection::Incoming,
             phase: transfer::TransferPhase::Complete,
