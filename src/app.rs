@@ -328,6 +328,16 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
                 state.set_status("Automatically accepted a Matrix room invitation.".to_owned());
                 return Task::batch(vec![close_task, load_room_snapshot(state)]);
             }
+            if kind == WindowKind::Downloads
+                && let Some(dht) = state.dht.clone()
+            {
+                // Scan again after the window exists so offers arriving between the
+                // open action and this event cannot miss the live-discovery trigger.
+                return Task::batch(vec![
+                    close_task,
+                    Task::batch(provider_discovery_tasks(dht, p2p_offers(state))),
+                ]);
+            }
             close_task
         }
         Message::WindowClosed(id) => {
@@ -2140,9 +2150,9 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
             }
         } else {
             match provider_count {
-                Some(0) => "NO PEERS FOUND".to_owned(),
-                Some(1) => "AVAILABLE · 1 PROVIDER".to_owned(),
-                Some(count) => format!("AVAILABLE · {count} PROVIDERS"),
+                Some(0) => "NO PROVIDERS FOUND".to_owned(),
+                Some(1) => "ADVERTISED · 1 PROVIDER".to_owned(),
+                Some(count) => format!("ADVERTISED · {count} PROVIDERS"),
                 None => "AVAILABILITY NOT CHECKED".to_owned(),
             }
         };
@@ -2159,9 +2169,9 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
             }
         } else {
             match provider_count {
-                Some(0) => "No peers are advertising this file right now. Search again to refresh availability.".to_owned(),
-                Some(1) => "One remote provider currently advertises this file.".to_owned(),
-                Some(count) => format!("{count} remote providers currently advertise this file."),
+                Some(0) => "Kademlia returned no provider records for this file. Search again to refresh the result.".to_owned(),
+                Some(1) => "Kademlia lists one remote provider. Its live reachability is verified when a transfer is attempted.".to_owned(),
+                Some(count) => format!("Kademlia lists {count} remote providers. Their live reachability is verified as transfer requests succeed."),
                 None => "Check peer availability or start a download to search the network.".to_owned(),
             }
         };
@@ -2322,7 +2332,9 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                         container(text(p2p_status).size(10))
                             .padding([5, 9])
                             .style(container::rounded_box),
-                        text(format!("{} peer-shared files", offers.len())).size(10),
+                        text(format!("{} connected P2P peers", state.connected_peer_ids.len())).size(10),
+                    text(format!("{} room peers announced", peers_count(&state.peer_ids_by_user))).size(10),
+                    text(format!("{} peer-shared files", offers.len())).size(10),
                     ]
                     .spacing(8)
                     .align_y(iced::Alignment::Center),
