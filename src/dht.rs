@@ -198,6 +198,7 @@ impl fmt::Debug for DhtHandle {
 #[derive(Debug)]
 enum Command {
     ProvideFile { offer: FileOffer, path: PathBuf, completed: oneshot::Sender<Result<()>> },
+    CompletedDownloadSeedingFinished { transfer_id: String },
     DiscoverProviders { offer: FileOffer },
     DownloadOffer { offer: FileOffer, attempt: u8, manual: bool },
     AddBootstrap(String),
@@ -1660,6 +1661,7 @@ async fn run_node(
         (FileOffer, HashSet<libp2p::PeerId>),
     > = HashMap::new();
     let mut downloads: HashMap<String, DownloadState> = HashMap::new();
+    let mut pending_download_seeds = HashSet::<String>::new();
     let mut pending_requests: HashMap<request_response::OutboundRequestId, PendingFileRequest> =
         HashMap::new();
     let completed_transfer_ids_path = data_dir.join("completed-p2p-transfers.json");
@@ -1678,6 +1680,9 @@ async fn run_node(
             HashMap::new()
         }
     };
+    // Full manifests remain in memory only while a Matrix fallback is active;
+    // this avoids persisting transfer keys/capabilities in the fallback journal.
+    let mut pending_fallback_offers = HashMap::<String, FileOffer>::new();
     match recover_installed_matrix_fallbacks(
         &downloads_dir,
         &completed_transfer_ids_path,
@@ -1955,6 +1960,9 @@ async fn run_node(
                         }
                         let _ = completed.send(result);
                     }
+                    Command::CompletedDownloadSeedingFinished { transfer_id } => {
+                        pending_download_seeds.remove(&transfer_id);
+                    }
                     Command::RequestMatrixFallback { offer } => {
                         let transfer_id = offer.transfer_id.clone();
                         if completed_transfer_ids.contains(&transfer_id)
@@ -1993,6 +2001,7 @@ async fn run_node(
                             warn!(%error, %transfer_id, "could not persist pending Matrix fallback state");
                             continue;
                         }
+                        pending_fallback_offers.insert(transfer_id.clone(), offer.clone());
                         match matrix_controller.request_matrix_fallback(
                             &transfer_id,
                             origin_room_id,
@@ -2016,6 +2025,7 @@ async fn run_node(
                             }
                             Err(error) => {
                                 fallback_pending_ids.remove(&transfer_id);
+                                pending_fallback_offers.remove(&transfer_id);
                                 if let Err(save_error) = save_pending_matrix_fallback_ids(
                                     &fallback_pending_ids_path,
                                     &fallback_pending_ids,
@@ -2078,10 +2088,37 @@ async fn run_node(
                                     "Matrix fallback for {} was received, authenticated, and saved.",
                                     update.filename
                                 ));
+                                if let Some(offer) = pending_fallback_offers.remove(&update.transfer_id) {
+                                    match crate::download_store::find_verified_existing_file(
+                                        &downloads_dir,
+                                        &offer.filename,
+                                        offer.total_bytes,
+                                        &offer.sha256,
+                                    ).await {
+                                        Ok(Some(path)) => start_completed_download_seeding(
+                                            &mut pending_download_seeds,
+                                            command_sender.clone(),
+                                            data_dir.clone(),
+                                            offer,
+                                            path,
+                                            download_updates.clone(),
+                                        ),
+                                        Ok(None) => warn!(
+                                            transfer_id = %update.transfer_id,
+                                            "verified Matrix fallback was not found in Downloads for provider seeding"
+                                        ),
+                                        Err(error) => warn!(
+                                            %error,
+                                            transfer_id = %update.transfer_id,
+                                            "could not locate verified Matrix fallback for provider seeding"
+                                        ),
+                                    }
+                                }
                                 let _ = transfer_updates.send(update);
                             }
                             transfer::TransferPhase::Failed => {
                                 fallback_pending_ids.remove(&update.transfer_id);
+                                pending_fallback_offers.remove(&update.transfer_id);
                                 if let Err(error) = save_pending_matrix_fallback_ids(
                                     &fallback_pending_ids_path,
                                     &fallback_pending_ids,
@@ -2423,6 +2460,40 @@ async fn run_node(
                             continue;
                         }
                         if completed_transfer_ids.contains(&offer.transfer_id) {
+                            // A crash can occur after the verified plaintext and
+                            // completion receipt are committed but before the
+                            // background provider snapshot is registered. Reconcile
+                            // that narrow window when the room replays the offer.
+                            if !provided_files.contains_key(&offer.transfer_id) {
+                                match crate::download_store::find_verified_existing_file(
+                                    &downloads_dir,
+                                    &offer.filename,
+                                    offer.total_bytes,
+                                    &offer.sha256,
+                                ).await {
+                                    Ok(Some(path)) => {
+                                        info!(
+                                            transfer_id = %offer.transfer_id,
+                                            filename = %offer.filename,
+                                            "recovered completed download that had not yet been registered as a provider"
+                                        );
+                                        start_completed_download_seeding(
+                                            &mut pending_download_seeds,
+                                            command_sender.clone(),
+                                            data_dir.clone(),
+                                            offer.clone(),
+                                            path,
+                                            download_updates.clone(),
+                                        );
+                                    }
+                                    Ok(None) => {}
+                                    Err(error) => warn!(
+                                        %error,
+                                        transfer_id = %offer.transfer_id,
+                                        "could not reconcile completed download with missing provider registration"
+                                    ),
+                                }
+                            }
                             info!(transfer_id = %offer.transfer_id, filename = %offer.filename, "ignored replayed P2P offer for an already completed transfer");
                             continue;
                         }
@@ -2431,6 +2502,7 @@ async fn run_node(
                             &fallback_pending_ids,
                             manual,
                         ) {
+                            pending_fallback_offers.insert(offer.transfer_id.clone(), offer.clone());
                             let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
                                     origin_room_id: offer.origin_room_id.clone(),
@@ -2444,8 +2516,12 @@ async fn run_node(
                                 });
                             continue;
                         }
-                        if manual
-                            && fallback_pending_ids.remove(&offer.transfer_id).is_some()
+                        let manual_fallback_override = manual
+                            && fallback_pending_ids.remove(&offer.transfer_id).is_some();
+                        if manual_fallback_override {
+                            pending_fallback_offers.remove(&offer.transfer_id);
+                        }
+                        if manual_fallback_override
                             && let Err(error) = save_pending_matrix_fallback_ids(
                                 &fallback_pending_ids_path,
                                 &fallback_pending_ids,
@@ -2538,6 +2614,14 @@ async fn run_node(
                                                 provider_count: None,
                                                 sha256: None,
                                             });
+                                            start_completed_download_seeding(
+                                                &mut pending_download_seeds,
+                                                command_sender.clone(),
+                                                data_dir.clone(),
+                                                offer.clone(),
+                                                path.clone(),
+                                                download_updates.clone(),
+                                            );
                                             continue;
                                         }
                                         Err(error) => warn!(%error, transfer_id = %offer.transfer_id, "fully marked P2P partial could not be finalized; retrying missing chunks"),
@@ -3892,6 +3976,14 @@ async fn run_node(
                                                                     provider_count: None,
                                                                     sha256: None,
                                                                 });
+                                                                start_completed_download_seeding(
+                                                                    &mut pending_download_seeds,
+                                                                    command_sender.clone(),
+                                                                    data_dir.clone(),
+                                                                    finished.offer.clone(),
+                                                                    path.clone(),
+                                                                    download_updates.clone(),
+                                                                );
                                                             }
                                                             Err(error) => {
                                                                 let _ = download_updates.send(format!("Download of {} failed verification/save: {error:#}", finished.offer.filename));
@@ -4403,6 +4495,111 @@ async fn serve_file_request(
         chunks,
         error: None,
     }
+}
+
+
+/// Start at most one snapshot/registration job for a transfer at a time.
+fn start_completed_download_seeding(
+    pending: &mut HashSet<String>,
+    command_sender: mpsc::Sender<Command>,
+    data_dir: PathBuf,
+    offer: FileOffer,
+    downloaded_path: PathBuf,
+    download_updates: broadcast::Sender<String>,
+) {
+    if pending.insert(offer.transfer_id.clone()) {
+        spawn_completed_download_seeding(
+            command_sender,
+            data_dir,
+            offer,
+            downloaded_path,
+            download_updates,
+        );
+    }
+}
+
+/// Turn every successfully installed P2P download into a provider on this
+/// node. Snapshot creation runs off the swarm task; registration is routed back
+/// through the normal provider command so catalog persistence and Kademlia
+/// announcement follow the same path as manually shared files.
+fn spawn_completed_download_seeding(
+    command_sender: mpsc::Sender<Command>,
+    data_dir: PathBuf,
+    offer: FileOffer,
+    downloaded_path: PathBuf,
+    download_updates: broadcast::Sender<String>,
+) {
+    tokio::spawn(async move {
+        let transfer_id = offer.transfer_id.clone();
+        match transfer::create_downloaded_provider_snapshot(
+            &data_dir,
+            &offer,
+            &downloaded_path,
+        ).await {
+            Err(error) => {
+                warn!(
+                    %error,
+                    transfer_id = %transfer_id,
+                    filename = %offer.filename,
+                    "completed P2P download could not be prepared for seeding"
+                );
+                let _ = download_updates.send(format!(
+                    "Downloaded {}, but this peer could not prepare a seed: {error:#}",
+                    offer.filename
+                ));
+            }
+            Ok(snapshot) => {
+                let (completed, result) = oneshot::channel();
+                match command_sender.send(Command::ProvideFile {
+                    offer: offer.clone(),
+                    path: snapshot.clone(),
+                    completed,
+                }).await {
+                    Err(error) => {
+                        warn!(
+                            %error,
+                            transfer_id = %transfer_id,
+                            "DHT worker stopped before registering the completed download as a provider"
+                        );
+                        if let Err(cleanup_error) = tokio::fs::remove_file(&snapshot).await
+                            && cleanup_error.kind() != ErrorKind::NotFound
+                        {
+                            warn!(%cleanup_error, path = %snapshot.display(), "could not remove unregistered completed-download snapshot");
+                        }
+                    }
+                    Ok(()) => match result.await {
+                        Ok(Ok(())) => {
+                            info!(
+                                transfer_id = %transfer_id,
+                                filename = %offer.filename,
+                                "completed P2P download is now a local provider"
+                            );
+                            let _ = download_updates.send(format!(
+                                "Now seeding {} as a P2P provider.",
+                                offer.filename
+                            ));
+                        }
+                        Ok(Err(error)) => warn!(
+                            %error,
+                            transfer_id = %transfer_id,
+                            filename = %offer.filename,
+                            "could not register completed P2P download as a provider"
+                        ),
+                        Err(error) => warn!(
+                            %error,
+                            transfer_id = %offer.transfer_id,
+                            filename = %offer.filename,
+                            "provider registration ended before confirming completed-download seeding"
+                        ),
+                    },
+                }
+            }
+        }
+
+        let _ = command_sender.send(Command::CompletedDownloadSeedingFinished {
+            transfer_id,
+        }).await;
+    });
 }
 
 
@@ -5703,6 +5900,79 @@ mod tests {
         assert_eq!(&partial[..transfer::CHUNK_SIZE], &plaintext[..transfer::CHUNK_SIZE]);
 
         tokio::fs::remove_dir_all(&directory).await.expect("remove test directory");
+    }
+
+    #[tokio::test]
+    async fn completed_download_is_persisted_and_served_as_a_new_provider() -> Result<()> {
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-completed-seed-{}", uuid::Uuid::new_v4()));
+        let downloads = directory.join("Downloads");
+        tokio::fs::create_dir_all(&downloads).await?;
+        let plaintext = (0..(transfer::CHUNK_SIZE + 37))
+            .map(|index| (index % 241) as u8)
+            .collect::<Vec<_>>();
+        let digest = hex::encode(sha2::Sha256::digest(&plaintext));
+        let (key, nonce_prefix) = crate::crypto::generate_transfer_material()?;
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let total_chunks = 2;
+        let offer = FileOffer {
+            protocol_version: 3,
+            transfer_id: transfer_id.clone(),
+            origin_room_id: None,
+            filename: "republished.bin".to_owned(),
+            total_bytes: plaintext.len() as u64,
+            encrypted_bytes: plaintext.len() as u64
+                + total_chunks as u64 * crate::crypto::GCM_TAG_LEN as u64,
+            total_chunks,
+            sha256: digest.clone(),
+            key_b64: base64::engine::general_purpose::STANDARD.encode(key.0),
+            nonce_b64: base64::engine::general_purpose::STANDARD.encode(nonce_prefix),
+            capability_b64: base64::engine::general_purpose::STANDARD.encode([9_u8; 32]),
+        };
+        let downloaded_path = downloads.join(&offer.filename);
+        tokio::fs::write(&downloaded_path, &plaintext).await?;
+
+        let snapshot = transfer::create_downloaded_provider_snapshot(
+            &directory,
+            &offer,
+            &downloaded_path,
+        ).await?;
+        let mut catalog = ProviderCatalog::load(&directory).await?;
+        catalog.register(offer.clone(), &snapshot).await?;
+
+        // Restore through the same durable catalog path used on application
+        // startup, then serve chunks from the restored provider snapshot.
+        let mut restored_catalog = ProviderCatalog::load(&directory).await?;
+        let restored = restored_catalog.restore().await;
+        assert_eq!(restored.len(), 1);
+        let files = restored.into_iter()
+            .map(|(offer, path)| {
+                (offer.transfer_id.clone(), SharedFile { offer, path })
+            })
+            .collect::<HashMap<_, _>>();
+        let response = serve_file_request(
+            &files,
+            libp2p::PeerId::random(),
+            FileRequest {
+                protocol_version: 3,
+                sha256: digest,
+                transfer_id: transfer_id.clone(),
+                capability_b64: offer.capability_b64.clone(),
+                first_chunk: 0,
+                chunk_count: total_chunks,
+            },
+        ).await;
+        assert!(response.error.is_none(), "new provider rejected a valid request: {:?}", response.error);
+        assert_eq!(response.chunks.len(), total_chunks as usize);
+
+        let mut reconstructed = Vec::new();
+        for chunk in response.chunks {
+            let ciphertext = transfer::validate_offer_chunk(&offer, &chunk)?;
+            reconstructed.extend(transfer::decrypt_p2p_chunk(&offer, chunk.index, &ciphertext)?);
+        }
+        assert_eq!(reconstructed, plaintext);
+        tokio::fs::remove_dir_all(&directory).await?;
+        Ok(())
     }
 
     #[tokio::test]

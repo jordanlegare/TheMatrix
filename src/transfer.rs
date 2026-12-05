@@ -87,6 +87,141 @@ async fn register_provider_snapshot(
     Ok(())
 }
 
+/// Re-encrypt a fully verified download using its original P2P manifest so this
+/// peer can serve the exact same authenticated chunks as the original provider.
+/// The v3 path is streamed; legacy v2 is bounded by its existing 512 MiB limit.
+pub async fn create_downloaded_provider_snapshot(
+    data_dir: &Path,
+    offer: &FileOffer,
+    plaintext_path: &Path,
+) -> Result<PathBuf> {
+    validate_file_offer(offer)?;
+    let metadata = tokio::fs::metadata(plaintext_path).await
+        .with_context(|| format!("could not inspect completed download {}", plaintext_path.display()))?;
+    if !metadata.is_file() || metadata.len() != offer.total_bytes {
+        bail!("completed download length does not match its P2P manifest");
+    }
+
+    let shared_dir = data_dir.join("shared-files");
+    tokio::fs::create_dir_all(&shared_dir).await
+        .context("could not create encrypted provider snapshot directory")?;
+    // Never interpolate a remote transfer ID into a filesystem path.
+    let safe_id = hex::encode(Sha256::digest(offer.transfer_id.as_bytes()));
+    let unique_id = uuid::Uuid::new_v4();
+    let snapshot = shared_dir.join(format!("download-{safe_id}-{unique_id}.enc"));
+    let temporary = shared_dir.join(format!(".download-{safe_id}-{unique_id}.tmp"));
+    let mut output = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .await
+        .context("could not create temporary encrypted provider snapshot")?;
+    let mut cleanup = TemporarySnapshotCleanup::new(temporary.clone());
+
+    match offer.protocol_version {
+        2 => {
+            // v2 authenticates the complete file as one AES-GCM operation. Its
+            // manifest validation already enforces the bounded legacy buffer.
+            let mut plaintext = tokio::fs::read(plaintext_path).await
+                .context("could not read completed v2 download for seeding")?;
+            if plaintext.len() as u64 != offer.total_bytes
+                || hex::encode(Sha256::digest(&plaintext)) != offer.sha256
+            {
+                bail!("completed v2 download failed its manifest length or SHA-256 check");
+            }
+            let key = decode_key(&offer.key_b64)?;
+            let nonce_bytes = STANDARD.decode(&offer.nonce_b64)?;
+            let nonce: [u8; 12] = nonce_bytes
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("P2P v2 file nonce must be exactly 12 bytes"))?;
+            let aad = aad_for_file(
+                &offer.transfer_id,
+                offer.total_bytes,
+                offer.encrypted_bytes,
+                offer.total_chunks,
+                &offer.sha256,
+            );
+            encrypt_file_in_place(&key, &nonce, &aad, &mut plaintext)?;
+            if plaintext.len() as u64 != offer.encrypted_bytes {
+                bail!("re-encrypted v2 snapshot length does not match its manifest");
+            }
+            output.write_all(&plaintext).await
+                .context("could not write encrypted v2 provider snapshot")?;
+        }
+        3 => {
+            // v3 chunks are independently authenticated, so they can be
+            // reconstructed one at a time without allocating the whole file.
+            let mut source = tokio::fs::File::open(plaintext_path).await
+                .context("could not open completed v3 download for seeding")?;
+            let key = decode_key(&offer.key_b64)?;
+            let prefix_bytes = STANDARD.decode(&offer.nonce_b64)?;
+            let nonce_prefix: [u8; 4] = prefix_bytes
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("P2P v3 nonce prefix must be exactly four bytes"))?;
+            let mut hasher = Sha256::new();
+            let mut buffer = vec![0_u8; CHUNK_SIZE];
+            let mut plaintext_total = 0_u64;
+            let mut encrypted_total = 0_u64;
+
+            for index in 0..offer.total_chunks {
+                let offset = (index as u64)
+                    .checked_mul(CHUNK_SIZE as u64)
+                    .context("provider plaintext offset overflow")?;
+                let expected_len = offer.total_bytes.saturating_sub(offset)
+                    .min(CHUNK_SIZE as u64) as usize;
+                let mut filled = 0_usize;
+                while filled < expected_len {
+                    let count = source.read(&mut buffer[filled..expected_len]).await
+                        .context("could not read completed v3 download chunk for seeding")?;
+                    if count == 0 {
+                        bail!("completed v3 download was truncated while preparing its provider snapshot");
+                    }
+                    filled += count;
+                }
+
+                let plaintext = &buffer[..filled];
+                hasher.update(plaintext);
+                plaintext_total = plaintext_total.checked_add(filled as u64)
+                    .context("provider plaintext length overflow")?;
+                let nonce = nonce_for(nonce_prefix, index as u64);
+                let aad = aad_for_stream_chunk(
+                    &offer.transfer_id,
+                    offer.total_bytes,
+                    offer.total_chunks,
+                    &offer.sha256,
+                    index,
+                    filled,
+                );
+                let ciphertext = encrypt_chunk(&key, &nonce, &aad, plaintext)?;
+                output.write_all(&ciphertext).await
+                    .context("could not write encrypted v3 provider chunk")?;
+                encrypted_total = encrypted_total.checked_add(ciphertext.len() as u64)
+                    .context("provider ciphertext length overflow")?;
+            }
+
+            let extra = source.read(&mut buffer[..1]).await
+                .context("could not verify completed v3 download length")?;
+            if extra != 0
+                || plaintext_total != offer.total_bytes
+                || encrypted_total != offer.encrypted_bytes
+                || hex::encode(hasher.finalize()) != offer.sha256
+            {
+                bail!("completed v3 download failed its manifest length or SHA-256 check");
+            }
+        }
+        version => bail!("unsupported P2P transfer protocol version {version}"),
+    }
+
+    output.flush().await.context("could not flush encrypted provider snapshot")?;
+    output.sync_all().await.context("could not sync encrypted provider snapshot")?;
+    drop(output);
+    set_private_file_permissions(&temporary)?;
+    tokio::fs::rename(&temporary, &snapshot).await
+        .context("could not atomically install encrypted provider snapshot")?;
+    cleanup.disarm();
+    Ok(snapshot)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileOffer {
     #[serde(default = "default_file_offer_version")]
@@ -2254,5 +2389,98 @@ mod tests {
             2
         ).is_ok());
         assert!(validate_v2_manifest(0, 0, 1).is_err());
+    }
+
+    #[tokio::test]
+    async fn completed_v2_and_v3_downloads_can_be_republished_as_provider_snapshots() {
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-download-seed-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.expect("create test directory");
+        let plaintext = (0..(CHUNK_SIZE + 37))
+            .map(|index| (index % 239) as u8)
+            .collect::<Vec<_>>();
+        let digest = hex::encode(Sha256::digest(&plaintext));
+        let (key, nonce_prefix) = generate_transfer_material().expect("generate transfer key");
+        let file_nonce = generate_file_nonce().expect("generate file nonce");
+
+        for protocol_version in [2_u8, 3_u8] {
+            let transfer_id = format!("download-seed-v{protocol_version}");
+            let total_chunks = if protocol_version == 2 {
+                ((plaintext.len() + GCM_TAG_LEN).div_ceil(CHUNK_SIZE)) as u32
+            } else {
+                plaintext.len().max(1).div_ceil(CHUNK_SIZE) as u32
+            };
+            let encrypted_bytes = if protocol_version == 2 {
+                plaintext.len() as u64 + GCM_TAG_LEN as u64
+            } else {
+                plaintext.len() as u64 + total_chunks as u64 * GCM_TAG_LEN as u64
+            };
+            let offer = FileOffer {
+                protocol_version,
+                transfer_id: transfer_id.clone(),
+                origin_room_id: None,
+                filename: format!("{transfer_id}.bin"),
+                total_bytes: plaintext.len() as u64,
+                encrypted_bytes,
+                total_chunks,
+                sha256: digest.clone(),
+                key_b64: STANDARD.encode(key.0),
+                nonce_b64: if protocol_version == 2 {
+                    STANDARD.encode(file_nonce)
+                } else {
+                    STANDARD.encode(nonce_prefix)
+                },
+                capability_b64: STANDARD.encode([5_u8; 32]),
+            };
+            let downloaded = directory.join(format!("{transfer_id}.download"));
+            tokio::fs::write(&downloaded, &plaintext).await.expect("write completed download");
+
+            let snapshot = create_downloaded_provider_snapshot(&directory, &offer, &downloaded)
+                .await.expect("create encrypted provider snapshot");
+            let snapshot_bytes = tokio::fs::read(&snapshot).await.expect("read encrypted snapshot");
+            assert_eq!(snapshot_bytes.len() as u64, offer.encrypted_bytes);
+
+            let materialized = materialize_p2p_snapshot(&directory, &offer, &snapshot)
+                .await.expect("authenticate and materialize republished snapshot");
+            assert_eq!(
+                tokio::fs::read(&materialized).await.expect("read materialized file"),
+                plaintext,
+                "republished protocol v{protocol_version} snapshot must preserve the original content"
+            );
+            remove_materialized_fallback(&materialized).await;
+        }
+
+        tokio::fs::remove_dir_all(directory).await.expect("remove test directory");
+    }
+
+    #[tokio::test]
+    async fn completed_download_with_wrong_digest_is_not_republished() {
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-download-seed-invalid-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.expect("create test directory");
+        let plaintext = b"verified content";
+        let (key, nonce_prefix) = generate_transfer_material().expect("generate transfer key");
+        let offer = FileOffer {
+            protocol_version: 3,
+            transfer_id: "invalid-download-seed".to_owned(),
+            origin_room_id: None,
+            filename: "invalid.bin".to_owned(),
+            total_bytes: plaintext.len() as u64,
+            encrypted_bytes: plaintext.len() as u64 + GCM_TAG_LEN as u64,
+            total_chunks: 1,
+            sha256: hex::encode(Sha256::digest(plaintext)),
+            key_b64: STANDARD.encode(key.0),
+            nonce_b64: STANDARD.encode(nonce_prefix),
+            capability_b64: STANDARD.encode([6_u8; 32]),
+        };
+        let downloaded = directory.join("tampered.download");
+        tokio::fs::write(&downloaded, b"tampered content").await.expect("write tampered download");
+
+        assert!(create_downloaded_provider_snapshot(&directory, &offer, &downloaded).await.is_err());
+        let shared_dir = directory.join("shared-files");
+        let mut entries = tokio::fs::read_dir(shared_dir).await.expect("read provider directory");
+        assert!(entries.next_entry().await.expect("read provider entry").is_none());
+
+        tokio::fs::remove_dir_all(directory).await.expect("remove test directory");
     }
 }
