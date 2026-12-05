@@ -2266,6 +2266,73 @@ async fn run_node(
                                 public_address_announced = nat_is_public;
                                 let _ = bootstrap_address_tx.send(addresses.first().cloned());
                             }
+
+                            // The offline swarm may have connections admitted from
+                            // an older room's cache. Revoke every non-explicitly-trusted
+                            // peer before enabling Matrix mode; the selected-room
+                            // snapshot will re-admit only its current signed members.
+                            let mut stale_peers: HashSet<libp2p::PeerId> =
+                                peer_directory.untrusted_peer_ids().into_iter()
+                                    .filter_map(|peer| peer.parse().ok())
+                                    .collect();
+                            for peer_text in &connected_peer_ids {
+                                if let Ok(peer_id) = peer_text.parse::<libp2p::PeerId>()
+                                    && !peer_directory.is_trusted(peer_text)
+                                {
+                                    stale_peers.insert(peer_id);
+                                }
+                            }
+                            for peer_id in &bootstrap_ids {
+                                if !peer_directory.is_trusted(&peer_id.to_string()) {
+                                    stale_peers.insert(*peer_id);
+                                }
+                            }
+                            let mut removed_connection = false;
+                            for peer_id in stale_peers {
+                                active_room_peer_ids.remove(&peer_id);
+                                active_room_peer_owners.remove(&peer_id);
+                                active_room_announcements.remove(&peer_id);
+                                let removed = (BootstrapRouting {
+                                    swarm: &mut swarm,
+                                    peer_directory: &mut peer_directory,
+                                    bootstrap_ids: &mut bootstrap_ids,
+                                    bootstrap_addresses: &mut bootstrap_addresses,
+                                    relay_addresses: &mut relay_addresses,
+                                    relay_reservations: &mut relay_reservations,
+                                }).withdraw_room_peer(peer_id);
+                                if removed {
+                                    connected_peer_ids.remove(&peer_id.to_string());
+                                    peer_connection_details.remove(&peer_id.to_string());
+                                    removed_connection = true;
+                                    for failed_request in pending_requests_for_peer(
+                                        peer_id,
+                                        &downloads,
+                                        &pending_requests,
+                                    ) {
+                                        retry_provider(
+                                            &mut swarm,
+                                            &mut downloads,
+                                            &mut pending_requests,
+                                            failed_request,
+                                            &retry_context,
+                                            "offline cache peer is not yet verified in the selected Matrix room",
+                                        );
+                                    }
+                                    for (_, found) in pending_discovery_queries.values_mut() {
+                                        found.remove(&peer_id);
+                                    }
+                                }
+                            }
+                            pending_discovery_queries.clear();
+                            if removed_connection {
+                                let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
+                                let _ = peer_connection_details_tx.send(peer_connection_details.clone());
+                                let _ = network_available_tx.send(swarm.connected_peers().next().is_some());
+                            }
+                            if let Err(error) = peer_directory.save().await {
+                                warn!(%error, "could not persist offline peer revocations during Matrix attachment");
+                            }
+
                             spawn_matrix_bridges(controller.clone(), command_sender.clone());
                             matrix = Some(controller);
                             if server_mode {
