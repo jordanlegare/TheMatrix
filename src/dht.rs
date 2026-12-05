@@ -363,6 +363,7 @@ async fn start_worker(
             .unwrap_or(false);
     tokio::fs::create_dir_all(&data_dir).await
         .context("could not create P2P application data directory")?;
+    restrict_data_directory_permissions(&data_dir)?;
 
     let (tx, rx) = mpsc::channel::<Command>(64);
     let (errors_tx, errors_rx) = watch::channel::<Option<String>>(None);
@@ -3155,6 +3156,18 @@ async fn run_node(
     Ok(())
 }
 
+
+fn restrict_data_directory_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("could not restrict permissions on {}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
 
 async fn load_or_create_identity(data_dir: &Path) -> Result<Keypair> {
     let path = data_dir.join("libp2p-identity.key");
