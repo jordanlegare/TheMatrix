@@ -958,6 +958,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             let mut updates = Vec::new();
             let mut auto_discover_offers = Vec::new();
             let mut auto_discovered_ids = HashSet::new();
+            let mut invited_member_joined = false;
             let mut room_updates_lagged = false;
             if let Some(receiver) = state.room_events.as_mut() {
                 loop {
@@ -993,7 +994,10 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                         }
                     }
                     RoomUpdate::PeerSnapshot(peers) => replace_room_peer_snapshot(state, peers),
-                    RoomUpdate::Members(members) => state.room_members = members,
+                    RoomUpdate::Members(members) => {
+                        invited_member_joined |= invited_member_joined(&state.room_members, &members);
+                        state.room_members = members;
+                    },
                     RoomUpdate::MemberPresence { user_id, presence } => {
                         if let Some(member) = state.room_members.iter_mut().find(|member| member.user_id == user_id) {
                             member.presence = presence;
@@ -1041,6 +1045,13 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                         );
                     }
                 }
+            }
+
+            if invited_member_joined {
+                state.set_status(
+                    "An invited member joined. Refreshing signed P2P announcements and local peer trust.",
+                );
+                return load_room_snapshot(state);
             }
 
             if let Some(dht) = state.dht.as_ref() {
@@ -2101,6 +2112,15 @@ fn relay_server_status(enabled: bool, relay_bytes: u64) -> String {
     }
 }
 
+fn invited_member_joined(previous: &[RoomMemberInfo], current: &[RoomMemberInfo]) -> bool {
+    current.iter().any(|member| {
+        member.membership == "joined"
+            && previous.iter().any(|previous| {
+                previous.user_id == member.user_id && previous.membership == "invited"
+            })
+    })
+}
+
 fn peers_count(peers: &HashMap<String, HashSet<String>>) -> usize {
     peers.values().map(HashSet::len).sum()
 }
@@ -2997,6 +3017,28 @@ mod downloads_tests {
 
         state.blocked_peer_ids.insert(peer_id.to_owned());
         assert_eq!(network_peer_status(&state, peer_id), "BLOCKED");
+    }
+
+    #[test]
+    fn newly_joined_invitee_triggers_room_history_replay() {
+        let previous = vec![RoomMemberInfo {
+            user_id: "@invitee:example.org".to_owned(),
+            display_name: "Invitee".to_owned(),
+            membership: "invited".to_owned(),
+            trusted: true,
+            presence: MemberPresence::Unknown,
+        }];
+        let joined = vec![RoomMemberInfo {
+            user_id: "@invitee:example.org".to_owned(),
+            display_name: "Invitee".to_owned(),
+            membership: "joined".to_owned(),
+            trusted: true,
+            presence: MemberPresence::Unknown,
+        }];
+
+        assert!(invited_member_joined(&previous, &joined));
+        assert!(!invited_member_joined(&joined, &joined));
+        assert!(!invited_member_joined(&[], &joined));
     }
 
     #[test]

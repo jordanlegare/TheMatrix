@@ -1377,6 +1377,13 @@ impl BootstrapRouting<'_> {
         if !self.peer_directory.replace_addresses(&announcement.peer_id, &complete_addresses, ttl) {
             return Ok(None);
         }
+        // This announcement has already been signature-checked and is only
+        // delivered by Matrix for a locally authorized user who is joined in
+        // the selected room. Record trust locally without creating a permanent
+        // operator-added bootstrap exception.
+        if !self.peer_directory.mark_room_trusted(&announcement.peer_id) {
+            return Ok(None);
+        }
 
         if let Some(admission) = self.swarm.behaviour_mut().peer_admission.as_mut() {
             admission.allow_peer(peer_id);
@@ -6295,6 +6302,41 @@ mod tests {
                 unknown_peer.to_string(),
             ]),
         );
+        let _ = tokio::fs::remove_dir_all(directory_path).await;
+    }
+
+    #[tokio::test]
+    async fn automatically_room_trusted_peers_do_not_bypass_current_room_membership() {
+        let directory_path = std::env::temp_dir()
+            .join(format!("thematrix-room-scoped-trust-{}", uuid::Uuid::new_v4()));
+        let mut directory = PeerDirectory::load(&directory_path)
+            .await.expect("load room-scoped trust directory");
+        let peer_id = libp2p::identity::Keypair::generate_ed25519()
+            .public().to_peer_id();
+        let address = format!("/ip4/203.0.113.21/tcp/4001/p2p/{peer_id}");
+        assert!(directory.replace_addresses(
+            &peer_id.to_string(),
+            std::slice::from_ref(&address),
+            discovery::ANNOUNCEMENT_TTL_SECS,
+        ));
+        assert!(directory.mark_room_trusted(&peer_id.to_string()));
+        assert!(directory.is_room_trusted(&peer_id.to_string()));
+        assert!(!directory.is_trusted(&peer_id.to_string()));
+
+        let no_active_room_peers = HashSet::new();
+        assert!(!peer_is_allowed_in_active_overlay(
+            &peer_id, true, &no_active_room_peers, &directory,
+        ));
+
+        let active_room = HashSet::from([peer_id]);
+        assert!(peer_is_allowed_in_active_overlay(
+            &peer_id, true, &active_room, &directory,
+        ));
+
+        assert!(directory.withdraw(&peer_id.to_string()));
+        assert!(!peer_is_allowed_in_active_overlay(
+            &peer_id, true, &HashSet::new(), &directory,
+        ));
         let _ = tokio::fs::remove_dir_all(directory_path).await;
     }
 

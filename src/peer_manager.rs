@@ -10,7 +10,7 @@ const MAX_ADDRESS_LEN:usize=512;
 const MAX_BACKOFF:u64=300;
 #[derive(Debug,Clone,Copy,Default,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
-pub enum TrustLevel { #[default] Unknown, Trusted, Blocked }
+pub enum TrustLevel { #[default] Unknown, RoomTrusted, Trusted, Blocked }
 #[derive(Debug,Clone,Serialize,Deserialize)]
 pub struct PeerRecord {
  pub peer_id:String, #[serde(default)] pub addresses:Vec<String>,
@@ -94,11 +94,11 @@ impl PeerDirectory {
   true
  }
  pub fn untrusted_peer_ids(&self)->Vec<String>{
-  self.records.values().filter(|record|record.trust==TrustLevel::Unknown)
+  self.records.values().filter(|record|!matches!(record.trust,TrustLevel::Trusted|TrustLevel::Blocked))
    .map(|record|record.peer_id.clone()).collect()
  }
  pub fn expired_untrusted_peer_ids(&self,now:u64)->Vec<String>{
-  self.records.values().filter(|record|record.trust==TrustLevel::Unknown&&record.is_expired(now))
+  self.records.values().filter(|record|!matches!(record.trust,TrustLevel::Trusted|TrustLevel::Blocked)&&record.is_expired(now))
    .map(|record|record.peer_id.clone()).collect()
  }
  pub fn withdraw(&mut self,id:&str)->bool{
@@ -114,6 +114,7 @@ impl PeerDirectory {
    // room state instead of turning a stale address into fresh offline cache.
    TrustLevel::Blocked=>{r.retry_after=None;}
    TrustLevel::Trusted=>{r.explicit_bootstrap=true;r.expires_at=u64::MAX;r.retry_after=None;}
+   TrustLevel::RoomTrusted=>{r.explicit_bootstrap=false;r.retry_after=None;}
    TrustLevel::Unknown=>{r.explicit_bootstrap=false;}
   }
   true
@@ -130,7 +131,18 @@ impl PeerDirectory {
  }
  pub fn is_blocked(&self,id:&str)->bool{self.records.get(id).is_some_and(|r|r.trust==TrustLevel::Blocked)}
  pub fn is_trusted(&self,id:&str)->bool{self.records.get(id).is_some_and(|r|r.trust==TrustLevel::Trusted)}
+ pub fn is_room_trusted(&self,id:&str)->bool{self.records.get(id).is_some_and(|r|r.trust==TrustLevel::RoomTrusted)}
  pub fn is_explicit_bootstrap(&self,id:&str)->bool{self.records.get(id).is_some_and(|r|r.explicit_bootstrap)}
+ /// Trust a peer locally because its signed announcement came from a joined
+ /// member of the selected room. Unlike an explicit bootstrap, this trust
+ /// remains bounded by the room announcement lease and current membership.
+ pub fn mark_room_trusted(&mut self,id:&str)->bool{
+  let Some(record)=self.records.get_mut(id) else{return false;};
+  if record.trust==TrustLevel::Blocked{return false;}
+  if !record.explicit_bootstrap{record.trust=TrustLevel::RoomTrusted;}
+  record.retry_after=None;
+  true
+ }
  pub fn mark_explicit_bootstrap(&mut self,id:&str)->bool{
   let Some(record)=self.records.get_mut(id) else{return false;};
   if record.trust==TrustLevel::Blocked{return false;}
@@ -289,6 +301,38 @@ pub fn retry_delay(failures:u32)->Duration{let e=failures.saturating_sub(1).min(
  assert_eq!(d.records().find(|record|record.peer_id==key).unwrap().expires_at,record_expiry);
  assert!(!d.retry_candidates(record_expiry+1).contains(&address));
  assert_eq!(d.expire(record_expiry+1),1);
+}
+
+#[test]fn room_trust_is_local_but_scoped_to_the_signed_lease(){
+ let mut d=PeerDirectory{path:PathBuf::from("unused"),records:HashMap::new()};
+ let key=libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string();
+ let address=format!("/ip4/203.0.113.8/tcp/4001/p2p/{key}");
+ let now=unix_time();
+ assert!(d.replace_addresses(&key,std::slice::from_ref(&address),600));
+ assert!(d.mark_room_trusted(&key));
+ assert!(d.is_room_trusted(&key));
+ assert!(!d.is_trusted(&key));
+ assert!(!d.is_explicit_bootstrap(&key));
+ assert!(d.untrusted_peer_ids().contains(&key));
+ assert_eq!(d.expired_untrusted_peer_ids(now+601),vec![key.clone()]);
+ assert!(!d.retry_candidates(now+601).contains(&address));
+ assert_eq!(d.expire(now+601),1);
+}
+
+#[tokio::test]async fn room_trust_survives_restart_without_becoming_a_bootstrap_override(){
+ let dir=std::env::temp_dir().join(format!("thematrix-room-trust-{}",uuid::Uuid::new_v4()));
+ let key=libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string();
+ let address=format!("/ip4/203.0.113.9/tcp/4001/p2p/{key}");
+ let mut directory=PeerDirectory::load(&dir).await.expect("load cache");
+ assert!(directory.replace_addresses(&key,std::slice::from_ref(&address),600));
+ assert!(directory.mark_room_trusted(&key));
+ directory.save().await.expect("save room trust");
+ drop(directory);
+ let loaded=PeerDirectory::load(&dir).await.expect("reload room trust");
+ assert!(loaded.is_room_trusted(&key));
+ assert!(!loaded.is_trusted(&key));
+ assert!(!loaded.is_explicit_bootstrap(&key));
+ let _=fs::remove_dir_all(dir).await;
 }
 
 #[test]fn explicit_bootstrap_survives_block_and_unblock_without_losing_its_route(){

@@ -11,11 +11,13 @@ The DHT worker keeps a local `peer-directory.json` cache containing:
 - first/last-seen and announcement-expiry timestamps;
 - last successful connection time and observed connection-establishment latency;
 - consecutive connection failures and the next retry time;
-- local trust state (`unknown`, `trusted`, or `blocked`).
+- local trust state (`unknown`, `room_trusted`, `trusted`, or `blocked`).
 
 The cache is bounded to 2,000 peer records and 16 addresses per peer. Address records must parse as libp2p multiaddresses and end with the Peer ID they claim to identify. Cache writes use a temporary file followed by an atomic rename; Unix permissions are restricted to owner read/write.
 
 The DHT worker restores unexpired addresses when it starts. While the worker remains running, loss of Matrix sync does not stop the libp2p swarm: existing connections and cached peer retries continue independently. When Matrix sync resumes, signed announcements refresh addresses and signed withdrawals remove unblocked peers. A blocked peer's policy record is retained across withdrawals and restarts.
+
+A signed announcement from a sender who is currently joined in the selected room and authorized on this installation is recorded locally as **room-trusted**. This is the automatic trust applied to invitees after they join and publish a valid peer announcement. It allows automatic dialing without a manual bootstrap entry, but is not a permanent local bootstrap override: it remains bounded by the signed room lease and current membership. Room switches, membership withdrawals, and lease expiry revoke room-scoped routes; a local block always overrides room trust. Only a manually added bootstrap peer is trusted independently of room membership.
 
 **Offline startup:** the sign-in window now offers **Start offline P2P**. It starts the persistent libp2p identity, restores the cached peer directory and provider snapshots, and reconnects to cached peers without Matrix credentials or a selected room. The Network window can be used to add a copied bootstrap multiaddress. Offline startup cannot discover new room members, receive new Matrix file offers, or use Matrix fallback. After signing in and selecting a room, the running swarm attaches the room event handlers, replays authorized discovery history, and publishes its current address without requiring a P2P restart. Matrix remains the rendezvous/control plane; offline mode is a cache-recovery path, not a replacement public bootstrap service.
 
