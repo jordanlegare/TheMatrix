@@ -171,7 +171,7 @@ impl TransferUpdateHub {
     pub fn send(
         &self,
         update: TransferProgress,
-    ) -> Result<usize, broadcast::error::SendError<TransferProgress>> {
+    ) -> Result<usize, broadcast::error::SendError<()>> {
         if let Ok(mut latest) = self.latest.lock() {
             let now = std::time::Instant::now();
             if let Some((updated_at, current)) = latest.iter_mut()
@@ -200,7 +200,9 @@ impl TransferUpdateHub {
                 latest.push_back((now, update.clone()));
             }
         }
-        self.sender.send(update)
+        self.sender
+            .send(update)
+            .map_err(|_| broadcast::error::SendError(()))
     }
 
     /// Return the current bounded state ordered from oldest to newest update.
@@ -462,6 +464,7 @@ impl PacketReceiver {
         });
     }
 
+    #[cfg(test)]
     async fn accept_body(&self, body: &str) -> Result<()> {
         self.accept_body_from_room(body, None).await
     }
