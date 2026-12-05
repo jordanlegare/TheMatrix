@@ -3353,6 +3353,7 @@ async fn accept_download_batch(
     }
 
     let mut newly_received = Vec::<usize>::new();
+    let mut newly_received_bytes = 0_u64;
     let mut processing_error = None;
 
     for (offset, chunk) in chunks.iter().enumerate() {
@@ -3366,6 +3367,7 @@ async fn accept_download_batch(
 
             if state.offer.protocol_version == 3 {
                 let plaintext = transfer::decrypt_p2p_chunk(&state.offer, chunk.index, &ciphertext)?;
+                let plaintext_len = plaintext.len() as u64;
                 let plaintext_offset = (chunk.index as u64)
                     .checked_mul(transfer::CHUNK_SIZE as u64)
                     .context("plaintext chunk offset overflow")?;
@@ -3376,6 +3378,7 @@ async fn accept_download_batch(
                     state.received_chunks[index] = true;
                     resume.received_chunks[index] = true;
                     newly_received.push(index);
+                    newly_received_bytes = newly_received_bytes.saturating_add(plaintext_len);
                 }
             } else {
                 if state.ciphertext.is_none() {
@@ -3406,18 +3409,27 @@ async fn accept_download_batch(
         }
     }
 
-    if let Some(resume) = state.resume_files.as_mut()
-        && let Err(error) = resume_store::save_progress(&state.offer, resume).await
-    {
-        // Do not claim a chunk is resumably complete unless the updated bitmap
-        // was durably committed. Its bytes can safely be requested again.
-        for index in newly_received {
-            state.received_chunks[index] = false;
-            resume.received_chunks[index] = false;
+    if let Some(resume) = state.resume_files.as_mut() {
+        let previous_unsaved_bytes = resume.unsaved_bytes;
+        resume.unsaved_bytes = resume.unsaved_bytes.saturating_add(newly_received_bytes);
+        let all_chunks_received = state.received_chunks.iter().all(|received| *received);
+        let checkpoint_due = resume.unsaved_bytes >= resume_store::RESUME_CHECKPOINT_BYTES
+            || all_chunks_received
+            || processing_error.is_some();
+        if checkpoint_due
+            && let Err(error) = resume_store::save_progress(&state.offer, resume).await
+        {
+            // Do not claim a chunk is resumably complete unless its bitmap was
+            // durably committed. The authenticated bytes remain safe to request again.
+            for index in newly_received {
+                state.received_chunks[index] = false;
+                resume.received_chunks[index] = false;
+            }
+            resume.unsaved_bytes = previous_unsaved_bytes;
+            state.next_chunk = state.received_chunks.iter().position(|received| !received)
+                .unwrap_or(state.offer.total_chunks as usize) as u32;
+            return Err(error);
         }
-        state.next_chunk = state.received_chunks.iter().position(|received| !received)
-            .unwrap_or(state.offer.total_chunks as usize) as u32;
-        return Err(error);
     }
 
     state.next_chunk = state.received_chunks.iter().position(|received| !received)
