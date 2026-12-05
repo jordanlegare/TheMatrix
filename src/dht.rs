@@ -929,8 +929,13 @@ impl BootstrapRouting<'_> {
             return Ok(false);
         }
 
-        if self.peer_directory.remember(address, ttl) && manually_trusted {
-            self.peer_directory.mark_explicit_bootstrap(&peer_id.to_string());
+        if !self.peer_directory.remember(address, ttl) {
+            bail!("peer directory could not retain the bootstrap address");
+        }
+        if manually_trusted
+            && !self.peer_directory.mark_explicit_bootstrap(&peer_id.to_string())
+        {
+            bail!("peer directory could not persist explicit bootstrap trust");
         }
         if let Some(admission) = self.swarm.behaviour_mut().peer_admission.as_mut() {
             admission.allow_peer(peer_id);
