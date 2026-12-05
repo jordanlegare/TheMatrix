@@ -292,6 +292,7 @@ impl MatrixController {
                                 room.room_id().as_str(),
                                 &members,
                             );
+                            publish_room_peer_withdrawals(&updates, &withdrawals);
                             publish_membership_withdrawals(
                                 &dht_targets,
                                 room.room_id().as_str(),
@@ -986,6 +987,7 @@ impl MatrixController {
             room.room_id().as_str(),
             &members,
         );
+        publish_room_peer_withdrawals(&self.room_updates, &withdrawals);
         publish_membership_withdrawals(
             &self.dht_announcement_targets,
             room.room_id().as_str(),
@@ -1103,6 +1105,20 @@ fn record_room_peer_announcement(
                 }
             }
         }
+    }
+}
+
+fn publish_room_peer_withdrawals(
+    updates: &broadcast::Sender<RoomUpdate>,
+    withdrawals: &[discovery::VerifiedAnnouncement],
+) {
+    for announcement in withdrawals {
+        let _ = updates.send(RoomUpdate::PeerAnnouncement {
+            user_id: announcement.matrix_user_id.clone(),
+            peer_id: announcement.peer_id.clone(),
+            online: false,
+            capabilities: Vec::new(),
+        });
     }
 }
 
