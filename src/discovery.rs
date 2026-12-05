@@ -76,11 +76,49 @@ pub fn create_announcement(
     ))
 }
 
-/// Verify an announcement against the actual Matrix event sender. Returns
-/// the advertised peer ID and its first valid address; withdrawals have no
-/// address. Malformed, expired, misattributed, or incorrectly signed events
-/// are ignored.
-pub fn verify_announcement(body: &str, matrix_sender: &str) -> Option<(String, Option<String>)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnnouncementKind {
+    Announce,
+    Withdraw,
+}
+
+/// A verified room announcement. Its complete address set, Peer ID, public
+/// key, and Matrix sender are covered by the same signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedAnnouncement {
+    pub matrix_user_id: String,
+    pub peer_id: String,
+    pub kind: AnnouncementKind,
+    pub addresses: Vec<String>,
+    pub capabilities: Vec<String>,
+    pub issued_at: u64,
+    pub expires_at: u64,
+}
+
+impl VerifiedAnnouncement {
+    /// Build a local withdrawal when Matrix room membership is revoked.
+    /// This is an internal tracker update, not a wire announcement.
+    pub fn membership_withdrawal(matrix_user_id: String, peer_id: String) -> Self {
+        Self {
+            matrix_user_id,
+            peer_id,
+            kind: AnnouncementKind::Withdraw,
+            addresses: Vec::new(),
+            capabilities: Vec::new(),
+            issued_at: 0,
+            expires_at: 0,
+        }
+    }
+}
+
+/// Verify an announcement against the actual Matrix event sender. The entire
+/// address set must be well-formed and end in the signed Peer ID. Withdrawals
+/// contain no dial addresses. Expired, misattributed, or incorrectly signed
+/// events are ignored.
+pub fn verify_announcement_details(
+    body: &str,
+    matrix_sender: &str,
+) -> Option<VerifiedAnnouncement> {
     let json = body.strip_prefix(ANNOUNCEMENT_PREFIX)?;
     let envelope: SignedAnnouncement = serde_json::from_str(json).ok()?;
     let payload = envelope.payload;
@@ -91,17 +129,17 @@ pub fn verify_announcement(body: &str, matrix_sender: &str) -> Option<(String, O
         || !payload.capabilities.iter().any(|capability| capability == "kad")
         || !matches!(payload.kind.as_str(), "announce" | "withdraw")
         || payload.addresses.len() > 16
-        || payload.addresses.iter().any(|address| address.len() > 512)
+        || payload.addresses.iter().any(|address| address.is_empty() || address.len() > 512)
         || payload.capabilities.len() > 16
     {
         return None;
     }
 
-    if (payload.kind == "withdraw" && !payload.addresses.is_empty())
-        || (payload.kind == "announce" && payload.addresses.is_empty())
-    {
-        return None;
-    }
+    let kind = match payload.kind.as_str() {
+        "announce" if !payload.addresses.is_empty() => AnnouncementKind::Announce,
+        "withdraw" if payload.addresses.is_empty() => AnnouncementKind::Withdraw,
+        _ => return None,
+    };
 
     let now = unix_time().ok()?;
     if payload.issued_at > now.saturating_add(MAX_CLOCK_SKEW_SECS)
@@ -124,17 +162,39 @@ pub fn verify_announcement(body: &str, matrix_sender: &str) -> Option<(String, O
         return None;
     }
 
-    if payload.kind == "withdraw" {
-        return Some((peer_id.to_string(), None));
+    let mut addresses = Vec::with_capacity(payload.addresses.len());
+    for candidate in payload.addresses {
+        let multiaddr = candidate.parse::<Multiaddr>().ok()?;
+        if !matches!(multiaddr.iter().last(), Some(Protocol::P2p(id)) if id == peer_id) {
+            return None;
+        }
+        if !addresses.contains(&candidate) {
+            addresses.push(candidate);
+        }
     }
 
-    let address = payload.addresses.into_iter().find(|candidate| {
-        let Ok(multiaddr) = candidate.parse::<Multiaddr>() else {
-            return false;
-        };
-        matches!(multiaddr.iter().last(), Some(Protocol::P2p(id)) if id == peer_id)
-    })?;
-    Some((peer_id.to_string(), Some(address)))
+    let mut capabilities = payload.capabilities;
+    capabilities.sort();
+    capabilities.dedup();
+    Some(VerifiedAnnouncement {
+        matrix_user_id: payload.matrix_user_id,
+        peer_id: peer_id.to_string(),
+        kind,
+        addresses,
+        capabilities,
+        issued_at: payload.issued_at,
+        expires_at: payload.expires_at,
+    })
+}
+
+/// Compatibility helper for consumers that only need the first address.
+pub fn verify_announcement(body: &str, matrix_sender: &str) -> Option<(String, Option<String>)> {
+    let announcement = verify_announcement_details(body, matrix_sender)?;
+    let address = announcement.addresses.into_iter().next();
+    Some((
+        announcement.peer_id,
+        (announcement.kind == AnnouncementKind::Announce).then_some(address?).or(None),
+    ))
 }
 
 
@@ -145,15 +205,12 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &["kad", "file-transfer", "relay", "
 /// this implementation's feature set. Unknown optional capabilities are
 /// ignored; Kademlia remains mandatory for discovery announcements.
 pub fn negotiated_capabilities(body: &str, matrix_sender: &str) -> Option<Vec<String>> {
-    verify_announcement(body, matrix_sender)?;
-    let envelope: SignedAnnouncement =
-        serde_json::from_str(body.strip_prefix(ANNOUNCEMENT_PREFIX)?).ok()?;
-    let mut negotiated = envelope.payload.capabilities.into_iter()
-        .filter(|capability| SUPPORTED_CAPABILITIES.contains(&capability.as_str()))
-        .collect::<Vec<_>>();
-    negotiated.sort();
-    negotiated.dedup();
-    Some(negotiated)
+    let announcement = verify_announcement_details(body, matrix_sender)?;
+    Some(
+        announcement.capabilities.into_iter()
+            .filter(|capability| SUPPORTED_CAPABILITIES.contains(&capability.as_str()))
+            .collect(),
+    )
 }
 
 fn unix_time() -> Result<u64> {
