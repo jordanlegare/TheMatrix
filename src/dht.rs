@@ -718,6 +718,7 @@ struct DownloadState {
 }
 
 #[cfg(test)]
+#[test]
 fn pending_provider_queue_is_deduplicated_and_bounded() {
     let mut pending = Vec::new();
     let provider = ("a".repeat(64), 3);
@@ -1904,30 +1905,40 @@ async fn run_node(
                         let result: Result<()> = async {
                             let digest = offer.sha256.clone();
                             let protocol_version = offer.protocol_version;
+                            let provider = (digest.clone(), protocol_version);
                             let transfer_id = offer.transfer_id.clone();
                             provider_catalog.register(offer.clone(), &path).await
                                 .context("could not persist encrypted P2P provider snapshot")?;
                             provided_files.insert(transfer_id, SharedFile { offer, path });
-                            if server_mode && (nat_is_public || active_relay_address.is_some())
-                                && pending_provider_queries.len() < MAX_ACTIVE_PROVIDER_PUBLICATION_QUERIES
-                            {
-                                match swarm.behaviour_mut().kademlia.start_providing(provider_key(&digest, protocol_version)) {
-                                    Ok(query) => {
-                                        pending_provider_queries.insert(query, (digest.clone(), protocol_version));
-                                        info!(?query, %digest, protocol_version, "announced P2P file provider in Kademlia");
+
+                            if pending_provider_queries.values().any(|pending| pending == &provider) {
+                                // Content-addressed provider keys are shared by all
+                                // offers with the same digest and protocol version.
+                                info!(%digest, protocol_version, "Kademlia publication for this content is already in flight");
+                            } else {
+                                pending_providers.retain(|pending| pending != &provider);
+                                if server_mode
+                                    && (nat_is_public || active_relay_address.is_some())
+                                    && pending_provider_queries.len() < MAX_ACTIVE_PROVIDER_PUBLICATION_QUERIES
+                                {
+                                    match swarm.behaviour_mut().kademlia.start_providing(provider_key(&digest, protocol_version)) {
+                                        Ok(query) => {
+                                            pending_provider_queries.insert(query, provider.clone());
+                                            info!(?query, %digest, protocol_version, "announced P2P file provider in Kademlia");
+                                        }
+                                        Err(error) => {
+                                            queue_pending_provider(&mut pending_providers, provider.clone());
+                                            warn!(%error, %digest, protocol_version, "provider announcement queued for retry");
+                                        }
                                     }
-                                    Err(error) => {
-                                        queue_pending_provider(&mut pending_providers, (digest.clone(), protocol_version));
-                                        warn!(%error, %digest, protocol_version, "provider announcement queued for retry");
-                                    }
+                                } else if queue_pending_provider(&mut pending_providers, provider) {
+                                    info!(
+                                        %digest,
+                                        protocol_version,
+                                        queued = pending_providers.len(),
+                                        "queued file provider until a Kademlia publication slot is available"
+                                    );
                                 }
-                            } else if queue_pending_provider(&mut pending_providers, (digest.clone(), protocol_version)) {
-                                info!(
-                                    %digest,
-                                    protocol_version,
-                                    queued = pending_providers.len(),
-                                    "queued file provider until a Kademlia publication slot is available"
-                                );
                             }
                             Ok(())
                         }.await;
