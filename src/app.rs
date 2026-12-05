@@ -2757,6 +2757,7 @@ mod downloads_tests {
             completed_bytes: 0,
             total_bytes: 5_000,
             provider_count: None,
+            sha256: None,
         };
         upsert_transfer_progress(&mut state, vec![progress.clone()]);
         progress.provider_count = Some(1);
@@ -2785,6 +2786,7 @@ mod downloads_tests {
             completed_bytes: 500,
             total_bytes: 5_000,
             provider_count: Some(2),
+            sha256: None,
         };
         assert_eq!(transfer_eta_label(&state, &progress), "ETA calculating…");
     }
@@ -2804,6 +2806,7 @@ mod downloads_tests {
             completed_bytes: 1_000,
             total_bytes: 5_000,
             provider_count: Some(2),
+            sha256: None,
         };
         let eta = transfer_eta_label(&state, &progress);
         assert!(eta.starts_with("ETA less than a minute"), "{eta}");
