@@ -2138,6 +2138,7 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
         let phase = progress.map(|item| item.phase);
         let is_complete = phase == Some(TransferPhase::Complete);
         let is_discovering = phase == Some(TransferPhase::Discovering);
+        let is_search_failed = phase == Some(TransferPhase::DiscoveryFailed);
         let is_downloading = phase.is_some_and(is_active_transfer_phase);
         let status = if is_complete {
             "DOWNLOADED".to_owned()
@@ -2148,6 +2149,8 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                 Some(count) if count > 0 => format!("SEARCHING · {count} FOUND"),
                 _ => "SEARCHING FOR PEERS".to_owned(),
             }
+        } else if is_search_failed {
+            "PEER SEARCH FAILED".to_owned()
         } else {
             match provider_count {
                 Some(0) => "NO PROVIDERS FOUND".to_owned(),
@@ -2167,6 +2170,8 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                 Some(count) => format!("Searching Kademlia. {count} providers found so far; more may still be discovered."),
                 None => "Searching Kademlia for peers advertising this file.".to_owned(),
             }
+        } else if is_search_failed {
+            "Kademlia could not complete the provider lookup. Retry the search to check availability again.".to_owned()
         } else {
             match provider_count {
                 Some(0) => "Kademlia returned no provider records for this file. Search again to refresh the result.".to_owned(),
@@ -2189,6 +2194,10 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
             container(text("Searching…").size(11))
                 .padding([7, 10])
                 .style(container::rounded_box)
+                .into()
+        } else if is_search_failed {
+            button("Search again")
+                .on_press(Message::SearchProviders(offer.transfer_id.clone()))
                 .into()
         } else if provider_count == Some(0) {
             button("Search again")
@@ -2515,6 +2524,7 @@ mod downloads_tests {
     #[test]
     fn provider_discovery_is_not_counted_as_a_running_download() {
         assert!(!is_active_transfer_phase(TransferPhase::Discovering));
+        assert!(!is_active_transfer_phase(TransferPhase::DiscoveryFailed));
         assert!(is_active_transfer_phase(TransferPhase::Preparing));
         assert!(is_active_transfer_phase(TransferPhase::Transferring));
         assert!(!is_active_transfer_phase(TransferPhase::Available));
