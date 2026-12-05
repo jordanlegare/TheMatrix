@@ -596,6 +596,25 @@ fn replay_pending_matrix_fallbacks(
     });
 }
 
+fn schedule_fallback_send_retry(
+    commands: &mpsc::Sender<Command>,
+    scheduled: &mut HashSet<(String, String)>,
+    transfer_id: String,
+    sender: String,
+) {
+    let key = (transfer_id.clone(), sender.clone());
+    if scheduled.len() >= MAX_QUEUED_MATRIX_FALLBACK_SENDS
+        || !scheduled.insert(key)
+    {
+        return;
+    }
+    let commands = commands.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(FALLBACK_SEND_COOLDOWN).await;
+        let _ = commands.send(Command::FallbackRetryReady { transfer_id, sender }).await;
+    });
+}
+
 fn schedule_fallback_ack_retry(
     commands: &mpsc::Sender<Command>,
     scheduled: &mut HashSet<String>,
@@ -1997,6 +2016,20 @@ async fn run_node(
                             _ => {}
                         }
                     }
+                    Command::FallbackRetryReady { transfer_id, sender } => {
+                        let key = (transfer_id.clone(), sender.clone());
+                        fallback_retry_scheduled.remove(&key);
+                        if fallback_acknowledgements.contains(&transfer_id, &sender)
+                            || fallback_inflight.contains(&key)
+                            || fallback_queued_ids.contains(&key)
+                        {
+                            continue;
+                        }
+                        let _ = command_sender.send(Command::FallbackRequested {
+                            transfer_id,
+                            sender,
+                        }).await;
+                    }
                     Command::FallbackAcknowledgementSent { transfer_id, success } => {
                         fallback_ack_retry_scheduled.remove(&transfer_id);
                         if !success {
@@ -2048,22 +2081,20 @@ async fn run_node(
                         }).await;
                     }
                     Command::FallbackCompleted { transfer_id, sender } => {
+                        let previous_acknowledgements = fallback_acknowledgements.clone();
                         if fallback_acknowledgements.insert(transfer_id.clone(), sender.clone()) {
                             if let Err(error) = save_fallback_acknowledgements(
                                 &fallback_acknowledgements_path,
                                 &fallback_acknowledgements,
                             ).await {
-                                fallback_acknowledgements.keys.remove(&(transfer_id.clone(), sender.clone()));
-                                fallback_acknowledgements.insertion_order.retain(|key| {
-                                    key != &(transfer_id.clone(), sender.clone())
-                                });
+                                fallback_acknowledgements = previous_acknowledgements;
                                 warn!(%error, %transfer_id, %sender, "could not persist fallback completion acknowledgement");
                             } else {
-                                fallback_last_sent.remove(&(transfer_id.clone(), sender.clone()));
-                                fallback_queued_ids.remove(&(transfer_id.clone(), sender.clone()));
-                                pending_fallback_sends.retain(|key| {
-                                    key != &(transfer_id.clone(), sender.clone())
-                                });
+                                let acknowledged = (transfer_id.clone(), sender.clone());
+                                fallback_last_sent.remove(&acknowledged);
+                                fallback_retry_scheduled.remove(&acknowledged);
+                                fallback_queued_ids.remove(&acknowledged);
+                                pending_fallback_sends.retain(|key| key != &acknowledged);
                                 info!(%transfer_id, %sender, "recorded recipient acknowledgement for completed Matrix fallback");
                             }
                         }
@@ -2071,10 +2102,17 @@ async fn run_node(
                     Command::FallbackSendFinished { transfer_id, sender, success } => {
                         let key = (transfer_id.clone(), sender.clone());
                         fallback_inflight.remove(&key);
-                        if success {
-                            remember_fallback_send(&mut fallback_last_sent, key, Instant::now());
-                        } else {
-                            fallback_last_sent.remove(&key);
+                        if !fallback_acknowledgements.contains(&transfer_id, &sender) {
+                            remember_fallback_send(&mut fallback_last_sent, key.clone(), Instant::now());
+                            schedule_fallback_send_retry(
+                                &command_sender,
+                                &mut fallback_retry_scheduled,
+                                transfer_id.clone(),
+                                sender.clone(),
+                            );
+                        }
+                        if !success {
+                            warn!(%transfer_id, %sender, "Matrix fallback delivery failed; a bounded retry is scheduled");
                         }
                         if let Some(next) = pending_fallback_sends.pop_front() {
                             fallback_queued_ids.remove(&next);
@@ -4303,7 +4341,7 @@ fn installed_fallback_filename_matches(filename: &str, expected: &PendingMatrixF
 async fn recover_installed_matrix_fallbacks(
     downloads_dir: &Path,
     completed_path: &Path,
-    pending_path: &Path,
+    _pending_path: &Path,
     completed: &mut CompletedTransferJournal,
     pending: &mut HashMap<String, PendingMatrixFallback>,
 ) -> Result<Vec<String>> {
@@ -4390,7 +4428,6 @@ async fn recover_installed_matrix_fallbacks(
     // Keep recovered entries in the pending journal as a durable ACK outbox.
     // The sender-side completion acknowledgement is the final transition; if
     // the process exits before that post succeeds, startup will retry it.
-    let _ = pending_path;
     Ok(recovered)
 }
 
@@ -4736,13 +4773,13 @@ mod tests {
 
         assert_eq!(recovered, vec![expected.transfer_id.clone()]);
         assert!(completed.contains(&expected.transfer_id));
-        assert!(!pending.contains_key(&expected.transfer_id));
+        assert!(pending.contains_key(&expected.transfer_id), "the ACK outbox must survive file recovery");
         let reloaded_completed = load_completed_transfer_ids(&completed_path)
             .await.expect("reload completed receipt");
         let reloaded_pending = load_pending_matrix_fallback_ids(&pending_path)
             .await.expect("reload pending journal");
         assert!(reloaded_completed.contains(&expected.transfer_id));
-        assert!(!reloaded_pending.contains_key(&expected.transfer_id));
+        assert!(reloaded_pending.contains_key(&expected.transfer_id), "restart must still be able to send the completion acknowledgement");
 
         tokio::fs::remove_dir_all(directory).await.expect("remove recovery test directory");
     }
