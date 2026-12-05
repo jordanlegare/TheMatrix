@@ -24,7 +24,7 @@ use matrix_sdk::{
     },
     store::RoomLoadSettings,
 };
-use tokio::sync::{broadcast, mpsc, Mutex};
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
 use tracing::{error, info, warn};
 
 use crate::{
@@ -131,6 +131,7 @@ pub struct MatrixController {
     member_presence: Arc<RwLock<HashMap<String, MemberPresence>>>,
     room_peer_tracker: Arc<RwLock<RoomPeerTracker>>,
     dht_announcement_targets: Arc<RwLock<Option<DhtAnnouncementTargets>>>,
+    dht_snapshot_room_id: Arc<RwLock<Option<String>>>,
     tracker_update_lock: Arc<Mutex<()>>,
     room_updates: broadcast::Sender<RoomUpdate>,
     transfer_updates: broadcast::Sender<transfer::TransferProgress>,
@@ -207,6 +208,7 @@ impl MatrixController {
         let member_presence = Arc::new(RwLock::new(HashMap::<String, MemberPresence>::new()));
         let room_peer_tracker = Arc::new(RwLock::new(RoomPeerTracker::default()));
         let dht_announcement_targets = Arc::new(RwLock::new(None));
+        let dht_snapshot_room_id = Arc::new(RwLock::new(None));
         let tracker_update_lock = Arc::new(Mutex::new(()));
         let room_id = Arc::new(RwLock::new(None));
         let (room_updates, _) = broadcast::channel(256);
@@ -427,6 +429,7 @@ impl MatrixController {
             packet_receiver,
             room_peer_tracker,
             dht_announcement_targets,
+            dht_snapshot_room_id,
             tracker_update_lock,
             data_dir,
             downloads_dir,
@@ -751,6 +754,11 @@ impl MatrixController {
             offers: offers.clone(),
             fallback_requests: fallback_requests.clone(),
         };
+        if let Ok(mut applied_room) = self.dht_snapshot_room_id.write() {
+            // A newly attached or restarted worker has not installed a room
+            // snapshot yet, even if the Matrix-side cache already has one.
+            *applied_room = None;
+        }
         if let Ok(mut stored) = self.dht_announcement_targets.write() {
             *stored = Some(targets);
         }
@@ -854,14 +862,34 @@ impl MatrixController {
         let room_id = self.current_room_id()?;
         let room = self.client.get_room(&room_id)
             .context("selected Matrix room is not available for peer tracker replay")?;
-        // Refreshing membership also withdraws peers owned by users who left or
-        // were removed since the last sync. It seeds the current joined-user set
-        // before any historical message can be considered authoritative.
-        let members = self.refresh_room_members_locked(&room).await?;
         let targets = self.dht_announcement_targets
             .read()
             .map_err(|_| anyhow::anyhow!("DHT announcement target lock poisoned"))?
             .clone();
+
+        if let Some(targets) = targets.as_ref() {
+            let applied_room = self.dht_snapshot_room_id
+                .read()
+                .map_err(|_| anyhow::anyhow!("DHT applied-room lock poisoned"))?
+                .clone();
+            if applied_room.as_deref() != Some(room_id.as_str()) {
+                // Stop using the previous room before reading the replacement
+                // history. This is acknowledged by the DHT worker, so any
+                // provider search racing the room switch is queued, not started
+                // against the old room's peers.
+                let (completed, applied) = oneshot::channel();
+                targets.peers.send(discovery::RoomPeerUpdate::BeginSnapshot {
+                    room_id: room_id.to_string(),
+                    completed,
+                }).await.context("DHT worker stopped before beginning the room transition")?;
+                applied.await.context("DHT worker stopped while clearing the previous room peer set")?;
+            }
+        }
+
+        // Refreshing membership also withdraws peers owned by users who left or
+        // were removed since the last sync. It seeds the current joined-user set
+        // before any historical message can be considered authoritative.
+        let members = self.refresh_room_members_locked(&room).await?;
         let Some(targets) = targets else {
             return Ok(members);
         };
@@ -962,10 +990,16 @@ impl MatrixController {
             tracker.joined_users = joined_users;
             tracker.peer_ids_by_user = peer_ids_by_user;
         }
+        let (completed, applied) = oneshot::channel();
         targets.peers.send(discovery::RoomPeerUpdate::Snapshot {
             room_id: room_id.to_string(),
             announcements,
+            completed,
         }).await.context("DHT worker stopped before accepting the room peer snapshot")?;
+        applied.await.context("DHT worker stopped while applying the room peer snapshot")?;
+        *self.dht_snapshot_room_id.write()
+            .map_err(|_| anyhow::anyhow!("DHT applied-room lock poisoned"))? =
+            Some(room_id.to_string());
 
         for (transfer_id, sender) in replayed_fallback_requests {
             if targets.fallback_requests.send((transfer_id, sender)).await.is_err() {
