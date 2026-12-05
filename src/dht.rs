@@ -18,7 +18,7 @@ use libp2p::{
     kad::{self, store::{MemoryStore, RecordStore}},
     multiaddr::Protocol,
     noise, relay, request_response, tcp, yamux,
-    swarm::{NetworkBehaviour, behaviour::toggle::Toggle},
+    swarm::{ConnectionId, NetworkBehaviour, behaviour::toggle::Toggle},
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -380,10 +380,14 @@ async fn start_worker(
 
     let worker_errors = errors_tx.clone();
     let worker_updates = download_updates.clone();
+    let worker_network_status = network_tx.clone();
+    let worker_connected_peers = peer_ids_tx.clone();
+    let worker_connection_details = peer_connection_details_tx.clone();
+    let worker_bootstrap_address = bootstrap_tx.clone();
     let worker_transfer_updates = transfer_updates.clone();
     let worker_command_sender = tx.clone();
     tokio::spawn(async move {
-        if let Err(error) = run_node(
+        let result = run_node(
             listen_port,
             matrix,
             data_dir,
@@ -402,8 +406,14 @@ async fn start_worker(
                 transfer_updates: worker_transfer_updates.clone(),
             },
         )
-        .await
-        {
+        .await;
+        clear_network_watch_state(
+            &worker_network_status,
+            &worker_connected_peers,
+            &worker_connection_details,
+            &worker_bootstrap_address,
+        );
+        if let Err(error) = result {
             let message = format!("{error:#}");
             let _ = worker_errors.send(Some(message.clone()));
             let _ = worker_updates.send(format!("Kademlia worker stopped: {message}"));
@@ -423,6 +433,26 @@ async fn start_worker(
         download_updates,
         transfer_updates,
     })
+}
+
+fn clear_network_watch_state(
+    network_available: &watch::Sender<bool>,
+    connected_peer_ids: &watch::Sender<HashSet<String>>,
+    peer_connection_details: &watch::Sender<HashMap<String, (bool, u64)>>,
+    bootstrap_address: &watch::Sender<Option<String>>,
+) {
+    let _ = network_available.send(false);
+    let _ = connected_peer_ids.send(HashSet::new());
+    let _ = peer_connection_details.send(HashMap::new());
+    let _ = bootstrap_address.send(None);
+}
+
+fn preferred_connection_details(
+    connections: impl Iterator<Item = (bool, u64)>,
+) -> Option<(bool, u64)> {
+    // Prefer a direct path whenever one is still active; among paths of the
+    // same kind, show the one with the shortest connection-establishment time.
+    connections.min_by_key(|(relayed, established_ms)| (*relayed, *established_ms))
 }
 
 fn spawn_matrix_bridges(controller: MatrixController, command_sender: mpsc::Sender<Command>) {
@@ -1395,6 +1425,8 @@ async fn run_node(
 
     let mut connected_peer_ids = HashSet::<String>::new();
     let mut peer_connection_details = HashMap::<String, (bool, u64)>::new();
+    let mut peer_connection_routes =
+        HashMap::<libp2p::PeerId, HashMap<ConnectionId, (bool, u64)>>::new();
     let mut peer_cache_timer = tokio::time::interval(Duration::from_secs(60));
     peer_cache_timer.tick().await;
     let mut reconnect_timer = tokio::time::interval(Duration::from_secs(20));
@@ -2060,6 +2092,7 @@ async fn run_node(
                                 }
                                 relay_addresses.remove(&peer_id);
                                 relay_reservations.remove(&peer_id);
+                                peer_connection_routes.remove(&peer_id);
                                 peer_connection_details.remove(&peer_id.to_string());
                                 let _ = peer_connection_details_tx.send(peer_connection_details.clone());
                                 let _ = swarm.disconnect_peer_id(peer_id);
@@ -2210,10 +2243,15 @@ async fn run_node(
                         {
                             warn!(%error, "could not publish signed peer withdrawal");
                         }
-                        let _ = network_available_tx.send(false);
                         connected_peer_ids.clear();
-                        let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
-                        let _ = bootstrap_address_tx.send(None);
+                        peer_connection_routes.clear();
+                        peer_connection_details.clear();
+                        clear_network_watch_state(
+                            &network_available_tx,
+                            &connected_peer_ids_tx,
+                            &peer_connection_details_tx,
+                            &bootstrap_address_tx,
+                        );
                         shutdown_ack = Some(completed);
                         break;
                     }
@@ -2221,7 +2259,13 @@ async fn run_node(
             }
             event = swarm.select_next_some() => {
                 match event {
-                    libp2p::swarm::SwarmEvent::ConnectionEstablished { peer_id, endpoint, established_in, .. } => {
+                    libp2p::swarm::SwarmEvent::ConnectionEstablished {
+                        peer_id,
+                        connection_id,
+                        endpoint,
+                        established_in,
+                        ..
+                    } => {
                         if !peer_is_allowed_in_active_overlay(
                             &peer_id,
                             matrix.is_some(),
@@ -2236,7 +2280,12 @@ async fn run_node(
                         }
                         let _ = network_available_tx.send(true);
                         connected_peer_ids.insert(peer_id.to_string());
-                        peer_connection_details.insert(peer_id.to_string(), (endpoint.is_relayed(), established_in.as_millis() as u64));
+                        let route_details = (endpoint.is_relayed(), established_in.as_millis() as u64);
+                        let routes = peer_connection_routes.entry(peer_id).or_default();
+                        routes.insert(connection_id, route_details);
+                        if let Some(preferred) = preferred_connection_details(routes.values().copied()) {
+                            peer_connection_details.insert(peer_id.to_string(), preferred);
+                        }
                         let _ = peer_connection_details_tx.send(peer_connection_details.clone());
                         peer_directory.mark_connected(&peer_id.to_string(), Some(established_in.as_millis() as u64));
                         if let Err(error) = peer_directory.save().await { warn!(%error, "could not persist peer health"); }
@@ -2262,13 +2311,29 @@ async fn run_node(
                         if let Err(save_error) = peer_directory.save().await { warn!(%save_error, "could not persist outgoing connection failure"); }
                         tracing::debug!(%peer_id, %error, "outgoing peer connection failed");
                     }
-                    libp2p::swarm::SwarmEvent::ConnectionClosed { peer_id, .. } => {
+                    libp2p::swarm::SwarmEvent::ConnectionClosed {
+                        peer_id,
+                        connection_id,
+                        ..
+                    } => {
+                        let preferred = peer_connection_routes
+                            .get_mut(&peer_id)
+                            .and_then(|routes| {
+                                routes.remove(&connection_id);
+                                preferred_connection_details(routes.values().copied())
+                            });
+                        if let Some(preferred) = preferred {
+                            peer_connection_details.insert(peer_id.to_string(), preferred);
+                        } else {
+                            peer_connection_routes.remove(&peer_id);
+                            peer_connection_details.remove(&peer_id.to_string());
+                        }
+                        let _ = peer_connection_details_tx.send(peer_connection_details.clone());
+
                         let still_connected = swarm.is_connected(&peer_id);
                         if !still_connected {
                             bootstrap_ids.retain(|known| *known != peer_id);
                             connected_peer_ids.remove(&peer_id.to_string());
-                            peer_connection_details.remove(&peer_id.to_string());
-                            let _ = peer_connection_details_tx.send(peer_connection_details.clone());
                             peer_directory.mark_failed(&peer_id.to_string());
                             if let Err(error) = peer_directory.save().await { warn!(%error, "could not persist peer failure"); }
                             let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
@@ -3302,6 +3367,44 @@ mod tests {
     use sha2::Digest as _;
     use std::collections::{HashMap, HashSet};
     use std::time::Duration;
+
+    #[test]
+    fn network_watch_snapshot_is_cleared_when_the_worker_stops() {
+        let (network_tx, network_rx) = watch::channel(true);
+        let (peer_ids_tx, peer_ids_rx) = watch::channel(HashSet::from(["peer-a".to_owned()]));
+        let (details_tx, details_rx) =
+            watch::channel(HashMap::from([("peer-a".to_owned(), (true, 42))]));
+        let (address_tx, address_rx) =
+            watch::channel(Some("/ip4/192.0.2.1/tcp/4001".to_owned()));
+
+        clear_network_watch_state(&network_tx, &peer_ids_tx, &details_tx, &address_tx);
+
+        assert!(!*network_rx.borrow());
+        assert!(peer_ids_rx.borrow().is_empty());
+        assert!(details_rx.borrow().is_empty());
+        assert!(address_rx.borrow().is_none());
+    }
+
+    #[test]
+    fn network_route_selection_prefers_direct_connections_and_reselects_after_close() {
+        let relay_route = (true, 18);
+        let direct_route = (false, 64);
+        let second_direct_route = (false, 91);
+
+        assert_eq!(
+            preferred_connection_details([relay_route, direct_route, second_direct_route].into_iter()),
+            Some(direct_route)
+        );
+        assert_eq!(
+            preferred_connection_details([relay_route, second_direct_route].into_iter()),
+            Some(second_direct_route)
+        );
+        assert_eq!(
+            preferred_connection_details([relay_route].into_iter()),
+            Some(relay_route)
+        );
+        assert_eq!(preferred_connection_details(std::iter::empty()), None);
+    }
 
     #[tokio::test]
     async fn matrix_room_membership_is_the_provider_allow_list_unless_locally_trusted() {
