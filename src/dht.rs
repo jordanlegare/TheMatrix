@@ -5097,7 +5097,9 @@ mod tests {
             sha256: digest.clone(),
             origin_room_id: Some("!room-a:example.org".to_owned()),
         };
-        let installed_name = format!("archive-{digest}-550e8400-e29b-41d4-a716-446655440000.bin");
+        // The installer uses the first 12 digest characters in collision-safe names.
+        let digest_suffix = &digest[..12];
+        let installed_name = format!("archive-{digest_suffix}-550e8400-e29b-41d4-a716-446655440000.bin");
         tokio::fs::write(downloads.join(&installed_name), bytes)
             .await.expect("write already-installed fallback");
 
