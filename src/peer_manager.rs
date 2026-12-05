@@ -77,7 +77,7 @@ impl PeerDirectory {
   let now=unix_time();
   let record=self.records.entry(id.to_owned()).or_insert_with(||PeerRecord{
    peer_id:id.to_owned(),addresses:Vec::new(),first_seen:now,last_seen:now,
-   expires_at:now.saturating_add(ttl),trust:TrustLevel::Unknown,last_connected:None,
+   expires_at:now.saturating_add(ttl),trust:TrustLevel::Unknown,explicit_bootstrap:false,last_connected:None,
    last_latency_ms:None,consecutive_failures:0,retry_after:None
   });
   let mut unique=Vec::new();
