@@ -696,23 +696,16 @@ impl MatrixController {
         Ok(())
     }
 
-    fn fallback_target_room(&self, room_id: Option<&str>) -> Result<OwnedRoomId> {
-        match room_id {
-            Some(room_id) => room_id.parse::<OwnedRoomId>()
-                .context("fallback control message has an invalid origin room ID"),
-            None => self.current_room_id(),
-        }
-    }
-
     pub async fn request_matrix_fallback(
         &self,
         transfer_id: &str,
-        origin_room_id: Option<&str>,
+        origin_room_id: &str,
     ) -> Result<()> {
         if uuid::Uuid::parse_str(transfer_id).is_err() {
             bail!("invalid transfer ID in Matrix fallback request");
         }
-        let room_id = self.fallback_target_room(origin_room_id)?;
+        let room_id = origin_room_id.parse::<OwnedRoomId>()
+            .context("Matrix fallback request has no valid origin room ID")?;
         let body = format!("{P2P_FALLBACK_REQUEST_PREFIX}{transfer_id}");
         self.send_dht_announcement_in_room(&room_id, &body).await
     }
@@ -720,12 +713,13 @@ impl MatrixController {
     pub async fn acknowledge_matrix_fallback(
         &self,
         transfer_id: &str,
-        origin_room_id: Option<&str>,
+        origin_room_id: &str,
     ) -> Result<()> {
         if uuid::Uuid::parse_str(transfer_id).is_err() {
             bail!("invalid transfer ID in Matrix fallback completion acknowledgement");
         }
-        let room_id = self.fallback_target_room(origin_room_id)?;
+        let room_id = origin_room_id.parse::<OwnedRoomId>()
+            .context("Matrix fallback acknowledgement has no valid origin room ID")?;
         let body = format!("{P2P_FALLBACK_COMPLETE_PREFIX}{transfer_id}");
         self.send_dht_announcement_in_room(&room_id, &body).await
     }
@@ -739,7 +733,8 @@ impl MatrixController {
         if offer.total_bytes > transfer::MATRIX_MAX_FILE_SIZE as u64 {
             bail!("Matrix fallback is limited to 512 MiB; this P2P transfer is too large");
         }
-        let room_id = self.fallback_target_room(Some(origin_room_id))?;
+        let room_id = origin_room_id.parse::<OwnedRoomId>()
+            .context("Matrix fallback send has no valid origin room ID")?;
         self.ensure_all_members_authorized(&room_id).await?;
         let plaintext = transfer::materialize_p2p_snapshot(
             &self.data_dir,
