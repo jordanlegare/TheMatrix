@@ -2544,7 +2544,7 @@ async fn run_node(
                         ..
                     })) => {
                         let blocked_provider_ids = peer_directory.blocked_peer_ids();
-                        let providers: Vec<libp2p::PeerId> = providers.into_iter()
+                        let providers: HashSet<libp2p::PeerId> = providers.into_iter()
                             .filter(|provider| {
                                 provider != swarm.local_peer_id()
                                     && !blocked_provider_ids.contains(&provider.to_string())
