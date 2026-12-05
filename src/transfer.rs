@@ -3,7 +3,7 @@ use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
     sync::Arc,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use anyhow::{Context, Result, bail};
@@ -41,6 +41,8 @@ const MAX_P2P_ENCRYPTED_FILE_SIZE: u64 = MAX_P2P_FILE_SIZE + GCM_TAG_LEN as u64;
 const MAX_CHUNKS: usize = MAX_ENCRYPTED_FILE_SIZE.div_ceil(CHUNK_SIZE);
 const LEGACY_MAX_CHUNKS: usize = MATRIX_MAX_FILE_SIZE.div_ceil(CHUNK_SIZE);
 const MAX_P2P_CHUNKS: u64 = MAX_P2P_ENCRYPTED_FILE_SIZE.div_ceil(CHUNK_SIZE as u64);
+const MAX_ACTIVE_MATRIX_TRANSFERS: usize = 8;
+const MAX_MATRIX_RECEIVE_BUFFER_BYTES: u64 = MATRIX_MAX_FILE_SIZE as u64 + GCM_TAG_LEN as u64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileOffer {
@@ -188,6 +190,7 @@ struct IncomingTransfer {
 pub struct PacketReceiver {
     downloads_dir: PathBuf,
     transfers: Arc<Mutex<HashMap<String, IncomingTransfer>>>,
+    reserved_bytes: Arc<AtomicU64>,
     auto_download: Arc<AtomicBool>,
     transfer_updates: broadcast::Sender<TransferProgress>,
 }
@@ -201,6 +204,7 @@ impl PacketReceiver {
         Self {
             downloads_dir,
             transfers: Arc::new(Mutex::new(HashMap::new())),
+            reserved_bytes: Arc::new(AtomicU64::new(0)),
             auto_download: Arc::new(AtomicBool::new(auto_download)),
             transfer_updates,
         }
@@ -213,10 +217,42 @@ impl PacketReceiver {
     pub async fn set_auto_download(&self, enabled: bool) {
         self.auto_download.store(enabled, Ordering::Relaxed);
         if !enabled {
-            // Discard partial manifests/chunks so re-enabling never resumes a
-            // transfer that started while automatic downloads were disabled.
-            self.transfers.lock().await.clear();
+            // Release the reserved memory budget along with any active manifests.
+            let mut transfers = self.transfers.lock().await;
+            let released = transfers.values()
+                .map(|state| state.buffer_len as u64)
+                .fold(0_u64, u64::saturating_add);
+            transfers.clear();
+            let _ = self.reserved_bytes.fetch_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |current| Some(current.saturating_sub(released)),
+            );
         }
+    }
+
+    async fn register_incoming_transfer(&self, incoming: IncomingTransfer) -> Result<bool> {
+        let mut transfers = self.transfers.lock().await;
+        // Recheck while holding the map lock: disabling auto-download races
+        // with Matrix sync callbacks that began before the setting changed.
+        if !self.auto_download_enabled() {
+            return Ok(false);
+        }
+        if transfers.contains_key(&incoming.transfer_id) {
+            return Ok(false);
+        }
+        if transfers.len() >= MAX_ACTIVE_MATRIX_TRANSFERS {
+            bail!("too many concurrent Matrix file transfers are already active");
+        }
+
+        let reserve = incoming.buffer_len as u64;
+        let currently_reserved = self.reserved_bytes.load(Ordering::Relaxed);
+        if reserve > MAX_MATRIX_RECEIVE_BUFFER_BYTES.saturating_sub(currently_reserved) {
+            bail!("concurrent Matrix transfers exceed the local receive-memory budget");
+        }
+        self.reserved_bytes.fetch_add(reserve, Ordering::Relaxed);
+        transfers.insert(incoming.transfer_id.clone(), incoming);
+        Ok(true)
     }
 
     pub fn register(
@@ -263,6 +299,9 @@ impl PacketReceiver {
     }
 
     async fn accept_body(&self, body: &str) -> Result<()> {
+        if !self.auto_download_enabled() {
+            return Ok(());
+        }
         if body.len() > 64 * 1024 {
             bail!("TheMatrix packet exceeds the 64 KiB message limit");
         }
@@ -318,8 +357,9 @@ impl PacketReceiver {
                         total_bytes: incoming.total_bytes,
                         provider_count: None,
                     };
-                    self.transfers.lock().await.insert(transfer_id, incoming);
-                    let _ = self.transfer_updates.send(update);
+                    if self.register_incoming_transfer(incoming).await? {
+                        let _ = self.transfer_updates.send(update);
+                    }
                 }
                 WirePacket::ManifestV3 { .. } => {
                     // P2P v3 manifests are dispatched by the DHT worker, not
@@ -508,6 +548,7 @@ impl PacketReceiver {
     }
 
     async fn finish_transfer(&self, state: IncomingTransfer) -> Result<()> {
+        let reserved_bytes = state.buffer_len as u64;
         let pending = TransferProgress {
             transfer_id: state.transfer_id.clone(),
             filename: state.filename.clone(),
@@ -518,6 +559,11 @@ impl PacketReceiver {
             provider_count: None,
         };
         let result = self.finish_transfer_inner(state).await;
+        let _ = self.reserved_bytes.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |current| Some(current.saturating_sub(reserved_bytes)),
+        );
         let mut completed = pending;
         completed.phase = if result.is_ok() {
             TransferPhase::Complete
@@ -1453,6 +1499,87 @@ mod tests {
     use super::*;
     use crate::crypto::{encrypt_file_in_place, generate_file_nonce};
     use sha2::Digest;
+
+    fn matrix_manifest_body(transfer_id: &str, total_bytes: u64) -> String {
+        let encrypted_bytes = total_bytes + GCM_TAG_LEN as u64;
+        let total_chunks = encrypted_bytes.div_ceil(CHUNK_SIZE as u64) as u32;
+        let packet = WirePacket::Manifest {
+            protocol_version: 2,
+            transfer_id: transfer_id.to_owned(),
+            filename: format!("{transfer_id}.bin"),
+            total_bytes,
+            encrypted_bytes,
+            total_chunks,
+            sha256: "0".repeat(64),
+            key_b64: STANDARD.encode([0_u8; 32]),
+            nonce_b64: STANDARD.encode([0_u8; 12]),
+            p2p: false,
+            capability_b64: None,
+        };
+        format!("{PACKET_PREFIX}{}", serde_json::to_string(&packet).expect("serialize Matrix manifest"))
+    }
+
+    #[tokio::test]
+    async fn matrix_receiver_bounds_active_transfers_and_releases_reservations() {
+        let (_updates_tx, updates_rx) = broadcast::channel(16);
+        let receiver = PacketReceiver::new(
+            std::env::temp_dir().join(format!("thematrix-matrix-budget-{}", uuid::Uuid::new_v4())),
+            true,
+            _updates_tx,
+        );
+        drop(updates_rx);
+
+        for index in 0..MAX_ACTIVE_MATRIX_TRANSFERS {
+            receiver.accept_body(&matrix_manifest_body(&format!("budget-{index}"), 0))
+                .await.expect("register bounded transfer");
+        }
+        assert_eq!(receiver.transfers.lock().await.len(), MAX_ACTIVE_MATRIX_TRANSFERS);
+        assert!(receiver.accept_body(&matrix_manifest_body("one-too-many", 0)).await.is_err());
+
+        receiver.set_auto_download(false).await;
+        assert!(receiver.transfers.lock().await.is_empty());
+        assert_eq!(receiver.reserved_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn matrix_receiver_enforces_aggregate_buffer_budget_before_allocating() {
+        let (updates_tx, _) = broadcast::channel(16);
+        let receiver = PacketReceiver::new(
+            std::env::temp_dir().join(format!("thematrix-matrix-memory-{}", uuid::Uuid::new_v4())),
+            true,
+            updates_tx,
+        );
+        let large_size = 300_u64 * 1024 * 1024;
+        receiver.accept_body(&matrix_manifest_body("large-a", large_size))
+            .await.expect("first large transfer fits memory budget");
+        assert!(receiver.accept_body(&matrix_manifest_body("large-b", large_size)).await.is_err());
+        assert_eq!(
+            receiver.reserved_bytes.load(Ordering::Relaxed),
+            large_size + GCM_TAG_LEN as u64,
+        );
+        assert_eq!(receiver.transfers.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn duplicate_matrix_manifest_does_not_reset_the_existing_transfer() {
+        let (updates_tx, _) = broadcast::channel(16);
+        let receiver = PacketReceiver::new(
+            std::env::temp_dir().join(format!("thematrix-matrix-duplicate-{}", uuid::Uuid::new_v4())),
+            true,
+            updates_tx,
+        );
+        receiver.accept_body(&matrix_manifest_body("duplicate-id", 1))
+            .await.expect("register first manifest");
+        receiver.accept_body(&matrix_manifest_body("duplicate-id", 2))
+            .await.expect("ignore duplicate manifest");
+        let transfers = receiver.transfers.lock().await;
+        assert_eq!(transfers.len(), 1);
+        assert_eq!(transfers["duplicate-id"].total_bytes, 1);
+        assert_eq!(
+            receiver.reserved_bytes.load(Ordering::Relaxed),
+            1 + GCM_TAG_LEN as u64,
+        );
+    }
 
     #[tokio::test]
     async fn materialize_v3_provider_snapshot_verifies_before_matrix_fallback() {
