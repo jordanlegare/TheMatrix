@@ -191,7 +191,6 @@ enum Command {
     AddBootstrap(String),
     AddCachedBootstrap(String),
     RoomPeerUpdate(discovery::RoomPeerUpdate),
-    RemoveBootstrap(String),
     SetPeerBlocked { peer_id: String, blocked: bool, completed: oneshot::Sender<Result<()>> },
     RequestMatrixFallback { transfer_id: String },
     FallbackRequested { transfer_id: String, sender: String },
@@ -1978,29 +1977,6 @@ async fn run_node(
                             warn!(%error, "could not apply local peer trust decision");
                         }
                         let _ = completed.send(result);
-                    }
-                    Command::RemoveBootstrap(peer_id) => {
-                        match peer_id.parse::<libp2p::PeerId>() {
-                            Ok(peer_id) => {
-                                if let Some(admission) = swarm.behaviour_mut().peer_admission.as_mut() {
-                                    admission.disallow_peer(peer_id);
-                                }
-                                peer_directory.withdraw(&peer_id.to_string());
-                                if let Err(error) = peer_directory.save().await { warn!(%error, "could not persist peer withdrawal"); }
-                                bootstrap_ids.retain(|known| *known != peer_id);
-                                relay_addresses.remove(&peer_id);
-                                relay_reservations.remove(&peer_id);
-                                if let Some(addresses) = bootstrap_addresses.remove(&peer_id) {
-                                    for address in addresses {
-                                        swarm.behaviour_mut().kademlia.remove_address(&peer_id, &address);
-                                    }
-                                }
-                                swarm.behaviour_mut().kademlia.remove_peer(&peer_id);
-                                connected_to_bootstrap = bootstrap_ids.iter().any(|known| swarm.is_connected(known));
-                                info!(%peer_id, "removed withdrawn Matrix peer from bootstrap candidates");
-                            }
-                            Err(error) => warn!(%error, peer_id, "ignored invalid Matrix peer withdrawal"),
-                        }
                     }
                     Command::AttachMatrix { matrix: controller, completed } => {
                         let result: Result<()> = async {
