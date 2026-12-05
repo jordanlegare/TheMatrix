@@ -113,9 +113,12 @@ impl PeerDirectory {
   let Some(r)=self.records.get_mut(id) else{return false;};
   r.trust=trust;
   match trust{
-   TrustLevel::Blocked=>{r.retry_after=None;r.expires_at=u64::MAX;}
+   // A block is durable policy, but it must not extend the signed room lease.
+   // Keeping the original expiry lets an unblock restore only still-current
+   // room state instead of turning a stale address into fresh offline cache.
+   TrustLevel::Blocked=>{r.retry_after=None;}
    TrustLevel::Trusted=>{r.explicit_bootstrap=true;r.expires_at=u64::MAX;r.retry_after=None;}
-   TrustLevel::Unknown=>{r.explicit_bootstrap=false;r.expires_at=unix_time().saturating_add(discovery_ttl_secs());}
+   TrustLevel::Unknown=>{r.explicit_bootstrap=false;}
   }
   true
  }
@@ -127,8 +130,10 @@ impl PeerDirectory {
    if let Some(oldest)=oldest {self.records.remove(&oldest);} else {return false;}
   }
   let now=unix_time();
-  let r=self.records.entry(id.to_owned()).or_insert_with(||PeerRecord{peer_id:id.to_owned(),addresses:vec![],first_seen:now,last_seen:now,expires_at:u64::MAX,trust:TrustLevel::Blocked,explicit_bootstrap:false,last_connected:None,last_latency_ms:None,consecutive_failures:0,retry_after:None});
-  r.trust=TrustLevel::Blocked;r.retry_after=None;r.expires_at=u64::MAX;true
+  let r=self.records.entry(id.to_owned()).or_insert_with(||PeerRecord{peer_id:id.to_owned(),addresses:vec![],first_seen:now,last_seen:now,expires_at:now,trust:TrustLevel::Blocked,explicit_bootstrap:false,last_connected:None,last_latency_ms:None,consecutive_failures:0,retry_after:None});
+  // Preserve an existing room lease (and addresses) while blocked. The block
+  // itself is retained independently by TrustLevel::Blocked.
+  r.trust=TrustLevel::Blocked;r.retry_after=None;true
  }
  pub fn is_blocked(&self,id:&str)->bool{self.records.get(id).is_some_and(|r|r.trust==TrustLevel::Blocked)}
  pub fn is_trusted(&self,id:&str)->bool{self.records.get(id).is_some_and(|r|r.trust==TrustLevel::Trusted)}
@@ -255,6 +260,20 @@ pub fn retry_delay(failures:u32)->Duration{let e=failures.saturating_sub(1).min(
  assert!(!record.explicit_bootstrap);
  assert!(record.expires_at<=unix_time().saturating_add(discovery_ttl_secs()));
  let _=fs::remove_dir_all(dir).await;
+}
+
+#[test]fn unblocking_an_expired_room_peer_does_not_refresh_its_lease(){
+ let mut d=PeerDirectory{path:PathBuf::from("unused"),records:HashMap::new()};
+ let key=libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string();
+ let address=format!("/ip4/203.0.113.7/tcp/4001/p2p/{key}");
+ assert!(d.remember(&address,10));
+ let record_expiry=d.records().find(|record|record.peer_id==key).unwrap().expires_at;
+ assert!(d.remember_block(&key));
+ assert_eq!(d.records().find(|record|record.peer_id==key).unwrap().expires_at,record_expiry);
+ assert!(d.set_trust(&key,TrustLevel::Unknown));
+ assert_eq!(d.records().find(|record|record.peer_id==key).unwrap().expires_at,record_expiry);
+ assert!(!d.retry_candidates(record_expiry+1).contains(&address));
+ assert_eq!(d.expire(record_expiry+1),1);
 }
 
 #[test]fn explicit_bootstrap_survives_block_and_unblock_without_losing_its_route(){
