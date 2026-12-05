@@ -837,6 +837,196 @@ struct RetryProviderContext {
     command_sender: mpsc::Sender<Command>,
 }
 
+struct BootstrapRouting<'a> {
+    swarm: &'a mut libp2p::Swarm<Behaviour>,
+    peer_directory: &'a mut PeerDirectory,
+    bootstrap_ids: &'a mut Vec<libp2p::PeerId>,
+    bootstrap_addresses: &'a mut HashMap<libp2p::PeerId, Vec<Multiaddr>>,
+    relay_addresses: &'a mut HashMap<libp2p::PeerId, Multiaddr>,
+    relay_reservations: &'a mut HashSet<libp2p::PeerId>,
+}
+
+impl BootstrapRouting<'_> {
+    fn add_address(&mut self, address: &str, ttl: u64, manually_trusted: bool) -> Result<bool> {
+        let (transport_address, peer_id) = split_peer_address(address)?;
+        if peer_id == *self.swarm.local_peer_id()
+            || self.peer_directory.is_blocked(&peer_id.to_string())
+        {
+            return Ok(false);
+        }
+
+        if self.peer_directory.remember(address, ttl) && manually_trusted {
+            self.peer_directory.set_trust(
+                &peer_id.to_string(),
+                crate::peer_manager::TrustLevel::Trusted,
+            );
+        }
+        if let Some(admission) = self.swarm.behaviour_mut().peer_admission.as_mut() {
+            admission.allow_peer(peer_id);
+        }
+
+        let is_relayed = transport_address.iter()
+            .any(|protocol| protocol == Protocol::P2pCircuit);
+        let known_addresses = self.bootstrap_addresses.entry(peer_id).or_default();
+        if !known_addresses.contains(&transport_address) {
+            known_addresses.push(transport_address.clone());
+            self.swarm.behaviour_mut().kademlia.add_address(&peer_id, transport_address.clone());
+        }
+
+        // Keep a direct route as a potential relay server even when the same
+        // peer also advertises one or more relay-circuit addresses.
+        if !is_relayed {
+            let relay_address = transport_address.clone().with(Protocol::P2p(peer_id));
+            let changed = self.relay_addresses
+                .insert(peer_id, relay_address.clone())
+                .is_some_and(|previous| previous != relay_address);
+            if changed {
+                self.relay_reservations.remove(&peer_id);
+            }
+            if !self.relay_reservations.contains(&peer_id) {
+                match self.swarm.listen_on(relay_address.with(Protocol::P2pCircuit)) {
+                    Ok(_) => {
+                        self.relay_reservations.insert(peer_id);
+                        info!(%peer_id, "requesting a Circuit Relay v2 reservation");
+                    }
+                    Err(error) => warn!(%error, %peer_id, "could not request a relay reservation"),
+                }
+            }
+        }
+
+        if !self.swarm.is_connected(&peer_id) && !self.bootstrap_ids.contains(&peer_id) {
+            match self.swarm.dial(address.parse::<Multiaddr>()
+                .context("invalid announced bootstrap multiaddress")?)
+            {
+                Ok(_) => {
+                    self.peer_directory.mark_dialing(&peer_id.to_string(), unix_time());
+                    self.bootstrap_ids.push(peer_id);
+                    info!(%peer_id, relayed = is_relayed, "dialing peer discovered in encrypted Matrix room");
+                }
+                Err(error) => {
+                    self.peer_directory.mark_failed(&peer_id.to_string());
+                    tracing::debug!(%error, %peer_id, "could not dial announced bootstrap peer");
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn replace_room_announcement(
+        &mut self,
+        announcement: &discovery::VerifiedAnnouncement,
+        now: u64,
+    ) -> Result<Option<libp2p::PeerId>> {
+        if announcement.kind != discovery::AnnouncementKind::Announce {
+            return Ok(None);
+        }
+        let peer_id = announcement.peer_id.parse::<libp2p::PeerId>()
+            .context("Matrix announcement contains an invalid Peer ID")?;
+        if peer_id == *self.swarm.local_peer_id()
+            || self.peer_directory.is_blocked(&announcement.peer_id)
+        {
+            return Ok(None);
+        }
+        let ttl = announcement.expires_at.saturating_sub(now);
+        if ttl == 0 || announcement.addresses.is_empty() {
+            return Ok(None);
+        }
+
+        let mut parsed = Vec::with_capacity(announcement.addresses.len());
+        for address in &announcement.addresses {
+            let (transport, address_peer) = split_peer_address(address)?;
+            if address_peer != peer_id {
+                bail!("signed Matrix address does not match its Peer ID");
+            }
+            parsed.push((address.clone(), transport));
+        }
+        let complete_addresses: Vec<String> = parsed.iter()
+            .map(|(address, _)| address.clone()).collect();
+        if !self.peer_directory.replace_addresses(&announcement.peer_id, &complete_addresses, ttl) {
+            return Ok(None);
+        }
+
+        if let Some(admission) = self.swarm.behaviour_mut().peer_admission.as_mut() {
+            admission.allow_peer(peer_id);
+        }
+        let new_transport_addresses: Vec<Multiaddr> =
+            parsed.iter().map(|(_, address)| address.clone()).collect();
+        let old_transport_addresses = self.bootstrap_addresses
+            .insert(peer_id, new_transport_addresses.clone())
+            .unwrap_or_default();
+        for stale in old_transport_addresses.iter()
+            .filter(|address| !new_transport_addresses.contains(address))
+        {
+            self.swarm.behaviour_mut().kademlia.remove_address(&peer_id, stale);
+        }
+        for address in &new_transport_addresses {
+            self.swarm.behaviour_mut().kademlia.add_address(&peer_id, address.clone());
+        }
+
+        let direct_address = new_transport_addresses.iter().find(|address| {
+            !address.iter().any(|protocol| protocol == Protocol::P2pCircuit)
+        });
+        if let Some(direct_address) = direct_address {
+            let relay_address = direct_address.clone().with(Protocol::P2p(peer_id));
+            let changed = self.relay_addresses
+                .insert(peer_id, relay_address.clone())
+                .is_some_and(|previous| previous != relay_address);
+            if changed {
+                self.relay_reservations.remove(&peer_id);
+            }
+            if !self.relay_reservations.contains(&peer_id) {
+                match self.swarm.listen_on(relay_address.with(Protocol::P2pCircuit)) {
+                    Ok(_) => {
+                        self.relay_reservations.insert(peer_id);
+                        info!(%peer_id, "requesting a Circuit Relay v2 reservation");
+                    }
+                    Err(error) => warn!(%error, %peer_id, "could not request a relay reservation"),
+                }
+            }
+        } else {
+            self.relay_addresses.remove(&peer_id);
+            self.relay_reservations.remove(&peer_id);
+        }
+
+        if !self.swarm.is_connected(&peer_id) && !self.bootstrap_ids.contains(&peer_id) {
+            for (address, _) in &parsed {
+                match self.swarm.dial(address.parse::<Multiaddr>()
+                    .context("invalid signed Matrix bootstrap address")?)
+                {
+                    Ok(_) => {
+                        self.peer_directory.mark_dialing(&peer_id.to_string(), now);
+                        self.bootstrap_ids.push(peer_id);
+                        break;
+                    }
+                    Err(error) => tracing::debug!(%error, %peer_id, "announced address dial failed; trying another signed address"),
+                }
+            }
+        }
+        Ok(Some(peer_id))
+    }
+
+    fn withdraw_room_peer(&mut self, peer_id: libp2p::PeerId) -> bool {
+        let manually_trusted = self.peer_directory.records()
+            .any(|record| record.peer_id == peer_id.to_string()
+                && record.trust == crate::peer_manager::TrustLevel::Trusted);
+        if manually_trusted {
+            return false;
+        }
+        self.peer_directory.withdraw(&peer_id.to_string());
+        self.bootstrap_ids.retain(|known| *known != peer_id);
+        self.relay_addresses.remove(&peer_id);
+        self.relay_reservations.remove(&peer_id);
+        if let Some(addresses) = self.bootstrap_addresses.remove(&peer_id) {
+            for address in addresses {
+                self.swarm.behaviour_mut().kademlia.remove_address(&peer_id, &address);
+            }
+        }
+        self.swarm.behaviour_mut().kademlia.remove_peer(&peer_id);
+        let _ = self.swarm.disconnect_peer_id(peer_id);
+        true
+    }
+}
+
 
 /// When enabled, only peers admitted through verified Matrix room discovery or
 /// explicit operator bootstrap entries may connect to this relay node. The gate
