@@ -371,6 +371,27 @@ impl PacketReceiver {
         if transfers.contains_key(&incoming.transfer_id) {
             return Ok(false);
         }
+        if crate::download_store::find_verified_existing_file(
+            &self.downloads_dir,
+            &incoming.filename,
+            incoming.total_bytes,
+            &incoming.expected_sha256,
+        ).await?.is_some() {
+            // Matrix may replay a fallback request after a sender restart. If
+            // this exact verified content is already installed, acknowledge
+            // completion without writing another collision-suffixed copy.
+            let _ = self.transfer_updates.send(TransferProgress {
+                transfer_id: incoming.transfer_id.clone(),
+                filename: incoming.filename.clone(),
+                direction: TransferDirection::Incoming,
+                phase: TransferPhase::Complete,
+                completed_bytes: incoming.total_bytes,
+                total_bytes: incoming.total_bytes,
+                provider_count: None,
+                sha256: Some(incoming.expected_sha256.clone()),
+            });
+            return Ok(false);
+        }
         if transfers.len() >= MAX_ACTIVE_MATRIX_TRANSFERS {
             bail!("too many concurrent Matrix file transfers are already active");
         }
