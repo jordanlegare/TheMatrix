@@ -1055,13 +1055,13 @@ pub async fn send_file_p2p_v2(
     tokio::fs::create_dir_all(&shared_dir).await?;
     let cache_path = shared_dir.join(format!("{}-{}.enc", offer.sha256, offer.transfer_id));
     let temporary_path = shared_dir.join(format!(".{}-{}.tmp", offer.sha256, offer.transfer_id));
-    let mut cleanup = TemporarySnapshotCleanup::new(temporary_path.clone());
     let mut output = tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temporary_path)
         .await
         .context("could not create temporary encrypted P2P snapshot")?;
+    let mut cleanup = TemporarySnapshotCleanup::new(temporary_path.clone());
     output.write_all(&bytes).await.context("could not write encrypted P2P snapshot")?;
     output.flush().await.context("could not flush encrypted P2P snapshot")?;
     output.sync_all().await.context("could not sync encrypted P2P snapshot")?;
@@ -1178,7 +1178,6 @@ pub async fn send_file_p2p(
     tokio::fs::create_dir_all(&shared_dir).await?;
     let cache_path = shared_dir.join(format!("{}-{}.enc", offer.sha256, offer.transfer_id));
     let temporary_path = shared_dir.join(format!(".{}-{}.tmp", offer.sha256, offer.transfer_id));
-    let mut cleanup = TemporarySnapshotCleanup::new(temporary_path.clone());
     let mut input = tokio::fs::File::open(file_path).await
         .with_context(|| format!("could not reopen {}", file_path.display()))?;
     let mut output = tokio::fs::OpenOptions::new()
@@ -1187,6 +1186,7 @@ pub async fn send_file_p2p(
         .open(&temporary_path)
         .await
         .context("could not create temporary encrypted P2P snapshot")?;
+    let mut cleanup = TemporarySnapshotCleanup::new(temporary_path.clone());
     let mut encrypt_hasher = Sha256::new();
     let mut encrypted_total = 0_u64;
     let mut plaintext_total = 0_u64;
