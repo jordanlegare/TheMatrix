@@ -497,13 +497,22 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             }, Message::PeerBlockUpdated);
         }
         Message::PeerBlockUpdated(result) => match result {
-            Ok((peer_id, true)) => {
-                state.blocked_peer_ids.insert(peer_id.clone());
-                state.set_status(format!("Blocked peer {peer_id}; future dials will be suppressed."));
-            }
-            Ok((peer_id, false)) => {
-                state.blocked_peer_ids.remove(&peer_id);
-                state.set_status(format!("Unblocked peer {peer_id}; it can be rediscovered."));
+            Ok((peer_id, blocked)) => {
+                if blocked {
+                    state.blocked_peer_ids.insert(peer_id.clone());
+                    state.set_status(format!("Blocked peer {peer_id}; future dials will be suppressed."));
+                } else {
+                    state.blocked_peer_ids.remove(&peer_id);
+                    state.set_status(format!("Unblocked peer {peer_id}; it can be rediscovered."));
+                }
+                if state.downloads_window.is_some()
+                    && let Some(dht) = state.dht.clone()
+                {
+                    // Blocking retires in-flight discovery queries and removes that
+                    // peer from active source sets; refresh current offer cards against
+                    // the updated local trust list. Unblocking can restore availability.
+                    return Task::batch(provider_discovery_tasks(dht, p2p_offers(state)));
+                }
             }
             Err(error) => return show_alert(state, "Could not update peer trust", &error),
         },
