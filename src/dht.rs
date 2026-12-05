@@ -1266,6 +1266,7 @@ async fn run_node(
     let mut active_room_announcements =
         HashMap::<libp2p::PeerId, discovery::VerifiedAnnouncement>::new();
     let mut pending_room_offers = Vec::<(FileOffer, u8, bool)>::new();
+    let mut pending_room_discoveries = Vec::<FileOffer>::new();
     let mut bootstrap_addresses: HashMap<libp2p::PeerId, Vec<Multiaddr>> = HashMap::new();
     // Direct bootstrap peers can provide relay reservations. A relayed peer
     // address is a valid DHT route but must not be mistaken for a relay server.
@@ -1552,6 +1553,10 @@ async fn run_node(
                         }
                     }
                     Command::DiscoverProviders { offer } => {
+                        if matrix.is_some() && active_room_id.is_none() {
+                            pending_room_discoveries.push(offer);
+                            continue;
+                        }
                         if completed_transfer_ids.contains(&offer.transfer_id) {
                             let _ = transfer_updates.send(transfer::TransferProgress {
                                 transfer_id: offer.transfer_id.clone(),
@@ -1588,6 +1593,10 @@ async fn run_node(
                         if !manual
                             && !matrix.as_ref().map(|controller| controller.auto_download_enabled()).unwrap_or(offline_auto_download)
                         {
+                            continue;
+                        }
+                        if matrix.is_some() && active_room_id.is_none() {
+                            pending_room_offers.push((offer, attempt, manual));
                             continue;
                         }
                         if completed_transfer_ids.contains(&offer.transfer_id) {
@@ -1838,95 +1847,54 @@ async fn run_node(
                         }
                     }
                     Command::AddBootstrap(address) => {
-                        match split_peer_address(&address) {
-                            Ok((transport_address, peer_id)) => {
-                                if &peer_id == swarm.local_peer_id()
-                                    || peer_directory.is_blocked(&peer_id.to_string())
-                                {
-                                    continue;
-                                }
-                                if let Some(admission) = swarm.behaviour_mut().peer_admission.as_mut() {
-                                    admission.allow_peer(peer_id);
-                                }
-
-                                if peer_directory.remember(&address, discovery::ANNOUNCEMENT_TTL_SECS)
-                                    && let Err(error) = peer_directory.save().await
-                                {
-                                    warn!(%error, "could not persist discovered peer");
-                                }
-                                let is_relayed = transport_address
-                                    .iter()
-                                    .any(|protocol| protocol == Protocol::P2pCircuit);
-
-                                if is_relayed {
-                                    relay_addresses.remove(&peer_id);
-                                    relay_reservations.remove(&peer_id);
-                                } else {
-                                    let relay_address = transport_address
-                                        .clone()
-                                        .with(Protocol::P2p(peer_id));
-                                    let relay_address_changed = relay_addresses
-                                        .insert(peer_id, relay_address.clone())
-                                        .is_some_and(|previous| previous != relay_address);
-                                    if relay_address_changed {
-                                        relay_reservations.remove(&peer_id);
-                                    }
-
-                                    if !relay_reservations.contains(&peer_id) {
-                                        match swarm.listen_on(
-                                            relay_address.with(Protocol::P2pCircuit),
-                                        ) {
-                                            Ok(_listener_id) => {
-                                                relay_reservations.insert(peer_id);
-                                                info!(%peer_id, "requesting a Circuit Relay v2 reservation");
-                                            }
-                                            Err(error) => {
-                                                warn!(%error, %peer_id, "could not request a relay reservation");
-                                            }
-                                        }
-                                    }
-                                }
-
-                                let known_addresses = bootstrap_addresses.entry(peer_id).or_default();
-                                if !known_addresses.contains(&transport_address) {
-                                    for stale_address in known_addresses.drain(..) {
-                                        swarm.behaviour_mut().kademlia.remove_address(
-                                            &peer_id,
-                                            &stale_address,
-                                        );
-                                    }
-                                    known_addresses.push(transport_address.clone());
-                                    swarm.behaviour_mut().kademlia.add_address(
-                                        &peer_id,
-                                        transport_address,
-                                    );
-                                }
-                                // Re-announcements can carry a changed NAT or relay
-                                // address. Refresh the routing table and retry a peer
-                                // whenever it is currently disconnected.
-                                if !swarm.is_connected(&peer_id) && !bootstrap_ids.contains(&peer_id) {
-                                    match swarm.dial(
-                                        address.parse::<Multiaddr>()
-                                            .context("invalid announced bootstrap multiaddress")?,
-                                    ) {
-                                        Ok(_connection_id) => {
-                                            peer_directory.mark_dialing(&peer_id.to_string(), unix_time());
-                                            if !bootstrap_ids.contains(&peer_id) {
-                                                bootstrap_ids.push(peer_id);
-                                            }
-                                            info!(%peer_id, relayed = is_relayed, "dialing peer discovered in encrypted Matrix room");
-                                        }
-                                        Err(error) => {
-                                            peer_directory.mark_failed(&peer_id.to_string());
-                                            warn!(%error, %peer_id, "could not dial announced bootstrap peer");
-                                        },
-                                    }
+                        let result = BootstrapRouting {
+                            swarm: &mut swarm,
+                            peer_directory: &mut peer_directory,
+                            bootstrap_ids: &mut bootstrap_ids,
+                            bootstrap_addresses: &mut bootstrap_addresses,
+                            relay_addresses: &mut relay_addresses,
+                            relay_reservations: &mut relay_reservations,
+                        }.add_address(&address, discovery::ANNOUNCEMENT_TTL_SECS, true);
+                        match result {
+                            Ok(true) => {
+                                if let Err(error) = peer_directory.save().await {
+                                    warn!(%error, "could not persist manually trusted bootstrap peer");
                                 }
                             }
-                            Err(error) => warn!(%error, "ignored invalid DHT bootstrap announcement"),
+                            Ok(false) => {}
+                            Err(error) => warn!(%error, address, "ignored invalid manual bootstrap address"),
                         }
                     }
-                    Command::SetPeerBlocked { peer_id, blocked, completed } => {
+                    Command::AddCachedBootstrap(address) => {
+                        let Ok((_, peer_id)) = split_peer_address(&address) else {
+                            warn!(address, "ignored invalid cached bootstrap address");
+                            continue;
+                        };
+                        // Once Matrix is attached, unknown cache records are no
+                        // longer proof of room membership. Keep only explicit
+                        // operator-trusted bootstrap entries outside the room set.
+                        if matrix.is_some() && !peer_directory.is_trusted(&peer_id.to_string()) {
+                            continue;
+                        }
+                        let result = BootstrapRouting {
+                            swarm: &mut swarm,
+                            peer_directory: &mut peer_directory,
+                            bootstrap_ids: &mut bootstrap_ids,
+                            bootstrap_addresses: &mut bootstrap_addresses,
+                            relay_addresses: &mut relay_addresses,
+                            relay_reservations: &mut relay_reservations,
+                        }.add_address(&address, discovery::ANNOUNCEMENT_TTL_SECS, false);
+                        match result {
+                            Ok(true) => {
+                                if let Err(error) = peer_directory.save().await {
+                                    warn!(%error, "could not refresh cached peer address");
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(error) => warn!(%error, address, "ignored invalid cached bootstrap address"),
+                        }
+                    }
+                                        Command::SetPeerBlocked { peer_id, blocked, completed } => {
                         let result: Result<()> = async {
                             let peer_id = peer_id.parse::<libp2p::PeerId>()
                                 .context("invalid Peer ID in local trust command")?;
