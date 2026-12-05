@@ -3597,7 +3597,7 @@ mod tests {
         };
         let mut owners = HashMap::new();
         let mut announcements = HashMap::new();
-        let active_room_peer_ids = HashSet::new();
+        let active_room_peer_ids = HashSet::<libp2p::PeerId>::new();
 
         remember_active_room_announcement(
             peer_id,
