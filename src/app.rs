@@ -966,7 +966,6 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             {
                 return Task::batch(provider_discovery_tasks(dht, auto_discover_offers));
             }
-            Task::none()
         }
         Message::SendChat => {
             let body = state.chat_draft.trim().to_owned();
