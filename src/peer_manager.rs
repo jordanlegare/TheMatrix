@@ -106,7 +106,7 @@ impl PeerDirectory {
   let Some(r)=self.records.get_mut(id) else{return false;};
   r.trust=trust;
   match trust{
-   TrustLevel::Blocked=>{r.addresses.clear();r.retry_after=None;r.expires_at=u64::MAX;}
+   TrustLevel::Blocked=>{r.retry_after=None;r.expires_at=u64::MAX;}
    TrustLevel::Trusted=>{r.explicit_bootstrap=true;r.expires_at=u64::MAX;r.retry_after=None;}
    TrustLevel::Unknown=>{r.explicit_bootstrap=false;r.expires_at=unix_time().saturating_add(discovery_ttl_secs());}
   }
@@ -121,7 +121,7 @@ impl PeerDirectory {
   }
   let now=unix_time();
   let r=self.records.entry(id.to_owned()).or_insert_with(||PeerRecord{peer_id:id.to_owned(),addresses:vec![],first_seen:now,last_seen:now,expires_at:u64::MAX,trust:TrustLevel::Blocked,explicit_bootstrap:false,last_connected:None,last_latency_ms:None,consecutive_failures:0,retry_after:None});
-  r.trust=TrustLevel::Blocked;r.addresses.clear();r.retry_after=None;r.expires_at=u64::MAX;true
+  r.trust=TrustLevel::Blocked;r.retry_after=None;r.expires_at=u64::MAX;true
  }
  pub fn is_blocked(&self,id:&str)->bool{self.records.get(id).is_some_and(|r|r.trust==TrustLevel::Blocked)}
  pub fn is_trusted(&self,id:&str)->bool{self.records.get(id).is_some_and(|r|r.trust==TrustLevel::Trusted)}
