@@ -196,6 +196,7 @@ impl fmt::Debug for DhtHandle {
 #[derive(Debug)]
 enum Command {
     ProvideFile { offer: FileOffer, path: PathBuf, completed: oneshot::Sender<Result<()>> },
+    CompletedDownloadSeedingFinished { transfer_id: String },
     DiscoverProviders { offer: FileOffer },
     DownloadOffer { offer: FileOffer, attempt: u8, manual: bool },
     AddBootstrap(String),
@@ -1635,6 +1636,7 @@ async fn run_node(
         (FileOffer, HashSet<libp2p::PeerId>),
     > = HashMap::new();
     let mut downloads: HashMap<String, DownloadState> = HashMap::new();
+    let mut pending_download_seeds = HashSet::<String>::new();
     let mut pending_requests: HashMap<request_response::OutboundRequestId, PendingFileRequest> =
         HashMap::new();
     let completed_transfer_ids_path = data_dir.join("completed-p2p-transfers.json");
@@ -1905,6 +1907,9 @@ async fn run_node(
                             }
                         }
                         let _ = completed.send(result);
+                    }
+                    Command::CompletedDownloadSeedingFinished { transfer_id } => {
+                        pending_download_seeds.remove(&transfer_id);
                     }
                     Command::RequestMatrixFallback { offer } => {
                         let transfer_id = offer.transfer_id.clone();
@@ -2353,7 +2358,8 @@ async fn run_node(
                                             filename = %offer.filename,
                                             "recovered completed download that had not yet been registered as a provider"
                                         );
-                                        spawn_completed_download_seeding(
+                                        start_completed_download_seeding(
+                                            &mut pending_download_seeds,
                                             command_sender.clone(),
                                             data_dir.clone(),
                                             offer.clone(),
@@ -2483,7 +2489,8 @@ async fn run_node(
                                                 provider_count: None,
                                                 sha256: None,
                                             });
-                                            spawn_completed_download_seeding(
+                                            start_completed_download_seeding(
+                                                &mut pending_download_seeds,
                                                 command_sender.clone(),
                                                 data_dir.clone(),
                                                 offer.clone(),
@@ -4337,6 +4344,26 @@ async fn serve_file_request(
     }
 }
 
+
+/// Start at most one snapshot/registration job for a transfer at a time.
+fn start_completed_download_seeding(
+    pending: &mut HashSet<String>,
+    command_sender: mpsc::Sender<Command>,
+    data_dir: PathBuf,
+    offer: FileOffer,
+    downloaded_path: PathBuf,
+    download_updates: broadcast::Sender<String>,
+) {
+    if pending.insert(offer.transfer_id.clone()) {
+        spawn_completed_download_seeding(
+            command_sender,
+            data_dir,
+            offer,
+            downloaded_path,
+            download_updates,
+        );
+    }
+}
 
 /// Turn every successfully installed P2P download into a provider on this
 /// node. Snapshot creation runs off the swarm task; registration is routed back
