@@ -353,7 +353,6 @@ impl PacketReceiver {
                 completed_bytes: state.received_bytes.min(state.total_bytes),
                 total_bytes: state.total_bytes,
                 provider_count: None,
-                origin_room_id: None,
                 sha256: None,
             }).collect::<Vec<_>>();
             transfers.clear();
@@ -397,7 +396,6 @@ impl PacketReceiver {
                 completed_bytes: incoming.total_bytes,
                 total_bytes: incoming.total_bytes,
                 provider_count: None,
-                origin_room_id: None,
                 sha256: Some(incoming.expected_sha256.clone()),
             });
             return Ok(false);
@@ -530,7 +528,6 @@ impl PacketReceiver {
                         completed_bytes: 0,
                         total_bytes: incoming.total_bytes,
                         provider_count: None,
-                        origin_room_id: None,
                         sha256: None,
                     };
                     if self.register_incoming_transfer(incoming).await? {
@@ -653,7 +650,6 @@ impl PacketReceiver {
                         completed_bytes: 0,
                         total_bytes: incoming.total_bytes,
                         provider_count: None,
-                        origin_room_id: None,
                         sha256: None,
                     };
                     self.transfers.lock().await.insert(transfer_id, incoming);
@@ -742,7 +738,6 @@ impl PacketReceiver {
             completed_bytes: state.total_bytes,
             total_bytes: state.total_bytes,
             provider_count: None,
-            origin_room_id: None,
             sha256: Some(state.expected_sha256.clone()),
         };
         let result = self.finish_transfer_inner(state).await;
