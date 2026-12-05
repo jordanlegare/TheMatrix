@@ -567,11 +567,18 @@ fn replay_pending_matrix_fallbacks(
             return;
         }
         for expectation in pending {
+            let Some(origin_room_id) = expectation.origin_room_id.as_deref() else {
+                warn!(
+                    transfer_id = %expectation.transfer_id,
+                    "pending Matrix fallback has no originating room; refusing to redirect it to the currently selected room"
+                );
+                continue;
+            };
             if completed_ids.contains(&expectation.transfer_id) {
                 let success = match controller.acknowledge_matrix_fallback(
-                &expectation.transfer_id,
-                expectation.origin_room_id.as_deref(),
-            ).await {
+                    &expectation.transfer_id,
+                    origin_room_id,
+                ).await {
                     Ok(()) => true,
                     Err(error) => {
                         warn!(
@@ -589,7 +596,7 @@ fn replay_pending_matrix_fallbacks(
             } else if controller.auto_download_enabled()
                 && let Err(error) = controller.request_matrix_fallback(
                     &expectation.transfer_id,
-                    expectation.origin_room_id.as_deref(),
+                    origin_room_id,
                 ).await
             {
                 warn!(
@@ -1902,6 +1909,7 @@ async fn run_node(
                         let transfer_id = offer.transfer_id.clone();
                         if completed_transfer_ids.contains(&transfer_id)
                             || fallback_pending_ids.contains_key(&transfer_id)
+                            || offer.origin_room_id.is_none()
                             || !matrix.as_ref().map(|controller| controller.auto_download_enabled()).unwrap_or(offline_auto_download)
                         {
                             continue;
@@ -1935,7 +1943,7 @@ async fn run_node(
                             Ok(()) => {
                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: transfer_id.clone(),
-                                    origin_room_id: None,
+                                    origin_room_id: offer.origin_room_id.clone(),
                                     filename: offer.filename.clone(),
                                     direction: transfer::TransferDirection::Incoming,
                                     phase: transfer::TransferPhase::FallbackPending,
@@ -1987,10 +1995,12 @@ async fn run_node(
                                     warn!(%error, transfer_id = %update.transfer_id, "could not persist completed Matrix fallback receipt");
                                     continue;
                                 }
-                                if let Some(controller) = matrix.as_ref() {
+                                if let Some(controller) = matrix.as_ref()
+                                    && let Some(origin_room_id) = expected.origin_room_id.as_deref()
+                                {
                                     let success = match controller.acknowledge_matrix_fallback(
                                         &update.transfer_id,
-                                        expected.origin_room_id.as_deref(),
+                                        origin_room_id,
                                     ).await {
                                         Ok(()) => true,
                                         Err(error) => {
@@ -2235,7 +2245,7 @@ async fn run_node(
                         ) {
                             let _ = transfer_updates.send(transfer::TransferProgress {
                                 transfer_id: offer.transfer_id.clone(),
-                                origin_room_id: None,
+                                origin_room_id: offer.origin_room_id.clone(),
                                 filename: offer.filename.clone(),
                                 direction: transfer::TransferDirection::Incoming,
                                 phase: transfer::TransferPhase::FallbackPending,
@@ -2324,7 +2334,7 @@ async fn run_node(
                         ) {
                             let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
-                                    origin_room_id: None,
+                                    origin_room_id: offer.origin_room_id.clone(),
                                     filename: offer.filename.clone(),
                                     direction: transfer::TransferDirection::Incoming,
                                     phase: transfer::TransferPhase::FallbackPending,
@@ -4352,7 +4362,9 @@ fn fallback_update_matches(
         && update.filename == expected.filename
         && update.total_bytes == expected.total_bytes
         && update.sha256.as_deref() == Some(expected.sha256.as_str())
-        && update.origin_room_id == expected.origin_room_id
+        && expected.origin_room_id.as_deref().is_some_and(|room_id| {
+            update.origin_room_id.as_deref() == Some(room_id)
+        })
 }
 
 fn installed_fallback_filename_matches(filename: &str, expected: &PendingMatrixFallback) -> bool {
