@@ -5183,6 +5183,9 @@ mod tests {
         let pending_path = directory.join("pending-matrix-fallbacks.json");
         let mut completed = CompletedTransferJournal::default();
         let mut pending = HashMap::from([(expected.transfer_id.clone(), expected.clone())]);
+        // A real restart reloads this durable ACK outbox before reconciling files.
+        save_pending_matrix_fallback_ids(&pending_path, &pending)
+            .await.expect("persist pending fallback before simulated restart");
 
         let recovered = recover_installed_matrix_fallbacks(
             &downloads, &completed_path, &pending_path, &mut completed, &mut pending,
