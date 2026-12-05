@@ -1356,6 +1356,7 @@ async fn save_verified_bytes(
     // reserves the final name without replacing concurrent downloads.
     let temporary = downloads_dir.join(format!(".thematrix-{}.part", uuid::Uuid::new_v4()));
     tokio::fs::write(&temporary, &bytes).await?;
+    set_private_file_permissions(&temporary)?;
     let temporary_file = tokio::fs::OpenOptions::new()
         .write(true)
         .open(&temporary)
