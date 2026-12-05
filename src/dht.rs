@@ -1701,15 +1701,15 @@ async fn run_node(
                                 }
                                 let mut removed_connection = false;
                                 for peer_id in stale_peer_ids {
-                                    if BootstrapRouting {
+                                    let removed = (BootstrapRouting {
                                         swarm: &mut swarm,
                                         peer_directory: &mut peer_directory,
                                         bootstrap_ids: &mut bootstrap_ids,
                                         bootstrap_addresses: &mut bootstrap_addresses,
                                         relay_addresses: &mut relay_addresses,
                                         relay_reservations: &mut relay_reservations,
-                                    }.withdraw_room_peer(peer_id)
-                                    {
+                                    }).withdraw_room_peer(peer_id);
+                                    if removed {
                                         connected_peer_ids.remove(&peer_id.to_string());
                                         peer_connection_details.remove(&peer_id.to_string());
                                         removed_connection = true;
@@ -1729,15 +1729,15 @@ async fn run_node(
                                     let Ok(peer_id) = announcement.peer_id.parse::<libp2p::PeerId>() else {
                                         continue;
                                     };
-                                    if let Some(peer_id) = BootstrapRouting {
+                                    let applied = (BootstrapRouting {
                                         swarm: &mut swarm,
                                         peer_directory: &mut peer_directory,
                                         bootstrap_ids: &mut bootstrap_ids,
                                         bootstrap_addresses: &mut bootstrap_addresses,
                                         relay_addresses: &mut relay_addresses,
                                         relay_reservations: &mut relay_reservations,
-                                    }.replace_room_announcement(&announcement, now).ok().flatten()
-                                    {
+                                    }).replace_room_announcement(&announcement, now);
+                                    if let Some(peer_id) = applied.ok().flatten() {
                                         active_room_peer_ids.insert(peer_id);
                                         active_room_peer_owners.insert(peer_id, announcement.matrix_user_id.clone());
                                         active_room_announcements.insert(peer_id, announcement);
@@ -1796,15 +1796,15 @@ async fn run_node(
 
                                 match announcement.kind {
                                     discovery::AnnouncementKind::Announce => {
-                                        if let Some(peer_id) = BootstrapRouting {
+                                        let applied = (BootstrapRouting {
                                             swarm: &mut swarm,
                                             peer_directory: &mut peer_directory,
                                             bootstrap_ids: &mut bootstrap_ids,
                                             bootstrap_addresses: &mut bootstrap_addresses,
                                             relay_addresses: &mut relay_addresses,
                                             relay_reservations: &mut relay_reservations,
-                                        }.replace_room_announcement(&announcement, unix_time()).ok().flatten()
-                                        {
+                                        }).replace_room_announcement(&announcement, unix_time());
+                                        if let Some(peer_id) = applied.ok().flatten() {
                                             active_room_peer_ids.insert(peer_id);
                                             active_room_peer_owners.insert(peer_id, announcement.matrix_user_id.clone());
                                             active_room_announcements.insert(peer_id, announcement);
