@@ -568,7 +568,10 @@ fn replay_pending_matrix_fallbacks(
         }
         for expectation in pending {
             if completed_ids.contains(&expectation.transfer_id) {
-                let success = match controller.acknowledge_matrix_fallback(&expectation.transfer_id).await {
+                let success = match controller.acknowledge_matrix_fallback(
+                &expectation.transfer_id,
+                expectation.origin_room_id.as_deref(),
+            ).await {
                     Ok(()) => true,
                     Err(error) => {
                         warn!(
@@ -584,7 +587,10 @@ fn replay_pending_matrix_fallbacks(
                     success,
                 }).await;
             } else if controller.auto_download_enabled()
-                && let Err(error) = controller.request_matrix_fallback(&expectation.transfer_id).await
+                && let Err(error) = controller.request_matrix_fallback(
+                    &expectation.transfer_id,
+                    expectation.origin_room_id.as_deref(),
+                ).await
             {
                 warn!(
                     %error,
@@ -1663,10 +1669,10 @@ async fn run_node(
             FallbackAcknowledgementJournal::default()
         }
     };
-    let mut fallback_inflight = HashSet::<(String, String)>::new();
-    let mut fallback_queued_ids = HashSet::<(String, String)>::new();
-    let mut pending_fallback_sends = VecDeque::<(String, String)>::new();
-    let mut fallback_retry_scheduled = HashSet::<(String, String)>::new();
+    let mut fallback_inflight = HashSet::<(String, String, String)>::new();
+    let mut fallback_queued_ids = HashSet::<(String, String, String)>::new();
+    let mut pending_fallback_sends = VecDeque::<(String, String, String)>::new();
+    let mut fallback_retry_scheduled = HashSet::<(String, String, String)>::new();
     let mut fallback_ack_retry_scheduled = HashSet::<String>::new();
     let mut fallback_last_sent = HashMap::<(String, String), Instant>::new();
     if let Some(controller) = matrix.as_ref() {
@@ -1922,7 +1928,10 @@ async fn run_node(
                             warn!(%error, %transfer_id, "could not persist pending Matrix fallback state");
                             continue;
                         }
-                        match matrix_controller.request_matrix_fallback(&transfer_id).await {
+                        match matrix_controller.request_matrix_fallback(
+                            &transfer_id,
+                            offer.origin_room_id.as_deref(),
+                        ).await {
                             Ok(()) => {
                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: transfer_id.clone(),
@@ -1978,7 +1987,10 @@ async fn run_node(
                                     continue;
                                 }
                                 if let Some(controller) = matrix.as_ref() {
-                                    let success = match controller.acknowledge_matrix_fallback(&update.transfer_id).await {
+                                    let success = match controller.acknowledge_matrix_fallback(
+                                        &update.transfer_id,
+                                        expected.origin_room_id.as_deref(),
+                                    ).await {
                                         Ok(()) => true,
                                         Err(error) => {
                                             warn!(
@@ -2017,10 +2029,10 @@ async fn run_node(
                             _ => {}
                         }
                     }
-                    Command::FallbackRetryReady { transfer_id, sender } => {
-                        let key = (transfer_id.clone(), sender.clone());
+                    Command::FallbackRetryReady { transfer_id, sender, room_id } => {
+                        let key = (transfer_id.clone(), sender.clone(), room_id.clone());
                         fallback_retry_scheduled.remove(&key);
-                        if fallback_acknowledgements.contains(&transfer_id, &sender)
+                        if fallback_acknowledgements.contains(&transfer_id, &sender, &room_id)
                             || fallback_inflight.contains(&key)
                             || fallback_queued_ids.contains(&key)
                         {
@@ -2029,6 +2041,7 @@ async fn run_node(
                         let _ = command_sender.send(Command::FallbackRequested {
                             transfer_id,
                             sender,
+                            room_id,
                         }).await;
                     }
                     Command::FallbackAcknowledgementSent { transfer_id, success } => {
@@ -2069,7 +2082,13 @@ async fn run_node(
                         let Some(controller) = matrix.as_ref() else {
                             continue;
                         };
-                        let success = match controller.acknowledge_matrix_fallback(&transfer_id).await {
+                        let Some(expected) = fallback_pending_ids.get(&transfer_id) else {
+                            continue;
+                        };
+                        let success = match controller.acknowledge_matrix_fallback(
+                            &transfer_id,
+                            expected.origin_room_id.as_deref(),
+                        ).await {
                             Ok(()) => true,
                             Err(error) => {
                                 warn!(%error, %transfer_id, "retrying Matrix fallback completion acknowledgement failed");
@@ -2081,9 +2100,13 @@ async fn run_node(
                             success,
                         }).await;
                     }
-                    Command::FallbackCompleted { transfer_id, sender } => {
+                    Command::FallbackCompleted { transfer_id, sender, room_id } => {
                         let previous_acknowledgements = fallback_acknowledgements.clone();
-                        if fallback_acknowledgements.insert(transfer_id.clone(), sender.clone()) {
+                        if fallback_acknowledgements.insert(
+                            transfer_id.clone(),
+                            sender.clone(),
+                            room_id.clone(),
+                        ) {
                             if let Err(error) = save_fallback_acknowledgements(
                                 &fallback_acknowledgements_path,
                                 &fallback_acknowledgements,
@@ -2091,7 +2114,7 @@ async fn run_node(
                                 fallback_acknowledgements = previous_acknowledgements;
                                 warn!(%error, %transfer_id, %sender, "could not persist fallback completion acknowledgement");
                             } else {
-                                let acknowledged = (transfer_id.clone(), sender.clone());
+                                let acknowledged = (transfer_id.clone(), sender.clone(), room_id.clone());
                                 fallback_last_sent.remove(&acknowledged);
                                 fallback_retry_scheduled.remove(&acknowledged);
                                 fallback_queued_ids.remove(&acknowledged);
@@ -2100,16 +2123,17 @@ async fn run_node(
                             }
                         }
                     }
-                    Command::FallbackSendFinished { transfer_id, sender, success } => {
-                        let key = (transfer_id.clone(), sender.clone());
+                    Command::FallbackSendFinished { transfer_id, sender, room_id, success } => {
+                        let key = (transfer_id.clone(), sender.clone(), room_id.clone());
                         fallback_inflight.remove(&key);
-                        if !fallback_acknowledgements.contains(&transfer_id, &sender) {
+                        if !fallback_acknowledgements.contains(&transfer_id, &sender, &room_id) {
                             remember_fallback_send(&mut fallback_last_sent, key.clone(), Instant::now());
                             schedule_fallback_send_retry(
                                 &command_sender,
                                 &mut fallback_retry_scheduled,
                                 transfer_id.clone(),
                                 sender.clone(),
+                                room_id.clone(),
                             );
                         }
                         if !success {
@@ -2120,12 +2144,13 @@ async fn run_node(
                             let _ = command_sender.send(Command::FallbackRequested {
                                 transfer_id: next.0,
                                 sender: next.1,
+                                room_id: next.2,
                             }).await;
                         }
                     }
-                    Command::FallbackRequested { transfer_id, sender } => {
-                        let key = (transfer_id.clone(), sender.clone());
-                        if fallback_acknowledgements.contains(&transfer_id, &sender)
+                    Command::FallbackRequested { transfer_id, sender, room_id } => {
+                        let key = (transfer_id.clone(), sender.clone(), room_id.clone());
+                        if fallback_acknowledgements.contains(&transfer_id, &sender, &room_id)
                             || fallback_inflight.contains(&key)
                             || fallback_queued_ids.contains(&key)
                             || fallback_send_recently_started(&fallback_last_sent, &key, Instant::now())
@@ -2161,7 +2186,11 @@ async fn run_node(
                         let updates = download_updates.clone();
                         let commands = command_sender.clone();
                         tokio::spawn(async move {
-                            let success = match matrix_controller.send_p2p_matrix_fallback(&offer, &path).await {
+                            let success = match matrix_controller.send_p2p_matrix_fallback(
+                                &offer,
+                                &path,
+                                &room_id,
+                            ).await {
                                 Ok(()) => {
                                     info!(%transfer_id, %sender, "fulfilled P2P fallback request through encrypted Matrix transfer");
                                     true
@@ -2178,6 +2207,7 @@ async fn run_node(
                             let _ = commands.send(Command::FallbackSendFinished {
                                 transfer_id,
                                 sender,
+                                room_id,
                                 success,
                             }).await;
                         });
