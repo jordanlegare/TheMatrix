@@ -1655,6 +1655,9 @@ async fn run_node(
             HashMap::new()
         }
     };
+    // Full manifests remain in memory only while a Matrix fallback is active;
+    // this avoids persisting transfer keys/capabilities in the fallback journal.
+    let mut pending_fallback_offers = HashMap::<String, FileOffer>::new();
     match recover_installed_matrix_fallbacks(
         &downloads_dir,
         &completed_transfer_ids_path,
@@ -1949,6 +1952,7 @@ async fn run_node(
                             warn!(%error, %transfer_id, "could not persist pending Matrix fallback state");
                             continue;
                         }
+                        pending_fallback_offers.insert(transfer_id.clone(), offer.clone());
                         match matrix_controller.request_matrix_fallback(
                             &transfer_id,
                             origin_room_id,
@@ -1972,6 +1976,7 @@ async fn run_node(
                             }
                             Err(error) => {
                                 fallback_pending_ids.remove(&transfer_id);
+                                pending_fallback_offers.remove(&transfer_id);
                                 if let Err(save_error) = save_pending_matrix_fallback_ids(
                                     &fallback_pending_ids_path,
                                     &fallback_pending_ids,
@@ -2034,10 +2039,37 @@ async fn run_node(
                                     "Matrix fallback for {} was received, authenticated, and saved.",
                                     update.filename
                                 ));
+                                if let Some(offer) = pending_fallback_offers.remove(&update.transfer_id) {
+                                    match crate::download_store::find_verified_existing_file(
+                                        &downloads_dir,
+                                        &offer.filename,
+                                        offer.total_bytes,
+                                        &offer.sha256,
+                                    ).await {
+                                        Ok(Some(path)) => start_completed_download_seeding(
+                                            &mut pending_download_seeds,
+                                            command_sender.clone(),
+                                            data_dir.clone(),
+                                            offer,
+                                            path,
+                                            download_updates.clone(),
+                                        ),
+                                        Ok(None) => warn!(
+                                            transfer_id = %update.transfer_id,
+                                            "verified Matrix fallback was not found in Downloads for provider seeding"
+                                        ),
+                                        Err(error) => warn!(
+                                            %error,
+                                            transfer_id = %update.transfer_id,
+                                            "could not locate verified Matrix fallback for provider seeding"
+                                        ),
+                                    }
+                                }
                                 let _ = transfer_updates.send(update);
                             }
                             transfer::TransferPhase::Failed => {
                                 fallback_pending_ids.remove(&update.transfer_id);
+                                pending_fallback_offers.remove(&update.transfer_id);
                                 if let Err(error) = save_pending_matrix_fallback_ids(
                                     &fallback_pending_ids_path,
                                     &fallback_pending_ids,
@@ -2383,6 +2415,7 @@ async fn run_node(
                             &fallback_pending_ids,
                             manual,
                         ) {
+                            pending_fallback_offers.insert(offer.transfer_id.clone(), offer.clone());
                             let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
                                     origin_room_id: offer.origin_room_id.clone(),
@@ -2397,6 +2430,7 @@ async fn run_node(
                             continue;
                         }
                         if manual && fallback_pending_ids.remove(&offer.transfer_id).is_some() {
+                            pending_fallback_offers.remove(&offer.transfer_id);
                             if let Err(error) = save_pending_matrix_fallback_ids(
                                 &fallback_pending_ids_path,
                                 &fallback_pending_ids,
