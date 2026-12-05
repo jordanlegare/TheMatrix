@@ -4242,29 +4242,36 @@ async fn recover_installed_matrix_fallbacks(
         ));
     }
 
-    let mut recovered = Vec::new();
-    for (transfer_id, expected) in pending.iter() {
-        for (filename, path, file_size) in &candidates {
-            if *file_size != expected.total_bytes
-                || !installed_fallback_filename_matches(filename, expected)
-            {
-                continue;
-            }
-            match crate::provider_store::hash_file(path).await {
-                Ok(digest) if digest.eq_ignore_ascii_case(&expected.sha256) => {
-                    recovered.push(transfer_id.clone());
-                    break;
+    let mut recovered = HashSet::new();
+    for (filename, path, file_size) in &candidates {
+        // A candidate may satisfy several pending offers. Hash it only once,
+        // even if many transfer IDs refer to identical name/size/content.
+        let matching_offers = pending.iter()
+            .filter(|(_, expected)| {
+                *file_size == expected.total_bytes
+                    && installed_fallback_filename_matches(filename, expected)
+            })
+            .collect::<Vec<_>>();
+        if matching_offers.is_empty() {
+            continue;
+        }
+        match crate::provider_store::hash_file(path).await {
+            Ok(digest) => {
+                for (transfer_id, expected) in matching_offers {
+                    if digest.eq_ignore_ascii_case(&expected.sha256) {
+                        recovered.insert(transfer_id.clone());
+                    }
                 }
-                Ok(_) => {}
-                Err(error) => warn!(
-                    %error,
-                    path = %path.display(),
-                    transfer_id = %transfer_id,
-                    "could not verify candidate installed Matrix fallback"
-                ),
             }
+            Err(error) => warn!(
+                %error,
+                path = %path.display(),
+                "could not verify candidate installed Matrix fallback"
+            ),
         }
     }
+    let mut recovered = recovered.into_iter().collect::<Vec<_>>();
+    recovered.sort_unstable();
 
     if recovered.is_empty() {
         return Ok(recovered);
