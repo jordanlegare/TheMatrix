@@ -1893,6 +1893,12 @@ async fn run_node(
                             }
                         }
                         if let Some((offer, attempt, manual)) = pending_offer_queries.get_mut(&id) {
+                            // The final chunk can complete before Kademlia finishes
+                            // streaming provider records. Do not recreate a completed
+                            // DownloadState or schedule duplicate requests for it.
+                            if completed_transfer_ids.contains(&offer.transfer_id) {
+                                continue;
+                            }
                             let records = swarm.behaviour_mut().kademlia.store_mut().providers(&provider_key(&offer.sha256, offer.protocol_version));
                             let address_map: HashMap<libp2p::PeerId, Vec<Multiaddr>> = records
                                 .into_iter()
@@ -1980,14 +1986,19 @@ async fn run_node(
                             }
                         }
                         if let Some((offer, attempt, manual)) = pending_offer_queries.remove(&id) {
-                            if !downloads.contains_key(&offer.transfer_id) && attempt < MAX_LOOKUP_RETRIES {
+                            if !completed_transfer_ids.contains(&offer.transfer_id)
+                                && !downloads.contains_key(&offer.transfer_id)
+                                && attempt < MAX_LOOKUP_RETRIES
+                            {
                                 let _ = download_updates.send(format!("No provider found for {}; retrying discovery ({}/{})…", offer.filename, attempt + 1, MAX_LOOKUP_RETRIES));
                                 let sender = command_sender.clone();
                                 tokio::spawn(async move {
                                     tokio::time::sleep(LOOKUP_RETRY_DELAY).await;
                                     let _ = sender.send(Command::DownloadOffer { offer, attempt: attempt + 1, manual }).await;
                                 });
-                            } else if !downloads.contains_key(&offer.transfer_id) {
+                            } else if !completed_transfer_ids.contains(&offer.transfer_id)
+                                && !downloads.contains_key(&offer.transfer_id)
+                            {
                                 let _ = download_updates.send(format!("No provider found for {} after {} attempts.", offer.filename, MAX_LOOKUP_RETRIES));
                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
