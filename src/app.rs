@@ -651,6 +651,13 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                     state.auto_download = controller.auto_download_enabled();
                     state.room_events = Some(controller.subscribe_room_updates());
                     state.matrix_transfer_updates = Some(controller.subscribe_transfer_updates());
+                    upsert_transfer_progress(
+                        state,
+                        controller.transfer_status_snapshot()
+                            .into_iter()
+                            .map(|(_, update)| update)
+                            .collect(),
+                    );
                     state.matrix = Some(controller);
                     return open_window(WindowKind::RoomPicker, state.login_window);
                 }
@@ -845,6 +852,13 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                     state.bootstrap_address_updates = Some(handle.subscribe_bootstrap_address());
                     state.dht_download_updates = Some(handle.subscribe_download_updates());
                     state.dht_transfer_updates = Some(handle.subscribe_transfer_updates());
+                    upsert_transfer_progress(
+                        state,
+                        handle.transfer_status_snapshot()
+                            .into_iter()
+                            .map(|(_, update)| update)
+                            .collect(),
+                    );
                     if let Some(address) = state.bootstrap_address_updates.as_ref()
                         .and_then(|receiver| receiver.borrow().clone())
                     {
@@ -1036,6 +1050,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             }
 
             let mut transfer_updates = Vec::new();
+            let mut transfer_updates_lagged = false;
             for receiver in [
                 state.matrix_transfer_updates.as_mut(),
                 state.dht_transfer_updates.as_mut(),
@@ -1043,11 +1058,25 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 loop {
                     match receiver.try_recv() {
                         Ok(update) => transfer_updates.push(update),
-                        Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                            transfer_updates_lagged = true;
+                            break;
+                        }
                         Err(broadcast::error::TryRecvError::Empty)
                         | Err(broadcast::error::TryRecvError::Closed) => break,
                     }
                 }
+            }
+            if transfer_updates_lagged {
+                let mut snapshot = Vec::new();
+                if let Some(matrix) = state.matrix.as_ref() {
+                    snapshot.extend(matrix.transfer_status_snapshot());
+                }
+                if let Some(dht) = state.dht.as_ref() {
+                    snapshot.extend(dht.transfer_status_snapshot());
+                }
+                snapshot.sort_by_key(|(updated_at, _)| *updated_at);
+                transfer_updates = snapshot.into_iter().map(|(_, update)| update).collect();
             }
             upsert_transfer_progress(state, transfer_updates);
 
