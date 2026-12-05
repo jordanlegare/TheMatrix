@@ -97,11 +97,19 @@ pub struct VerifiedAnnouncement {
 
 /// Matrix is the authoritative source for the active room's peer set. A
 /// snapshot replaces the prior room view; event updates then maintain it live.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum RoomPeerUpdate {
+    /// Pause the previous room's peer set before beginning a replay for a new
+    /// selection. The acknowledgement is sent after the DHT has withdrawn old
+    /// routes and stopped using them as transfer sources.
+    BeginSnapshot {
+        room_id: String,
+        completed: tokio::sync::oneshot::Sender<()>,
+    },
     Snapshot {
         room_id: String,
         announcements: Vec<VerifiedAnnouncement>,
+        completed: tokio::sync::oneshot::Sender<()>,
     },
     Event {
         room_id: String,
