@@ -1290,42 +1290,17 @@ async fn save_verified_bytes(
     }
 
     tokio::fs::create_dir_all(downloads_dir).await?;
-    let safe_name = Path::new(filename)
-        .file_name()
-        .and_then(OsStr::to_str)
-        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
-        .unwrap_or("received-file.bin");
-    let mut output = downloads_dir.join(safe_name);
-    if tokio::fs::try_exists(&output).await.unwrap_or(false) {
-        let stem = Path::new(safe_name)
-            .file_stem()
-            .and_then(OsStr::to_str)
-            .unwrap_or("received-file");
-        let extension = Path::new(safe_name).extension().and_then(OsStr::to_str);
-        let suffix = &digest[..12];
-        let renamed = match extension {
-            Some(ext) => format!("{stem}-{suffix}.{ext}"),
-            None => format!("{stem}-{suffix}"),
-        };
-        output = downloads_dir.join(renamed);
-        if tokio::fs::try_exists(&output).await.unwrap_or(false) {
-            let unique = uuid::Uuid::new_v4().to_string();
-            let renamed = match extension {
-                Some(ext) => format!("{stem}-{suffix}-{unique}.{ext}"),
-                None => format!("{stem}-{suffix}-{unique}"),
-            };
-            output = downloads_dir.join(renamed);
-        }
-    }
-
-    // Write a unique temporary file and rename only after full authentication,
-    // plaintext-length validation, and SHA-256 verification have succeeded.
+    // The unique temporary file is installed only after full authentication,
+    // plaintext-length validation, and SHA-256 verification. The installer
+    // reserves the final name without replacing concurrent downloads.
     let temporary = downloads_dir.join(format!(".thematrix-{}.part", uuid::Uuid::new_v4()));
     tokio::fs::write(&temporary, &bytes).await?;
-    if let Err(error) = tokio::fs::rename(&temporary, &output).await {
-        let _ = tokio::fs::remove_file(&temporary).await;
-        return Err(error).context("could not move verified transfer into the Downloads directory");
-    }
+    let output = crate::download_store::install_verified_file(
+        &temporary,
+        downloads_dir,
+        filename,
+        &digest,
+    ).await?;
     info!(path = %output.display(), "received, authenticated, and saved file transfer");
     Ok(output)
 }
