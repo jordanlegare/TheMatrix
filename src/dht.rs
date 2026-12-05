@@ -4957,6 +4957,42 @@ mod tests {
         assert!(journal.contains(&transfer_id, "@alice:example.org", "!room-b:example.org"));
     }
 
+    #[tokio::test]
+    async fn legacy_unscoped_fallback_acknowledgements_do_not_suppress_any_room() {
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-legacy-fallback-acks-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.expect("create test directory");
+        let path = directory.join("completed-matrix-fallback-acks.json");
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+
+        // Prior preview records contained only transfer ID and recipient. They
+        // cannot safely suppress a fallback send in a room whose identity is unknown.
+        tokio::fs::write(
+            &path,
+            serde_json::to_vec(&vec![(transfer_id.clone(), "@alice:example.org".to_owned())])
+                .expect("serialize legacy acknowledgements"),
+        ).await.expect("write legacy acknowledgement journal");
+        let loaded = load_fallback_acknowledgements(&path)
+            .await.expect("load legacy acknowledgement journal");
+        assert!(!loaded.contains(&transfer_id, "@alice:example.org", "!room-a:example.org"));
+        assert!(!loaded.contains(&transfer_id, "@alice:example.org", "!room-b:example.org"));
+
+        let mut scoped = FallbackAcknowledgementJournal::default();
+        scoped.insert(
+            transfer_id.clone(),
+            "@alice:example.org".to_owned(),
+            "!room-a:example.org".to_owned(),
+        );
+        save_fallback_acknowledgements(&path, &scoped)
+            .await.expect("save room-scoped acknowledgement");
+        let reloaded = load_fallback_acknowledgements(&path)
+            .await.expect("reload room-scoped acknowledgement");
+        assert!(reloaded.contains(&transfer_id, "@alice:example.org", "!room-a:example.org"));
+        assert!(!reloaded.contains(&transfer_id, "@alice:example.org", "!room-b:example.org"));
+
+        tokio::fs::remove_dir_all(directory).await.expect("remove test directory");
+    }
+
     #[test]
     fn fallback_acknowledgement_journal_is_bounded() {
         let mut journal = FallbackAcknowledgementJournal::default();
