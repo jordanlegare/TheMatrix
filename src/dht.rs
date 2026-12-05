@@ -2022,6 +2022,87 @@ async fn run_node(
                             }
                         }
                     }
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Kademlia(kad::Event::OutboundQueryProgressed {
+                        id,
+                        result: kad::QueryResult::GetProviders(Err(error)),
+                        ..
+                    })) => {
+                        if let Some((offer, _)) = pending_discovery_queries.remove(&id) {
+                            if !downloads.contains_key(&offer.transfer_id) {
+                                let _ = download_updates.send(format!(
+                                    "Provider discovery for {} failed: {error}",
+                                    offer.filename
+                                ));
+                                let _ = transfer_updates.send(transfer::TransferProgress {
+                                    transfer_id: offer.transfer_id.clone(),
+                                    filename: offer.filename.clone(),
+                                    direction: transfer::TransferDirection::Incoming,
+                                    phase: transfer::TransferPhase::Unavailable,
+                                    completed_bytes: 0,
+                                    total_bytes: offer.total_bytes,
+                                    provider_count: None,
+                                });
+                            }
+                        }
+                        if let Some((offer, attempt, manual)) = pending_offer_queries.remove(&id) {
+                            if completed_transfer_ids.contains(&offer.transfer_id)
+                                || downloads.contains_key(&offer.transfer_id)
+                            {
+                                // A transfer may have completed or acquired a usable
+                                // provider while this lookup was still in flight.
+                            } else if attempt < MAX_LOOKUP_RETRIES {
+                                let _ = download_updates.send(format!(
+                                    "Provider lookup for {} failed ({error}); retrying discovery ({}/{})…",
+                                    offer.filename,
+                                    attempt + 1,
+                                    MAX_LOOKUP_RETRIES
+                                ));
+                                let _ = transfer_updates.send(transfer::TransferProgress {
+                                    transfer_id: offer.transfer_id.clone(),
+                                    filename: offer.filename.clone(),
+                                    direction: transfer::TransferDirection::Incoming,
+                                    phase: transfer::TransferPhase::Discovering,
+                                    completed_bytes: 0,
+                                    total_bytes: offer.total_bytes,
+                                    provider_count: None,
+                                });
+                                let sender = command_sender.clone();
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(LOOKUP_RETRY_DELAY).await;
+                                    let _ = sender.send(Command::DownloadOffer {
+                                        offer,
+                                        attempt: attempt + 1,
+                                        manual,
+                                    }).await;
+                                });
+                            } else {
+                                let _ = download_updates.send(format!(
+                                    "Provider lookup for {} failed after {} attempts: {error}",
+                                    offer.filename,
+                                    MAX_LOOKUP_RETRIES
+                                ));
+                                let _ = transfer_updates.send(transfer::TransferProgress {
+                                    transfer_id: offer.transfer_id.clone(),
+                                    filename: offer.filename.clone(),
+                                    direction: transfer::TransferDirection::Incoming,
+                                    phase: transfer::TransferPhase::Failed,
+                                    completed_bytes: 0,
+                                    total_bytes: offer.total_bytes,
+                                    provider_count: None,
+                                });
+                                if !manual && offer.total_bytes <= transfer::MATRIX_MAX_FILE_SIZE as u64 {
+                                    let _ = command_sender.send(Command::RequestMatrixFallback {
+                                        transfer_id: offer.transfer_id.clone(),
+                                    }).await;
+                                } else if !manual {
+                                    let _ = download_updates.send(format!(
+                                        "Matrix fallback is unavailable for {} because it exceeds the 512 MiB Matrix transfer limit.",
+                                        offer.filename
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::FileTransfer(request_response::Event::Message { peer, message, .. })) => {
                         match message {
                             request_response::Message::Request { request, channel, .. } => {
