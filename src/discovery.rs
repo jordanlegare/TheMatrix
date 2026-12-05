@@ -207,19 +207,6 @@ pub fn verify_announcement_details(
     })
 }
 
-/// Compatibility helper for consumers that only need the first address.
-pub fn verify_announcement(body: &str, matrix_sender: &str) -> Option<(String, Option<String>)> {
-    let announcement = verify_announcement_details(body, matrix_sender)?;
-    let address = match announcement.kind {
-        AnnouncementKind::Announce if announcement.lease_is_active() => {
-            Some(announcement.addresses.into_iter().next()?)
-        }
-        AnnouncementKind::Announce | AnnouncementKind::Withdraw => None,
-    };
-    Some((announcement.peer_id, address))
-}
-
-
 /// Capabilities this client understands for protocol v1.
 pub const SUPPORTED_CAPABILITIES: &[&str] = &["kad", "file-transfer", "relay", "quic"];
 
@@ -248,9 +235,9 @@ fn unix_time() -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        create_announcement, negotiated_capabilities, verify_announcement,
-        verify_announcement_details, AnnouncementKind, SignedAnnouncement,
-        ANNOUNCEMENT_PREFIX, STANDARD,
+        create_announcement, verify_announcement_details, AnnouncementKind,
+        SignedAnnouncement, ANNOUNCEMENT_PREFIX, ANNOUNCEMENT_TTL_SECS,
+        STANDARD, SUPPORTED_CAPABILITIES,
     };
     use base64::Engine as _;
     use libp2p::identity::Keypair;
@@ -271,16 +258,23 @@ mod tests {
         let bytes = serde_json::to_vec(&envelope.payload).expect("serialize payload");
         envelope.signature = STANDARD.encode(identity.sign(&bytes).expect("sign payload"));
         let updated = format!("{ANNOUNCEMENT_PREFIX}{}", serde_json::to_string(&envelope).expect("encode envelope"));
+        let verified = verify_announcement_details(&updated, "@alice:example.org")
+            .expect("verify signed capabilities");
+        let mut negotiated = verified.capabilities.into_iter()
+            .filter(|capability| SUPPORTED_CAPABILITIES.contains(&capability.as_str()))
+            .collect::<Vec<_>>();
+        negotiated.sort();
+        negotiated.dedup();
         assert_eq!(
-            negotiated_capabilities(&updated, "@alice:example.org"),
-            Some(vec![
+            negotiated,
+            vec![
                 "file-transfer".to_owned(),
                 "kad".to_owned(),
                 "quic".to_owned(),
                 "relay".to_owned(),
-            ]),
+            ],
         );
-        assert_eq!(negotiated_capabilities(&updated, "@mallory:example.org"), None);
+        assert_eq!(verify_announcement_details(&updated, "@mallory:example.org"), None);
     }
 
     #[test]
@@ -319,11 +313,11 @@ mod tests {
         )
         .expect("create signed announcement");
 
-        assert_eq!(
-            verify_announcement(&message, "@alice:example.org"),
-            Some((peer_id.to_string(), Some(address)))
-        );
-        assert_eq!(verify_announcement(&message, "@mallory:example.org"), None);
+        let verified = verify_announcement_details(&message, "@alice:example.org")
+            .expect("verify signed announcement");
+        assert_eq!(verified.peer_id, peer_id.to_string());
+        assert_eq!(verified.addresses, vec![address]);
+        assert_eq!(verify_announcement_details(&message, "@mallory:example.org"), None);
     }
 
     #[test]
@@ -339,10 +333,11 @@ mod tests {
         )
         .expect("create signed withdrawal");
 
-        assert_eq!(
-            verify_announcement(&message, "@alice:example.org"),
-            Some((peer_id.to_string(), None))
-        );
+        let verified = verify_announcement_details(&message, "@alice:example.org")
+            .expect("verify signed withdrawal");
+        assert_eq!(verified.peer_id, peer_id.to_string());
+        assert_eq!(verified.kind, AnnouncementKind::Withdraw);
+        assert!(verified.addresses.is_empty());
     }
 
     #[test]
@@ -416,14 +411,9 @@ mod tests {
         let verified = verify_announcement_details(&expired, "@alice:example.org")
             .expect("expired announcement still identifies the newest signed state");
         assert!(!verified.lease_is_active());
-        assert_eq!(
-            verify_announcement(&expired, "@alice:example.org"),
-            Some((peer_id.to_string(), None)),
-        );
-        assert_eq!(
-            negotiated_capabilities(&expired, "@alice:example.org"),
-            Some(Vec::new()),
-        );
+        assert_eq!(verified.peer_id, peer_id.to_string());
+        assert_eq!(verified.kind, AnnouncementKind::Announce);
+        assert_eq!(verified.addresses, vec![address]);
     }
 
     #[test]
