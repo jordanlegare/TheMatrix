@@ -118,6 +118,7 @@ impl PeerDirectory {
   r.trust=TrustLevel::Blocked;r.addresses.clear();r.retry_after=None;r.expires_at=u64::MAX;true
  }
  pub fn is_blocked(&self,id:&str)->bool{self.records.get(id).is_some_and(|r|r.trust==TrustLevel::Blocked)}
+ pub fn is_trusted(&self,id:&str)->bool{self.records.get(id).is_some_and(|r|r.trust==TrustLevel::Trusted)}
  pub fn mark_dialing(&mut self,id:&str,now:u64){if let Some(r)=self.records.get_mut(id){r.retry_after=Some(now.saturating_add(30));}}
  pub fn mark_connected(&mut self,id:&str,latency:Option<u64>){if let Some(r)=self.records.get_mut(id){r.connection_succeeded(unix_time(),latency);}}
  pub fn mark_failed(&mut self,id:&str){if let Some(r)=self.records.get_mut(id){r.connection_failed(unix_time());}}
