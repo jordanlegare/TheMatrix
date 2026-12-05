@@ -134,8 +134,8 @@ impl VerifiedAnnouncement {
 
 /// Verify an announcement against the actual Matrix event sender. The entire
 /// address set must be well-formed and end in the signed Peer ID. Withdrawals
-/// contain no dial addresses. Expired, misattributed, or incorrectly signed
-/// events are ignored.
+/// contain no dial addresses. Expired signed announcements remain verifiable
+/// as historical state, but their leases are not active for routing.
 pub fn verify_announcement_details(
     body: &str,
     matrix_sender: &str,
@@ -385,7 +385,9 @@ mod tests {
             message.strip_prefix(ANNOUNCEMENT_PREFIX).expect("prefix"),
         ).expect("decode envelope");
         let now = super::unix_time().expect("current time");
-        envelope.payload.issued_at = now.saturating_sub(ANNOUNCEMENT_TTL_SECS + 10);
+        // Preserve the maximum allowed signed lease while moving its
+        // expiry just into the past.
+        envelope.payload.issued_at = now.saturating_sub(ANNOUNCEMENT_TTL_SECS);
         envelope.payload.expires_at = now.saturating_sub(1);
         let bytes = serde_json::to_vec(&envelope.payload).expect("serialize payload");
         envelope.signature = STANDARD.encode(identity.sign(&bytes).expect("sign payload"));
