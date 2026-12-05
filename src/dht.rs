@@ -2096,7 +2096,7 @@ async fn run_node(
                                 });
                             continue;
                         }
-                        if manual && fallback_pending_ids.remove(&offer.transfer_id) {
+                        if manual && fallback_pending_ids.remove(&offer.transfer_id).is_some() {
                             if let Err(error) = save_pending_matrix_fallback_ids(
                                 &fallback_pending_ids_path,
                                 &fallback_pending_ids,
