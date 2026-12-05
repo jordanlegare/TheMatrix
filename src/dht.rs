@@ -891,6 +891,8 @@ fn connected_peer_snapshot(
         .collect()
 }
 
+// This helper deliberately publishes three coordinated watch channels from one authoritative snapshot.
+#[allow(clippy::too_many_arguments)]
 fn refresh_connection_watch_state(
     connected_peers: impl IntoIterator<Item = libp2p::PeerId>,
     matrix_attached: bool,
@@ -6268,13 +6270,8 @@ mod tests {
         assert!(directory.mark_explicit_bootstrap(&trusted_peer.to_string()));
         assert!(directory.remember_block(&blocked_peer.to_string()));
 
-        let active_room = HashSet::from([room_peer.clone(), blocked_peer.clone()]);
-        let live = vec![
-            room_peer.clone(),
-            trusted_peer.clone(),
-            unknown_peer.clone(),
-            blocked_peer.clone(),
-        ];
+        let active_room = HashSet::from([room_peer, blocked_peer]);
+        let live = vec![room_peer, trusted_peer, unknown_peer, blocked_peer];
         let matrix_snapshot = connected_peer_snapshot(
             live.clone(),
             true,
