@@ -45,6 +45,48 @@ const MAX_P2P_V2_CHUNKS: u64 = MAX_P2P_V2_BUFFER_BYTES.div_ceil(CHUNK_SIZE as u6
 const MAX_ACTIVE_MATRIX_TRANSFERS: usize = 8;
 const MAX_MATRIX_RECEIVE_BUFFER_BYTES: u64 = MATRIX_MAX_FILE_SIZE as u64 + GCM_TAG_LEN as u64;
 
+/// Removes an incomplete provider snapshot unless it is explicitly committed.
+struct TemporarySnapshotCleanup {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TemporarySnapshotCleanup {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TemporarySnapshotCleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+async fn register_provider_snapshot(
+    dht: &DhtHandle,
+    offer: FileOffer,
+    snapshot: &Path,
+) -> Result<()> {
+    if let Err(error) = dht.advertise_file(offer, snapshot.to_path_buf()).await {
+        // The worker normally removes failed registrations itself. This also
+        // covers a worker that stopped before it received the command.
+        if let Err(cleanup_error) = tokio::fs::remove_file(snapshot).await
+            && cleanup_error.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!(%cleanup_error, path = %snapshot.display(), "could not remove unregistered provider snapshot");
+        }
+        return Err(error).context("could not register encrypted P2P provider snapshot");
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileOffer {
     #[serde(default = "default_file_offer_version")]
@@ -1012,10 +1054,24 @@ pub async fn send_file_p2p_v2(
     let shared_dir = data_dir.join("shared-files");
     tokio::fs::create_dir_all(&shared_dir).await?;
     let cache_path = shared_dir.join(format!("{}-{}.enc", offer.sha256, offer.transfer_id));
-    tokio::fs::write(&cache_path, &bytes).await?;
-    set_private_file_permissions(&cache_path)?;
+    let temporary_path = shared_dir.join(format!(".{}-{}.tmp", offer.sha256, offer.transfer_id));
+    let mut cleanup = TemporarySnapshotCleanup::new(temporary_path.clone());
+    let mut output = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary_path)
+        .await
+        .context("could not create temporary encrypted P2P snapshot")?;
+    output.write_all(&bytes).await.context("could not write encrypted P2P snapshot")?;
+    output.flush().await.context("could not flush encrypted P2P snapshot")?;
+    output.sync_all().await.context("could not sync encrypted P2P snapshot")?;
+    drop(output);
+    set_private_file_permissions(&temporary_path)?;
+    tokio::fs::rename(&temporary_path, &cache_path).await
+        .context("could not atomically install encrypted P2P snapshot")?;
+    cleanup.disarm();
 
-    dht.advertise_file(offer.clone(), cache_path.clone()).await?;
+    register_provider_snapshot(dht, offer.clone(), &cache_path).await?;
 
     let manifest = WirePacket::Manifest {
         protocol_version: 2,
@@ -1121,10 +1177,16 @@ pub async fn send_file_p2p(
     let shared_dir = data_dir.join("shared-files");
     tokio::fs::create_dir_all(&shared_dir).await?;
     let cache_path = shared_dir.join(format!("{}-{}.enc", offer.sha256, offer.transfer_id));
+    let temporary_path = shared_dir.join(format!(".{}-{}.tmp", offer.sha256, offer.transfer_id));
+    let mut cleanup = TemporarySnapshotCleanup::new(temporary_path.clone());
     let mut input = tokio::fs::File::open(file_path).await
         .with_context(|| format!("could not reopen {}", file_path.display()))?;
-    let mut output = tokio::fs::File::create(&cache_path).await
-        .context("could not create encrypted P2P snapshot")?;
+    let mut output = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary_path)
+        .await
+        .context("could not create temporary encrypted P2P snapshot")?;
     let mut encrypt_hasher = Sha256::new();
     let mut encrypted_total = 0_u64;
     let mut plaintext_total = 0_u64;
@@ -1165,15 +1227,17 @@ pub async fn send_file_p2p(
     if extra != 0 || plaintext_total != total_bytes || encrypted_total != encrypted_bytes
         || hex::encode(encrypt_hasher.finalize()) != digest
     {
-        let _ = tokio::fs::remove_file(&cache_path).await;
         bail!("source file changed while the encrypted P2P snapshot was being created");
     }
     output.flush().await.context("could not flush encrypted P2P snapshot")?;
     output.sync_all().await.context("could not sync encrypted P2P snapshot")?;
     drop(output);
-    set_private_file_permissions(&cache_path)?;
+    set_private_file_permissions(&temporary_path)?;
+    tokio::fs::rename(&temporary_path, &cache_path).await
+        .context("could not atomically install encrypted P2P snapshot")?;
+    cleanup.disarm();
 
-    dht.advertise_file(offer.clone(), cache_path.clone()).await?;
+    register_provider_snapshot(dht, offer.clone(), &cache_path).await?;
     let manifest = WirePacket::ManifestV3 {
         transfer_id: offer.transfer_id.clone(),
         filename: offer.filename.clone(),
