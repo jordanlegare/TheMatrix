@@ -496,8 +496,16 @@ fn spawn_matrix_bridges(controller: MatrixController, command_sender: mpsc::Send
 
     let mut transfer_updates = controller.subscribe_transfer_updates();
     let snapshot_controller = controller.clone();
+    let initial_transfer_snapshot = controller.transfer_status_snapshot();
     let commands = command_sender.clone();
     tokio::spawn(async move {
+        for (_, update) in initial_transfer_snapshot {
+            if is_terminal_matrix_receive(&update)
+                && commands.send(Command::MatrixTransferUpdate(update)).await.is_err()
+            {
+                return;
+            }
+        }
         loop {
             match transfer_updates.recv().await {
                 Ok(update) => {
@@ -520,6 +528,14 @@ fn spawn_matrix_bridges(controller: MatrixController, command_sender: mpsc::Send
             }
         }
     });
+}
+
+fn should_defer_to_matrix_fallback(
+    transfer_id: &str,
+    pending_fallback_ids: &HashSet<String>,
+    manual: bool,
+) -> bool {
+    !manual && pending_fallback_ids.contains(transfer_id)
 }
 
 fn is_terminal_matrix_receive(update: &transfer::TransferProgress) -> bool {
@@ -1887,7 +1903,11 @@ async fn run_node(
                         }
                     }
                     Command::DiscoverProviders { offer } => {
-                        if fallback_pending_ids.contains(&offer.transfer_id) {
+                        if should_defer_to_matrix_fallback(
+                            &offer.transfer_id,
+                            &fallback_pending_ids,
+                            false,
+                        ) {
                             let _ = transfer_updates.send(transfer::TransferProgress {
                                 transfer_id: offer.transfer_id.clone(),
                                 filename: offer.filename.clone(),
@@ -1976,17 +1996,12 @@ async fn run_node(
                             info!(transfer_id = %offer.transfer_id, filename = %offer.filename, "ignored replayed P2P offer for an already completed transfer");
                             continue;
                         }
-                        if fallback_pending_ids.contains(&offer.transfer_id) {
-                            if manual {
-                                fallback_pending_ids.remove(&offer.transfer_id);
-                                if let Err(error) = save_pending_matrix_fallback_ids(
-                                    &fallback_pending_ids_path,
-                                    &fallback_pending_ids,
-                                ).await {
-                                    warn!(%error, transfer_id = %offer.transfer_id, "could not persist manual P2P override");
-                                }
-                            } else {
-                                let _ = transfer_updates.send(transfer::TransferProgress {
+                        if should_defer_to_matrix_fallback(
+                            &offer.transfer_id,
+                            &fallback_pending_ids,
+                            manual,
+                        ) {
+                            let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
                                     filename: offer.filename.clone(),
                                     direction: transfer::TransferDirection::Incoming,
@@ -1995,7 +2010,14 @@ async fn run_node(
                                     total_bytes: offer.total_bytes,
                                     provider_count: None,
                                 });
-                                continue;
+                            continue;
+                        }
+                        if manual && fallback_pending_ids.remove(&offer.transfer_id) {
+                            if let Err(error) = save_pending_matrix_fallback_ids(
+                                &fallback_pending_ids_path,
+                                &fallback_pending_ids,
+                            ).await {
+                                warn!(%error, transfer_id = %offer.transfer_id, "could not persist manual P2P override");
                             }
                         }
                         if downloads.contains_key(&offer.transfer_id)
@@ -4046,6 +4068,60 @@ mod tests {
             nonce_b64: String::new(),
             capability_b64: String::new(),
         }
+    }
+
+    #[test]
+    fn automatic_p2p_replay_waits_for_pending_matrix_fallback_but_manual_retry_overrides() {
+        let pending = HashSet::from(["pending-transfer".to_owned()]);
+        assert!(should_defer_to_matrix_fallback("pending-transfer", &pending, false));
+        assert!(!should_defer_to_matrix_fallback("pending-transfer", &pending, true));
+        assert!(!should_defer_to_matrix_fallback("other-transfer", &pending, false));
+    }
+
+    #[test]
+    fn only_terminal_incoming_matrix_transfers_resolve_fallback_requests() {
+        let mut update = transfer::TransferProgress {
+            transfer_id: "fallback-transfer".to_owned(),
+            filename: "fallback.bin".to_owned(),
+            direction: transfer::TransferDirection::Incoming,
+            phase: transfer::TransferPhase::Transferring,
+            completed_bytes: 10,
+            total_bytes: 20,
+            provider_count: None,
+        };
+        assert!(!is_terminal_matrix_receive(&update));
+        update.phase = transfer::TransferPhase::Complete;
+        assert!(is_terminal_matrix_receive(&update));
+        update.direction = transfer::TransferDirection::Outgoing;
+        assert!(!is_terminal_matrix_receive(&update));
+        update.direction = transfer::TransferDirection::Incoming;
+        update.phase = transfer::TransferPhase::Failed;
+        assert!(is_terminal_matrix_receive(&update));
+    }
+
+    #[tokio::test]
+    async fn pending_matrix_fallback_journal_round_trips_only_valid_transfer_ids() {
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-fallback-journal-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.expect("create test directory");
+        let path = directory.join("pending-matrix-fallbacks.json");
+        let first = uuid::Uuid::new_v4().to_string();
+        let second = uuid::Uuid::new_v4().to_string();
+        let ids = HashSet::from([first.clone(), second.clone()]);
+
+        save_pending_matrix_fallback_ids(&path, &ids).await.expect("save pending IDs");
+        let loaded = load_pending_matrix_fallback_ids(&path).await.expect("load pending IDs");
+        assert_eq!(loaded, ids);
+
+        tokio::fs::write(&path, serde_json::to_vec(&vec![
+            first.clone(),
+            "not-a-transfer-id".to_owned(),
+            second.clone(),
+        ]).expect("serialize test journal")).await.expect("write test journal");
+        let loaded = load_pending_matrix_fallback_ids(&path).await.expect("load filtered IDs");
+        assert_eq!(loaded, HashSet::from([first, second]));
+
+        tokio::fs::remove_dir_all(directory).await.expect("remove test directory");
     }
 
     #[test]
