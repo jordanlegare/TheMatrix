@@ -1258,6 +1258,9 @@ async fn run_node(
     }
 
     let mut bootstrap_ids = Vec::new();
+    let mut active_room_id: Option<String> = None;
+    let mut active_room_peer_ids = HashSet::<libp2p::PeerId>::new();
+    let mut pending_room_offers = Vec::<(FileOffer, u8, bool)>::new();
     let mut bootstrap_addresses: HashMap<libp2p::PeerId, Vec<Multiaddr>> = HashMap::new();
     // Direct bootstrap peers can provide relay reservations. A relayed peer
     // address is a valid DHT route but must not be mistaken for a relay server.
