@@ -862,10 +862,15 @@ impl MatrixController {
                     {
                         let _ = fallback_requests.send((transfer_id, user_id)).await;
                     } else if self_user_id.as_deref() != Some(user_id.as_str())
-                        && packet_receiver.auto_download_enabled()
                         && let Some(offer) = transfer::parse_p2p_offer(body)
                     {
-                        let _ = offers.send(offer).await;
+                        let _ = room_updates.send(RoomUpdate::PeerOffer {
+                            sender: user_id,
+                            offer: offer.clone(),
+                        });
+                        if packet_receiver.auto_download_enabled() {
+                            let _ = offers.send(offer).await;
+                        }
                     }
                 }
             }
