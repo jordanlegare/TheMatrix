@@ -21,7 +21,7 @@ use crate::{
     dht::DhtHandle,
     matrix::{
         InviteStatus, MatrixController, MemberPresence, RoomFileOffer, RoomMemberInfo,
-        RoomSnapshot, RoomTimelineContent, RoomTimelineEntry, RoomUpdate,
+        RoomPeerInfo, RoomSnapshot, RoomTimelineContent, RoomTimelineEntry, RoomUpdate,
     },
     transfer::{FileOffer, TransferDirection, TransferPhase, TransferProgress},
 };
@@ -929,17 +929,17 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                     RoomUpdate::Timeline(entry) => {
                         append_timeline_entry(&mut state.room_timeline, entry);
                     }
-                    RoomUpdate::PeerOffer { sender, offer, historical } => {
+                    RoomUpdate::PeerOffer { sender, offer } => {
                         let item = RoomFileOffer { sender, offer };
                         let discovered = item.offer.clone();
                         upsert_room_offer(&mut state.peer_offers, item);
-                        if !historical
-                            && state.downloads_window.is_some()
+                        if state.downloads_window.is_some()
                             && auto_discovered_ids.insert(discovered.transfer_id.clone())
                         {
                             auto_discover_offers.push(discovered);
                         }
                     }
+                    RoomUpdate::PeerSnapshot(peers) => replace_room_peer_snapshot(state, peers),
                     RoomUpdate::Members(members) => state.room_members = members,
                     RoomUpdate::MemberPresence { user_id, presence } => {
                         if let Some(member) = state.room_members.iter_mut().find(|member| member.user_id == user_id) {
@@ -2068,6 +2068,15 @@ fn diagnostics_report(state: &App) -> String {
     report
 }
 
+fn replace_room_peer_snapshot(state: &mut App, peers: Vec<RoomPeerInfo>) {
+    state.peer_ids_by_user.clear();
+    state.peer_capabilities_by_id.clear();
+    for peer in peers {
+        state.peer_ids_by_user.entry(peer.user_id).or_default().insert(peer.peer_id.clone());
+        state.peer_capabilities_by_id.insert(peer.peer_id, peer.capabilities);
+    }
+}
+
 fn upsert_room_offer(offers: &mut Vec<RoomFileOffer>, item: RoomFileOffer) -> bool {
     if offers.iter().any(|existing| existing.offer.transfer_id == item.offer.transfer_id) {
         return false;
@@ -2810,6 +2819,36 @@ mod downloads_tests {
 
         let starting = network_relay_status(None, true, true, 1024);
         assert!(starting.contains("starting"), "{starting}");
+    }
+
+    #[test]
+    fn peer_snapshot_replaces_stale_rows_in_one_reconciliation() {
+        let mut state = App::default();
+        state.peer_ids_by_user.insert(
+            "@old:example.org".to_owned(),
+            HashSet::from(["old-peer".to_owned()]),
+        );
+        state.peer_capabilities_by_id.insert(
+            "old-peer".to_owned(),
+            vec!["file-transfer".to_owned()],
+        );
+
+        replace_room_peer_snapshot(&mut state, vec![RoomPeerInfo {
+            user_id: "@current:example.org".to_owned(),
+            peer_id: "current-peer".to_owned(),
+            capabilities: vec!["kad".to_owned(), "file-transfer".to_owned()],
+        }]);
+
+        assert!(!state.peer_ids_by_user.contains_key("@old:example.org"));
+        assert_eq!(
+            state.peer_ids_by_user["@current:example.org"],
+            HashSet::from(["current-peer".to_owned()])
+        );
+        assert!(!state.peer_capabilities_by_id.contains_key("old-peer"));
+        assert_eq!(
+            state.peer_capabilities_by_id["current-peer"],
+            vec!["kad".to_owned(), "file-transfer".to_owned()]
+        );
     }
 
     #[test]
