@@ -107,8 +107,8 @@ impl PeerDirectory {
   r.trust=trust;
   match trust{
    TrustLevel::Blocked=>{r.addresses.clear();r.retry_after=None;r.expires_at=u64::MAX;}
-   TrustLevel::Trusted=>{r.expires_at=u64::MAX;r.retry_after=None;}
-   TrustLevel::Unknown=>{}
+   TrustLevel::Trusted=>{r.explicit_bootstrap=true;r.expires_at=u64::MAX;r.retry_after=None;}
+   TrustLevel::Unknown=>{r.explicit_bootstrap=false;r.expires_at=unix_time().saturating_add(discovery_ttl_secs());}
   }
   true
  }
@@ -156,6 +156,7 @@ fn peer_id_from_address(address:&str)->Option<String>{
 fn valid_peer_address(address:&str,id:&str)->bool{
  address.len()<=MAX_ADDRESS_LEN&&peer_id_from_address(address).as_deref()==Some(id)
 }
+fn discovery_ttl_secs()->u64{15*60}
 pub fn unix_time()->u64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()}
 pub fn retry_delay(failures:u32)->Duration{let e=failures.saturating_sub(1).min(8);Duration::from_secs(5_u64.saturating_mul(1_u64<<e).min(MAX_BACKOFF))}
 #[cfg(test)]mod tests{use super::*;#[test]fn retry_backoff_is_bounded(){assert_eq!(retry_delay(1),Duration::from_secs(5));assert_eq!(retry_delay(2),Duration::from_secs(10));assert_eq!(retry_delay(99),Duration::from_secs(MAX_BACKOFF));}
