@@ -2383,7 +2383,7 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
             "The previous download could not complete provider discovery. Retry the download to start a fresh lookup; verified P2P chunks are reused.".to_owned()
         } else {
             match provider_count {
-                Some(0) => "Kademlia returned no provider records for this file. Search again to refresh the result.".to_owned(),
+                Some(0) => "Kademlia returned no provider records. Search again to refresh availability, or retry the download to start a new transfer job.".to_owned(),
                 Some(1) => "Kademlia lists one remote provider. Its live reachability is verified when a transfer is attempted.".to_owned(),
                 Some(count) => format!("Kademlia lists {count} remote providers. Their live reachability is verified as transfer requests succeed."),
                 None => "Check peer availability or start a download to search the network.".to_owned(),
@@ -2409,9 +2409,14 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                 .style(container::rounded_box)
                 .into()
         } else if can_retry_p2p_download(phase, provider_count) {
-            button("Retry download")
-                .on_press(Message::RetryDownload(offer.transfer_id.clone()))
-                .into()
+            row![
+                button("Search again")
+                    .on_press(Message::SearchProviders(offer.transfer_id.clone())),
+                button("Retry download")
+                    .on_press(Message::RetryDownload(offer.transfer_id.clone())),
+            ]
+            .spacing(6)
+            .into()
         } else {
             button("Download")
                 .on_press(Message::RequestDownload(offer.transfer_id.clone()))
