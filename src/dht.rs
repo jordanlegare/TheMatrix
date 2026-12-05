@@ -508,6 +508,29 @@ struct DownloadState {
     manual: bool,
 }
 
+/// Merge one incremental Kademlia result into a transfer's distinct remote
+/// provider set. Returns true only when a new remote provider was added.
+fn merge_provider_results(
+    state: &mut DownloadState,
+    providers: &HashSet<libp2p::PeerId>,
+    address_map: &HashMap<libp2p::PeerId, Vec<Multiaddr>>,
+    local_peer_id: &libp2p::PeerId,
+) -> bool {
+    let previous_count = state.providers.len();
+    for provider in providers {
+        if provider == local_peer_id {
+            continue;
+        }
+        if !state.providers.contains(provider) {
+            state.providers.push(*provider);
+        }
+        if let Some(addresses) = address_map.get(provider) {
+            state.provider_addresses.insert(*provider, addresses.clone());
+        }
+    }
+    state.providers.len() > previous_count
+}
+
 struct PendingFileRequest {
     transfer_id: String,
     provider: libp2p::PeerId,
@@ -1910,17 +1933,8 @@ async fn run_node(
                             let Some(entry) = downloads.get_mut(&offer.transfer_id) else {
                                 continue;
                             };
-                            let previous_provider_count = entry.providers.len();
-                            for provider in providers {
-                                if provider != *swarm.local_peer_id() && !entry.providers.contains(&provider) {
-                                    entry.providers.push(provider);
-                                }
-                                if let Some(addresses) = address_map.get(&provider) {
-                                    entry.provider_addresses.insert(provider, addresses.clone());
-                                }
-                            }
-                            let provider_count = entry.providers.len();
-                            if provider_count > previous_provider_count {
+                            if merge_provider_results(entry, &providers, &address_map, swarm.local_peer_id()) {
+                                let provider_count = entry.providers.len();
                                 // Kademlia may stream provider results over several
                                 // query-progress events. Publish every increase, not
                                 // just the first batch, and let the scheduler use newly
@@ -2912,4 +2926,55 @@ mod tests {
             .expect("a missing journal is a normal first-run state");
         assert!(actual.is_empty());
     }
+    #[test]
+    fn incremental_provider_results_are_distinct_and_exclude_the_local_peer() {
+        let local_peer = libp2p::PeerId::random();
+        let first_peer = libp2p::PeerId::random();
+        let second_peer = libp2p::PeerId::random();
+        let first_address = vec!["/ip4/127.0.0.1/tcp/4101".parse::<Multiaddr>().expect("valid first address")];
+        let second_address = vec!["/ip4/127.0.0.1/tcp/4102".parse::<Multiaddr>().expect("valid second address")];
+        let address_map = HashMap::from([
+            (first_peer, first_address.clone()),
+            (second_peer, second_address.clone()),
+        ]);
+        let offer = FileOffer {
+            protocol_version: 3,
+            transfer_id: "provider-merge-test".to_owned(),
+            filename: "providers.bin".to_owned(),
+            total_bytes: 1,
+            encrypted_bytes: 17,
+            total_chunks: 1,
+            sha256: "0".repeat(64),
+            key_b64: String::new(),
+            nonce_b64: String::new(),
+            capability_b64: String::new(),
+        };
+        let mut state = DownloadState {
+            offer,
+            providers: vec![first_peer],
+            provider_addresses: HashMap::from([(first_peer, first_address)]),
+            provider_index: 0,
+            next_chunk: 0,
+            ciphertext: None,
+            received_chunks: vec![false],
+            in_flight_chunks: HashSet::new(),
+            resume_files: None,
+            manual: true,
+        };
+
+        let incremental = HashSet::from([first_peer, second_peer, local_peer]);
+        assert!(merge_provider_results(&mut state, &incremental, &address_map, &local_peer));
+        assert_eq!(state.providers.len(), 2, "the repeated and local IDs must not inflate the count");
+        assert!(state.providers.contains(&first_peer));
+        assert!(state.providers.contains(&second_peer));
+        assert!(!state.providers.contains(&local_peer));
+        assert_eq!(state.provider_addresses.get(&second_peer), Some(&second_address));
+
+        assert!(
+            !merge_provider_results(&mut state, &incremental, &address_map, &local_peer),
+            "replaying an identical Kademlia result must not emit a second count increase"
+        );
+        assert_eq!(state.providers.len(), 2);
+    }
+
 }
