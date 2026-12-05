@@ -130,6 +130,8 @@ pub enum TransferPhase {
 #[derive(Debug, Clone)]
 pub struct TransferProgress {
     pub transfer_id: String,
+    /// Originating Matrix room for incoming message transfers.
+    pub origin_room_id: Option<String>,
     pub filename: String,
     pub direction: TransferDirection,
     pub phase: TransferPhase,
@@ -289,6 +291,7 @@ enum IncomingCipher {
 
 struct IncomingTransfer {
     transfer_id: String,
+    origin_room_id: Option<String>,
     filename: String,
     total_bytes: u64,
     encrypted_bytes: u64,
@@ -343,12 +346,14 @@ impl PacketReceiver {
                 .fold(0_u64, u64::saturating_add);
             let abandoned = transfers.values().map(|state| TransferProgress {
                 transfer_id: state.transfer_id.clone(),
+                origin_room_id: state.origin_room_id.clone(),
                 filename: state.filename.clone(),
                 direction: TransferDirection::Incoming,
                 phase: TransferPhase::Failed,
                 completed_bytes: state.received_bytes.min(state.total_bytes),
                 total_bytes: state.total_bytes,
                 provider_count: None,
+                origin_room_id: None,
                 sha256: None,
             }).collect::<Vec<_>>();
             transfers.clear();
@@ -385,12 +390,14 @@ impl PacketReceiver {
             // completion without writing another collision-suffixed copy.
             let _ = self.transfer_updates.send(TransferProgress {
                 transfer_id: incoming.transfer_id.clone(),
+                origin_room_id: incoming.origin_room_id.clone(),
                 filename: incoming.filename.clone(),
                 direction: TransferDirection::Incoming,
                 phase: TransferPhase::Complete,
                 completed_bytes: incoming.total_bytes,
                 total_bytes: incoming.total_bytes,
                 provider_count: None,
+                origin_room_id: None,
                 sha256: Some(incoming.expected_sha256.clone()),
             });
             return Ok(false);
@@ -444,7 +451,10 @@ impl PacketReceiver {
                         return;
                     }
                     let body = original.content.body().to_owned();
-                    if let Err(error) = receiver.accept_body(&body).await {
+                    if let Err(error) = receiver.accept_body_from_room(
+                        &body,
+                        Some(room.room_id().to_string()),
+                    ).await {
                         warn!(%sender, error = %error, "could not process incoming TheMatrix packet");
                     }
                 }
@@ -453,6 +463,14 @@ impl PacketReceiver {
     }
 
     async fn accept_body(&self, body: &str) -> Result<()> {
+        self.accept_body_from_room(body, None).await
+    }
+
+    async fn accept_body_from_room(
+        &self,
+        body: &str,
+        origin_room_id: Option<String>,
+    ) -> Result<()> {
         if !self.auto_download_enabled() {
             return Ok(());
         }
@@ -489,6 +507,7 @@ impl PacketReceiver {
                         .context("encrypted file size does not fit this platform")?;
                     let incoming = IncomingTransfer {
                         transfer_id: transfer_id.clone(),
+                        origin_room_id: origin_room_id.clone(),
                         filename,
                         total_bytes,
                         encrypted_bytes,
@@ -504,12 +523,14 @@ impl PacketReceiver {
                     };
                     let update = TransferProgress {
                         transfer_id: transfer_id.clone(),
+                        origin_room_id: incoming.origin_room_id.clone(),
                         filename: incoming.filename.clone(),
                         direction: TransferDirection::Incoming,
                         phase: TransferPhase::Transferring,
                         completed_bytes: 0,
                         total_bytes: incoming.total_bytes,
                         provider_count: None,
+                        origin_room_id: None,
                         sha256: None,
                     };
                     if self.register_incoming_transfer(incoming).await? {
@@ -554,6 +575,7 @@ impl PacketReceiver {
                             completed_bytes: state.received_bytes,
                             total_bytes: state.total_bytes,
                             provider_count: None,
+                            origin_room_id: None,
                             sha256: None,
                         });
                         if complete {
@@ -608,6 +630,7 @@ impl PacketReceiver {
                         .context("legacy file size does not fit this platform")?;
                     let incoming = IncomingTransfer {
                         transfer_id: transfer_id.clone(),
+                        origin_room_id: origin_room_id.clone(),
                         filename,
                         total_bytes,
                         encrypted_bytes: total_bytes,
@@ -623,12 +646,14 @@ impl PacketReceiver {
                     };
                     let update = TransferProgress {
                         transfer_id: transfer_id.clone(),
+                        origin_room_id: incoming.origin_room_id.clone(),
                         filename: incoming.filename.clone(),
                         direction: TransferDirection::Incoming,
                         phase: TransferPhase::Transferring,
                         completed_bytes: 0,
                         total_bytes: incoming.total_bytes,
                         provider_count: None,
+                        origin_room_id: None,
                         sha256: None,
                     };
                     self.transfers.lock().await.insert(transfer_id, incoming);
@@ -685,6 +710,7 @@ impl PacketReceiver {
                                 completed_bytes: state.received_bytes,
                                 total_bytes: state.total_bytes,
                                 provider_count: None,
+                                origin_room_id: None,
                                 sha256: None,
                             });
                             if complete {
@@ -709,12 +735,14 @@ impl PacketReceiver {
         let reserved_bytes = state.buffer_len as u64;
         let pending = TransferProgress {
             transfer_id: state.transfer_id.clone(),
+            origin_room_id: state.origin_room_id.clone(),
             filename: state.filename.clone(),
             direction: TransferDirection::Incoming,
             phase: TransferPhase::Transferring,
             completed_bytes: state.total_bytes,
             total_bytes: state.total_bytes,
             provider_count: None,
+            origin_room_id: None,
             sha256: Some(state.expected_sha256.clone()),
         };
         let result = self.finish_transfer_inner(state).await;
@@ -1113,6 +1141,7 @@ pub async fn send_file_p2p_v2(
         completed_bytes: 0,
         total_bytes,
         provider_count: None,
+        origin_room_id: None,
         sha256: None,
     });
     let (key, _) = generate_transfer_material()?;
@@ -1199,6 +1228,7 @@ pub async fn send_file_p2p_v2(
         completed_bytes: 0,
         total_bytes,
         provider_count: None,
+        origin_room_id: None,
         sha256: None,
     });
     info!(digest = %digest, encrypted_bytes, "published whole-file encrypted P2P manifest to the Matrix room");
@@ -1239,6 +1269,7 @@ pub async fn send_file_p2p(
         direction: TransferDirection::Outgoing, phase: TransferPhase::Preparing,
         completed_bytes: 0, total_bytes,
         provider_count: None,
+        origin_room_id: None,
         sha256: None,
     });
 
@@ -1327,6 +1358,7 @@ pub async fn send_file_p2p(
             direction: TransferDirection::Outgoing, phase: TransferPhase::Preparing,
             completed_bytes: plaintext_total, total_bytes,
             provider_count: None,
+            origin_room_id: None,
             sha256: None,
         });
     }
@@ -1365,6 +1397,7 @@ pub async fn send_file_p2p(
         direction: TransferDirection::Outgoing, phase: TransferPhase::Offered,
         completed_bytes: total_bytes, total_bytes,
         provider_count: None,
+        origin_room_id: None,
         sha256: None,
     });
     info!(digest = %digest, total_bytes, encrypted_bytes, "published streaming P2P v3 manifest");
@@ -1594,6 +1627,7 @@ pub async fn send_file_with_transfer_id(
         completed_bytes: 0,
         total_bytes,
         provider_count: None,
+        origin_room_id: None,
         sha256: None,
     });
     let (key, _) = generate_transfer_material()?;
@@ -1645,6 +1679,7 @@ pub async fn send_file_with_transfer_id(
             completed_bytes,
             total_bytes,
             provider_count: None,
+            origin_room_id: None,
             sha256: None,
         });
     }
@@ -1656,6 +1691,7 @@ pub async fn send_file_with_transfer_id(
         completed_bytes: total_bytes,
         total_bytes,
         provider_count: None,
+        origin_room_id: None,
         sha256: None,
     });
     Ok(digest)
@@ -1804,6 +1840,7 @@ mod tests {
         let total_bytes = payload.len() as u64;
         let incoming = IncomingTransfer {
             transfer_id: uuid::Uuid::new_v4().to_string(),
+            origin_room_id: None,
             filename: "replayed.bin".to_owned(),
             total_bytes,
             encrypted_bytes: total_bytes + GCM_TAG_LEN as u64,
@@ -1961,6 +1998,7 @@ mod tests {
                 completed_bytes: 24,
                 total_bytes: 48,
                 provider_count: Some(1),
+                origin_room_id: None,
                 sha256: None,
             });
         }
@@ -1980,6 +2018,7 @@ mod tests {
             completed_bytes: 48,
             total_bytes: 48,
             provider_count: Some(1),
+            origin_room_id: None,
             sha256: None,
         });
         snapshot = hub.snapshot();
@@ -2004,6 +2043,7 @@ mod tests {
                 completed_bytes: 1,
                 total_bytes: 2,
                 provider_count: None,
+                origin_room_id: None,
                 sha256: None,
             });
         }
@@ -2015,6 +2055,7 @@ mod tests {
             completed_bytes: 0,
             total_bytes: 1,
             provider_count: None,
+            origin_room_id: None,
             sha256: None,
         });
         let snapshot = hub.snapshot();
@@ -2113,6 +2154,7 @@ mod tests {
         // contiguous ciphertext receive buffer, exactly as Matrix reception does.
         let mut receive = IncomingTransfer {
             transfer_id: transfer_id.clone(),
+            origin_room_id: None,
             filename: "round-trip.bin".to_owned(),
             total_bytes: original.len() as u64,
             encrypted_bytes: encrypted_bytes as u64,
