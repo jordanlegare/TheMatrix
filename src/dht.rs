@@ -1677,6 +1677,14 @@ async fn run_node(
             FallbackAcknowledgementJournal::default()
         }
     };
+    let fallback_send_attempts_path = data_dir.join("matrix-fallback-send-attempts.json");
+    let mut fallback_send_attempts = match load_fallback_send_attempts(&fallback_send_attempts_path).await {
+        Ok(journal) => journal,
+        Err(error) => {
+            warn!(%error, "could not load Matrix fallback send-attempt journal; retry budget starts fresh");
+            FallbackSendAttemptJournal::default()
+        }
+    };
     let mut fallback_inflight = HashSet::<(String, String, String)>::new();
     let mut fallback_queued_ids = HashSet::<(String, String, String)>::new();
     let mut pending_fallback_sends = VecDeque::<(String, String, String)>::new();
@@ -2140,6 +2148,15 @@ async fn run_node(
                                 let acknowledged = (transfer_id.clone(), sender.clone(), room_id.clone());
                                 fallback_last_sent.remove(&acknowledged);
                                 fallback_retry_scheduled.remove(&acknowledged);
+                                let previous_attempts = fallback_send_attempts.clone();
+                                fallback_send_attempts.remove(&acknowledged);
+                                if let Err(error) = save_fallback_send_attempts(
+                                    &fallback_send_attempts_path,
+                                    &fallback_send_attempts,
+                                ).await {
+                                    fallback_send_attempts = previous_attempts;
+                                    warn!(%error, %transfer_id, %sender, "could not clear acknowledged Matrix fallback send attempts");
+                                }
                                 fallback_queued_ids.remove(&acknowledged);
                                 pending_fallback_sends.retain(|key| key != &acknowledged);
                                 info!(%transfer_id, %sender, "recorded recipient acknowledgement for completed Matrix fallback");
@@ -2151,13 +2168,20 @@ async fn run_node(
                         fallback_inflight.remove(&key);
                         if !fallback_acknowledgements.contains(&transfer_id, &sender, &room_id) {
                             remember_fallback_send(&mut fallback_last_sent, key.clone(), Instant::now());
-                            schedule_fallback_send_retry(
-                                &command_sender,
-                                &mut fallback_retry_scheduled,
-                                transfer_id.clone(),
-                                sender.clone(),
-                                room_id.clone(),
-                            );
+                            if fallback_send_attempts.attempts_for(&key) < MAX_FALLBACK_SEND_ATTEMPTS {
+                                schedule_fallback_send_retry(
+                                    &command_sender,
+                                    &mut fallback_retry_scheduled,
+                                    transfer_id.clone(),
+                                    sender.clone(),
+                                    room_id.clone(),
+                                );
+                            } else {
+                                let _ = download_updates.send(format!(
+                                    "Matrix fallback to {sender} reached its {}-attempt limit in room {room_id}; the recipient has not acknowledged receipt.",
+                                    MAX_FALLBACK_SEND_ATTEMPTS
+                                ));
+                            }
                         }
                         if !success {
                             warn!(%transfer_id, %sender, "Matrix fallback delivery failed; a bounded retry is scheduled");
@@ -2176,6 +2200,7 @@ async fn run_node(
                         if fallback_acknowledgements.contains(&transfer_id, &sender, &room_id)
                             || fallback_inflight.contains(&key)
                             || fallback_queued_ids.contains(&key)
+                            || fallback_send_attempts.attempts_for(&key) >= MAX_FALLBACK_SEND_ATTEMPTS
                             || fallback_send_recently_started(&fallback_last_sent, &key, Instant::now())
                         {
                             continue;
@@ -2203,6 +2228,17 @@ async fn run_node(
                             fallback_queued_ids.insert(key);
                             continue;
                         }
+                        let previous_attempts = fallback_send_attempts.clone();
+                        fallback_send_attempts.record_attempt(key.clone());
+                        if let Err(error) = save_fallback_send_attempts(
+                            &fallback_send_attempts_path,
+                            &fallback_send_attempts,
+                        ).await {
+                            fallback_send_attempts = previous_attempts;
+                            warn!(%error, %transfer_id, %sender, "could not persist Matrix fallback send attempt; refusing to send without a durable retry budget");
+                            continue;
+                        }
+                        remember_fallback_send(&mut fallback_last_sent, key.clone(), Instant::now());
                         let offer = shared.offer.clone();
                         let path = shared.path.clone();
                         fallback_inflight.insert(key.clone());
@@ -5117,6 +5153,56 @@ mod tests {
 
         assert_eq!(journal.keys.len(), MAX_FALLBACK_ACKNOWLEDGEMENTS);
         assert_eq!(journal.insertion_order.len(), MAX_FALLBACK_ACKNOWLEDGEMENTS);
+    }
+
+    #[test]
+    fn fallback_send_attempts_stop_at_the_durable_retry_budget() {
+        let mut journal = FallbackSendAttemptJournal::default();
+        let key = (
+            uuid::Uuid::new_v4().to_string(),
+            "@alice:example.org".to_owned(),
+            "!room:example.org".to_owned(),
+        );
+
+        assert_eq!(journal.attempts_for(&key), 0);
+        assert_eq!(journal.record_attempt(key.clone()), 1);
+        assert_eq!(journal.record_attempt(key.clone()), 2);
+        assert_eq!(journal.record_attempt(key.clone()), MAX_FALLBACK_SEND_ATTEMPTS);
+        assert_eq!(journal.attempts_for(&key), MAX_FALLBACK_SEND_ATTEMPTS);
+
+        // A caller must check the limit before starting another send; recording
+        // again remains capped rather than wrapping or growing the count.
+        assert_eq!(journal.record_attempt(key.clone()), MAX_FALLBACK_SEND_ATTEMPTS);
+        assert_eq!(journal.attempts_for(&key), MAX_FALLBACK_SEND_ATTEMPTS);
+        assert!(journal.remove(&key));
+        assert_eq!(journal.attempts_for(&key), 0);
+    }
+
+    #[tokio::test]
+    async fn fallback_send_attempt_budget_survives_restart() {
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-fallback-attempts-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.expect("create test directory");
+        let path = directory.join("matrix-fallback-send-attempts.json");
+        let key = (
+            uuid::Uuid::new_v4().to_string(),
+            "@alice:example.org".to_owned(),
+            "!room:example.org".to_owned(),
+        );
+        let mut journal = FallbackSendAttemptJournal::default();
+        journal.record_attempt(key.clone());
+        journal.record_attempt(key.clone());
+
+        save_fallback_send_attempts(&path, &journal).await.expect("persist attempt journal");
+        let restored = load_fallback_send_attempts(&path).await.expect("restore attempt journal");
+        assert_eq!(restored.attempts_for(&key), 2);
+
+        restored_not_mutated(&restored, &key);
+        tokio::fs::remove_dir_all(directory).await.expect("remove test directory");
+    }
+
+    fn restored_not_mutated(journal: &FallbackSendAttemptJournal, key: &(String, String, String)) {
+        assert_eq!(journal.attempts_for(key), 2);
     }
 
     #[test]
