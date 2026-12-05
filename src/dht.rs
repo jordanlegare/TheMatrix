@@ -1602,7 +1602,18 @@ async fn run_node(
             fallback_pending_ids.values().cloned().collect(),
         );
     }
-    let mut fallback_served_ids = HashSet::<String>::new();
+    let fallback_acknowledgements_path = data_dir.join("completed-matrix-fallback-acks.json");
+    let mut fallback_acknowledgements = match load_fallback_acknowledgements(&fallback_acknowledgements_path).await {
+        Ok(journal) => journal,
+        Err(error) => {
+            warn!(%error, "could not load Matrix fallback acknowledgements; previously completed fallback sends may be retried");
+            FallbackAcknowledgementJournal::default()
+        }
+    };
+    let mut fallback_inflight = HashSet::<(String, String)>::new();
+    let mut fallback_queued_ids = HashSet::<(String, String)>::new();
+    let mut pending_fallback_sends = VecDeque::<(String, String)>::new();
+    let mut fallback_last_sent = HashMap::<(String, String), Instant>::new();
     let fallback_timer = tokio::time::sleep(FALLBACK_AFTER);
     tokio::pin!(fallback_timer);
     let mut fallback_attempted = false;
@@ -1910,6 +1921,15 @@ async fn run_node(
                                 ).await {
                                     warn!(%error, transfer_id = %update.transfer_id, "could not persist Matrix fallback completion state");
                                 }
+                                if let Some(controller) = matrix.as_ref()
+                                    && let Err(error) = controller.acknowledge_matrix_fallback(&update.transfer_id).await
+                                {
+                                    warn!(
+                                        %error,
+                                        transfer_id = %update.transfer_id,
+                                        "could not acknowledge received Matrix fallback to the original sender"
+                                    );
+                                }
                                 let _ = download_updates.send(format!(
                                     "Matrix fallback for {} was received, authenticated, and saved.",
                                     update.filename
@@ -1933,52 +1953,101 @@ async fn run_node(
                             _ => {}
                         }
                     }
-                    Command::FallbackSendFinished { transfer_id, success } => {
-                        if !success {
-                            // Permit a later room request to retry a failed Matrix send.
-                            fallback_served_ids.remove(&transfer_id);
+                    Command::FallbackCompleted { transfer_id, sender } => {
+                        if fallback_acknowledgements.insert(transfer_id.clone(), sender.clone()) {
+                            if let Err(error) = save_fallback_acknowledgements(
+                                &fallback_acknowledgements_path,
+                                &fallback_acknowledgements,
+                            ).await {
+                                fallback_acknowledgements.keys.remove(&(transfer_id.clone(), sender.clone()));
+                                fallback_acknowledgements.insertion_order.retain(|key| {
+                                    key != &(transfer_id.clone(), sender.clone())
+                                });
+                                warn!(%error, %transfer_id, %sender, "could not persist fallback completion acknowledgement");
+                            } else {
+                                fallback_last_sent.remove(&(transfer_id.clone(), sender.clone()));
+                                fallback_queued_ids.remove(&(transfer_id.clone(), sender.clone()));
+                                pending_fallback_sends.retain(|key| {
+                                    key != &(transfer_id.clone(), sender.clone())
+                                });
+                                info!(%transfer_id, %sender, "recorded recipient acknowledgement for completed Matrix fallback");
+                            }
+                        }
+                    }
+                    Command::FallbackSendFinished { transfer_id, sender, success } => {
+                        let key = (transfer_id.clone(), sender.clone());
+                        fallback_inflight.remove(&key);
+                        if success {
+                            remember_fallback_send(&mut fallback_last_sent, key, Instant::now());
+                        } else {
+                            fallback_last_sent.remove(&key);
+                        }
+                        if let Some(next) = pending_fallback_sends.pop_front() {
+                            fallback_queued_ids.remove(&next);
+                            let _ = command_sender.send(Command::FallbackRequested {
+                                transfer_id: next.0,
+                                sender: next.1,
+                            }).await;
                         }
                     }
                     Command::FallbackRequested { transfer_id, sender } => {
-                        if fallback_served_ids.contains(&transfer_id) {
+                        let key = (transfer_id.clone(), sender.clone());
+                        if fallback_acknowledgements.contains(&transfer_id, &sender)
+                            || fallback_inflight.contains(&key)
+                            || fallback_queued_ids.contains(&key)
+                            || fallback_send_recently_started(&fallback_last_sent, &key, Instant::now())
+                        {
                             continue;
                         }
-                        if let Some(shared) = provided_files.get(&transfer_id) {
-                            let offer = shared.offer.clone();
-                            let path = shared.path.clone();
-                            if let Some(matrix_controller) = matrix.clone() {
-                                fallback_served_ids.insert(transfer_id.clone());
-                                let updates = download_updates.clone();
-                                let commands = command_sender.clone();
-                                tokio::spawn(async move {
-                                    let success = match matrix_controller.send_p2p_matrix_fallback(&offer, &path).await {
-                                        Ok(()) => {
-                                            info!(%transfer_id, %sender, "fulfilled P2P fallback request through encrypted Matrix transfer");
-                                            true
-                                        }
-                                        Err(error) => {
-                                            let _ = updates.send(format!(
-                                                "Matrix fallback for {} requested by {} could not be sent: {error:#}",
-                                                offer.filename, sender
-                                            ));
-                                            warn!(%error, %transfer_id, %sender, "could not fulfill P2P fallback request");
-                                            false
-                                        }
-                                    };
-                                    let _ = commands.send(Command::FallbackSendFinished {
-                                        transfer_id,
-                                        success,
-                                    }).await;
-                                });
-                            } else {
-                                let _ = download_updates.send(format!("Cannot fulfill Matrix fallback for {transfer_id} while running offline."));
-                            }
-                        } else {
+                        let Some(shared) = provided_files.get(&transfer_id) else {
                             let _ = download_updates.send(format!(
                                 "Cannot fulfill Matrix fallback for {transfer_id} requested by {sender}: the encrypted provider snapshot is not available on this device."
                             ));
                             warn!(%transfer_id, %sender, "received Matrix fallback request but the encrypted P2P snapshot is not available locally");
+                            continue;
+                        };
+                        let Some(matrix_controller) = matrix.clone() else {
+                            let _ = download_updates.send(format!("Cannot fulfill Matrix fallback for {transfer_id} while running offline."));
+                            continue;
+                        };
+                        if fallback_inflight.len() >= MAX_MATRIX_FALLBACK_SENDS_IN_FLIGHT {
+                            if pending_fallback_sends.len() >= MAX_QUEUED_MATRIX_FALLBACK_SENDS {
+                                let _ = download_updates.send(format!(
+                                    "Matrix fallback send queue is full; request for {} from {} was not queued.",
+                                    shared.offer.filename, sender
+                                ));
+                                continue;
+                            }
+                            pending_fallback_sends.push_back(key.clone());
+                            fallback_queued_ids.insert(key);
+                            continue;
                         }
+                        let offer = shared.offer.clone();
+                        let path = shared.path.clone();
+                        fallback_inflight.insert(key.clone());
+                        let updates = download_updates.clone();
+                        let commands = command_sender.clone();
+                        tokio::spawn(async move {
+                            let success = match matrix_controller.send_p2p_matrix_fallback(&offer, &path).await {
+                                Ok(()) => {
+                                    info!(%transfer_id, %sender, "fulfilled P2P fallback request through encrypted Matrix transfer");
+                                    true
+                                }
+                                Err(error) => {
+                                    let _ = updates.send(format!(
+                                        "Matrix fallback for {} requested by {} could not be sent: {error:#}",
+                                        offer.filename, sender
+                                    ));
+                                    warn!(%error, %transfer_id, %sender, "could not fulfill P2P fallback request");
+                                    false
+                                }
+                            };
+                            let _ = commands.send(Command::FallbackSendFinished {
+                                transfer_id,
+                                sender,
+                                success,
+                            }).await;
+                        });
                     }
                     Command::DiscoverProviders { offer } => {
                         if completed_transfer_ids.contains(&offer.transfer_id) {
