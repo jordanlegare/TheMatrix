@@ -2450,6 +2450,13 @@ async fn run_node(
                                                 provider_count: None,
                                                 sha256: None,
                                             });
+                                            spawn_completed_download_seeding(
+                                                command_sender.clone(),
+                                                data_dir.clone(),
+                                                offer.clone(),
+                                                path.clone(),
+                                                download_updates.clone(),
+                                            );
                                             continue;
                                         }
                                         Err(error) => warn!(%error, transfer_id = %offer.transfer_id, "fully marked P2P partial could not be finalized; retrying missing chunks"),
