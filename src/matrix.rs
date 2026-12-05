@@ -735,7 +735,7 @@ impl MatrixController {
         }
         let room_id = origin_room_id.parse::<OwnedRoomId>()
             .context("Matrix fallback send has no valid origin room ID")?;
-        self.ensure_all_members_authorized(&room_id).await?;
+        self.ensure_room_members_authorized_without_switching_tracker(&room_id).await?;
         let plaintext = transfer::materialize_p2p_snapshot(
             &self.data_dir,
             offer,
@@ -1163,6 +1163,40 @@ impl MatrixController {
         publish_room_peer_withdrawals(&self.room_updates, &withdrawals);
         let _ = self.room_updates.send(RoomUpdate::Members(members.clone()));
         Ok(members)
+    }
+
+    /// Validate a fallback's originating room without replacing the peer
+    /// tracker for whichever room is currently selected in the UI.
+    async fn ensure_room_members_authorized_without_switching_tracker(
+        &self,
+        room_id: &RoomId,
+    ) -> Result<()> {
+        let room = self.client.get_room(room_id)
+            .context("originating fallback room is not available")?;
+        let members = collect_room_members(
+            &room,
+            &self.authorized_users,
+            &self.member_presence,
+            &self.data_dir,
+        ).await?;
+        let own_user = self.client.user_id().map(ToString::to_string);
+        if let Some(user_id) = own_user.as_deref()
+            && !members.iter().any(|member| member.user_id == user_id && member.membership == "joined")
+        {
+            bail!("cannot send Matrix fallback because this device is no longer joined to the originating room");
+        }
+        for member in members {
+            if member.membership == "joined"
+                && own_user.as_deref() != Some(member.user_id.as_str())
+                && !member.trusted
+            {
+                bail!(
+                    "originating room contains unapproved member {}; Matrix fallback was not sent",
+                    member.user_id
+                );
+            }
+        }
+        Ok(())
     }
 
     async fn ensure_all_members_authorized(&self, room_id: &RoomId) -> Result<()> {
