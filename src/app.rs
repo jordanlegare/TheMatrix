@@ -100,6 +100,7 @@ pub enum Message {
     Connect,
     StartOfflineP2p,
     DhtAttached(Result<(), String>),
+    RoomPeerAnnouncementPublished(Result<(), String>),
     Connected(Result<MatrixController, String>),
     CreateRoom,
     RoomCreated(Result<String, String>),
@@ -713,6 +714,14 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 }
 
                 let mut tasks = Vec::new();
+                if !state.dht_offline && let Some(dht) = state.dht.clone() {
+                    tasks.push(Task::perform(
+                        async move {
+                            dht.announce_peer().await.map_err(|error| format!("{error:#}"))
+                        },
+                        Message::RoomPeerAnnouncementPublished,
+                    ));
+                }
                 if state.chat_window.is_none() {
                     tasks.push(open_window(
                         WindowKind::Chat,
@@ -825,6 +834,13 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 }
             }
         },
+        Message::RoomPeerAnnouncementPublished(result) => {
+            if let Err(error) = result {
+                state.set_status(format!(
+                    "The room switched, but the local libp2p peer announcement could not be refreshed: {error}"
+                ));
+            }
+        }
         Message::DhtAttached(result) => {
             state.dht_attaching = false;
             match result {
