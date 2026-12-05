@@ -37,6 +37,8 @@ use crate::{
 };
 
 pub const DEFAULT_LISTEN_PORT: u16 = 4001;
+const MAX_ACTIVE_P2P_DOWNLOADS: usize = 4;
+const MAX_PROVIDER_DISCOVERY_QUERIES: usize = 32;
 
 /// Resolve the configured TCP/UDP listener port once at startup.
 pub fn configured_listen_port() -> u16 {
@@ -536,6 +538,21 @@ struct DownloadState {
     in_flight_chunks: HashSet<u32>,
     resume_files: Option<ResumeFiles>,
     manual: bool,
+}
+
+fn active_download_slots_used(
+    downloads: &HashMap<String, DownloadState>,
+    pending_offer_queries: &HashMap<kad::QueryId, (FileOffer, u8, bool)>,
+    pending_room_offers: &[(FileOffer, u8, bool)],
+) -> usize {
+    let mut transfer_ids = downloads.keys().cloned().collect::<HashSet<_>>();
+    transfer_ids.extend(
+        pending_offer_queries.values().map(|(offer, _, _)| offer.transfer_id.clone())
+    );
+    transfer_ids.extend(
+        pending_room_offers.iter().map(|(offer, _, _)| offer.transfer_id.clone())
+    );
+    transfer_ids.len()
 }
 
 /// Merge one incremental Kademlia result into a transfer's distinct remote
@@ -1692,10 +1709,6 @@ async fn run_node(
                         }
                     }
                     Command::DiscoverProviders { offer } => {
-                        if matrix.is_some() && active_room_id.is_none() {
-                            pending_room_discoveries.push(offer);
-                            continue;
-                        }
                         if completed_transfer_ids.contains(&offer.transfer_id) {
                             let _ = transfer_updates.send(transfer::TransferProgress {
                                 transfer_id: offer.transfer_id.clone(),
@@ -1711,7 +1724,42 @@ async fn run_node(
                         if downloads.contains_key(&offer.transfer_id)
                             || pending_offer_queries.values().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id)
                             || pending_discovery_queries.values().any(|(existing, _)| existing.transfer_id == offer.transfer_id)
+                            || pending_room_discoveries.iter().any(|existing| existing.transfer_id == offer.transfer_id)
                         {
+                            continue;
+                        }
+                        if matrix.is_some() && active_room_id.is_none() {
+                            if pending_room_discoveries.len() >= MAX_PROVIDER_DISCOVERY_QUERIES {
+                                let _ = transfer_updates.send(transfer::TransferProgress {
+                                    transfer_id: offer.transfer_id.clone(),
+                                    filename: offer.filename.clone(),
+                                    direction: transfer::TransferDirection::Incoming,
+                                    phase: transfer::TransferPhase::DiscoveryFailed,
+                                    completed_bytes: 0,
+                                    total_bytes: offer.total_bytes,
+                                    provider_count: None,
+                                });
+                                let _ = download_updates.send(
+                                    "Too many provider searches are queued while the Matrix room is changing.".to_owned()
+                                );
+                            } else {
+                                pending_room_discoveries.push(offer);
+                            }
+                            continue;
+                        }
+                        if pending_discovery_queries.len() >= MAX_PROVIDER_DISCOVERY_QUERIES {
+                            let _ = transfer_updates.send(transfer::TransferProgress {
+                                transfer_id: offer.transfer_id.clone(),
+                                filename: offer.filename.clone(),
+                                direction: transfer::TransferDirection::Incoming,
+                                phase: transfer::TransferPhase::DiscoveryFailed,
+                                completed_bytes: 0,
+                                total_bytes: offer.total_bytes,
+                                provider_count: None,
+                            });
+                            let _ = download_updates.send(
+                                "Provider-search limit reached; wait for a lookup to finish before searching again.".to_owned()
+                            );
                             continue;
                         }
                         let _ = transfer_updates.send(transfer::TransferProgress {
@@ -1734,12 +1782,36 @@ async fn run_node(
                         {
                             continue;
                         }
-                        if matrix.is_some() && active_room_id.is_none() {
-                            pending_room_offers.push((offer, attempt, manual));
-                            continue;
-                        }
                         if completed_transfer_ids.contains(&offer.transfer_id) {
                             info!(transfer_id = %offer.transfer_id, filename = %offer.filename, "ignored replayed P2P offer for an already completed transfer");
+                            continue;
+                        }
+                        if downloads.contains_key(&offer.transfer_id)
+                            || pending_offer_queries.values().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id)
+                            || pending_room_offers.iter().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id)
+                        {
+                            continue;
+                        }
+                        if active_download_slots_used(&downloads, &pending_offer_queries, &pending_room_offers)
+                            >= MAX_ACTIVE_P2P_DOWNLOADS
+                        {
+                            let _ = transfer_updates.send(transfer::TransferProgress {
+                                transfer_id: offer.transfer_id.clone(),
+                                filename: offer.filename.clone(),
+                                direction: transfer::TransferDirection::Incoming,
+                                phase: transfer::TransferPhase::Failed,
+                                completed_bytes: 0,
+                                total_bytes: offer.total_bytes,
+                                provider_count: None,
+                            });
+                            let _ = download_updates.send(format!(
+                                "Download limit reached ({MAX_ACTIVE_P2P_DOWNLOADS} active); retry {} when another transfer finishes.",
+                                offer.filename
+                            ));
+                            continue;
+                        }
+                        if matrix.is_some() && active_room_id.is_none() {
+                            pending_room_offers.push((offer, attempt, manual));
                             continue;
                         }
                         // A process may exit after persisting the final chunk bitmap
@@ -1780,9 +1852,6 @@ async fn run_node(
                         if !server_mode && bootstrap_ids.is_empty() && attempt == 0 {
                             // A client may still search for providers. Its lookup below
                             // uses the DHT routing information learned via Matrix peers.
-                        }
-                        if downloads.contains_key(&offer.transfer_id) || pending_offer_queries.values().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id) {
-                            continue;
                         }
                         // A user may start a download while a standalone availability
                         // query is still running. Retire that query's UI bookkeeping so
