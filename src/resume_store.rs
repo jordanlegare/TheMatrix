@@ -54,7 +54,7 @@ fn decode_received_chunks(encoded: &str, count: usize) -> Option<Vec<bool>> {
     if packed.len() != count.div_ceil(8) {
         return None;
     }
-    if count % 8 != 0 {
+    if !count.is_multiple_of(8) {
         let valid_bits = (1_u16 << (count % 8)) - 1;
         if u16::from(*packed.last()?) & !valid_bits != 0 {
             return None;
