@@ -1959,11 +1959,29 @@ async fn run_node(
                                         "blocked locally",
                                     );
                                 }
-                            } else if !peer_directory.set_trust(
-                                &peer_id.to_string(),
-                                crate::peer_manager::TrustLevel::Trusted,
-                            ) {
-                                anyhow::bail!("peer trust record was not found");
+                            } else {
+                                let room_announcement = active_room_announcements.get(&peer_id).cloned();
+                                let restored_trust = if room_announcement.is_some() {
+                                    crate::peer_manager::TrustLevel::Unknown
+                                } else {
+                                    crate::peer_manager::TrustLevel::Trusted
+                                };
+                                if !peer_directory.set_trust(&peer_id.to_string(), restored_trust) {
+                                    anyhow::bail!("peer trust record was not found");
+                                }
+                                if let Some(announcement) = room_announcement {
+                                    let restored = BootstrapRouting {
+                                        swarm: &mut swarm,
+                                        peer_directory: &mut peer_directory,
+                                        bootstrap_ids: &mut bootstrap_ids,
+                                        bootstrap_addresses: &mut bootstrap_addresses,
+                                        relay_addresses: &mut relay_addresses,
+                                        relay_reservations: &mut relay_reservations,
+                                    }.replace_room_announcement(&announcement, unix_time())?;
+                                    if restored.is_some() {
+                                        active_room_peer_ids.insert(peer_id);
+                                    }
+                                }
                             }
                             let blocked_snapshot = peer_directory.blocked_peer_ids();
                             let save_result = peer_directory.save().await
