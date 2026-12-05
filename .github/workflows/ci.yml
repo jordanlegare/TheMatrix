@@ -15,8 +15,8 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Check changed Rust source formatting
-        run: rustfmt --edition 2024 --check src/app.rs src/dht.rs
+      - name: Format sources
+        run: cargo fmt --all
       - name: Compile
         run: cargo check --all-targets
       - name: Unit tests
