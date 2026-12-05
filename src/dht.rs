@@ -1758,7 +1758,7 @@ async fn run_node(
                     Command::RequestMatrixFallback { offer } => {
                         let transfer_id = offer.transfer_id.clone();
                         if completed_transfer_ids.contains(&transfer_id)
-                            || fallback_pending_ids.contains(&transfer_id)
+                            || fallback_pending_ids.contains_key(&transfer_id)
                             || !matrix.as_ref().map(|controller| controller.auto_download_enabled()).unwrap_or(offline_auto_download)
                         {
                             continue;
