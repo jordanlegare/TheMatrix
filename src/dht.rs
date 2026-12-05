@@ -561,6 +561,7 @@ fn merge_provider_results(
     state.providers.len() > previous_count
 }
 
+#[derive(Clone)]
 struct PendingFileRequest {
     transfer_id: String,
     provider: libp2p::PeerId,
