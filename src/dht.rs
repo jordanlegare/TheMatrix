@@ -204,6 +204,8 @@ enum Command {
     MatrixTransferUpdate(transfer::TransferProgress),
     FallbackRequested { transfer_id: String, sender: String },
     FallbackCompleted { transfer_id: String, sender: String },
+    FallbackRetryReady { transfer_id: String, sender: String },
+    FallbackAcknowledgementSent { transfer_id: String, success: bool },
     FallbackSendFinished { transfer_id: String, sender: String, success: bool },
     AttachMatrix {
         matrix: MatrixController,
@@ -555,13 +557,33 @@ fn spawn_matrix_bridges(controller: MatrixController, command_sender: mpsc::Send
 fn replay_pending_matrix_fallbacks(
     controller: MatrixController,
     pending: Vec<PendingMatrixFallback>,
+    completed_ids: HashSet<String>,
+    commands: mpsc::Sender<Command>,
 ) {
     tokio::spawn(async move {
-        if !controller.auto_download_enabled() || controller.active_room_id().is_none() {
+        if controller.active_room_id().is_none() {
             return;
         }
         for expectation in pending {
-            if let Err(error) = controller.request_matrix_fallback(&expectation.transfer_id).await {
+            if completed_ids.contains(&expectation.transfer_id) {
+                let success = match controller.acknowledge_matrix_fallback(&expectation.transfer_id).await {
+                    Ok(()) => true,
+                    Err(error) => {
+                        warn!(
+                            %error,
+                            transfer_id = %expectation.transfer_id,
+                            "could not replay Matrix fallback completion acknowledgement"
+                        );
+                        false
+                    }
+                };
+                let _ = commands.send(Command::FallbackAcknowledgementSent {
+                    transfer_id: expectation.transfer_id,
+                    success,
+                }).await;
+            } else if controller.auto_download_enabled()
+                && let Err(error) = controller.request_matrix_fallback(&expectation.transfer_id).await
+            {
                 warn!(
                     %error,
                     transfer_id = %expectation.transfer_id,
@@ -1578,8 +1600,6 @@ async fn run_node(
             HashMap::new()
         }
     };
-    // A completed receipt takes precedence if a crash happened between journal updates.
-    fallback_pending_ids.retain(|transfer_id, _| !completed_transfer_ids.contains(transfer_id));
     match recover_installed_matrix_fallbacks(
         &downloads_dir,
         &completed_transfer_ids_path,
@@ -1596,12 +1616,6 @@ async fn run_node(
         Ok(_) => {}
         Err(error) => warn!(%error, "could not reconcile installed Matrix fallback files on startup"),
     }
-    if let Some(controller) = matrix.as_ref() {
-        replay_pending_matrix_fallbacks(
-            controller.clone(),
-            fallback_pending_ids.values().cloned().collect(),
-        );
-    }
     let fallback_acknowledgements_path = data_dir.join("completed-matrix-fallback-acks.json");
     let mut fallback_acknowledgements = match load_fallback_acknowledgements(&fallback_acknowledgements_path).await {
         Ok(journal) => journal,
@@ -1613,7 +1627,16 @@ async fn run_node(
     let mut fallback_inflight = HashSet::<(String, String)>::new();
     let mut fallback_queued_ids = HashSet::<(String, String)>::new();
     let mut pending_fallback_sends = VecDeque::<(String, String)>::new();
+    let mut fallback_retry_scheduled = HashSet::<(String, String)>::new();
     let mut fallback_last_sent = HashMap::<(String, String), Instant>::new();
+    if let Some(controller) = matrix.as_ref() {
+        replay_pending_matrix_fallbacks(
+            controller.clone(),
+            fallback_pending_ids.values().cloned().collect(),
+            completed_transfer_ids.ids.clone(),
+            command_sender.clone(),
+        );
+    }
     let fallback_timer = tokio::time::sleep(FALLBACK_AFTER);
     tokio::pin!(fallback_timer);
     let mut fallback_attempted = false;
@@ -2564,6 +2587,8 @@ async fn run_node(
                                     replay_pending_matrix_fallbacks(
                                         controller,
                                         fallback_pending_ids.values().cloned().collect(),
+                                        completed_transfer_ids.ids.clone(),
+                                        command_sender.clone(),
                                     );
                                 }
                                 let _ = completed.send(());
