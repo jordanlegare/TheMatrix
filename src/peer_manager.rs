@@ -104,7 +104,13 @@ impl PeerDirectory {
  }
  pub fn set_trust(&mut self,id:&str,trust:TrustLevel)->bool{
   let Some(r)=self.records.get_mut(id) else{return false;};
-  r.trust=trust;if trust==TrustLevel::Blocked{r.addresses.clear();r.retry_after=None;r.expires_at=u64::MAX;}true
+  r.trust=trust;
+  match trust{
+   TrustLevel::Blocked=>{r.addresses.clear();r.retry_after=None;r.expires_at=u64::MAX;}
+   TrustLevel::Trusted=>{r.expires_at=u64::MAX;r.retry_after=None;}
+   TrustLevel::Unknown=>{}
+  }
+  true
  }
  pub fn remember_block(&mut self,id:&str)->bool{
   if id.parse::<libp2p::PeerId>().is_err(){return false;}
@@ -122,7 +128,7 @@ impl PeerDirectory {
  pub fn mark_dialing(&mut self,id:&str,now:u64){if let Some(r)=self.records.get_mut(id){r.retry_after=Some(now.saturating_add(30));}}
  pub fn mark_connected(&mut self,id:&str,latency:Option<u64>){if let Some(r)=self.records.get_mut(id){r.connection_succeeded(unix_time(),latency);}}
  pub fn mark_failed(&mut self,id:&str){if let Some(r)=self.records.get_mut(id){r.connection_failed(unix_time());}}
- pub fn retry_candidates(&self,now:u64)->Vec<String>{self.records.values().filter(|r|!r.is_expired(now)&&r.retry_ready(now)).flat_map(|r|r.addresses.iter().cloned()).collect()}
+ pub fn retry_candidates(&self,now:u64)->Vec<String>{self.records.values().filter(|r|(r.trust==TrustLevel::Trusted||!r.is_expired(now))&&r.retry_ready(now)).flat_map(|r|r.addresses.iter().cloned()).collect()}
  pub fn expire(&mut self,now:u64)->usize{let n=self.records.len();self.records.retain(|_,r|matches!(r.trust,TrustLevel::Blocked|TrustLevel::Trusted)||!r.is_expired(now));n-self.records.len()}
  pub async fn save(&self)->Result<()>{
   if let Some(parent)=self.path.parent(){fs::create_dir_all(parent).await.context("create peer cache directory")?;}
