@@ -120,12 +120,23 @@ pub async fn write_chunk(path: &Path, offset: u64, bytes: &[u8]) -> Result<()> {
     file.write_all(bytes).await
         .context("could not write authenticated transfer chunk")?;
     file.flush().await.context("could not flush authenticated transfer chunk")?;
-    // Data must reach stable storage before its completion bit is committed.
-    file.sync_data().await.context("could not sync authenticated transfer chunk")?;
+    // Stable-storage synchronization is batched by save_progress so a large
+    // transfer does not issue one fsync for every 24 KiB chunk.
     Ok(())
 }
 
 pub async fn save_progress(offer: &FileOffer, files: &mut ResumeFiles) -> Result<()> {
+    // Commit data before committing the bitmap. A crash before this checkpoint
+    // may cause recent chunks to be fetched again, but can never mark unsynced
+    // bytes as durably received.
+    let partial_file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&files.partial_path)
+        .await
+        .context("could not open partial download for checkpoint synchronization")?;
+    partial_file.sync_data().await
+        .context("could not sync authenticated partial download before checkpoint")?;
+
     let record = ResumeRecord {
         version: RESUME_VERSION,
         transfer_id: offer.transfer_id.clone(),
