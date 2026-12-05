@@ -401,16 +401,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 tasks.push(open_window(WindowKind::Downloads, None));
             }
             if let Some(dht) = state.dht.clone() {
-                for offer in p2p_offers(state) {
-                    let dht = dht.clone();
-                    tasks.push(Task::perform(
-                        async move {
-                            dht.discover_providers(offer).await
-                                .map_err(|error| format!("{error:#}"))
-                        },
-                        Message::ProviderSearchQueued,
-                    ));
-                }
+                tasks.extend(provider_discovery_tasks(dht, p2p_offers(state)));
             } else {
                 state.set_status("Kademlia is not running; peer availability appears after P2P connects.".to_owned());
             }
@@ -738,6 +729,11 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                         Message::DhtStarted,
                     ));
                 }
+                if state.downloads_window.is_some()
+                    && let Some(dht) = state.dht.clone()
+                {
+                    tasks.extend(provider_discovery_tasks(dht, p2p_offers(state)));
+                }
                 if !tasks.is_empty() {
                     return Task::batch(tasks);
                 }
@@ -796,6 +792,11 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                     } else {
                         "Kademlia discovery is running. Direct P2P is used when a peer is reachable; encrypted Matrix remains the fallback."
                     }.to_owned());
+                    if state.downloads_window.is_some()
+                        && let Some(dht) = state.dht.clone()
+                    {
+                        return Task::batch(provider_discovery_tasks(dht, p2p_offers(state)));
+                    }
                 }
                 Err(error) => {
                     state.dht_offline = false;
@@ -811,6 +812,11 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 Ok(()) => {
                     state.dht_offline = false;
                     state.set_status("Matrix discovery attached to the running P2P swarm. Cached providers and peers remain active.".to_owned());
+                    if state.downloads_window.is_some()
+                        && let Some(dht) = state.dht.clone()
+                    {
+                        return Task::batch(provider_discovery_tasks(dht, p2p_offers(state)));
+                    }
                 }
                 Err(error) => {
                     state.set_status(format!("P2P remains in offline mode; Matrix could not attach: {error}"));
@@ -819,6 +825,8 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         }
         Message::PollRoomUpdates => {
             let mut updates = Vec::new();
+            let mut auto_discover_offers = Vec::new();
+            let mut auto_discovered_ids = HashSet::new();
             if let Some(receiver) = state.room_events.as_mut() {
                 loop {
                     match receiver.try_recv() {
@@ -833,7 +841,20 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             for update in updates {
                 match update {
                     RoomUpdate::Timeline(entry) => {
-                        append_timeline_entry(&mut state.room_timeline, entry)
+                        let offer = if state.downloads_window.is_some() && entry.sender != state.user_id {
+                            match &entry.content {
+                                RoomTimelineContent::FileShared { p2p_offer: Some(offer), .. } => Some(offer.clone()),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if append_timeline_entry(&mut state.room_timeline, entry)
+                            && let Some(offer) = offer
+                            && auto_discovered_ids.insert(offer.transfer_id.clone())
+                        {
+                            auto_discover_offers.push(offer);
+                        }
                     }
                     RoomUpdate::Members(members) => state.room_members = members,
                     RoomUpdate::MemberPresence { user_id, presence } => {
@@ -939,6 +960,13 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 state.dht_error_reported = true;
                 return show_alert(state, "Kademlia worker stopped", &error);
             }
+            if state.downloads_window.is_some()
+                && !auto_discover_offers.is_empty()
+                && let Some(dht) = state.dht.clone()
+            {
+                return Task::batch(provider_discovery_tasks(dht, auto_discover_offers));
+            }
+            Task::none()
         }
         Message::SendChat => {
             let body = state.chat_draft.trim().to_owned();
@@ -1198,9 +1226,9 @@ fn load_room_snapshot(state: &App) -> Task<Message> {
     )
 }
 
-fn append_timeline_entry(timeline: &mut Vec<RoomTimelineEntry>, entry: RoomTimelineEntry) {
+fn append_timeline_entry(timeline: &mut Vec<RoomTimelineEntry>, entry: RoomTimelineEntry) -> bool {
     if timeline.iter().any(|existing| existing.event_id == entry.event_id) {
-        return;
+        return false;
     }
     timeline.push(entry);
     const MAX_VISIBLE_EVENTS: usize = 500;
@@ -1208,6 +1236,7 @@ fn append_timeline_entry(timeline: &mut Vec<RoomTimelineEntry>, entry: RoomTimel
         let excess = timeline.len() - MAX_VISIBLE_EVENTS;
         timeline.drain(0..excess);
     }
+    true
 }
 
 pub fn view(state: &App, window_id: window::Id) -> Element<'_, Message> {
@@ -1911,6 +1940,19 @@ fn p2p_offers(state: &App) -> Vec<FileOffer> {
             _ => return None,
         };
         seen.insert(offer.transfer_id.clone()).then(|| offer.clone())
+    }).collect()
+}
+
+fn provider_discovery_tasks(dht: DhtHandle, offers: Vec<FileOffer>) -> Vec<Task<Message>> {
+    offers.into_iter().map(|offer| {
+        let dht = dht.clone();
+        Task::perform(
+            async move {
+                dht.discover_providers(offer).await
+                    .map_err(|error| format!("{error:#}"))
+            },
+            Message::ProviderSearchQueued,
+        )
     }).collect()
 }
 
