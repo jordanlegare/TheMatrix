@@ -1883,11 +1883,9 @@ async fn run_node(
                                     transfer_id: offer.transfer_id.clone(),
                                     filename: offer.filename.clone(),
                                     direction: transfer::TransferDirection::Incoming,
-                                    phase: if count > 0 {
-                                        transfer::TransferPhase::Available
-                                    } else {
-                                        transfer::TransferPhase::Discovering
-                                    },
+                                    // Keep showing that the query is still running while
+                                    // publishing the cumulative provider count.
+                                    phase: transfer::TransferPhase::Discovering,
                                     completed_bytes: 0,
                                     total_bytes: offer.total_bytes,
                                     provider_count: Some(count),
