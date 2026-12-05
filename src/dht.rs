@@ -568,7 +568,7 @@ struct PendingFileRequest {
     chunk_count: u32,
 }
 
-fn peer_admission_enabled(matrix_attached: bool, relay_member_gate: bool) -> bool {
+fn should_enable_peer_admission(matrix_attached: bool, relay_member_gate: bool) -> bool {
     matrix_attached || relay_member_gate
 }
 
@@ -1237,7 +1237,8 @@ async fn run_node(
     // Matrix-attached swarms always enforce the selected room's allow-list,
     // even when this node is not serving as a relay. The optional relay setting
     // extends that policy to offline relay-server mode.
-    let peer_admission_enabled = matrix.is_some() || relay_member_gate;
+    let peer_admission_enabled =
+        should_enable_peer_admission(matrix.is_some(), relay_member_gate);
     let initial_allowed_peers: Vec<libp2p::PeerId> = if peer_admission_enabled {
         peer_directory.records()
             .filter(|record| record.explicit_bootstrap)
@@ -3534,10 +3535,10 @@ mod tests {
 
     #[test]
     fn matrix_attachment_enables_connection_admission_without_relay_server_mode() {
-        assert!(peer_admission_enabled(true, false));
-        assert!(peer_admission_enabled(true, true));
-        assert!(peer_admission_enabled(false, true));
-        assert!(!peer_admission_enabled(false, false));
+        assert!(should_enable_peer_admission(true, false));
+        assert!(should_enable_peer_admission(true, true));
+        assert!(should_enable_peer_admission(false, true));
+        assert!(!should_enable_peer_admission(false, false));
     }
 
     type TestFileTransfer = request_response::json::Behaviour<FileRequest, FileResponse>;
