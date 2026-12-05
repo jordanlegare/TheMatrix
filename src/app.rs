@@ -2752,6 +2752,7 @@ mod downloads_tests {
         let mut state = App::default();
         let mut progress = TransferProgress {
             transfer_id: "live-provider-count".to_owned(),
+            origin_room_id: None,
             filename: "sample.bin".to_owned(),
             direction: TransferDirection::Incoming,
             phase: TransferPhase::Discovering,
@@ -2781,6 +2782,7 @@ mod downloads_tests {
         );
         let progress = TransferProgress {
             transfer_id: "transfer".to_owned(),
+            origin_room_id: None,
             filename: "sample.bin".to_owned(),
             direction: TransferDirection::Incoming,
             phase: TransferPhase::Transferring,
@@ -2801,6 +2803,7 @@ mod downloads_tests {
         );
         let progress = TransferProgress {
             transfer_id: "transfer".to_owned(),
+            origin_room_id: None,
             filename: "sample.bin".to_owned(),
             direction: TransferDirection::Incoming,
             phase: TransferPhase::Transferring,
