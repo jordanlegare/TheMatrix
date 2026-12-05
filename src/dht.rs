@@ -4352,6 +4352,7 @@ fn fallback_update_matches(
         && update.filename == expected.filename
         && update.total_bytes == expected.total_bytes
         && update.sha256.as_deref() == Some(expected.sha256.as_str())
+        && update.origin_room_id == expected.origin_room_id
 }
 
 fn installed_fallback_filename_matches(filename: &str, expected: &PendingMatrixFallback) -> bool {
@@ -4962,10 +4963,11 @@ mod tests {
             filename: "archive.bin".to_owned(),
             total_bytes: 20,
             sha256: "a".repeat(64),
+            origin_room_id: Some("!room-a:example.org".to_owned()),
         };
         let mut update = transfer::TransferProgress {
             transfer_id: expected.transfer_id.clone(),
-            origin_room_id: None,
+            origin_room_id: Some("!room-a:example.org".to_owned()),
             filename: expected.filename.clone(),
             direction: transfer::TransferDirection::Incoming,
             phase: transfer::TransferPhase::Complete,
@@ -4989,6 +4991,9 @@ mod tests {
         assert!(!fallback_update_matches(&expected, &update));
         update.direction = transfer::TransferDirection::Incoming;
         update.sha256 = None;
+        assert!(!fallback_update_matches(&expected, &update));
+        update.sha256 = Some(expected.sha256.clone());
+        update.origin_room_id = Some("!room-b:example.org".to_owned());
         assert!(!fallback_update_matches(&expected, &update));
     }
 
