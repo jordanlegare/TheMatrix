@@ -195,7 +195,7 @@ enum Command {
     AddCachedBootstrap(String),
     RoomPeerUpdate(discovery::RoomPeerUpdate),
     SetPeerBlocked { peer_id: String, blocked: bool, completed: oneshot::Sender<Result<()>> },
-    RequestMatrixFallback { transfer_id: String },
+    RequestMatrixFallback { offer: FileOffer },
     MatrixTransferUpdate(transfer::TransferProgress),
     FallbackRequested { transfer_id: String, sender: String },
     FallbackSendFinished { transfer_id: String, success: bool },
@@ -1731,7 +1731,8 @@ async fn run_node(
                         }
                         let _ = completed.send(result);
                     }
-                    Command::RequestMatrixFallback { transfer_id } => {
+                    Command::RequestMatrixFallback { offer } => {
+                        let transfer_id = offer.transfer_id.clone();
                         if completed_transfer_ids.contains(&transfer_id)
                             || fallback_pending_ids.contains(&transfer_id)
                             || !matrix.as_ref().map(|controller| controller.auto_download_enabled()).unwrap_or(offline_auto_download)
@@ -1751,22 +1752,15 @@ async fn run_node(
                         match matrix_controller.request_matrix_fallback(&transfer_id).await {
                             Ok(()) => {
                                 fallback_pending_ids.insert(transfer_id.clone());
-                                if let Some(offer) = find_offer_for_transfer(
-                                    &downloads,
-                                    &pending_offer_queries,
-                                    &pending_room_offers,
-                                    &transfer_id,
-                                ) {
-                                    let _ = transfer_updates.send(transfer::TransferProgress {
-                                        transfer_id: transfer_id.clone(),
-                                        filename: offer.filename,
-                                        direction: transfer::TransferDirection::Incoming,
-                                        phase: transfer::TransferPhase::FallbackPending,
-                                        completed_bytes: 0,
-                                        total_bytes: offer.total_bytes,
-                                        provider_count: None,
-                                    });
-                                }
+                                let _ = transfer_updates.send(transfer::TransferProgress {
+                                    transfer_id: transfer_id.clone(),
+                                    filename: offer.filename.clone(),
+                                    direction: transfer::TransferDirection::Incoming,
+                                    phase: transfer::TransferPhase::FallbackPending,
+                                    completed_bytes: 0,
+                                    total_bytes: offer.total_bytes,
+                                    provider_count: None,
+                                });
                                 let _ = download_updates.send(format!(
                                     "No P2P provider completed transfer {transfer_id}; requested encrypted Matrix fallback. Waiting for the encrypted fallback to arrive."
                                 ));
@@ -1852,6 +1846,18 @@ async fn run_node(
                         }
                     }
                     Command::DiscoverProviders { offer } => {
+                        if fallback_pending_ids.contains(&offer.transfer_id) {
+                            let _ = transfer_updates.send(transfer::TransferProgress {
+                                transfer_id: offer.transfer_id.clone(),
+                                filename: offer.filename.clone(),
+                                direction: transfer::TransferDirection::Incoming,
+                                phase: transfer::TransferPhase::FallbackPending,
+                                completed_bytes: 0,
+                                total_bytes: offer.total_bytes,
+                                provider_count: None,
+                            });
+                            continue;
+                        }
                         if completed_transfer_ids.contains(&offer.transfer_id) {
                             let _ = transfer_updates.send(transfer::TransferProgress {
                                 transfer_id: offer.transfer_id.clone(),
@@ -1928,6 +1934,22 @@ async fn run_node(
                         if completed_transfer_ids.contains(&offer.transfer_id) {
                             info!(transfer_id = %offer.transfer_id, filename = %offer.filename, "ignored replayed P2P offer for an already completed transfer");
                             continue;
+                        }
+                        if fallback_pending_ids.contains(&offer.transfer_id) {
+                            if manual {
+                                fallback_pending_ids.remove(&offer.transfer_id);
+                            } else {
+                                let _ = transfer_updates.send(transfer::TransferProgress {
+                                    transfer_id: offer.transfer_id.clone(),
+                                    filename: offer.filename.clone(),
+                                    direction: transfer::TransferDirection::Incoming,
+                                    phase: transfer::TransferPhase::FallbackPending,
+                                    completed_bytes: 0,
+                                    total_bytes: offer.total_bytes,
+                                    provider_count: None,
+                                });
+                                continue;
+                            }
                         }
                         if downloads.contains_key(&offer.transfer_id)
                             || pending_offer_queries.values().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id)
@@ -3175,7 +3197,7 @@ async fn run_node(
                                 });
                                 if !manual && offer.total_bytes <= transfer::MATRIX_MAX_FILE_SIZE as u64 {
                                     let _ = command_sender.send(Command::RequestMatrixFallback {
-                                        transfer_id: offer.transfer_id.clone(),
+                                        offer: offer.clone(),
                                     }).await;
                                 } else if !manual {
                                     let _ = download_updates.send(format!(
@@ -3256,7 +3278,7 @@ async fn run_node(
                                 });
                                 if !manual && offer.total_bytes <= transfer::MATRIX_MAX_FILE_SIZE as u64 {
                                     let _ = command_sender.send(Command::RequestMatrixFallback {
-                                        transfer_id: offer.transfer_id.clone(),
+                                        offer: offer.clone(),
                                     }).await;
                                 } else if !manual {
                                     let _ = download_updates.send(format!(
@@ -3738,13 +3760,15 @@ fn retry_provider(
                 let automatic_fallback = !state.manual;
                 let fallback_allowed = automatic_fallback
                     && state.offer.total_bytes <= transfer::MATRIX_MAX_FILE_SIZE as u64;
+                let fallback_offer = state.offer.clone();
                 downloads.remove(transfer_id);
                 let _ = context.updates.send(format!("No usable providers remain for {name}; verified partial chunks remain resumable."));
                 if fallback_allowed {
                     let sender = context.command_sender.clone();
-                    let transfer_id = transfer_id.to_owned();
                     tokio::spawn(async move {
-                        let _ = sender.send(Command::RequestMatrixFallback { transfer_id }).await;
+                        let _ = sender.send(Command::RequestMatrixFallback {
+                            offer: fallback_offer,
+                        }).await;
                     });
                 } else if automatic_fallback {
                     let _ = context.updates.send(format!("Matrix fallback is unavailable for {name} because it exceeds the 512 MiB limit."));
