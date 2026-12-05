@@ -109,7 +109,7 @@ pub struct RoomSnapshot {
 #[derive(Debug, Clone)]
 pub enum RoomUpdate {
     Timeline(RoomTimelineEntry),
-    PeerOffer { sender: String, offer: transfer::FileOffer },
+    PeerOffer { sender: String, offer: transfer::FileOffer, historical: bool },
     Members(Vec<RoomMemberInfo>),
     MemberPresence { user_id: String, presence: MemberPresence },
     PeerAnnouncement { user_id: String, peer_id: String, online: bool, capabilities: Vec<String> },
@@ -867,6 +867,7 @@ impl MatrixController {
                         let _ = room_updates.send(RoomUpdate::PeerOffer {
                             sender: user_id,
                             offer: offer.clone(),
+                            historical: false,
                         });
                         if packet_receiver.auto_download_enabled() {
                             let _ = offers.send(offer).await;
@@ -1008,6 +1009,10 @@ impl MatrixController {
             cursor = Some(next_cursor);
         }
 
+        // The pages were read newest-first. Keep the inventory in chronological
+        // order so later live offers can evict the oldest entries from its front.
+        replayed_offers.reverse();
+
         // This is a replacement, not an additive replay. A selected-room change
         // must remove peers left over from the previous room before dialing the
         // new room's current members.
@@ -1036,7 +1041,7 @@ impl MatrixController {
                 }
             }
             if self.packet_receiver.auto_download_enabled() {
-                for item in &replayed_offers {
+                for item in replayed_offers.iter().rev() {
                     if targets.offers.send(item.offer.clone()).await.is_err() {
                         break;
                     }
@@ -1048,6 +1053,7 @@ impl MatrixController {
             let _ = self.room_updates.send(RoomUpdate::PeerOffer {
                 sender: item.sender.clone(),
                 offer: item.offer.clone(),
+                historical: true,
             });
         }
         Ok((members, replayed_offers))
