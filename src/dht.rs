@@ -39,6 +39,8 @@ use crate::{
 pub const DEFAULT_LISTEN_PORT: u16 = 4001;
 const MAX_ACTIVE_P2P_DOWNLOADS: usize = 4;
 const MAX_PENDING_MATRIX_FALLBACKS: usize = 1_000;
+const MAX_ACTIVE_PROVIDER_PUBLICATION_QUERIES: usize = 64;
+const MAX_PENDING_PROVIDER_PUBLICATIONS: usize = 10_000;
 const MAX_MATRIX_FALLBACK_SENDS_IN_FLIGHT: usize = 2;
 const MAX_QUEUED_MATRIX_FALLBACK_SENDS: usize = 128;
 const MAX_FALLBACK_SEND_HISTORY: usize = 1_000;
@@ -713,6 +715,27 @@ struct DownloadState {
     in_flight_chunks: HashSet<u32>,
     resume_files: Option<ResumeFiles>,
     manual: bool,
+}
+
+#[cfg(test)]
+#[test]
+fn pending_provider_queue_is_deduplicated_and_bounded() {
+    let mut pending = Vec::new();
+    let provider = ("a".repeat(64), 3);
+    assert!(queue_pending_provider(&mut pending, provider.clone()));
+    assert!(!queue_pending_provider(&mut pending, provider.clone()));
+    assert_eq!(pending.len(), 1);
+
+    for index in 0..MAX_PENDING_PROVIDER_PUBLICATIONS {
+        let digest = format!("{index:064x}");
+        queue_pending_provider(&mut pending, (digest, 2));
+    }
+    assert_eq!(pending.len(), MAX_PENDING_PROVIDER_PUBLICATIONS);
+    assert!(!queue_pending_provider(
+        &mut pending,
+        ("f".repeat(64), 2),
+    ));
+    assert_eq!(pending.len(), MAX_PENDING_PROVIDER_PUBLICATIONS);
 }
 
 fn active_download_slots_used(
@@ -1619,6 +1642,8 @@ async fn run_node(
         .iter()
         .map(|(offer, _)| (offer.sha256.clone(), offer.protocol_version))
         .collect();
+    pending_providers.sort_unstable();
+    pending_providers.dedup();
     let mut pending_provider_queries: HashMap<kad::QueryId, (String, u8)> = HashMap::new();
     let mut provider_retry_timer = tokio::time::interval(Duration::from_secs(30));
     provider_retry_timer.tick().await;
@@ -1675,6 +1700,14 @@ async fn run_node(
         Err(error) => {
             warn!(%error, "could not load Matrix fallback acknowledgements; previously completed fallback sends may be retried");
             FallbackAcknowledgementJournal::default()
+        }
+    };
+    let fallback_send_attempts_path = data_dir.join("matrix-fallback-send-attempts.json");
+    let mut fallback_send_attempts = match load_fallback_send_attempts(&fallback_send_attempts_path).await {
+        Ok(journal) => journal,
+        Err(error) => {
+            warn!(%error, "could not load Matrix fallback send-attempt journal; retry budget starts fresh");
+            FallbackSendAttemptJournal::default()
         }
     };
     let mut fallback_inflight = HashSet::<(String, String, String)>::new();
@@ -1872,24 +1905,40 @@ async fn run_node(
                         let result: Result<()> = async {
                             let digest = offer.sha256.clone();
                             let protocol_version = offer.protocol_version;
+                            let provider = (digest.clone(), protocol_version);
                             let transfer_id = offer.transfer_id.clone();
                             provider_catalog.register(offer.clone(), &path).await
                                 .context("could not persist encrypted P2P provider snapshot")?;
                             provided_files.insert(transfer_id, SharedFile { offer, path });
-                            if server_mode && (nat_is_public || active_relay_address.is_some()) {
-                                match swarm.behaviour_mut().kademlia.start_providing(provider_key(&digest, protocol_version)) {
-                                    Ok(query) => {
-                                        pending_provider_queries.insert(query, (digest.clone(), protocol_version));
-                                        info!(?query, %digest, protocol_version, "announced P2P file provider in Kademlia");
+
+                            if pending_provider_queries.values().any(|pending| pending == &provider) {
+                                // Content-addressed provider keys are shared by all
+                                // offers with the same digest and protocol version.
+                                info!(%digest, protocol_version, "Kademlia publication for this content is already in flight");
+                            } else {
+                                pending_providers.retain(|pending| pending != &provider);
+                                if server_mode
+                                    && (nat_is_public || active_relay_address.is_some())
+                                    && pending_provider_queries.len() < MAX_ACTIVE_PROVIDER_PUBLICATION_QUERIES
+                                {
+                                    match swarm.behaviour_mut().kademlia.start_providing(provider_key(&digest, protocol_version)) {
+                                        Ok(query) => {
+                                            pending_provider_queries.insert(query, provider.clone());
+                                            info!(?query, %digest, protocol_version, "announced P2P file provider in Kademlia");
+                                        }
+                                        Err(error) => {
+                                            queue_pending_provider(&mut pending_providers, provider.clone());
+                                            warn!(%error, %digest, protocol_version, "provider announcement queued for retry");
+                                        }
                                     }
-                                    Err(error) => {
-                                        pending_providers.push((digest.clone(), protocol_version));
-                                        warn!(%error, %digest, protocol_version, "provider announcement queued for retry");
-                                    }
+                                } else if queue_pending_provider(&mut pending_providers, provider) {
+                                    info!(
+                                        %digest,
+                                        protocol_version,
+                                        queued = pending_providers.len(),
+                                        "queued file provider until a Kademlia publication slot is available"
+                                    );
                                 }
-                            } else if !pending_providers.contains(&(digest.clone(), protocol_version)) {
-                                pending_providers.push((digest.clone(), protocol_version));
-                                info!(%digest, protocol_version, "queued file provider until this node becomes a Kademlia server");
                             }
                             Ok(())
                         }.await;
@@ -1898,10 +1947,10 @@ async fn run_node(
                             // The caller created this uniquely named encrypted snapshot
                             // for this registration attempt. Do not leave it orphaned
                             // when the persistent catalog rejects or cannot save it.
-                            if let Err(cleanup_error) = tokio::fs::remove_file(&cleanup_path).await {
-                                if cleanup_error.kind() != ErrorKind::NotFound {
-                                    warn!(%cleanup_error, path = %cleanup_path.display(), "could not remove unregistered provider snapshot");
-                                }
+                            if let Err(cleanup_error) = tokio::fs::remove_file(&cleanup_path).await
+                                && cleanup_error.kind() != ErrorKind::NotFound
+                            {
+                                warn!(%cleanup_error, path = %cleanup_path.display(), "could not remove unregistered provider snapshot");
                             }
                         }
                         let _ = completed.send(result);
@@ -2124,6 +2173,16 @@ async fn run_node(
                         }).await;
                     }
                     Command::FallbackCompleted { transfer_id, sender, room_id } => {
+                        let acknowledgement_key = (transfer_id.clone(), sender.clone(), room_id.clone());
+                        if !fallback_send_attempts.contains_attempt_for(&acknowledgement_key) {
+                            warn!(
+                                %transfer_id,
+                                %sender,
+                                %room_id,
+                                "ignored unsolicited Matrix fallback completion acknowledgement without a prior send attempt"
+                            );
+                            continue;
+                        }
                         let previous_acknowledgements = fallback_acknowledgements.clone();
                         if fallback_acknowledgements.insert(
                             transfer_id.clone(),
@@ -2140,6 +2199,15 @@ async fn run_node(
                                 let acknowledged = (transfer_id.clone(), sender.clone(), room_id.clone());
                                 fallback_last_sent.remove(&acknowledged);
                                 fallback_retry_scheduled.remove(&acknowledged);
+                                let previous_attempts = fallback_send_attempts.clone();
+                                fallback_send_attempts.remove(&acknowledged);
+                                if let Err(error) = save_fallback_send_attempts(
+                                    &fallback_send_attempts_path,
+                                    &fallback_send_attempts,
+                                ).await {
+                                    fallback_send_attempts = previous_attempts;
+                                    warn!(%error, %transfer_id, %sender, "could not clear acknowledged Matrix fallback send attempts");
+                                }
                                 fallback_queued_ids.remove(&acknowledged);
                                 pending_fallback_sends.retain(|key| key != &acknowledged);
                                 info!(%transfer_id, %sender, "recorded recipient acknowledgement for completed Matrix fallback");
@@ -2151,13 +2219,20 @@ async fn run_node(
                         fallback_inflight.remove(&key);
                         if !fallback_acknowledgements.contains(&transfer_id, &sender, &room_id) {
                             remember_fallback_send(&mut fallback_last_sent, key.clone(), Instant::now());
-                            schedule_fallback_send_retry(
-                                &command_sender,
-                                &mut fallback_retry_scheduled,
-                                transfer_id.clone(),
-                                sender.clone(),
-                                room_id.clone(),
-                            );
+                            if fallback_send_attempts.attempts_for(&key) < MAX_FALLBACK_SEND_ATTEMPTS {
+                                schedule_fallback_send_retry(
+                                    &command_sender,
+                                    &mut fallback_retry_scheduled,
+                                    transfer_id.clone(),
+                                    sender.clone(),
+                                    room_id.clone(),
+                                );
+                            } else {
+                                let _ = download_updates.send(format!(
+                                    "Matrix fallback to {sender} reached its {}-attempt limit in room {room_id}; the recipient has not acknowledged receipt.",
+                                    MAX_FALLBACK_SEND_ATTEMPTS
+                                ));
+                            }
                         }
                         if !success {
                             warn!(%transfer_id, %sender, "Matrix fallback delivery failed; a bounded retry is scheduled");
@@ -2176,6 +2251,7 @@ async fn run_node(
                         if fallback_acknowledgements.contains(&transfer_id, &sender, &room_id)
                             || fallback_inflight.contains(&key)
                             || fallback_queued_ids.contains(&key)
+                            || fallback_send_attempts.attempts_for(&key) >= MAX_FALLBACK_SEND_ATTEMPTS
                             || fallback_send_recently_started(&fallback_last_sent, &key, Instant::now())
                         {
                             continue;
@@ -2203,6 +2279,17 @@ async fn run_node(
                             fallback_queued_ids.insert(key);
                             continue;
                         }
+                        let previous_attempts = fallback_send_attempts.clone();
+                        fallback_send_attempts.record_attempt(key.clone());
+                        if let Err(error) = save_fallback_send_attempts(
+                            &fallback_send_attempts_path,
+                            &fallback_send_attempts,
+                        ).await {
+                            fallback_send_attempts = previous_attempts;
+                            warn!(%error, %transfer_id, %sender, "could not persist Matrix fallback send attempt; refusing to send without a durable retry budget");
+                            continue;
+                        }
+                        remember_fallback_send(&mut fallback_last_sent, key.clone(), Instant::now());
                         let offer = shared.offer.clone();
                         let path = shared.path.clone();
                         fallback_inflight.insert(key.clone());
@@ -2357,13 +2444,14 @@ async fn run_node(
                                 });
                             continue;
                         }
-                        if manual && fallback_pending_ids.remove(&offer.transfer_id).is_some() {
-                            if let Err(error) = save_pending_matrix_fallback_ids(
+                        if manual
+                            && fallback_pending_ids.remove(&offer.transfer_id).is_some()
+                            && let Err(error) = save_pending_matrix_fallback_ids(
                                 &fallback_pending_ids_path,
                                 &fallback_pending_ids,
-                            ).await {
-                                warn!(%error, transfer_id = %offer.transfer_id, "could not persist manual P2P override");
-                            }
+                            ).await
+                        {
+                            warn!(%error, transfer_id = %offer.transfer_id, "could not persist manual P2P override");
                         }
                         if downloads.contains_key(&offer.transfer_id)
                             || pending_offer_queries.values().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id)
@@ -3436,6 +3524,13 @@ async fn run_node(
                     })) => {
                         if let Some((digest, protocol_version)) = pending_provider_queries.remove(&id) {
                             info!(%digest, protocol_version, "Kademlia provider announcement completed");
+                            if server_mode && (nat_is_public || active_relay_address.is_some()) {
+                                publish_pending_providers(
+                                    &mut swarm,
+                                    &mut pending_providers,
+                                    &mut pending_provider_queries,
+                                );
+                            }
                         }
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Kademlia(kad::Event::OutboundQueryProgressed {
@@ -3444,9 +3539,7 @@ async fn run_node(
                         ..
                     })) => {
                         if let Some(provider) = pending_provider_queries.remove(&id) {
-                            if !pending_providers.contains(&provider) {
-                                pending_providers.push(provider.clone());
-                            }
+                            queue_pending_provider(&mut pending_providers, provider.clone());
                             warn!(%error, digest = %provider.0, protocol_version = provider.1, "Kademlia provider publication failed; retry queued");
                         }
                     }
@@ -3952,12 +4045,34 @@ fn promote_to_server(swarm: &mut libp2p::Swarm<Behaviour>) {
     swarm.behaviour_mut().kademlia.set_mode(Some(kad::Mode::Server));
 }
 
+fn queue_pending_provider(
+    pending_providers: &mut Vec<(String, u8)>,
+    provider: (String, u8),
+) -> bool {
+    if pending_providers.contains(&provider) {
+        return false;
+    }
+    if pending_providers.len() >= MAX_PENDING_PROVIDER_PUBLICATIONS {
+        warn!(
+            digest = %provider.0,
+            protocol_version = provider.1,
+            "pending Kademlia provider publication queue is full"
+        );
+        return false;
+    }
+    pending_providers.push(provider);
+    true
+}
+
 fn publish_pending_providers(
     swarm: &mut libp2p::Swarm<Behaviour>,
     pending_providers: &mut Vec<(String, u8)>,
     pending_queries: &mut HashMap<kad::QueryId, (String, u8)>,
 ) {
-    let queued = std::mem::take(pending_providers);
+    let available = MAX_ACTIVE_PROVIDER_PUBLICATION_QUERIES
+        .saturating_sub(pending_queries.len());
+    let take = available.min(pending_providers.len());
+    let queued = pending_providers.drain(..take).collect::<Vec<_>>();
     for (digest, protocol_version) in queued {
         match swarm.behaviour_mut().kademlia.start_providing(provider_key(&digest, protocol_version)) {
             Ok(query) => {
@@ -3965,7 +4080,7 @@ fn publish_pending_providers(
                 info!(?query, %digest, protocol_version, "announced queued file provider in Kademlia");
             }
             Err(error) => {
-                pending_providers.push((digest.clone(), protocol_version));
+                queue_pending_provider(pending_providers, (digest.clone(), protocol_version));
                 warn!(%error, %digest, protocol_version, "could not announce queued file provider; retained for retry");
             }
         }
@@ -4550,6 +4665,10 @@ struct FallbackSendAttemptJournal {
 }
 
 impl FallbackSendAttemptJournal {
+    fn contains_attempt_for(&self, key: &(String, String, String)) -> bool {
+        self.attempts_for(key) > 0
+    }
+
     fn attempts_for(&self, key: &(String, String, String)) -> u8 {
         self.attempts.get(key).copied().unwrap_or(0)
     }
@@ -4979,7 +5098,9 @@ mod tests {
             sha256: digest.clone(),
             origin_room_id: Some("!room-a:example.org".to_owned()),
         };
-        let installed_name = format!("archive-{digest}-550e8400-e29b-41d4-a716-446655440000.bin");
+        // The installer uses the first 12 digest characters in collision-safe names.
+        let digest_suffix = &digest[..12];
+        let installed_name = format!("archive-{digest_suffix}-550e8400-e29b-41d4-a716-446655440000.bin");
         tokio::fs::write(downloads.join(&installed_name), bytes)
             .await.expect("write already-installed fallback");
 
@@ -4987,6 +5108,9 @@ mod tests {
         let pending_path = directory.join("pending-matrix-fallbacks.json");
         let mut completed = CompletedTransferJournal::default();
         let mut pending = HashMap::from([(expected.transfer_id.clone(), expected.clone())]);
+        // Simulate the durable pending state loaded by the next process after a crash.
+        save_pending_matrix_fallback_ids(&pending_path, &pending)
+            .await.expect("persist pending fallback before simulated restart");
 
         let recovered = recover_installed_matrix_fallbacks(
             &downloads, &completed_path, &pending_path, &mut completed, &mut pending,
@@ -5117,6 +5241,76 @@ mod tests {
 
         assert_eq!(journal.keys.len(), MAX_FALLBACK_ACKNOWLEDGEMENTS);
         assert_eq!(journal.insertion_order.len(), MAX_FALLBACK_ACKNOWLEDGEMENTS);
+    }
+
+    #[test]
+    fn fallback_acknowledgement_requires_a_send_attempt_for_that_recipient_and_room() {
+        let mut journal = FallbackSendAttemptJournal::default();
+        let key = (
+            uuid::Uuid::new_v4().to_string(),
+            "@alice:example.org".to_owned(),
+            "!room-a:example.org".to_owned(),
+        );
+        let other_room = (key.0.clone(), key.1.clone(), "!room-b:example.org".to_owned());
+        let other_recipient = (key.0.clone(), "@bob:example.org".to_owned(), key.2.clone());
+
+        assert!(!journal.contains_attempt_for(&key));
+        assert!(!journal.contains_attempt_for(&other_room));
+        assert!(!journal.contains_attempt_for(&other_recipient));
+        journal.record_attempt(key.clone());
+        assert!(journal.contains_attempt_for(&key));
+        assert!(!journal.contains_attempt_for(&other_room));
+        assert!(!journal.contains_attempt_for(&other_recipient));
+    }
+
+    #[test]
+    fn fallback_send_attempts_stop_at_the_durable_retry_budget() {
+        let mut journal = FallbackSendAttemptJournal::default();
+        let key = (
+            uuid::Uuid::new_v4().to_string(),
+            "@alice:example.org".to_owned(),
+            "!room:example.org".to_owned(),
+        );
+
+        assert_eq!(journal.attempts_for(&key), 0);
+        assert_eq!(journal.record_attempt(key.clone()), 1);
+        assert_eq!(journal.record_attempt(key.clone()), 2);
+        assert_eq!(journal.record_attempt(key.clone()), MAX_FALLBACK_SEND_ATTEMPTS);
+        assert_eq!(journal.attempts_for(&key), MAX_FALLBACK_SEND_ATTEMPTS);
+
+        // A caller must check the limit before starting another send; recording
+        // again remains capped rather than wrapping or growing the count.
+        assert_eq!(journal.record_attempt(key.clone()), MAX_FALLBACK_SEND_ATTEMPTS);
+        assert_eq!(journal.attempts_for(&key), MAX_FALLBACK_SEND_ATTEMPTS);
+        assert!(journal.remove(&key));
+        assert_eq!(journal.attempts_for(&key), 0);
+    }
+
+    #[tokio::test]
+    async fn fallback_send_attempt_budget_survives_restart() {
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-fallback-attempts-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.expect("create test directory");
+        let path = directory.join("matrix-fallback-send-attempts.json");
+        let key = (
+            uuid::Uuid::new_v4().to_string(),
+            "@alice:example.org".to_owned(),
+            "!room:example.org".to_owned(),
+        );
+        let mut journal = FallbackSendAttemptJournal::default();
+        journal.record_attempt(key.clone());
+        journal.record_attempt(key.clone());
+
+        save_fallback_send_attempts(&path, &journal).await.expect("persist attempt journal");
+        let restored = load_fallback_send_attempts(&path).await.expect("restore attempt journal");
+        assert_eq!(restored.attempts_for(&key), 2);
+
+        restored_not_mutated(&restored, &key);
+        tokio::fs::remove_dir_all(directory).await.expect("remove test directory");
+    }
+
+    fn restored_not_mutated(journal: &FallbackSendAttemptJournal, key: &(String, String, String)) {
+        assert_eq!(journal.attempts_for(key), 2);
     }
 
     #[test]

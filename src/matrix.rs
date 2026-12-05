@@ -735,7 +735,7 @@ impl MatrixController {
         }
         let room_id = origin_room_id.parse::<OwnedRoomId>()
             .context("Matrix fallback send has no valid origin room ID")?;
-        self.ensure_all_members_authorized(&room_id).await?;
+        self.ensure_room_members_authorized_without_switching_tracker(&room_id).await?;
         let plaintext = transfer::materialize_p2p_snapshot(
             &self.data_dir,
             offer,
@@ -1165,22 +1165,29 @@ impl MatrixController {
         Ok(members)
     }
 
+    /// Validate a fallback's originating room without replacing the peer
+    /// tracker for whichever room is currently selected in the UI.
+    async fn ensure_room_members_authorized_without_switching_tracker(
+        &self,
+        room_id: &RoomId,
+    ) -> Result<()> {
+        let room = self.client.get_room(room_id)
+            .context("originating fallback room is not available")?;
+        let members = collect_room_members(
+            &room,
+            &self.authorized_users,
+            &self.member_presence,
+            &self.data_dir,
+        ).await?;
+        let own_user = self.client.user_id().map(ToString::to_string);
+        validate_room_members_authorized(&members, own_user.as_deref())
+    }
+
     async fn ensure_all_members_authorized(&self, room_id: &RoomId) -> Result<()> {
         let room = self.client.get_room(room_id).context("selected room is not available")?;
         let members = self.refresh_room_members(&room).await?;
         let own_user = self.client.user_id().map(ToString::to_string);
-        for member in members {
-            if member.membership == "joined"
-                && own_user.as_deref() != Some(member.user_id.as_str())
-                && !member.trusted
-            {
-                bail!(
-                    "room contains unapproved member {}; the local allow-list could not authorize this joined user",
-                    member.user_id
-                );
-            }
-        }
-        Ok(())
+        validate_room_members_authorized(&members, own_user.as_deref())
     }
 
     fn current_room_id(&self) -> Result<OwnedRoomId> {
@@ -1190,6 +1197,30 @@ impl MatrixController {
             .clone()
             .context("create or join an encrypted Matrix room first")
     }
+}
+
+fn validate_room_members_authorized(
+    members: &[RoomMemberInfo],
+    own_user: Option<&str>,
+) -> Result<()> {
+    let own_user = own_user.context("Matrix client has no authenticated user ID")?;
+    if !members.iter().any(|member| {
+        member.user_id == own_user && member.membership == "joined"
+    }) {
+        bail!("this device is no longer joined to the Matrix room");
+    }
+    for member in members {
+        if member.membership == "joined"
+            && member.user_id != own_user
+            && !member.trusted
+        {
+            bail!(
+                "room contains unapproved member {}; the local allow-list could not authorize this joined user",
+                member.user_id
+            );
+        }
+    }
+    Ok(())
 }
 
 fn negotiated_peer_capabilities(announcement: &discovery::VerifiedAnnouncement) -> Vec<String> {
@@ -1464,6 +1495,7 @@ fn set_private_file_permissions(path: &Path) -> Result<()> {
 mod tests {
     use super::{
         MemberPresence, RoomMemberInfo, RoomPeerTracker, reconcile_room_peer_members,
+        validate_room_members_authorized,
         record_room_peer_announcement,
     };
     use crate::discovery::{AnnouncementKind, VerifiedAnnouncement};
@@ -1506,6 +1538,24 @@ mod tests {
         assert!(super::parse_p2p_fallback_completion(
             &format!("{}not-a-uuid", super::P2P_FALLBACK_COMPLETE_PREFIX),
         ).is_none());
+    }
+
+    #[test]
+    fn fallback_member_validation_requires_local_membership_and_trust() {
+        let mut members = vec![
+            member("@me:example.org", true),
+            member("@alice:example.org", true),
+            member("@invited:example.org", false),
+        ];
+        assert!(validate_room_members_authorized(&members, Some("@me:example.org")).is_ok());
+
+        members[0].membership = "left".to_owned();
+        assert!(validate_room_members_authorized(&members, Some("@me:example.org")).is_err());
+        members[0].membership = "joined".to_owned();
+
+        members[1].trusted = false;
+        assert!(validate_room_members_authorized(&members, Some("@me:example.org")).is_err());
+        assert!(validate_room_members_authorized(&members, None).is_err());
     }
 
     #[test]
