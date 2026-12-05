@@ -654,7 +654,10 @@ impl MatrixController {
 
     pub async fn send_dht_announcement(&self, message: &str) -> Result<()> {
         let room_id = self.current_room_id()?;
-        self.ensure_all_members_authorized(&room_id).await?;
+        // This is an internal control-plane send from the DHT worker. Do not
+        // refresh room membership here: membership reconciliation can wait for
+        // an acknowledgement from that same worker, creating a worker/lock
+        // cycle that stalls chat sends and prevents shutdown from leaving the room.
         let room = self.client.get_room(&room_id).context("selected room is not available")?;
         room.enable_encryption().await?;
         room.send(RoomMessageEventContent::text_plain(message.to_owned()))
@@ -713,7 +716,8 @@ impl MatrixController {
         );
 
         // Always attempt membership leave even if sending the courtesy notice fails.
-        let send_error = async {
+        // A courtesy message must never prevent the actual membership leave.
+        let send_error = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             room.enable_encryption()
                 .await
                 .context("could not enable room encryption for the shutdown notice")?;
@@ -721,13 +725,18 @@ impl MatrixController {
                 .await
                 .context("could not send the Matrix room shutdown notice")?;
             Ok::<(), anyhow::Error>(())
-        }
+        })
         .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out sending the Matrix room shutdown notice")))
         .err();
 
-        let leave_error = room.leave().await
-            .context("could not leave the selected Matrix room")
-            .err();
+        let leave_error = match tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            room.leave(),
+        ).await {
+            Ok(result) => result.context("could not leave the selected Matrix room").err(),
+            Err(_) => Some(anyhow::anyhow!("timed out leaving the selected Matrix room")),
+        };
 
         if let Ok(mut active_room) = self.room_id.write() {
             *active_room = None;

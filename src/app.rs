@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use iced::{
@@ -1251,10 +1251,14 @@ fn shutdown_task(matrix: Option<MatrixController>, dht: Option<DhtHandle>) -> Ta
     Task::perform(
         async move {
             let mut failures = Vec::new();
-            if let Some(dht) = dht
-                && let Err(error) = dht.shutdown().await
-            {
-                failures.push(format!("Kademlia shutdown: {error:#}"));
+            if let Some(dht) = dht {
+                match tokio::time::timeout(Duration::from_secs(8), dht.shutdown()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => failures.push(format!("Kademlia shutdown: {error:#}")),
+                    Err(_) => failures.push(
+                        "Kademlia shutdown timed out; continuing Matrix room cleanup".to_owned(),
+                    ),
+                }
             }
             if let Some(matrix) = matrix
                 && let Err(error) = matrix.leave_room_with_notice().await
