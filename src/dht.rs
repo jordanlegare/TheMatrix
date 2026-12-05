@@ -3265,36 +3265,26 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use std::time::Duration;
 
-    #[test]
-    fn Matrix_room_membership_is_the_provider_allow_list_unless_locally_trusted() {
+    #[tokio::test]
+    async fn matrix_room_membership_is_the_provider_allow_list_unless_locally_trusted() {
+        let directory_path = std::env::temp_dir()
+            .join(format!("thematrix-room-allowlist-{}", uuid::Uuid::new_v4()));
+        let mut directory = PeerDirectory::load(&directory_path).await.expect("load test directory");
         let peer_id = libp2p::identity::Keypair::generate_ed25519().public().to_peer_id();
         let address = format!("/ip4/203.0.113.20/tcp/4001/p2p/{peer_id}");
-        let mut directory = PeerDirectory {
-            path: PathBuf::from("unused"),
-            records: HashMap::new(),
-        };
         assert!(directory.remember(&address, discovery::ANNOUNCEMENT_TTL_SECS));
 
         let active_room = HashSet::new();
         assert!(peer_is_allowed_in_active_overlay(
-            &peer_id,
-            false,
-            &active_room,
-            &directory,
+            &peer_id, false, &active_room, &directory,
         ));
         assert!(!peer_is_allowed_in_active_overlay(
-            &peer_id,
-            true,
-            &active_room,
-            &directory,
+            &peer_id, true, &active_room, &directory,
         ));
 
         let room_peers = HashSet::from([peer_id]);
         assert!(peer_is_allowed_in_active_overlay(
-            &peer_id,
-            true,
-            &room_peers,
-            &directory,
+            &peer_id, true, &room_peers, &directory,
         ));
 
         assert!(directory.set_trust(
@@ -3302,21 +3292,16 @@ mod tests {
             crate::peer_manager::TrustLevel::Blocked,
         ));
         assert!(!peer_is_allowed_in_active_overlay(
-            &peer_id,
-            true,
-            &room_peers,
-            &directory,
+            &peer_id, true, &room_peers, &directory,
         ));
         assert!(directory.set_trust(
             &peer_id.to_string(),
             crate::peer_manager::TrustLevel::Trusted,
         ));
         assert!(peer_is_allowed_in_active_overlay(
-            &peer_id,
-            true,
-            &active_room,
-            &directory,
+            &peer_id, true, &active_room, &directory,
         ));
+        let _ = tokio::fs::remove_dir_all(directory_path).await;
     }
 
     type TestFileTransfer = request_response::json::Behaviour<FileRequest, FileResponse>;
