@@ -1831,6 +1831,33 @@ async fn run_node(
                                             .filter(|peer| !peer_directory.is_trusted(&peer.to_string())),
                                     );
 
+                                    // Capture outstanding source requests before
+                                    // pruning providers from transfer state.
+                                    let stale_requests: Vec<(libp2p::PeerId, PendingFileRequest)> =
+                                        stale_peer_ids.iter().flat_map(|peer_id| {
+                                            pending_requests_for_peer(
+                                                *peer_id,
+                                                &downloads,
+                                                &pending_requests,
+                                            ).into_iter().map(|request| (*peer_id, request))
+                                        }).collect();
+
+                                    // Immediately make the previous room ineligible.
+                                    // Explicit bootstraps still pass the local-trust
+                                    // branch of peer_is_allowed_in_active_overlay.
+                                    active_room_id = None;
+                                    active_room_peer_ids.clear();
+                                    active_room_peer_owners.clear();
+                                    active_room_announcements.clear();
+                                    for state in downloads.values_mut() {
+                                        state.providers.retain(|provider| {
+                                            peer_directory.is_trusted(&provider.to_string())
+                                        });
+                                        state.provider_addresses.retain(|provider, _| {
+                                            peer_directory.is_trusted(&provider.to_string())
+                                        });
+                                    }
+
                                     let mut removed_connection = false;
                                     for peer_id in stale_peer_ids {
                                         let removed = (BootstrapRouting {
@@ -1845,16 +1872,14 @@ async fn run_node(
                                             connected_peer_ids.remove(&peer_id.to_string());
                                             peer_connection_details.remove(&peer_id.to_string());
                                             removed_connection = true;
-                                            for failed_request in pending_requests_for_peer(
-                                                peer_id,
-                                                &downloads,
-                                                &pending_requests,
-                                            ) {
+                                            for (_, failed_request) in stale_requests.iter()
+                                                .filter(|(provider, _)| *provider == peer_id)
+                                            {
                                                 retry_provider(
                                                     &mut swarm,
                                                     &mut downloads,
                                                     &mut pending_requests,
-                                                    failed_request,
+                                                    failed_request.clone(),
                                                     &retry_context,
                                                     "previous Matrix room is no longer selected",
                                                 );
@@ -1864,11 +1889,6 @@ async fn run_node(
                                             found.remove(&peer_id);
                                         }
                                     }
-
-                                    active_room_id = None;
-                                    active_room_peer_ids.clear();
-                                    active_room_peer_owners.clear();
-                                    active_room_announcements.clear();
                                     pending_discovery_queries.clear();
                                     connected_to_bootstrap =
                                         bootstrap_ids.iter().any(|known| swarm.is_connected(known));
