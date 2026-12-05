@@ -531,6 +531,26 @@ fn spawn_matrix_bridges(controller: MatrixController, command_sender: mpsc::Send
     });
 }
 
+fn replay_pending_matrix_fallbacks(
+    controller: MatrixController,
+    pending: Vec<PendingMatrixFallback>,
+) {
+    tokio::spawn(async move {
+        if !controller.auto_download_enabled() || controller.active_room_id().is_none() {
+            return;
+        }
+        for expectation in pending {
+            if let Err(error) = controller.request_matrix_fallback(&expectation.transfer_id).await {
+                warn!(
+                    %error,
+                    transfer_id = %expectation.transfer_id,
+                    "could not replay pending Matrix fallback request after room attachment"
+                );
+            }
+        }
+    });
+}
+
 fn should_defer_to_matrix_fallback(
     transfer_id: &str,
     pending_fallback_ids: &HashMap<String, PendingMatrixFallback>,
@@ -1539,6 +1559,12 @@ async fn run_node(
     };
     // A completed receipt takes precedence if a crash happened between journal updates.
     fallback_pending_ids.retain(|transfer_id, _| !completed_transfer_ids.contains(transfer_id));
+    if let Some(controller) = matrix.as_ref() {
+        replay_pending_matrix_fallbacks(
+            controller.clone(),
+            fallback_pending_ids.values().cloned().collect(),
+        );
+    }
     let mut fallback_served_ids = HashSet::<String>::new();
     let fallback_timer = tokio::time::sleep(FALLBACK_AFTER);
     tokio::pin!(fallback_timer);
@@ -2427,6 +2453,12 @@ async fn run_node(
                                             }
                                         }
                                     });
+                                }
+                                if let Some(controller) = matrix.clone() {
+                                    replay_pending_matrix_fallbacks(
+                                        controller,
+                                        fallback_pending_ids.values().cloned().collect(),
+                                    );
                                 }
                                 let _ = completed.send(());
                             }
