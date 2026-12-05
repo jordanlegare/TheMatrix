@@ -533,7 +533,7 @@ fn spawn_matrix_bridges(controller: MatrixController, command_sender: mpsc::Send
 
 fn should_defer_to_matrix_fallback(
     transfer_id: &str,
-    pending_fallback_ids: &HashSet<String>,
+    pending_fallback_ids: &HashMap<String, PendingMatrixFallback>,
     manual: bool,
 ) -> bool {
     !manual && pending_fallback_ids.contains_key(transfer_id)
@@ -4034,16 +4034,26 @@ async fn load_pending_matrix_fallback_ids(path: &Path) -> Result<HashMap<String,
     let entries: Vec<StoredPendingMatrixFallback> = serde_json::from_slice(&bytes)
         .context("pending Matrix fallback journal is not valid JSON")?;
     let mut pending = HashMap::new();
-    for entry in entries {
-        if let StoredPendingMatrixFallback::Detailed(entry) = entry
-            && uuid::Uuid::parse_str(&entry.transfer_id).is_ok()
-            && entry.sha256.len() == 64
-            && entry.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
-            pending.insert(entry.transfer_id.clone(), entry);
-            if pending.len() >= MAX_PENDING_MATRIX_FALLBACKS {
-                break;
+    for stored in entries {
+        let entry = match stored {
+            StoredPendingMatrixFallback::Detailed(entry)
+                if uuid::Uuid::parse_str(&entry.transfer_id).is_ok()
+                    && entry.sha256.len() == 64
+                    && entry.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) => entry,
+            StoredPendingMatrixFallback::LegacyId(transfer_id) => {
+                if uuid::Uuid::parse_str(&transfer_id).is_ok() {
+                    warn!(
+                        %transfer_id,
+                        "ignored legacy pending Matrix fallback ID without an expected file digest"
+                    );
+                }
+                continue;
             }
+            _ => continue,
+        };
+        pending.insert(entry.transfer_id.clone(), entry);
+        if pending.len() >= MAX_PENDING_MATRIX_FALLBACKS {
+            break;
         }
     }
     Ok(pending)
@@ -4159,7 +4169,15 @@ mod tests {
 
     #[test]
     fn automatic_p2p_replay_waits_for_pending_matrix_fallback_but_manual_retry_overrides() {
-        let pending = HashSet::from(["pending-transfer".to_owned()]);
+        let pending = HashMap::from([(
+            "pending-transfer".to_owned(),
+            PendingMatrixFallback {
+                transfer_id: "pending-transfer".to_owned(),
+                filename: "pending.bin".to_owned(),
+                total_bytes: 42,
+                sha256: "a".repeat(64),
+            },
+        )]);
         assert!(should_defer_to_matrix_fallback("pending-transfer", &pending, false));
         assert!(!should_defer_to_matrix_fallback("pending-transfer", &pending, true));
         assert!(!should_defer_to_matrix_fallback("other-transfer", &pending, false));
@@ -4187,27 +4205,80 @@ mod tests {
         assert!(is_terminal_matrix_receive(&update));
     }
 
+    #[test]
+    fn fallback_completion_requires_the_original_digest_size_and_filename() {
+        let expected = PendingMatrixFallback {
+            transfer_id: "fallback-transfer".to_owned(),
+            filename: "archive.bin".to_owned(),
+            total_bytes: 20,
+            sha256: "a".repeat(64),
+        };
+        let mut update = transfer::TransferProgress {
+            transfer_id: expected.transfer_id.clone(),
+            filename: expected.filename.clone(),
+            direction: transfer::TransferDirection::Incoming,
+            phase: transfer::TransferPhase::Complete,
+            completed_bytes: expected.total_bytes,
+            total_bytes: expected.total_bytes,
+            provider_count: None,
+            sha256: Some(expected.sha256.clone()),
+        };
+        assert!(fallback_update_matches(&expected, &update));
+
+        update.sha256 = Some("b".repeat(64));
+        assert!(!fallback_update_matches(&expected, &update));
+        update.sha256 = Some(expected.sha256.clone());
+        update.total_bytes += 1;
+        assert!(!fallback_update_matches(&expected, &update));
+        update.total_bytes = expected.total_bytes;
+        update.filename = "different.bin".to_owned();
+        assert!(!fallback_update_matches(&expected, &update));
+        update.filename = expected.filename.clone();
+        update.direction = transfer::TransferDirection::Outgoing;
+        assert!(!fallback_update_matches(&expected, &update));
+        update.direction = transfer::TransferDirection::Incoming;
+        update.sha256 = None;
+        assert!(!fallback_update_matches(&expected, &update));
+    }
+
     #[tokio::test]
-    async fn pending_matrix_fallback_journal_round_trips_only_valid_transfer_ids() {
+    async fn pending_matrix_fallback_journal_round_trips_expected_file_metadata() {
         let directory = std::env::temp_dir()
             .join(format!("thematrix-fallback-journal-{}", uuid::Uuid::new_v4()));
         tokio::fs::create_dir_all(&directory).await.expect("create test directory");
         let path = directory.join("pending-matrix-fallbacks.json");
         let first = uuid::Uuid::new_v4().to_string();
         let second = uuid::Uuid::new_v4().to_string();
-        let ids = HashSet::from([first.clone(), second.clone()]);
+        let first_entry = PendingMatrixFallback {
+            transfer_id: first.clone(),
+            filename: "first.bin".to_owned(),
+            total_bytes: 100,
+            sha256: "a".repeat(64),
+        };
+        let second_entry = PendingMatrixFallback {
+            transfer_id: second.clone(),
+            filename: "second.bin".to_owned(),
+            total_bytes: 200,
+            sha256: "b".repeat(64),
+        };
+        let entries = HashMap::from([
+            (first.clone(), first_entry.clone()),
+            (second.clone(), second_entry.clone()),
+        ]);
 
-        save_pending_matrix_fallback_ids(&path, &ids).await.expect("save pending IDs");
-        let loaded = load_pending_matrix_fallback_ids(&path).await.expect("load pending IDs");
-        assert_eq!(loaded, ids);
+        save_pending_matrix_fallback_ids(&path, &entries).await.expect("save pending metadata");
+        let loaded = load_pending_matrix_fallback_ids(&path).await.expect("load pending metadata");
+        assert_eq!(loaded, entries);
 
+        // Older preview builds stored bare IDs; those are deliberately ignored
+        // because they cannot prove that the received file matches the P2P offer.
         tokio::fs::write(&path, serde_json::to_vec(&vec![
             first.clone(),
             "not-a-transfer-id".to_owned(),
             second.clone(),
-        ]).expect("serialize test journal")).await.expect("write test journal");
-        let loaded = load_pending_matrix_fallback_ids(&path).await.expect("load filtered IDs");
-        assert_eq!(loaded, HashSet::from([first, second]));
+        ]).expect("serialize legacy test journal")).await.expect("write legacy journal");
+        let loaded = load_pending_matrix_fallback_ids(&path).await.expect("load legacy journal");
+        assert!(loaded.is_empty());
 
         tokio::fs::remove_dir_all(directory).await.expect("remove test directory");
     }
