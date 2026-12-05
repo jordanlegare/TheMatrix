@@ -6261,12 +6261,12 @@ mod tests {
         assert!(directory.mark_explicit_bootstrap(&trusted_peer.to_string()));
         assert!(directory.remember_block(&blocked_peer.to_string()));
 
-        let active_room = HashSet::from([room_peer, blocked_peer]);
+        let active_room = HashSet::from([room_peer.clone(), blocked_peer.clone()]);
         let live = vec![
-            room_peer,
-            trusted_peer,
-            unknown_peer,
-            blocked_peer,
+            room_peer.clone(),
+            trusted_peer.clone(),
+            unknown_peer.clone(),
+            blocked_peer.clone(),
         ];
         let matrix_snapshot = connected_peer_snapshot(
             live.clone(),
