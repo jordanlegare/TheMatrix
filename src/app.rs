@@ -995,7 +995,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                     }
                     RoomUpdate::PeerSnapshot(peers) => replace_room_peer_snapshot(state, peers),
                     RoomUpdate::Members(members) => {
-                        invited_member_joined |= invited_member_joined(&state.room_members, &members);
+                        invited_member_joined |= has_invited_member_joined(&state.room_members, &members);
                         state.room_members = members;
                     },
                     RoomUpdate::MemberPresence { user_id, presence } => {
@@ -2112,7 +2112,7 @@ fn relay_server_status(enabled: bool, relay_bytes: u64) -> String {
     }
 }
 
-fn invited_member_joined(previous: &[RoomMemberInfo], current: &[RoomMemberInfo]) -> bool {
+fn has_invited_member_joined(previous: &[RoomMemberInfo], current: &[RoomMemberInfo]) -> bool {
     current.iter().any(|member| {
         member.membership == "joined"
             && previous.iter().any(|previous| {
@@ -3036,9 +3036,9 @@ mod downloads_tests {
             presence: MemberPresence::Unknown,
         }];
 
-        assert!(invited_member_joined(&previous, &joined));
-        assert!(!invited_member_joined(&joined, &joined));
-        assert!(!invited_member_joined(&[], &joined));
+        assert!(has_invited_member_joined(&previous, &joined));
+        assert!(!has_invited_member_joined(&joined, &joined));
+        assert!(!has_invited_member_joined(&[], &joined));
     }
 
     #[test]
