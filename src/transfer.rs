@@ -69,6 +69,7 @@ pub enum TransferDirection {
 pub enum TransferPhase {
     Preparing,
     Discovering,
+    DiscoveryFailed,
     Transferring,
     Available,
     Unavailable,
