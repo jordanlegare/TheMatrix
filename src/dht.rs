@@ -2529,12 +2529,6 @@ async fn run_node(
                         {
                             warn!(%error, transfer_id = %offer.transfer_id, "could not persist manual P2P override");
                         }
-                                &fallback_pending_ids_path,
-                                &fallback_pending_ids,
-                            ).await
-                        {
-                            warn!(%error, transfer_id = %offer.transfer_id, "could not persist manual P2P override");
-                        }
                         if downloads.contains_key(&offer.transfer_id)
                             || pending_offer_queries.values().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id)
                             || pending_room_offers.iter().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id)
