@@ -1553,7 +1553,7 @@ fn chat_view(state: &App) -> Element<'_, Message> {
     .spacing(8);
 
     let active_transfers = state.transfer_queue.iter().filter(|item| {
-        matches!(item.phase, TransferPhase::Preparing | TransferPhase::Discovering | TransferPhase::Transferring)
+        matches!(item.phase, TransferPhase::Preparing | TransferPhase::Transferring)
     }).count();
     let transfer_rows = state.transfer_queue.iter()
         .filter(|item| !matches!(item.phase, TransferPhase::Available | TransferPhase::Unavailable))
@@ -1569,6 +1569,7 @@ fn chat_view(state: &App) -> Element<'_, Message> {
             let phase = match item.phase {
                 TransferPhase::Preparing => "Preparing",
                 TransferPhase::Discovering => "Finding peers",
+                TransferPhase::DiscoveryFailed => "Peer search failed",
                 TransferPhase::Transferring => "Transferring",
                 TransferPhase::Available => "Available from peers",
                 TransferPhase::Unavailable => "No P2P providers",
