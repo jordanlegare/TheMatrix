@@ -598,11 +598,12 @@ fn replay_pending_matrix_fallbacks(
 
 fn schedule_fallback_send_retry(
     commands: &mpsc::Sender<Command>,
-    scheduled: &mut HashSet<(String, String)>,
+    scheduled: &mut HashSet<(String, String, String)>,
     transfer_id: String,
     sender: String,
+    room_id: String,
 ) {
-    let key = (transfer_id.clone(), sender.clone());
+    let key = (transfer_id.clone(), sender.clone(), room_id.clone());
     if scheduled.len() >= MAX_QUEUED_MATRIX_FALLBACK_SENDS
         || !scheduled.insert(key)
     {
@@ -611,7 +612,7 @@ fn schedule_fallback_send_retry(
     let commands = commands.clone();
     tokio::spawn(async move {
         tokio::time::sleep(FALLBACK_SEND_COOLDOWN).await;
-        let _ = commands.send(Command::FallbackRetryReady { transfer_id, sender }).await;
+        let _ = commands.send(Command::FallbackRetryReady { transfer_id, sender, room_id }).await;
     });
 }
 
@@ -4266,6 +4267,8 @@ struct PendingMatrixFallback {
     filename: String,
     total_bytes: u64,
     sha256: String,
+    #[serde(default)]
+    origin_room_id: Option<String>,
 }
 
 impl PendingMatrixFallback {
@@ -4275,6 +4278,7 @@ impl PendingMatrixFallback {
             filename: offer.filename.clone(),
             total_bytes: offer.total_bytes,
             sha256: offer.sha256.clone(),
+            origin_room_id: offer.origin_room_id.clone(),
         }
     }
 }
@@ -4433,17 +4437,21 @@ async fn recover_installed_matrix_fallbacks(
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct FallbackAcknowledgementJournal {
-    keys: HashSet<(String, String)>,
-    insertion_order: VecDeque<(String, String)>,
+    keys: HashSet<(String, String, String)>,
+    insertion_order: VecDeque<(String, String, String)>,
 }
 
 impl FallbackAcknowledgementJournal {
-    fn contains(&self, transfer_id: &str, recipient: &str) -> bool {
-        self.keys.contains(&(transfer_id.to_owned(), recipient.to_owned()))
+    fn contains(&self, transfer_id: &str, recipient: &str, room_id: &str) -> bool {
+        self.keys.contains(&(
+            transfer_id.to_owned(),
+            recipient.to_owned(),
+            room_id.to_owned(),
+        ))
     }
 
-    fn insert(&mut self, transfer_id: String, recipient: String) -> bool {
-        let key = (transfer_id, recipient);
+    fn insert(&mut self, transfer_id: String, recipient: String, room_id: String) -> bool {
+        let key = (transfer_id, recipient, room_id);
         if !self.keys.insert(key.clone()) {
             return false;
         }
@@ -4458,16 +4466,16 @@ impl FallbackAcknowledgementJournal {
 }
 
 fn fallback_send_recently_started(
-    last_sent: &HashMap<(String, String), Instant>,
-    key: &(String, String),
+    last_sent: &HashMap<(String, String, String), Instant>,
+    key: &(String, String, String),
     now: Instant,
 ) -> bool {
     last_sent.get(key).is_some_and(|sent| now.saturating_duration_since(*sent) < FALLBACK_SEND_COOLDOWN)
 }
 
 fn remember_fallback_send(
-    last_sent: &mut HashMap<(String, String), Instant>,
-    key: (String, String),
+    last_sent: &mut HashMap<(String, String, String), Instant>,
+    key: (String, String, String),
     now: Instant,
 ) {
     if last_sent.len() >= MAX_FALLBACK_SEND_HISTORY && !last_sent.contains_key(&key)
@@ -4486,15 +4494,17 @@ async fn load_fallback_acknowledgements(path: &Path) -> Result<FallbackAcknowled
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(FallbackAcknowledgementJournal::default()),
         Err(error) => return Err(error).context("could not read completed Matrix fallback acknowledgements"),
     };
-    let entries: Vec<(String, String)> = serde_json::from_slice(&bytes)
+    let entries: Vec<(String, String, String)> = serde_json::from_slice(&bytes)
         .context("completed Matrix fallback acknowledgement journal is not valid JSON")?;
     let mut journal = FallbackAcknowledgementJournal::default();
-    for (transfer_id, recipient) in entries {
+    for (transfer_id, recipient, room_id) in entries {
         if uuid::Uuid::parse_str(&transfer_id).is_ok()
             && !recipient.trim().is_empty()
             && recipient.len() <= 255
+            && !room_id.trim().is_empty()
+            && room_id.len() <= 255
         {
-            journal.insert(transfer_id, recipient);
+            journal.insert(transfer_id, recipient, room_id);
         }
     }
     Ok(journal)
