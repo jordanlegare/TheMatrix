@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{Arc, RwLock, atomic::{AtomicU64, Ordering}},
 };
 
 use anyhow::{Context, Result, bail};
@@ -148,6 +148,7 @@ pub struct MatrixController {
     member_presence: Arc<RwLock<HashMap<String, MemberPresence>>>,
     room_peer_tracker: Arc<RwLock<RoomPeerTracker>>,
     dht_announcement_targets: Arc<RwLock<Option<DhtAnnouncementTargets>>>,
+    dht_subscription_generation: Arc<AtomicU64>,
     dht_snapshot_room_id: Arc<RwLock<Option<String>>>,
     tracker_update_lock: Arc<Mutex<()>>,
     room_updates: broadcast::Sender<RoomUpdate>,
@@ -226,6 +227,7 @@ impl MatrixController {
         let member_presence = Arc::new(RwLock::new(HashMap::<String, MemberPresence>::new()));
         let room_peer_tracker = Arc::new(RwLock::new(RoomPeerTracker::default()));
         let dht_announcement_targets = Arc::new(RwLock::new(None));
+        let dht_subscription_generation = Arc::new(AtomicU64::new(0));
         let dht_snapshot_room_id = Arc::new(RwLock::new(None));
         let tracker_update_lock = Arc::new(Mutex::new(()));
         let room_id = Arc::new(RwLock::new(None));
@@ -447,6 +449,7 @@ impl MatrixController {
             packet_receiver,
             room_peer_tracker,
             dht_announcement_targets,
+            dht_subscription_generation,
             dht_snapshot_room_id,
             tracker_update_lock,
             data_dir,
@@ -804,6 +807,18 @@ impl MatrixController {
         }
     }
 
+    /// Invalidate callbacks and queued bridge targets after the DHT worker stops.
+    /// Matrix sync is independent and must not continue publishing to a stale worker.
+    pub(crate) fn clear_dht_announcement_targets(&self) {
+        self.dht_subscription_generation.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut targets) = self.dht_announcement_targets.write() {
+            *targets = None;
+        }
+        if let Ok(mut applied_room) = self.dht_snapshot_room_id.write() {
+            *applied_room = None;
+        }
+    }
+
     pub fn subscribe_dht_announcements(
         &self,
         peers: mpsc::Sender<discovery::RoomPeerUpdate>,
@@ -811,6 +826,11 @@ impl MatrixController {
         fallback_requests: mpsc::Sender<(String, String, String)>,
         fallback_completions: mpsc::Sender<(String, String, String)>,
     ) {
+        // Old event handlers remain registered by the Matrix client. Each DHT
+        // worker gets a generation so replaced/stopped handlers become inert.
+        let generation = self.dht_subscription_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
         let targets = DhtAnnouncementTargets {
             peers: peers.clone(),
             offers: offers.clone(),
@@ -833,6 +853,7 @@ impl MatrixController {
         let self_user_id = self.client.user_id().map(ToString::to_string);
         let packet_receiver = self.packet_receiver.clone();
         let room_updates = self.room_updates.clone();
+        let dht_subscription_generation = self.dht_subscription_generation.clone();
         self.client.add_event_handler(move |event: SyncRoomMessageEvent, room: matrix_sdk::room::Room| {
             let peers = peers.clone();
             let offers = offers.clone();
@@ -845,11 +866,15 @@ impl MatrixController {
             let packet_receiver = packet_receiver.clone();
             let room_updates = room_updates.clone();
             let self_user_id = self_user_id.clone();
+            let dht_subscription_generation = dht_subscription_generation.clone();
             async move {
                 // Serialize live events with history replay and membership changes.
                 // A live message received during replay is applied after the snapshot,
                 // so it cannot be overwritten by an older replay result.
                 let _guard = update_lock.lock().await;
+                if dht_subscription_generation.load(Ordering::Acquire) != generation {
+                    return;
+                }
                 let selected_room = active_room.read().ok().and_then(|id| id.clone());
                 if selected_room.as_deref() != Some(room.room_id()) {
                     return;
@@ -894,6 +919,7 @@ impl MatrixController {
                             completed,
                         }).await.is_ok()
                             && applied.await.is_err()
+                            && dht_subscription_generation.load(Ordering::Acquire) == generation
                         {
                             warn!("DHT worker stopped before applying a live Matrix peer update");
                         }

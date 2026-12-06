@@ -57,6 +57,9 @@ const MAX_PROVIDER_DISCOVERY_QUERIES: usize = 32;
 const P2P_IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 const P2P_PING_INTERVAL: Duration = Duration::from_secs(15);
 const P2P_PING_TIMEOUT: Duration = Duration::from_secs(20);
+// Older builds use libp2p's default 10-second idle timeout. Identify Push opens
+// a normal protocol stream, unlike ping streams which are ignored for keep-alive.
+const P2P_IDENTIFY_PUSH_INTERVAL: Duration = Duration::from_secs(4);
 const MAX_REPORTED_PING_FAILURES: u8 = 2;
 
 /// Resolve the configured TCP/UDP listener port once at startup.
@@ -496,6 +499,7 @@ async fn start_worker(
     let worker_bootstrap_address = bootstrap_tx.clone();
     let worker_transfer_updates = transfer_updates.clone();
     let worker_command_sender = tx.clone();
+    let worker_matrix = matrix.clone();
     tokio::spawn(async move {
         let result = run_node(
             listen_port,
@@ -519,6 +523,9 @@ async fn start_worker(
             },
         )
         .await;
+        if let Some(matrix) = worker_matrix {
+            matrix.clear_dht_announcement_targets();
+        }
         clear_network_watch_state(
             &worker_network_status,
             &worker_connected_peers,
@@ -1340,6 +1347,7 @@ struct BootstrapRouting<'a> {
     swarm: &'a mut libp2p::Swarm<Behaviour>,
     peer_directory: &'a mut PeerDirectory,
     bootstrap_ids: &'a mut Vec<libp2p::PeerId>,
+    dialing_peer_ids: &'a mut HashSet<libp2p::PeerId>,
     bootstrap_addresses: &'a mut HashMap<libp2p::PeerId, Vec<Multiaddr>>,
     relay_addresses: &'a mut HashMap<libp2p::PeerId, Multiaddr>,
     relay_reservations: &'a mut HashSet<libp2p::PeerId>,
@@ -1395,13 +1403,14 @@ impl BootstrapRouting<'_> {
             }
         }
 
-        if !self.swarm.is_connected(&peer_id) && !self.bootstrap_ids.contains(&peer_id) {
+        if !self.swarm.is_connected(&peer_id) && !self.dialing_peer_ids.contains(&peer_id) {
             match self.swarm.dial(address.parse::<Multiaddr>()
                 .context("invalid announced bootstrap multiaddress")?)
             {
                 Ok(_) => {
                     self.peer_directory.mark_dialing(&peer_id.to_string(), unix_time());
-                    self.bootstrap_ids.push(peer_id);
+                    if !self.bootstrap_ids.contains(&peer_id) { self.bootstrap_ids.push(peer_id); }
+                    self.dialing_peer_ids.insert(peer_id);
                     info!(%peer_id, relayed = is_relayed, "dialing peer discovered in encrypted Matrix room");
                 }
                 Err(error) => {
@@ -1496,14 +1505,15 @@ impl BootstrapRouting<'_> {
             self.relay_reservations.remove(&peer_id);
         }
 
-        if !self.swarm.is_connected(&peer_id) && !self.bootstrap_ids.contains(&peer_id) {
+        if !self.swarm.is_connected(&peer_id) && !self.dialing_peer_ids.contains(&peer_id) {
             for (address, _) in &parsed {
                 match self.swarm.dial(address.parse::<Multiaddr>()
                     .context("invalid signed Matrix bootstrap address")?)
                 {
                     Ok(_) => {
                         self.peer_directory.mark_dialing(&peer_id.to_string(), now);
-                        self.bootstrap_ids.push(peer_id);
+                        if !self.bootstrap_ids.contains(&peer_id) { self.bootstrap_ids.push(peer_id); }
+                        self.dialing_peer_ids.insert(peer_id);
                         break;
                     }
                     Err(error) => tracing::debug!(%error, %peer_id, "announced address dial failed; trying another signed address"),
@@ -1522,6 +1532,7 @@ impl BootstrapRouting<'_> {
         }
         self.peer_directory.withdraw(&peer_id.to_string());
         self.bootstrap_ids.retain(|known| *known != peer_id);
+        self.dialing_peer_ids.remove(&peer_id);
         self.relay_addresses.remove(&peer_id);
         self.relay_reservations.remove(&peer_id);
         if let Some(addresses) = self.bootstrap_addresses.remove(&peer_id) {
@@ -1745,10 +1756,10 @@ async fn run_node(
                 ),
                 autonat: autonat::Behaviour::new(peer_id, autonat::Config::default()),
                 dcutr: dcutr::Behaviour::new(peer_id),
-                identify: identify::Behaviour::new(identify::Config::new(
-                    IDENTIFY_PROTOCOL.to_owned(),
-                    key.public(),
-                )),
+                identify: identify::Behaviour::new(
+                    identify::Config::new(IDENTIFY_PROTOCOL.to_owned(), key.public())
+                        .with_agent_version(format!("TheMatrix/{}", env!("CARGO_PKG_VERSION"))),
+                ),
                 relay_client,
                 relay_server: relay::Behaviour::new(peer_id, relay_config),
                 peer_admission: {
@@ -1796,6 +1807,7 @@ async fn run_node(
     }
 
     let mut bootstrap_ids = Vec::new();
+    let mut dialing_peer_ids = HashSet::<libp2p::PeerId>::new();
     let mut active_room_id: Option<String> = None;
     let mut active_room_peer_ids = HashSet::<libp2p::PeerId>::new();
     let mut active_room_peer_owners = HashMap::<libp2p::PeerId, String>::new();
@@ -1967,6 +1979,8 @@ async fn run_node(
     // enough that a peer is retried shortly after its backoff becomes ready.
     let mut reconnect_timer = tokio::time::interval(Duration::from_secs(5));
     reconnect_timer.tick().await;
+    let mut identify_push_timer = tokio::time::interval(P2P_IDENTIFY_PUSH_INTERVAL);
+    identify_push_timer.tick().await;
     // Periodic reconciliation is a safety net for state changes caused by
     // commands (room replacement, block/unblock, shutdown) as well as swarm
     // events. The Swarm's established-peer iterator is the source of truth.
@@ -2003,6 +2017,7 @@ async fn run_node(
                         swarm: &mut swarm,
                         peer_directory: &mut peer_directory,
                         bootstrap_ids: &mut bootstrap_ids,
+                                            dialing_peer_ids: &mut dialing_peer_ids,
                         bootstrap_addresses: &mut bootstrap_addresses,
                         relay_addresses: &mut relay_addresses,
                         relay_reservations: &mut relay_reservations,
@@ -2055,12 +2070,21 @@ async fn run_node(
                     &mut pending_provider_queries,
                 );
             }
+            _ = identify_push_timer.tick() => {
+                let connected = swarm.connected_peers().copied().collect::<Vec<_>>();
+                if !connected.is_empty() {
+                    let peer_count = connected.len();
+                    swarm.behaviour_mut().identify.push(connected);
+                    tracing::debug!(peer_count, interval_seconds = P2P_IDENTIFY_PUSH_INTERVAL.as_secs(),
+                        "sent Identify Push to retain idle P2P connections");
+                }
+            }
             _ = reconnect_timer.tick() => {
                 for address in peer_directory.retry_candidates(unix_time()) {
                     let Ok((_, peer_id)) = split_peer_address(&address) else { continue; };
                     if peer_id == *swarm.local_peer_id()
                         || swarm.is_connected(&peer_id)
-                        || bootstrap_ids.contains(&peer_id)
+                        || dialing_peer_ids.contains(&peer_id)
                         || !peer_is_allowed_in_active_overlay(
                             &peer_id,
                             matrix.is_some(),
@@ -2074,6 +2098,7 @@ async fn run_node(
                     match address.parse::<Multiaddr>().map_err(anyhow::Error::from).and_then(|addr| swarm.dial(addr).map_err(anyhow::Error::from)) {
                         Ok(_) => {
                             if !bootstrap_ids.contains(&peer_id) { bootstrap_ids.push(peer_id); }
+                            dialing_peer_ids.insert(peer_id);
                             peer_directory.mark_dialing(&peer_id.to_string(), unix_time());
                             info!(%peer_id, %address, "automatic P2P reconnection dial started");
                         }
@@ -3104,6 +3129,7 @@ async fn run_node(
                                             swarm: &mut swarm,
                                             peer_directory: &mut peer_directory,
                                             bootstrap_ids: &mut bootstrap_ids,
+                                            dialing_peer_ids: &mut dialing_peer_ids,
                                             bootstrap_addresses: &mut bootstrap_addresses,
                                             relay_addresses: &mut relay_addresses,
                                             relay_reservations: &mut relay_reservations,
@@ -3208,6 +3234,7 @@ async fn run_node(
                                         swarm: &mut swarm,
                                         peer_directory: &mut peer_directory,
                                         bootstrap_ids: &mut bootstrap_ids,
+                                            dialing_peer_ids: &mut dialing_peer_ids,
                                         bootstrap_addresses: &mut bootstrap_addresses,
                                         relay_addresses: &mut relay_addresses,
                                         relay_reservations: &mut relay_reservations,
@@ -3236,6 +3263,7 @@ async fn run_node(
                                         swarm: &mut swarm,
                                         peer_directory: &mut peer_directory,
                                         bootstrap_ids: &mut bootstrap_ids,
+                                            dialing_peer_ids: &mut dialing_peer_ids,
                                         bootstrap_addresses: &mut bootstrap_addresses,
                                         relay_addresses: &mut relay_addresses,
                                         relay_reservations: &mut relay_reservations,
@@ -3363,6 +3391,7 @@ async fn run_node(
                                             swarm: &mut swarm,
                                             peer_directory: &mut peer_directory,
                                             bootstrap_ids: &mut bootstrap_ids,
+                                            dialing_peer_ids: &mut dialing_peer_ids,
                                             bootstrap_addresses: &mut bootstrap_addresses,
                                             relay_addresses: &mut relay_addresses,
                                             relay_reservations: &mut relay_reservations,
@@ -3386,6 +3415,7 @@ async fn run_node(
                                             swarm: &mut swarm,
                                             peer_directory: &mut peer_directory,
                                             bootstrap_ids: &mut bootstrap_ids,
+                                            dialing_peer_ids: &mut dialing_peer_ids,
                                             bootstrap_addresses: &mut bootstrap_addresses,
                                             relay_addresses: &mut relay_addresses,
                                             relay_reservations: &mut relay_reservations,
@@ -3432,6 +3462,7 @@ async fn run_node(
                             swarm: &mut swarm,
                             peer_directory: &mut peer_directory,
                             bootstrap_ids: &mut bootstrap_ids,
+                                            dialing_peer_ids: &mut dialing_peer_ids,
                             bootstrap_addresses: &mut bootstrap_addresses,
                             relay_addresses: &mut relay_addresses,
                             relay_reservations: &mut relay_reservations,
@@ -3461,6 +3492,7 @@ async fn run_node(
                             swarm: &mut swarm,
                             peer_directory: &mut peer_directory,
                             bootstrap_ids: &mut bootstrap_ids,
+                                            dialing_peer_ids: &mut dialing_peer_ids,
                             bootstrap_addresses: &mut bootstrap_addresses,
                             relay_addresses: &mut relay_addresses,
                             relay_reservations: &mut relay_reservations,
@@ -3491,6 +3523,7 @@ async fn run_node(
                                 // the local block policy is in force.
                                 active_room_peer_ids.remove(&peer_id);
                                 bootstrap_ids.retain(|known| *known != peer_id);
+                                dialing_peer_ids.remove(&peer_id);
                                 active_room_peer_ids.remove(&peer_id);
                                 if let Some(admission) = swarm.behaviour_mut().peer_admission.as_mut() {
                                     admission.disallow_peer(peer_id);
@@ -3562,6 +3595,7 @@ async fn run_node(
                                         swarm: &mut swarm,
                                         peer_directory: &mut peer_directory,
                                         bootstrap_ids: &mut bootstrap_ids,
+                                            dialing_peer_ids: &mut dialing_peer_ids,
                                         bootstrap_addresses: &mut bootstrap_addresses,
                                         relay_addresses: &mut relay_addresses,
                                         relay_reservations: &mut relay_reservations,
@@ -3579,6 +3613,7 @@ async fn run_node(
                                             swarm: &mut swarm,
                                             peer_directory: &mut peer_directory,
                                             bootstrap_ids: &mut bootstrap_ids,
+                                            dialing_peer_ids: &mut dialing_peer_ids,
                                             bootstrap_addresses: &mut bootstrap_addresses,
                                             relay_addresses: &mut relay_addresses,
                                             relay_reservations: &mut relay_reservations,
@@ -3654,6 +3689,7 @@ async fn run_node(
                                     swarm: &mut swarm,
                                     peer_directory: &mut peer_directory,
                                     bootstrap_ids: &mut bootstrap_ids,
+                                            dialing_peer_ids: &mut dialing_peer_ids,
                                     bootstrap_addresses: &mut bootstrap_addresses,
                                     relay_addresses: &mut relay_addresses,
                                     relay_reservations: &mut relay_reservations,
@@ -3763,6 +3799,14 @@ async fn run_node(
                         established_in,
                         ..
                     } => {
+                        dialing_peer_ids.remove(&peer_id);
+                        // Inbound-first peers with an admitted directory record are
+                        // bootstrap candidates too, not just peers we dialed ourselves.
+                        if peer_directory.records().any(|record| record.peer_id == peer_id.to_string())
+                            && !bootstrap_ids.contains(&peer_id)
+                        {
+                            bootstrap_ids.push(peer_id);
+                        }
                         if !peer_is_allowed_in_active_overlay(
                             &peer_id,
                             matrix.is_some(),
@@ -3821,13 +3865,14 @@ async fn run_node(
                                 &mut pending_providers,
                                 &mut pending_provider_queries,
                             );
-                            let _ = swarm.behaviour_mut().kademlia.bootstrap();
                             info!(%peer_id, relayed = endpoint.is_relayed(), "connected to a Matrix-discovered bootstrap peer");
                         }
                     }
                     libp2p::swarm::SwarmEvent::OutgoingConnectionError { peer_id: Some(peer_id), error, .. } => {
-                        bootstrap_ids.retain(|known| *known != peer_id);
-                        peer_directory.mark_failed(&peer_id.to_string());
+                        dialing_peer_ids.remove(&peer_id);
+                        if !swarm.is_connected(&peer_id) {
+                            peer_directory.mark_failed(&peer_id.to_string());
+                        }
                         if let Err(save_error) = peer_directory.save().await { warn!(%save_error, "could not persist outgoing connection failure"); }
                         tracing::debug!(%peer_id, %error, "outgoing peer connection failed");
                     }
@@ -3870,15 +3915,16 @@ async fn run_node(
                         if !still_connected {
                             peer_health_by_id.remove(&peer_id.to_string());
                             let _ = peer_health_tx.send(peer_health_by_id.clone());
-                            bootstrap_ids.retain(|known| *known != peer_id);
+                            // A final transport close is not a trust revocation.
+                            // Keep the candidate for the retry loop; dialing state is
+                            // cleared only by ConnectionEstablished/OutgoingConnectionError.
                             connected_peer_ids.remove(&peer_id.to_string());
                             peer_directory.mark_failed(&peer_id.to_string());
                             if let Err(error) = peer_directory.save().await { warn!(%error, "could not persist peer failure"); }
                             let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
                             connected_to_bootstrap = bootstrap_ids.iter().any(|known| swarm.is_connected(known));
                             if connected_to_bootstrap {
-                                let _ = swarm.behaviour_mut().kademlia.bootstrap();
-                            }
+                                }
                         }
                         let _ = network_available_tx.send(!connected_peer_ids.is_empty());
                     }
@@ -3922,7 +3968,43 @@ async fn run_node(
                         let _ = peer_health_tx.send(peer_health_by_id.clone());
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Identify(event)) => {
-                        if let identify::Event::Received { info, .. } = *event {
+                        if let identify::Event::Received { peer_id, info, .. } = *event {
+                            info!(
+                                %peer_id,
+                                agent_version = %info.agent_version,
+                                protocol_version = %info.protocol_version,
+                                protocols = ?info.protocols,
+                                "identified remote P2P peer"
+                            );
+                            if peer_is_allowed_in_active_overlay(
+                                &peer_id, matrix.is_some(), &active_room_peer_ids, &peer_directory,
+                            ) {
+                                let mut learned_addresses = 0usize;
+                                for mut address in info.listen_addrs {
+                                    if let Some(Protocol::P2p(address_peer)) = address.iter().last() {
+                                        if address_peer != peer_id { continue; }
+                                        let _ = address.pop();
+                                    }
+                                    if address.iter().next().is_none()
+                                        || matches!(address.iter().next(), Some(Protocol::Ip4(ip)) if ip.is_unspecified())
+                                        || matches!(address.iter().next(), Some(Protocol::Ip6(ip)) if ip.is_unspecified())
+                                    {
+                                        continue;
+                                    }
+                                    let addresses = bootstrap_addresses.entry(peer_id).or_default();
+                                    if !addresses.contains(&address) {
+                                        addresses.push(address.clone());
+                                        learned_addresses += 1;
+                                    }
+                                    // Kademlia's add_address inserts inbound-first peers and
+                                    // automatically starts bootstrap for newly inserted peers.
+                                    let _ = swarm.behaviour_mut().kademlia.add_address(&peer_id, address);
+                                }
+                                if learned_addresses > 0 {
+                                    info!(%peer_id, learned_addresses,
+                                        "learned remote listen addresses for Kademlia routing");
+                                }
+                            }
                             // Identify observations are candidates. AutoNAT, not an IP lookup
                             // service, decides whether they are externally reachable.
                             swarm.behaviour_mut().autonat.probe_address(info.observed_addr.clone());

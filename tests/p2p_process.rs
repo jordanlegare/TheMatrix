@@ -29,6 +29,7 @@ use tokio::{
 };
 
 const EVENT_PREFIX: &str = "THEMATRIX_P2P_TEST_EVENT ";
+const TEST_IDENTIFY_PUSH_INTERVAL: Duration = Duration::from_secs(4);
 const FILE_TRANSFER_V3: &str = "/thematrix/file-transfer/3";
 const PROBE_CHUNK_SIZE: usize = 24 * 1024;
 const PROBE_MULTI_CHUNK_BYTES: usize = PROBE_CHUNK_SIZE * 2 + 137;
@@ -298,6 +299,25 @@ impl PeerProcess {
         }
     }
 
+    async fn assert_no_connection_close_for(
+        &mut self,
+        peer_id: &str,
+        duration: Duration,
+    ) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + duration;
+        loop {
+            match timeout_at(deadline, self.next_event()).await {
+                Ok(Ok(event)) => {
+                    if event["type"] == "connection_closed" && event["peer_id"] == peer_id {
+                        bail!("peer {peer_id} closed during the {duration:?} idle-retention window: {event}");
+                    }
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Ok(()),
+            }
+        }
+    }
+
     async fn wait_for<F>(&mut self, limit: Duration, mut predicate: F) -> Result<Value>
     where
         F: FnMut(&Value) -> bool,
@@ -427,6 +447,7 @@ async fn run_peer_process() -> Result<()> {
                 )),
             }
         })?
+        .with_swarm_config(|config| config.with_idle_connection_timeout(Duration::from_secs(10)))
         .build();
 
     if let Some(key) = persistent_provider_key.as_deref() {
@@ -483,6 +504,9 @@ async fn run_peer_process() -> Result<()> {
     let mut tcp_address: Option<String> = None;
     let mut quic_address: Option<String> = None;
     let mut ready_emitted = false;
+    let mut identify_push_enabled = false;
+    let mut identify_push_timer = tokio::time::interval(TEST_IDENTIFY_PUSH_INTERVAL);
+    identify_push_timer.tick().await;
 
     loop {
         tokio::select! {
@@ -495,6 +519,10 @@ async fn run_peer_process() -> Result<()> {
                             .parse::<Multiaddr>()
                             .context("dial command contains an invalid multiaddress")?;
                         swarm.dial(address).context("dial peer from child process")?;
+                    }
+                    "enable_identify_push" => {
+                        identify_push_enabled = true;
+                        emit(json!({"type":"identify_push_enabled"}));
                     }
                     "allow_peer" => {
                         let peer = command["peer_id"].as_str()
@@ -564,6 +592,13 @@ async fn run_peer_process() -> Result<()> {
                     }
                     "stop" => return Ok(()),
                     other => bail!("unknown child-process command: {other}"),
+                }
+            }
+            _ = identify_push_timer.tick(), if identify_push_enabled => {
+                let connected = swarm.connected_peers().copied().collect::<Vec<_>>();
+                if !connected.is_empty() {
+                    swarm.behaviour_mut().identify.push(connected);
+                    emit(json!({"type":"identify_push_sent"}));
                 }
             }
             event = swarm.select_next_some() => {
@@ -1734,6 +1769,38 @@ async fn independent_processes_establish_a_direct_quic_connection() -> Result<()
         ).is_err(),
         "modified ciphertext must fail AES-256-GCM authentication"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identify_push_retains_peer_with_default_ten_second_idle_timeout() -> Result<()> {
+    let mut listener = PeerProcess::spawn("peer", None).await?;
+    let mut dialer = PeerProcess::spawn("peer", None).await?;
+    let listener_ready = listener.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+    let dialer_ready = dialer.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+    let address = listener_ready["tcp_address"]
+        .as_str().context("legacy peer TCP address missing")?.to_owned();
+
+    dialer.send(json!({"command":"dial","address":address})).await?;
+    dialer.wait_for(Duration::from_secs(15), |event| {
+        event["type"] == "connection_established" && event["peer_id"] == listener_ready["peer_id"]
+    }).await?;
+    listener.wait_for(Duration::from_secs(15), |event| {
+        event["type"] == "connection_established" && event["peer_id"] == dialer_ready["peer_id"]
+    }).await?;
+
+    dialer.send(json!({"command":"enable_identify_push"})).await?;
+    dialer.wait_for(Duration::from_secs(5), |event| event["type"] == "identify_push_enabled").await?;
+    dialer.wait_for(Duration::from_secs(8), |event| event["type"] == "identify_push_sent").await?;
+
+    let dialer_id = dialer_ready["peer_id"].as_str().context("dialer Peer ID missing")?;
+    let listener_id = listener_ready["peer_id"].as_str().context("listener Peer ID missing")?;
+    let (listener_result, dialer_result) = tokio::join!(
+        listener.assert_no_connection_close_for(dialer_id, Duration::from_secs(25)),
+        dialer.assert_no_connection_close_for(listener_id, Duration::from_secs(25)),
+    );
+    listener_result?;
+    dialer_result?;
     Ok(())
 }
 
