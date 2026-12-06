@@ -54,6 +54,10 @@ const FALLBACK_SEND_COOLDOWN: Duration = Duration::from_secs(30);
 const FALLBACK_ACK_RETRY_DELAY: Duration = Duration::from_secs(10);
 const MAX_FALLBACK_ACKNOWLEDGEMENTS: usize = 10_000;
 const MAX_PROVIDER_DISCOVERY_QUERIES: usize = 32;
+// Keep a sparse, bounded set of idle room connections instead of building an
+// all-to-all mesh. File providers are dialed on demand by request-response.
+const MAX_ROOM_PEER_CONNECTIONS: usize = 32;
+const MAX_RECONNECT_PEERS_PER_TICK: usize = 32;
 // Keep admitted room peers and explicit local bootstraps available between transfers.
 // Membership, lease, room-switch, and block revocation paths close them immediately.
 const P2P_IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
@@ -99,7 +103,6 @@ const FILE_TRANSFER_PROTOCOL_V2: &str = "/thematrix/file-transfer/2";
 const FILE_TRANSFER_PROTOCOL_V3: &str = "/thematrix/file-transfer/3";
 const RECIPIENT_PROGRESS_PROTOCOL: &str = "/thematrix/transfer-progress/1.0.0";
 const RECIPIENT_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
-const MAX_AUTHORIZED_RECIPIENTS_PER_TRANSFER: usize = 256;
 fn default_file_protocol_version() -> u8 { 2 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1683,7 +1686,16 @@ impl BootstrapRouting<'_> {
             }
         }
 
-        if !self.swarm.is_connected(&peer_id) && !self.dialing_peer_ids.contains(&peer_id) {
+        let connected_room_peers = self.swarm.connected_peers()
+            .filter(|known| self.peer_directory.is_room_trusted(&known.to_string()))
+            .count();
+        let dialing_room_peers = self.dialing_peer_ids.iter()
+            .filter(|known| self.peer_directory.is_room_trusted(&known.to_string()))
+            .count();
+        if connected_room_peers + dialing_room_peers < MAX_ROOM_PEER_CONNECTIONS
+            && !self.swarm.is_connected(&peer_id)
+            && !self.dialing_peer_ids.contains(&peer_id)
+        {
             for (address, _) in &parsed {
                 match self.swarm.dial(address.parse::<Multiaddr>()
                     .context("invalid signed Matrix bootstrap address")?)
@@ -2407,7 +2419,13 @@ async fn run_node(
                 }
             }
             _ = reconnect_timer.tick() => {
-                for address in peer_directory.retry_candidates(unix_time()) {
+                let mut connected_room_peers = swarm.connected_peers()
+                    .filter(|peer| peer_directory.is_room_trusted(&peer.to_string()))
+                    .count();
+                let mut dialing_room_peers = dialing_peer_ids.iter()
+                    .filter(|peer| peer_directory.is_room_trusted(&peer.to_string()))
+                    .count();
+                for address in peer_directory.retry_candidates(unix_time(), MAX_RECONNECT_PEERS_PER_TICK) {
                     let Ok((_, peer_id)) = split_peer_address(&address) else { continue; };
                     if peer_id == *swarm.local_peer_id()
                         || swarm.is_connected(&peer_id)
@@ -2421,11 +2439,18 @@ async fn run_node(
                     {
                         continue;
                     }
+                    let is_room_peer = peer_directory.is_room_trusted(&peer_id.to_string());
+                    if is_room_peer
+                        && connected_room_peers + dialing_room_peers >= MAX_ROOM_PEER_CONNECTIONS
+                    {
+                        continue;
+                    }
                     tracing::debug!(%peer_id, %address, "retrying admitted disconnected peer from its saved address");
                     match address.parse::<Multiaddr>().map_err(anyhow::Error::from).and_then(|addr| swarm.dial(addr).map_err(anyhow::Error::from)) {
                         Ok(_) => {
                             if !bootstrap_ids.contains(&peer_id) { bootstrap_ids.push(peer_id); }
                             dialing_peer_ids.insert(peer_id);
+                            if is_room_peer { dialing_room_peers += 1; }
                             peer_directory.mark_dialing(&peer_id.to_string(), unix_time());
                             info!(%peer_id, %address, "automatic P2P reconnection dial started");
                         }
@@ -5213,9 +5238,7 @@ async fn run_node(
                                 let response = serve_file_request(&provided_files, peer, request).await;
                                 if response.error.is_none() {
                                     let recipients = authorized_recipients.entry(transfer_id).or_default();
-                                    if recipients.len() < MAX_AUTHORIZED_RECIPIENTS_PER_TRANSFER {
-                                        recipients.insert(peer);
-                                    }
+                                    recipients.insert(peer);
                                 }
                                 let _ = swarm.behaviour_mut().file_transfer.send_response(channel, response);
                             }
