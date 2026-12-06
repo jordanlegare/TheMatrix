@@ -4805,17 +4805,6 @@ async fn run_node(
                             }
                         }
                     }
-                    libp2p::swarm::SwarmEvent::ListenerError { listener_id, error } => {
-                        if let Some(relay_peer_id) = relay_reservation_listeners.remove(&listener_id) {
-                            relay_reservations.remove(&relay_peer_id);
-                            accepted_relay_reservations.remove(&relay_peer_id);
-                            warn!(%relay_peer_id, %error, "Circuit Relay v2 listener failed; recovery scheduled");
-                            if active_relay_peer == Some(relay_peer_id) {
-                                active_relay_peer = None;
-                                active_relay_address = None;
-                            }
-                        }
-                    }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Dcutr(event)) => {
                         match event.result {
                             Ok(connection_id) => info!(peer = %event.remote_peer_id, ?connection_id, "DCUtR established a direct connection"),
