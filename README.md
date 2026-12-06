@@ -27,8 +27,8 @@ TheMatrix is a Rust desktop application for sharing files through end-to-end enc
 - An opt-in automatic-download setting. It is off on a fresh installation and the preference is saved locally.
 - Automatic startup of the libp2p discovery worker after a room is selected.
 - Kademlia provider discovery, TCP and QUIC transports, AutoNAT reachability checks, Circuit Relay v2, and DCUtR hole punching.
-- Admitted P2P peers are retained between transfers while their room/local trust remains valid. A 15-second libp2p ping health check reports RTT and retires unresponsive connections after consecutive failures; the Network window reflects live status and route health.
-- A dedicated libp2p `/thematrix/transfer-progress/1.0.0` request-response protocol reports recipient download progress directly to authenticated seeders. Reports are accepted only from peers that have successfully requested chunks for that exact shared manifest, are checked against the manifest's filename and size, throttled to one update per second per transfer/provider, and kept out of Kademlia and Matrix room events. The Downloads window keeps separate progress rows per `(transfer, recipient Peer ID)`.
+- The signed room peer directory has no fixed 2,000-peer ceiling. To avoid an all-to-all connection mesh, each client maintains a bounded working set of up to 32 idle room-peer connections and relay reservations; additional room peers remain discoverable and are connected to on demand when selected as file providers. Reconnect work is processed in bounded batches so a large room snapshot cannot monopolize the DHT event loop. The 32-peer working set is an operational connection budget, not a room-membership limit.
+- A dedicated libp2p `/thematrix/transfer-progress/1.0.0` request-response protocol reports recipient download progress directly to authenticated seeders. Reports are accepted only from peers that have successfully requested chunks for that exact shared manifest, are checked against the manifest's filename and size, throttled to one update per second per transfer/provider, and kept out of Kademlia and Matrix room events. Recipient tracking has no fixed 256-recipient ceiling; the Downloads window keeps separate progress rows per `(transfer, recipient Peer ID)`.
 - Streaming P2P protocol v3 with independently authenticated 24 KiB chunks, disk-backed receive state, restart resume, and adaptive multi-provider scheduling. Every discovered provider can contribute concurrently (there is no four-seeder transfer cap); per-provider EWMA throughput controls up to eight in-flight four-chunk request windows, so faster seeders receive a larger share while slower peers retain a low-impact baseline.
 - The Downloads swarm inventory lists every peer-shared offer in the selected room, shows Kademlia provider Peer IDs mapped to Matrix users where possible, and indicates whether each provider currently has a live connection.
 - Same-session recovery controls: provider searches can be repeated, failed downloads can be retried, and active P2P downloads can be cancelled. If every currently known provider becomes unreachable during a transfer, the worker retains authenticated, checkpointed chunks and performs bounded Kademlia rediscovery before reporting failure or starting the configured Matrix fallback. Cancelling removes queued work and ignores late provider responses while retaining authenticated, durably checkpointed v3 chunks for a later retry. Automatic replay suppression is bounded to the current worker session; an explicit retry starts the transfer again.
@@ -55,6 +55,23 @@ The application presents one active Matrix room at a time. A restored Matrix ses
 9. Use **Network** to inspect peer connectivity, add a trusted bootstrap multiaddress, or block/unblock a peer. Use **Activity** to review recent operations and export diagnostics.
 
 This is a pre-release workflow: provider availability, direct connectivity, and relay reachability depend on other peers and the network path. A listed provider is not a guarantee that a transfer will succeed.
+
+## Room and peer scalability
+
+A Matrix room is the shared membership, authorization, and chat space; it is not implemented as a full-mesh libp2p network. A full mesh would require every client to maintain a direct connection to every other client, causing connection state and network overhead to grow approximately quadratically as membership increases. TheMatrix therefore keeps the signed peer directory for the selected room, but maintains only a bounded set of idle room-peer connections. Other peers remain eligible for Kademlia discovery and are dialed when a transfer actually needs them. This keeps room membership and chat independent from the number of simultaneously open P2P sockets.
+
+The default idle room-peer connection and relay-reservation budget is 32 per client. Reconnect work is limited to batches of 32 candidate peers per timer pass. These are local resource budgets, not limits on Matrix room membership, chat participants, peer announcements, or the number of providers that can contribute to a transfer. A provider can be connected on demand for an active transfer even when it is outside the idle working set.
+
+P2P download concurrency is intentionally conservative by default and can be raised per client with environment variables:
+
+| Variable | Default | Accepted range | Purpose |
+| --- | ---: | ---: | --- |
+| `THEMATRIX_MAX_ACTIVE_P2P_DOWNLOADS` | 4 | 1–4,096 | Maximum active or starting P2P downloads per client |
+| `THEMATRIX_MAX_QUEUED_P2P_DOWNLOADS` | 256 | 1–1,000,000 | Maximum waiting P2P downloads per client |
+
+For example, a machine with sufficient CPU, memory, disk I/O, and network capacity can set `THEMATRIX_MAX_ACTIVE_P2P_DOWNLOADS=16` and `THEMATRIX_MAX_QUEUED_P2P_DOWNLOADS=4096` before launching TheMatrix. Increasing these values does not increase the capacity of the Matrix homeserver, the local network, or remote seeders; benchmark the target deployment before raising them substantially.
+
+There is no literal unlimited capacity. Matrix homeserver policy and resources, peer bandwidth, operating-system socket limits, memory, disk throughput, and the local CPU remain finite. The scalable design target is to avoid arbitrary room-member ceilings and all-to-all P2P connections, while keeping per-client work bounded and configurable.
 
 ## How file sharing works
 
