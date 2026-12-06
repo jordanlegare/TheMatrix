@@ -20,10 +20,10 @@ jobs:
       - name: Compile
         run: cargo check --all-targets
       - name: Unit tests
-        run: cargo test --bins
+        run: cargo test --features process-test --bins
       - name: Build process and NAT integration images
         run: |
-          test_binary="$(cargo test --test p2p_process --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .target.name == "p2p_process" and .executable != null) | .executable' | tail -n 1)"
+          test_binary="$(cargo test --features process-test --test p2p_process --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .target.name == "p2p_process" and .executable != null) | .executable' | tail -n 1)"
           test -n "$test_binary"
           mkdir -p target/p2p-process
           install -m 0755 "$test_binary" target/p2p-process/p2p_process
@@ -33,6 +33,6 @@ jobs:
         env:
           THEMATRIX_P2P_TEST_DOCKER_IMAGE: thematrix-p2p-process:ci
           THEMATRIX_NAT_ROUTER_IMAGE: thematrix-nat-router:ci
-        run: timeout --signal=TERM --kill-after=30s 12m cargo test --test p2p_process -- --test-threads=1 --nocapture
+        run: timeout --signal=TERM --kill-after=30s 12m cargo test --features process-test --test p2p_process -- --test-threads=1 --nocapture
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
