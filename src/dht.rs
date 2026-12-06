@@ -3585,6 +3585,9 @@ async fn run_node(
                                             bootstrap_addresses: &mut bootstrap_addresses,
                                             relay_addresses: &mut relay_addresses,
                                             relay_reservations: &mut relay_reservations,
+                            accepted_relay_reservations: &mut accepted_relay_reservations,
+                            active_relay_peer: &mut active_relay_peer,
+                            active_relay_address: &mut active_relay_address,
                                         }).withdraw_room_peer(peer_id);
                                         if removed {
                                             provider_peers_tx.send_modify(|snapshot| {
@@ -3695,6 +3698,9 @@ async fn run_node(
                                         bootstrap_addresses: &mut bootstrap_addresses,
                                         relay_addresses: &mut relay_addresses,
                                         relay_reservations: &mut relay_reservations,
+                            accepted_relay_reservations: &mut accepted_relay_reservations,
+                            active_relay_peer: &mut active_relay_peer,
+                            active_relay_address: &mut active_relay_address,
                                     }).withdraw_room_peer(peer_id);
                                     if removed {
                                         info!(
@@ -3729,6 +3735,9 @@ async fn run_node(
                                         bootstrap_addresses: &mut bootstrap_addresses,
                                         relay_addresses: &mut relay_addresses,
                                         relay_reservations: &mut relay_reservations,
+                            accepted_relay_reservations: &mut accepted_relay_reservations,
+                            active_relay_peer: &mut active_relay_peer,
+                            active_relay_address: &mut active_relay_address,
                                     }).replace_room_announcement(&announcement, now);
                                     match applied {
                                         Ok(Some(peer_id)) => {
@@ -3874,6 +3883,9 @@ async fn run_node(
                                             bootstrap_addresses: &mut bootstrap_addresses,
                                             relay_addresses: &mut relay_addresses,
                                             relay_reservations: &mut relay_reservations,
+                            accepted_relay_reservations: &mut accepted_relay_reservations,
+                            active_relay_peer: &mut active_relay_peer,
+                            active_relay_address: &mut active_relay_address,
                                         }).replace_room_announcement(&announcement, unix_time());
                                         match applied {
                                             Ok(Some(peer_id)) => {
@@ -3918,6 +3930,9 @@ async fn run_node(
                                             bootstrap_addresses: &mut bootstrap_addresses,
                                             relay_addresses: &mut relay_addresses,
                                             relay_reservations: &mut relay_reservations,
+                            accepted_relay_reservations: &mut accepted_relay_reservations,
+                            active_relay_peer: &mut active_relay_peer,
+                            active_relay_address: &mut active_relay_address,
                                         }.withdraw_room_peer(peer_id);
                                         if removed {
                                             provider_peers_tx.send_modify(|snapshot| {
@@ -3968,6 +3983,9 @@ async fn run_node(
                             bootstrap_addresses: &mut bootstrap_addresses,
                             relay_addresses: &mut relay_addresses,
                             relay_reservations: &mut relay_reservations,
+                            accepted_relay_reservations: &mut accepted_relay_reservations,
+                            active_relay_peer: &mut active_relay_peer,
+                            active_relay_address: &mut active_relay_address,
                         }.add_address(&address, discovery::ANNOUNCEMENT_TTL_SECS, true);
                         match result {
                             Ok(true) => {
@@ -3998,6 +4016,9 @@ async fn run_node(
                             bootstrap_addresses: &mut bootstrap_addresses,
                             relay_addresses: &mut relay_addresses,
                             relay_reservations: &mut relay_reservations,
+                            accepted_relay_reservations: &mut accepted_relay_reservations,
+                            active_relay_peer: &mut active_relay_peer,
+                            active_relay_address: &mut active_relay_address,
                         }.add_address(&address, discovery::ANNOUNCEMENT_TTL_SECS, false);
                         match result {
                             Ok(true) => {
@@ -4106,6 +4127,9 @@ async fn run_node(
                                         bootstrap_addresses: &mut bootstrap_addresses,
                                         relay_addresses: &mut relay_addresses,
                                         relay_reservations: &mut relay_reservations,
+                            accepted_relay_reservations: &mut accepted_relay_reservations,
+                            active_relay_peer: &mut active_relay_peer,
+                            active_relay_address: &mut active_relay_address,
                                     }.replace_room_announcement(&announcement, unix_time())?;
                                     if restored.is_some() {
                                         active_room_peer_ids.insert(peer_id);
@@ -4124,6 +4148,9 @@ async fn run_node(
                                             bootstrap_addresses: &mut bootstrap_addresses,
                                             relay_addresses: &mut relay_addresses,
                                             relay_reservations: &mut relay_reservations,
+                            accepted_relay_reservations: &mut accepted_relay_reservations,
+                            active_relay_peer: &mut active_relay_peer,
+                            active_relay_address: &mut active_relay_address,
                                         }.add_address(
                                             &address,
                                             discovery::ANNOUNCEMENT_TTL_SECS,
@@ -4200,6 +4227,9 @@ async fn run_node(
                                     bootstrap_addresses: &mut bootstrap_addresses,
                                     relay_addresses: &mut relay_addresses,
                                     relay_reservations: &mut relay_reservations,
+                            accepted_relay_reservations: &mut accepted_relay_reservations,
+                            active_relay_peer: &mut active_relay_peer,
+                            active_relay_address: &mut active_relay_address,
                                 }).withdraw_room_peer(peer_id);
                                 if removed {
                                     provider_peers_tx.send_modify(|snapshot| {
