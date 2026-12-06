@@ -5027,18 +5027,15 @@ fn start_next_batch(
         *active_by_provider.entry(request.provider).or_default() += 1;
     }
 
-    loop {
-        // There is deliberately no transfer-wide four-provider ceiling. All
-        // discovered providers receive work; only each provider's adaptive
-        // in-flight window is bounded.
-        let Some(provider_offset) = next_available_provider_offset(
-            &state.providers,
-            state.provider_index,
-            &active_by_provider,
-            &request_limits,
-        ) else {
-            break;
-        };
+    // There is deliberately no transfer-wide four-provider ceiling. All
+    // discovered providers receive work; only each provider's adaptive
+    // in-flight window is bounded.
+    while let Some(provider_offset) = next_available_provider_offset(
+        &state.providers,
+        state.provider_index,
+        &active_by_provider,
+        &request_limits,
+    ) {
         let provider = state.providers[provider_offset];
 
         let Some(first_chunk) = (state.next_chunk..state.offer.total_chunks)
