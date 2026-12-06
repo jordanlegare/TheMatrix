@@ -556,9 +556,27 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         Message::SeedingStopped { transfer_id, result } => {
             state.stopping_seed_ids.remove(&transfer_id);
             match result {
-                Ok(true) => state.set_status(
-                    "Stopped seeding this download. The plaintext file remains in your Downloads folder.".to_owned()
-                ),
+                Ok(true) => {
+                    let cancelled_upload = if let Some(progress) = state.transfer_queue.iter_mut().rev().find(|progress| {
+                        progress.transfer_id == transfer_id
+                            && progress.direction == TransferDirection::Outgoing
+                            && progress.phase != TransferPhase::Complete
+                    }) {
+                        progress.phase = TransferPhase::Cancelled;
+                        true
+                    } else {
+                        false
+                    };
+                    if cancelled_upload {
+                        state.set_status(
+                            "Outgoing P2P upload cancelled. The local source file remains untouched.".to_owned()
+                        );
+                    } else {
+                        state.set_status(
+                            "Stopped seeding this download. The plaintext file remains in your Downloads folder.".to_owned()
+                        );
+                    }
+                }
                 Ok(false) => state.set_status(
                     "This download is no longer registered as a local seed.".to_owned()
                 ),
@@ -2427,7 +2445,7 @@ fn format_duration(seconds: u64) -> String {
 }
 
 fn is_active_transfer_phase(phase: TransferPhase) -> bool {
-    matches!(phase, TransferPhase::Preparing | TransferPhase::Transferring)
+    matches!(phase, TransferPhase::Preparing | TransferPhase::Transferring | TransferPhase::Offered)
 }
 
 /// A failed or exhausted lookup can always be restarted with a manual request.
@@ -2547,6 +2565,13 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
             {
                 button("Cancel")
                     .on_press(Message::CancelDownload(item.transfer_id.clone()))
+                    .into()
+            } else if item.direction == TransferDirection::Outgoing
+                && item.phase == TransferPhase::Offered
+                && seeded_files.iter().any(|seeded| seeded.transfer_id == item.transfer_id)
+            {
+                button("Cancel upload")
+                    .on_press(Message::StopSeeding(item.transfer_id.clone()))
                     .into()
             } else {
                 space().width(Length::Fixed(0.0)).into()
@@ -3124,6 +3149,7 @@ mod downloads_tests {
         assert!(!is_active_transfer_phase(TransferPhase::DiscoveryFailed));
         assert!(is_active_transfer_phase(TransferPhase::Preparing));
         assert!(is_active_transfer_phase(TransferPhase::Transferring));
+        assert!(is_active_transfer_phase(TransferPhase::Offered));
         assert!(!is_active_transfer_phase(TransferPhase::Available));
     }
 
