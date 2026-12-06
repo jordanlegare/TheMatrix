@@ -574,7 +574,7 @@ fn remove_provider_peer_from_snapshot(
     peer_id: &str,
 ) {
     for providers in snapshot.values_mut() {
-        providers.retain(|provider| provider != peer_id);
+        providers.retain(|provider| provider.as_str() != peer_id);
     }
 }
 
@@ -587,9 +587,9 @@ fn removing_a_peer_prunes_its_provider_record_from_every_offer() {
         ("file-c".to_owned(), vec!["peer-c".to_owned()]),
     ]);
     remove_provider_peer_from_snapshot(&mut snapshot, "peer-a");
-    assert_eq!(snapshot["file-a"], vec!["peer-b"]);
+    assert_eq!(snapshot["file-a"], vec!["peer-b".to_owned()]);
     assert!(snapshot["file-b"].is_empty());
-    assert_eq!(snapshot["file-c"], vec!["peer-c"]);
+    assert_eq!(snapshot["file-c"], vec!["peer-c".to_owned()]);
 }
 
 fn clear_network_watch_state(
