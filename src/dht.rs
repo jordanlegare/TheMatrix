@@ -52,6 +52,9 @@ const FALLBACK_SEND_COOLDOWN: Duration = Duration::from_secs(30);
 const FALLBACK_ACK_RETRY_DELAY: Duration = Duration::from_secs(10);
 const MAX_FALLBACK_ACKNOWLEDGEMENTS: usize = 10_000;
 const MAX_PROVIDER_DISCOVERY_QUERIES: usize = 32;
+// Keep healthy room peers available between transfers instead of letting libp2p's
+// 10-second default idle timeout churn the overlay after discovery completes.
+const P2P_IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Resolve the configured TCP/UDP listener port once at startup.
 pub fn configured_listen_port() -> u16 {
@@ -1691,6 +1694,9 @@ async fn run_node(
                 },
             }
         })?
+        .with_swarm_config(|config| {
+            config.with_idle_connection_timeout(P2P_IDLE_CONNECTION_TIMEOUT)
+        })
         .build();
 
     swarm.behaviour_mut().kademlia.set_mode(Some(kad::Mode::Client));
@@ -3748,8 +3754,20 @@ async fn run_node(
                     libp2p::swarm::SwarmEvent::ConnectionClosed {
                         peer_id,
                         connection_id,
-                        ..
+                        endpoint,
+                        num_established,
+                        cause,
                     } => {
+                        // libp2p reports None for a clean active close (including
+                        // idle-timeout expiry); Some(cause) identifies a transport/
+                        // protocol failure. Keep this detail in the Activity log.
+                        tracing::info!(
+                            %peer_id,
+                            ?endpoint,
+                            num_established,
+                            ?cause,
+                            "P2P connection closed"
+                        );
                         let preferred = peer_connection_routes
                             .get_mut(&peer_id)
                             .and_then(|routes| {

@@ -25,6 +25,8 @@ A signed announcement from a sender who is currently joined in the selected room
 
 Disconnected peers are retried with bounded exponential backoff (starting at five seconds and capped at five minutes), plus deterministic per-peer jitter. A successful dial is temporarily marked in-flight to prevent repeated dials on every retry tick. Outgoing dial errors and final connection closures update the retry schedule.
 
+Healthy P2P connections are retained for up to **five minutes while completely idle**. libp2p 0.56 defaults this timeout to 10 seconds; without an override, otherwise healthy peers can appear to connect and then disappear shortly after their discovery and request/response streams finish. Active streams keep the connection in use beyond the idle grace period. A connection-close event is also written to the Activity log with its endpoint, remaining connection count, and libp2p close cause (when present), so clean/idle closure can be distinguished from transport or protocol errors.
+
 All active room-announced peers can be added to the Kademlia address book. Each successful connection to a discovered bootstrap candidate triggers a Kademlia bootstrap query. The Network window also accepts a pasted multiaddress so an operator can manually add a bootstrap peer. The local advertised multiaddress remains selectable for sharing.
 
 The application does not hard-code a public bootstrap service. A room member is a candidate; Kademlia server mode and provider publication continue to depend on the existing AutoNAT/relay reachability rules.
