@@ -1510,7 +1510,7 @@ struct BootstrapRouting<'a> {
     accepted_relay_reservations: &'a mut HashSet<libp2p::PeerId>,
     active_relay_peer: &'a mut Option<libp2p::PeerId>,
     active_relay_address: &'a mut Option<Multiaddr>,
-    relay_reservation_listeners: &'a mut HashMap<libp2p::swarm::ListenerId, libp2p::PeerId>,
+    relay_reservation_listeners: &'a mut HashMap<libp2p::core::transport::ListenerId, libp2p::PeerId>,
 }
 
 impl BootstrapRouting<'_> {
@@ -2027,7 +2027,7 @@ async fn run_node(
     // Swarm listener lifecycle events identify reservations that need retry.
     let mut relay_reservations = HashSet::new();
     let mut accepted_relay_reservations = HashSet::new();
-    let mut relay_reservation_listeners = HashMap::<libp2p::swarm::ListenerId, libp2p::PeerId>::new();
+    let mut relay_reservation_listeners = HashMap::<libp2p::core::transport::ListenerId, libp2p::PeerId>::new();
     let mut active_relay_peer: Option<libp2p::PeerId> = None;
     let mut active_relay_address: Option<Multiaddr> = None;
     let mut public_address_announced = false;
