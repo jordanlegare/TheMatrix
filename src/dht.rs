@@ -5540,6 +5540,53 @@ fn retry_provider(
     }
 }
 
+fn valid_recipient_progress(shared: &SharedFile, request: &RecipientProgressRequest) -> bool {
+    request.transfer_id == shared.offer.transfer_id
+        && request.filename == shared.offer.filename
+        && request.total_bytes == shared.offer.total_bytes
+        && request.completed_bytes <= request.total_bytes
+        && (!request.complete || request.completed_bytes == request.total_bytes)
+}
+
+#[cfg(test)]
+#[test]
+fn recipient_progress_is_bound_to_the_shared_manifest() {
+    let offer = FileOffer {
+        protocol_version: 3,
+        transfer_id: "transfer-1".to_owned(),
+        origin_room_id: Some("!room:example.org".to_owned()),
+        filename: "payload.bin".to_owned(),
+        total_bytes: 100,
+        encrypted_bytes: 116,
+        total_chunks: 1,
+        sha256: "a".repeat(64),
+        key_b64: "key".to_owned(),
+        nonce_b64: "nonce".to_owned(),
+        capability_b64: "capability".to_owned(),
+    };
+    let shared = SharedFile { offer, path: PathBuf::from("unused") };
+    let valid = RecipientProgressRequest {
+        transfer_id: "transfer-1".to_owned(),
+        filename: "payload.bin".to_owned(),
+        completed_bytes: 50,
+        total_bytes: 100,
+        complete: false,
+    };
+    assert!(valid_recipient_progress(&shared, &valid));
+    let mut invalid = valid.clone();
+    invalid.transfer_id = "another-transfer".to_owned();
+    assert!(!valid_recipient_progress(&shared, &invalid));
+    let mut invalid = valid.clone();
+    invalid.total_bytes = 101;
+    assert!(!valid_recipient_progress(&shared, &invalid));
+    let mut invalid = valid.clone();
+    invalid.completed_bytes = 101;
+    assert!(!valid_recipient_progress(&shared, &invalid));
+    let mut invalid = valid;
+    invalid.complete = true;
+    assert!(!valid_recipient_progress(&shared, &invalid));
+}
+
 async fn serve_file_request(
     files: &HashMap<String, SharedFile>,
     peer: libp2p::PeerId,
