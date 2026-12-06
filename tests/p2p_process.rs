@@ -2042,7 +2042,7 @@ async fn production_workers_restart_resume_and_reseed_across_processes() -> Resu
     restarted_receiver.send(json!({"command":"download","offer":offer})).await?;
 
     let mut observed_resume = false;
-    let completion = timeout(Duration::from_secs(300), async {
+    let _completion = timeout(Duration::from_secs(300), async {
         loop {
             let event = restarted_receiver.next_event().await?;
             if event["type"] == "transfer"
@@ -2093,7 +2093,7 @@ async fn production_workers_restart_resume_and_reseed_across_processes() -> Resu
     })).await?;
     restarted_receiver.wait_for(Duration::from_secs(15), |event| event["type"] == "bootstrap_added").await?;
     third.send(json!({"command":"download","offer":offer})).await?;
-    let third_complete = third.wait_for(Duration::from_secs(300), |event| {
+    third.wait_for(Duration::from_secs(300), |event| {
         event["type"] == "transfer"
             && event["transfer_id"] == transfer_id
             && event["phase"] == "complete"
