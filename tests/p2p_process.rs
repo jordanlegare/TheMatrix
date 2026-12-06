@@ -376,6 +376,7 @@ impl ProductionWorkerProcess {
             .env("THEMATRIX_PROCESS_TEST_DOWNLOADS_DIR", downloads_dir)
             .env("THEMATRIX_PROCESS_TEST_LISTEN_PORT", listen_port.to_string())
             .env("THEMATRIX_TEST_RESUME_CHECKPOINT_BYTES", "49152")
+            .env("THEMATRIX_PROCESS_TEST_FORCE_KADEMLIA_SERVER", "1")
             .env("THEMATRIX_ENABLE_IPV6", "0")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
