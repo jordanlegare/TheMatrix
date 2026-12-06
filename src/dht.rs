@@ -1561,7 +1561,9 @@ impl BootstrapRouting<'_> {
                     *self.active_relay_address = None;
                 }
             }
-            if !self.relay_reservations.contains(&peer_id) {
+            if !self.relay_reservations.contains(&peer_id)
+                && self.relay_reservations.len() < MAX_ROOM_PEER_CONNECTIONS
+            {
                 match self.swarm.listen_on(relay_address.with(Protocol::P2pCircuit)) {
                     Ok(listener_id) => {
                         self.relay_reservations.insert(peer_id);
@@ -2303,9 +2305,11 @@ async fn run_node(
                         }
                     }
                 }
+                let relay_slots = MAX_ROOM_PEER_CONNECTIONS.saturating_sub(relay_reservations.len());
                 let retry_peers: Vec<(libp2p::PeerId, Multiaddr)> = relay_addresses
                     .iter()
                     .filter(|(peer_id, _)| !relay_reservations.contains(*peer_id))
+                    .take(relay_slots)
                     .map(|(peer_id, address)| (*peer_id, address.clone()))
                     .collect();
                 for (peer_id, relay_address) in retry_peers {
@@ -2419,7 +2423,7 @@ async fn run_node(
                 }
             }
             _ = reconnect_timer.tick() => {
-                let mut connected_room_peers = swarm.connected_peers()
+                let connected_room_peers = swarm.connected_peers()
                     .filter(|peer| peer_directory.is_room_trusted(&peer.to_string()))
                     .count();
                 let mut dialing_room_peers = dialing_peer_ids.iter()
