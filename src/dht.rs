@@ -2467,7 +2467,15 @@ async fn run_node(
                 let mut dialing_room_peers = dialing_peer_ids.iter()
                     .filter(|peer| peer_directory.is_room_trusted(&peer.to_string()))
                     .count();
-                for address in peer_directory.retry_candidates(unix_time(), MAX_RECONNECT_PEERS_PER_TICK) {
+                let reconnect_exclusions = swarm.connected_peers()
+                    .map(ToString::to_string)
+                    .chain(dialing_peer_ids.iter().map(ToString::to_string))
+                    .collect::<HashSet<_>>();
+                for address in peer_directory.retry_candidates_excluding(
+                    unix_time(),
+                    MAX_RECONNECT_PEERS_PER_TICK,
+                    &reconnect_exclusions,
+                ) {
                     let Ok((_, peer_id)) = split_peer_address(&address) else { continue; };
                     if peer_id == *swarm.local_peer_id()
                         || swarm.is_connected(&peer_id)
