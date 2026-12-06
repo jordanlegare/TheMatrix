@@ -6198,6 +6198,7 @@ static TEST_SKIP_EXTERNAL_IP_LOOKUP: std::sync::atomic::AtomicBool =
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::engine::general_purpose::STANDARD;
     use base64::Engine as _;
     use sha2::Digest as _;
     use std::collections::{HashMap, HashSet};
