@@ -5818,7 +5818,11 @@ fn release_failed_provider(
     state: &mut DownloadState,
     pending: &mut HashMap<request_response::OutboundRequestId, PendingFileRequest>,
     failed_provider: libp2p::PeerId,
+    failed_range: (u32, u32),
 ) {
+    for index in failed_range.0..failed_range.0.saturating_add(failed_range.1) {
+        state.in_flight_chunks.remove(&index);
+    }
     state.providers.retain(|provider| *provider != failed_provider);
     state.provider_addresses.remove(&failed_provider);
     state.provider_throughput.remove(&failed_provider);
@@ -5854,7 +5858,12 @@ fn retry_provider(
         for index in failed_request.first_chunk..failed_request.first_chunk.saturating_add(failed_request.chunk_count) {
             state.in_flight_chunks.remove(&index);
         }
-        release_failed_provider(state, pending, failed_provider);
+        release_failed_provider(
+            state,
+            pending,
+            failed_provider,
+            (failed_request.first_chunk, failed_request.chunk_count),
+        );
 
         if !state.providers.is_empty() {
             let _ = context.updates.send(format!(
@@ -5944,26 +5953,9 @@ fn failed_provider_releases_in_flight_chunks_without_discarding_verified_chunks(
         resume_files: None,
         manual: true,
     };
-    let failed_request_id = request_response::OutboundRequestId::new(1);
-    let alternate_request_id = request_response::OutboundRequestId::new(2);
-    let mut pending = HashMap::from([
-        (failed_request_id, PendingFileRequest {
-            transfer_id: state.offer.transfer_id.clone(),
-            provider: failed,
-            first_chunk: 1,
-            chunk_count: 1,
-            started_at: Instant::now(),
-        }),
-        (alternate_request_id, PendingFileRequest {
-            transfer_id: state.offer.transfer_id.clone(),
-            provider: alternate,
-            first_chunk: 2,
-            chunk_count: 1,
-            started_at: Instant::now(),
-        }),
-    ]);
+    let mut pending = HashMap::new();
 
-    release_failed_provider(&mut state, &mut pending, failed);
+    release_failed_provider(&mut state, &mut pending, failed, (1, 1));
 
     assert_eq!(state.providers, vec![alternate]);
     assert!(!state.provider_addresses.contains_key(&failed));
