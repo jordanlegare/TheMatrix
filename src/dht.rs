@@ -4619,7 +4619,7 @@ async fn run_node(
                     )) => {
                         relay_reservations.remove(&relay_peer_id);
                         accepted_relay_reservations.remove(&relay_peer_id);
-                        warn!(%relay_peer_id, %error, "Circuit Relay v2 reservation denied; it will be retried");
+                        warn!(%relay_peer_id, ?error, "Circuit Relay v2 reservation denied; it will be retried");
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::RelayClient(
                         relay::client::Event::ReservationClosed { relay_peer_id, error },
