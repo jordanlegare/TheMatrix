@@ -7524,15 +7524,35 @@ mod tests {
         listener.local_addr().expect("read ephemeral port").port()
     }
 
+    async fn wait_for_test_listener(port: u16) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let Ok(stream) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                    drop(stream);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .with_context(|| format!("production DHT TCP listener on port {port} did not become ready"))
+    }
+
     async fn wait_for_test_peer(handle: &DhtHandle, peer_id: &str) -> Result<()> {
+        let mut errors = handle.subscribe_errors();
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
+                if let Some(error) = errors.borrow().clone() {
+                    bail!("production DHT worker stopped before connecting: {error}");
+                }
                 if handle.connected_peer_ids().contains(peer_id) {
-                    return;
+                    return Ok(());
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-        }).await.context("timed out waiting for production DHT peer connection")
+        })
+        .await
+        .context("timed out waiting for production DHT peer connection")?
     }
 
     async fn wait_for_test_download(
@@ -7638,6 +7658,12 @@ mod tests {
             receiver_data.clone(),
             receiver_downloads.clone(),
         ).await?;
+        // start_worker returns the command handle before its spawned swarm has
+        // finished binding. Wait for both TCP listeners before asking either
+        // worker to dial, avoiding a startup-order race in this integration test.
+        wait_for_test_listener(provider_port).await?;
+        wait_for_test_listener(receiver_port).await?;
+
         let provider_id = load_or_create_identity(&provider_data).await?.public().to_peer_id();
         let receiver_id = load_or_create_identity(&receiver_data).await?.public().to_peer_id();
         let provider_address = format!("/ip4/127.0.0.1/tcp/{provider_port}/p2p/{provider_id}");
