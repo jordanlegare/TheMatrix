@@ -382,7 +382,13 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
             close_task
         }
         Message::WindowClosed(id) => {
-            state.windows.remove(&id);
+            let closed_kind = state.windows.remove(&id);
+            tracing::info!(
+                ?closed_kind,
+                remaining_window_count = state.windows.len(),
+                remaining_window_kinds = ?state.windows.values().collect::<Vec<_>>(),
+                "application window closed"
+            );
             if state.login_window == Some(id) { state.login_window = None; }
             if state.room_picker_window == Some(id) { state.room_picker_window = None; }
             if state.chat_window == Some(id) { state.chat_window = None; }
@@ -395,6 +401,10 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
                 state.downloads_fullscreen = false;
             }
             if state.windows.is_empty() {
+                tracing::warn!(
+                    shutting_down = state.shutting_down,
+                    "no application windows remain; beginning network shutdown"
+                );
                 begin_shutdown(state)
             } else {
                 Task::none()
@@ -1400,6 +1410,14 @@ fn begin_shutdown(state: &mut App) -> Task<Message> {
     if state.shutting_down {
         return Task::none();
     }
+    tracing::warn!(
+        open_windows = state.windows.len(),
+        matrix_attached = state.matrix.is_some(),
+        dht_running = state.dht.is_some(),
+        dht_starting = state.dht_starting,
+        room_transition_pending = state.room_transition_pending,
+        "application shutdown requested after the last window closed"
+    );
     state.shutting_down = true;
 
     // Wait for room selection and DHT startup tasks before leaving Matrix.
