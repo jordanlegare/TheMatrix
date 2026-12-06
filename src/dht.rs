@@ -1438,7 +1438,7 @@ impl BootstrapRouting<'_> {
             return Ok(None);
         }
         let ttl = announcement.expires_at.saturating_sub(now);
-        if ttl == 0 || announcement.addresses.is_empty() {
+        if ttl == 0 {
             return Ok(None);
         }
 
@@ -2112,7 +2112,7 @@ async fn run_node(
                 }
                 if let Err(error) = peer_directory.save().await { warn!(%error, "could not save peer retry state"); }
             }
-            _ = announcement_timer.tick(), if matrix.is_some() && !current_announcement_addresses.is_empty() => {
+            _ = announcement_timer.tick(), if matrix.is_some() && announced_any_address => {
                 match publish_peer_announcement_if_online(
      matrix.as_ref(),
      &identity,
@@ -3791,8 +3791,8 @@ async fn run_node(
                         let result: Result<()> = async {
                             let controller = matrix.as_ref()
                                 .context("Matrix is not attached to the P2P worker")?;
-                            if current_announcement_addresses.is_empty() {
-                                bail!("no current P2P address is available to announce yet");
+                            if current_announcement_addresses.is_empty() && !announced_any_address {
+                                bail!("no peer announcement has been published and no current P2P route is available");
                             }
                             publish_peer_announcement(
                                 controller,
@@ -4109,36 +4109,45 @@ async fn run_node(
                             autonat::NatStatus::Private => {
                                 nat_is_public = false;
                                 if public_address_announced || candidate_address_announced {
-                                    current_announcement_addresses.clear();
-                                    if let Err(error) = publish_peer_announcement_if_online(
-     matrix.as_ref(),
-     &identity,
-     "withdraw",
-     Vec::new(),
-     relay_server_enabled,
- ).await {
-                                        warn!(%error, "could not withdraw a stale direct address");
-                                    }
+                                    // Losing inbound reachability is not the same as leaving
+                                    // the Matrix room. Publish a route-less announce (or the
+                                    // relay route) so peers retain admission and live sessions.
+                                    let replacement_addresses = active_relay_address
+                                        .as_ref()
+                                        .map(|address| vec![address.to_string()])
+                                        .unwrap_or_default();
+                                    let relay_fallback = replacement_addresses.first().cloned();
+                                    let relay_fallback_available = relay_fallback.is_some();
+                                    current_announcement_addresses = replacement_addresses.clone();
                                     public_address_announced = false;
                                     candidate_address_announced = false;
 
-                                    if let Some(relayed) = active_relay_address.as_ref() {
-                                        current_announcement_addresses = vec![relayed.to_string()];
-                                        if let Err(error) = publish_peer_announcement_if_online(
-     matrix.as_ref(),
-     &identity,
-     "announce",
-     current_announcement_addresses.clone(),
-     relay_server_enabled,
- ).await {
-                                            warn!(%error, "could not publish the relay fallback address");
-                                        } else {
-                                            announced_any_address = true;
-                                            let _ = bootstrap_address_tx.send(Some(relayed.to_string()));
+                                    match publish_peer_announcement_if_online(
+                                        matrix.as_ref(),
+                                        &identity,
+                                        "announce",
+                                        replacement_addresses,
+                                        relay_server_enabled,
+                                    ).await {
+                                        Ok(()) => {
+                                            let _ = bootstrap_address_tx.send(relay_fallback.clone());
+                                            if let Some(relayed) = relay_fallback {
+                                                info!(
+                                                    %relayed,
+                                                    "AutoNAT classified the local peer as private; replaced its direct route with a relay announcement without withdrawing room admission"
+                                                );
+                                            } else {
+                                                info!(
+                                                    peer_id = %swarm.local_peer_id(),
+                                                    "AutoNAT classified the local peer as private; retained room admission with no dialable address"
+                                                );
+                                            }
                                         }
-                                    } else {
-                                        current_announcement_addresses.clear();
-                                        let _ = bootstrap_address_tx.send(None);
+                                        Err(error) => warn!(
+                                            %error,
+                                            relay_fallback_available,
+                                            "could not publish the replacement peer announcement after AutoNAT classified the local peer as private; the desired route state will be retried"
+                                        ),
                                     }
                                 }
                             }
