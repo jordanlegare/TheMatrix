@@ -157,6 +157,7 @@ pub struct App {
     peer_health: HashMap<String, PeerHealth>,
     room_timeline: Vec<RoomTimelineEntry>,
     peer_offers: Vec<RoomFileOffer>,
+    provider_peers_by_transfer: HashMap<String, Vec<String>>,
     room_events: Option<broadcast::Receiver<RoomUpdate>>,
     matrix: Option<MatrixController>,
     dht: Option<DhtHandle>,
@@ -218,6 +219,7 @@ impl Default for App {
             peer_health: HashMap::new(),
             room_timeline: Vec::new(),
             peer_offers: Vec::new(),
+            provider_peers_by_transfer: HashMap::new(),
             room_events: None,
             matrix: None,
             dht: None,
@@ -720,6 +722,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             state.peer_health.clear();
             state.room_timeline.clear();
             state.peer_offers.clear();
+            state.provider_peers_by_transfer.clear();
             state.busy = true;
             state.room_transition_pending = true;
             state.set_status("Creating encrypted room…".to_owned());
@@ -762,6 +765,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             state.peer_health.clear();
             state.room_timeline.clear();
             state.peer_offers.clear();
+            state.provider_peers_by_transfer.clear();
             state.busy = true;
             state.room_transition_pending = true;
             state.set_status("Joining room and enabling end-to-end encryption…".to_owned());
@@ -807,6 +811,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 // pending live updates so a full inventory cannot evict newer offers.
                 let pending_offers = std::mem::take(&mut state.peer_offers);
                 state.peer_offers.clear();
+                state.provider_peers_by_transfer.clear();
                 for offer in snapshot.offers {
                     upsert_room_offer(&mut state.peer_offers, offer);
                 }
@@ -1043,6 +1048,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                         state.peer_health.clear();
                         state.room_timeline.clear();
                         state.peer_offers.clear();
+                        state.provider_peers_by_transfer.clear();
                         state.room_id = room_id.clone();
                         state.room_id_copy_field = room_id;
                         state.room_selection_changed = true;
@@ -1076,10 +1082,12 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 state.blocked_peer_ids = dht.blocked_peer_ids();
                 state.peer_connection_details = dht.peer_connection_details();
                 state.peer_health = dht.peer_health();
+                state.provider_peers_by_transfer = dht.provider_peers();
             } else {
                 state.connected_peer_ids.clear();
                 state.peer_connection_details.clear();
                 state.peer_health.clear();
+                state.provider_peers_by_transfer.clear();
             }
 
             let bootstrap_address = state.bootstrap_address_updates.as_ref()
@@ -1159,6 +1167,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 state.peer_connection_details.clear();
                 state.peer_health.clear();
                 state.bootstrap_address_copy_field.clear();
+                state.provider_peers_by_transfer.clear();
                 return show_alert(state, "Kademlia worker stopped", &error);
             }
             if state.downloads_window.is_some()
@@ -2266,6 +2275,19 @@ fn p2p_offer_for_transfer(state: &App, transfer_id: &str) -> Option<FileOffer> {
         .map(|item| item.offer.clone())
 }
 
+fn swarm_provider_label(state: &App, peer_id: &str) -> String {
+    let identity = state.peer_ids_by_user.iter()
+        .find(|(_, peer_ids)| peer_ids.contains(peer_id))
+        .map(|(user_id, _)| user_id.clone())
+        .unwrap_or_else(|| format!("Peer {}", peer_id.chars().take(14).collect::<String>()));
+    let connection = if state.connected_peer_ids.contains(peer_id) {
+        "connected"
+    } else {
+        "not connected"
+    };
+    format!("{identity} ({connection})")
+}
+
 fn transfer_eta_label(state: &App, progress: &TransferProgress) -> String {
     if progress.phase != TransferPhase::Transferring || progress.completed_bytes >= progress.total_bytes {
         return String::new();
@@ -2452,7 +2474,29 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
             .unwrap_or_else(|| "Room peer".to_owned());
         let progress = state.transfer_queue.iter()
             .find(|item| item.transfer_id == offer.transfer_id);
-        let provider_count = progress.and_then(|item| item.provider_count);
+        let mut provider_ids = state.provider_peers_by_transfer
+            .get(&offer.transfer_id)
+            .cloned()
+            .unwrap_or_default();
+        provider_ids.retain(|peer_id| !state.blocked_peer_ids.contains(peer_id));
+        provider_ids.sort();
+        provider_ids.dedup();
+        let provider_count = state.provider_peers_by_transfer
+            .contains_key(&offer.transfer_id)
+            .then_some(provider_ids.len())
+            .or_else(|| progress.and_then(|item| item.provider_count));
+        let provider_detail = if provider_ids.is_empty() {
+            match provider_count {
+                Some(0) => "Seeder peers: no provider records found in the latest lookup.".to_owned(),
+                Some(count) => format!("Seeder peers: {count} provider record(s); peer identities are still being refreshed."),
+                None => "Seeder peers: open the swarm lookup to discover providers.".to_owned(),
+            }
+        } else {
+            let labels = provider_ids.iter()
+                .map(|peer_id| swarm_provider_label(state, peer_id))
+                .collect::<Vec<_>>();
+            format!("Seeder peers ({}): {}", labels.len(), labels.join(" · "))
+        };
         let phase = progress.map(|item| item.phase);
         let is_complete = phase == Some(TransferPhase::Complete);
         let is_fallback_pending = phase == Some(TransferPhase::FallbackPending);
@@ -2475,8 +2519,8 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
         } else {
             match provider_count {
                 Some(0) => "NO PROVIDERS FOUND".to_owned(),
-                Some(1) => "ADVERTISED · 1 PROVIDER".to_owned(),
-                Some(count) => format!("ADVERTISED · {count} PROVIDERS"),
+                Some(1) => "SWARM · 1 SEEDER".to_owned(),
+                Some(count) => format!("SWARM · {count} SEEDERS"),
                 None => "AVAILABILITY NOT CHECKED".to_owned(),
             }
         };
@@ -2536,7 +2580,7 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
             .spacing(6)
             .into()
         } else {
-            button("Download")
+            button("Download from swarm")
                 .on_press(Message::RequestDownload(offer.transfer_id.clone()))
                 .into()
         };
@@ -2553,6 +2597,7 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                         ]
                         .align_y(iced::Alignment::Center),
                         text(format!("Shared by {sender} · {}", format_bytes(offer.total_bytes))).size(10),
+                        text(provider_detail).size(11),
                         text(status_detail).size(11),
                     ]
                     .spacing(5)
@@ -2571,7 +2616,7 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
     let offer_content: Element<'_, Message> = if offers.is_empty() {
         empty_state(
             "No peer-shared files yet",
-            "P2P file offers shared in this encrypted room will appear here.",
+            "Files shared by room peers appear here with their advertised Kademlia seeders and download action.",
         )
     } else {
         offer_rows.into()
@@ -2628,11 +2673,14 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
         .rev()
         .take(40)
         .fold(column![], |list, item| {
+            let seeded = seeded_files.iter()
+                .any(|seeded| seeded.transfer_id == item.transfer_id);
             let direction = if item.direction == TransferDirection::Incoming {
-                "Downloaded"
+                if seeded { "Downloaded · now seeding" } else { "Downloaded" }
             } else {
                 "Uploaded"
             };
+            let completion_label = if seeded { "SEEDED" } else { "COMPLETE" };
             list.push(
                 container(
                     row![
@@ -2642,7 +2690,7 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                         ]
                         .spacing(3)
                         .width(Length::Fill),
-                        container(text("COMPLETE").size(9))
+                        container(text(completion_label).size(9))
                             .padding([5, 8])
                             .style(container::rounded_box),
                     ]
@@ -2699,7 +2747,7 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
             row![
                 column![
                     text("Downloads").size(26),
-                    text("Live P2P transfers, provider discovery, and files shared by peers in this room.").size(12),
+                    text("Live swarm inventory, seeder peers, active transfers, and verified files this device is sharing.").size(12),
                     row![
                         container(text(p2p_status).size(10))
                             .padding([5, 9])
@@ -2755,9 +2803,9 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                     .width(Length::Fill)
                     .style(container::rounded_box),
                 container(column![
-                    text("PEER SHARES").size(9),
+                    text("SWARM FILES").size(9),
                     text(offers.len().to_string()).size(23),
-                    text("Peer-shared files").size(10),
+                    text("Files shared by room peers").size(10),
                 ].spacing(3))
                     .padding(13)
                     .width(Length::Fill)
@@ -2770,7 +2818,7 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                     active_content,
                     section_title("Seeding", seeded_files.len()),
                     seeding_content,
-                    section_title("Peer-shared files", offers.len()),
+                    section_title("Swarm inventory", offers.len()),
                     offer_content,
                     failed_content,
                     section_title("Completed", completed_count),
@@ -2970,6 +3018,27 @@ mod downloads_tests {
         assert_eq!(state.transfer_queue.len(), 1);
         assert_eq!(state.transfer_queue[0].phase, TransferPhase::Transferring);
         assert_eq!(state.transfer_queue[0].provider_count, Some(3));
+    }
+
+    #[test]
+    fn swarm_provider_labels_show_room_identity_and_connection_state() {
+        let mut state = App::default();
+        let peer_id = "12D3KooWSeederPeer";
+        state.peer_ids_by_user.insert(
+            "@seed:example.org".to_owned(),
+            HashSet::from([peer_id.to_owned()]),
+        );
+
+        assert_eq!(
+            swarm_provider_label(&state, peer_id),
+            "@seed:example.org (not connected)"
+        );
+
+        state.connected_peer_ids.insert(peer_id.to_owned());
+        assert_eq!(
+            swarm_provider_label(&state, peer_id),
+            "@seed:example.org (connected)"
+        );
     }
 
     #[test]
