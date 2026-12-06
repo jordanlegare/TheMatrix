@@ -260,6 +260,7 @@ pub enum TransferPhase {
     Offered,
     Complete,
     Failed,
+    Cancelled,
 }
 
 #[derive(Debug, Clone)]
