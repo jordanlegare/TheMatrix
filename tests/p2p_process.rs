@@ -2147,7 +2147,7 @@ async fn production_workers_restart_resume_and_reseed_across_processes() -> Resu
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn independent_processes_switch_to_an_alternate_relay_after_active_relay_loss() -> Result<()> {
+async fn independent_processes_recover_via_alternate_relay_after_active_relay_loss() -> Result<()> {
     let mut relay_a = PeerProcess::spawn("relay", None).await?;
     let ready_a = relay_a.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
     let address_a = ready_a["tcp_address"].as_str().context("first relay address missing")?.to_owned();
@@ -2184,6 +2184,8 @@ async fn independent_processes_switch_to_an_alternate_relay_after_active_relay_l
     // Abruptly terminate the active relay. The alternate reservation must
     // remain usable by independent processes without restarting the client.
     relay_a.terminate().await?;
+    remote_peer.wait_for(Duration::from_secs(20), |event| event["type"] == "connection_closed" && event["peer_id"] == private_id)
+        .await.context("remote peer did not observe the primary relay circuit closing")?;
     private_peer.wait_for(Duration::from_secs(20), |event| event["type"] == "reservation_lost" && event["relay_peer_id"] == relay_a_id)
         .await.context("private peer did not observe loss of the primary relay reservation")?;
 
