@@ -3970,7 +3970,7 @@ async fn run_node(
                         let _ = peer_health_tx.send(peer_health_by_id.clone());
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Identify(event)) => {
-                        if let identify::Event::Received { peer_id, connection_id, info } = *event {
+                        if let identify::Event::Received { peer_id, connection_id, info, .. } = *event {
                             info!(
                                 %peer_id,
                                 %connection_id,
