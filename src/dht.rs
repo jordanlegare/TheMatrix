@@ -86,8 +86,13 @@ const UPNP_MAPPING_DESCRIPTION: &str = "TheMatrix libp2p";
 const MAX_UPNP_MAPPING_ENTRIES: u32 = 1024;
 const IDENTIFY_PROTOCOL: &str = "/thematrix/1.0.0";
 const MAX_LOOKUP_RETRIES: u8 = 20;
+// Keep each wire response bounded for compatibility with existing providers.
 const MAX_BATCH_CHUNKS: u32 = 4;
-const MAX_PARALLEL_BATCHES: usize = 4;
+// Every discovered provider can contribute at once. Faster providers may pipeline
+// more batches, but per-provider concurrency remains bounded to protect resources.
+const MAX_PROVIDER_IN_FLIGHT_REQUESTS: usize = 8;
+const PROVIDER_THROUGHPUT_EWMA_ALPHA: f64 = 0.35;
+const PROVIDER_TARGET_BUFFER_SECS: f64 = 0.25;
 const FILE_TRANSFER_PROTOCOL_V2: &str = "/thematrix/file-transfer/2";
 const FILE_TRANSFER_PROTOCOL_V3: &str = "/thematrix/file-transfer/3";
 fn default_file_protocol_version() -> u8 { 2 }
@@ -840,10 +845,17 @@ struct SharedFile {
     path: PathBuf,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct ProviderThroughput {
+    ewma_bytes_per_second: f64,
+    samples: u32,
+}
+
 struct DownloadState {
     offer: FileOffer,
     providers: Vec<libp2p::PeerId>,
     provider_addresses: HashMap<libp2p::PeerId, Vec<Multiaddr>>,
+    provider_throughput: HashMap<libp2p::PeerId, ProviderThroughput>,
     provider_index: usize,
     next_chunk: u32,
     ciphertext: Option<Vec<u8>>,
@@ -947,6 +959,7 @@ struct PendingFileRequest {
     provider: libp2p::PeerId,
     first_chunk: u32,
     chunk_count: u32,
+    started_at: Instant,
 }
 
 fn should_admit_cached_peer_at_startup(
@@ -1068,12 +1081,14 @@ fn pending_requests_for_peer(
                 provider: peer_id,
                 first_chunk: request.first_chunk,
                 chunk_count: request.chunk_count,
+                started_at: request.started_at,
             })
             .unwrap_or(PendingFileRequest {
                 transfer_id,
                 provider: peer_id,
                 first_chunk: 0,
                 chunk_count: 0,
+                started_at: Instant::now(),
             })
     }).collect()
 }
@@ -3667,12 +3682,14 @@ async fn run_node(
                                             provider: peer_id,
                                             first_chunk: request.first_chunk,
                                             chunk_count: request.chunk_count,
+                                            started_at: request.started_at,
                                         })
                                         .unwrap_or(PendingFileRequest {
                                             transfer_id,
                                             provider: peer_id,
                                             first_chunk: 0,
                                             chunk_count: 0,
+                                            started_at: Instant::now(),
                                         });
                                     retry_provider(
                                         &mut swarm,
@@ -4393,6 +4410,7 @@ async fn run_node(
                                     offer: offer.clone(),
                                     providers: Vec::new(),
                                     provider_addresses: HashMap::new(),
+                                    provider_throughput: HashMap::new(),
                                     provider_index: 0,
                                     next_chunk,
                                     ciphertext: None,
@@ -4604,6 +4622,7 @@ async fn run_node(
                             }
                             request_response::Message::Response { request_id, response } => {
                                 if let Some(pending) = pending_requests.remove(&request_id) {
+                                    let request_elapsed = pending.started_at.elapsed();
                                     let valid = response.error.is_none()
                                         && response.transfer_id == pending.transfer_id
                                         && response.sha256 == downloads.get(&pending.transfer_id).map(|state| state.offer.sha256.clone()).unwrap_or_default()
@@ -4618,6 +4637,15 @@ async fn run_node(
                                         match accepted {
                                             Ok(complete) => {
                                                 if let Some(state) = downloads.get_mut(&pending.transfer_id) {
+                                                    let transferred_bytes = response.chunks.iter()
+                                                        .map(|chunk| chunk.ciphertext_b64.len() as u64)
+                                                        .sum::<u64>();
+                                                    record_provider_throughput(
+                                                        &mut state.provider_throughput,
+                                                        pending.provider,
+                                                        transferred_bytes,
+                                                        request_elapsed,
+                                                    );
                                                     let completed_bytes = completed_plaintext_bytes(&state.offer, &state.received_chunks);
                                                     let _ = transfer_updates.send(transfer::TransferProgress {
                                                         transfer_id: state.offer.transfer_id.clone(),
@@ -4884,6 +4912,100 @@ fn publish_pending_providers(
     }
 }
 
+/// Record a provider's end-to-end response rate using an exponentially weighted average.
+fn record_provider_throughput(
+    throughput: &mut HashMap<libp2p::PeerId, ProviderThroughput>,
+    provider: libp2p::PeerId,
+    transferred_bytes: u64,
+    elapsed: Duration,
+) {
+    if transferred_bytes == 0 {
+        return;
+    }
+    let sample_seconds = elapsed.as_secs_f64().max(0.001);
+    let sample_rate = transferred_bytes as f64 / sample_seconds;
+    if !sample_rate.is_finite() || sample_rate <= 0.0 {
+        return;
+    }
+
+    let performance = throughput.entry(provider).or_default();
+    performance.ewma_bytes_per_second = if performance.samples == 0 {
+        sample_rate
+    } else {
+        performance.ewma_bytes_per_second * (1.0 - PROVIDER_THROUGHPUT_EWMA_ALPHA)
+            + sample_rate * PROVIDER_THROUGHPUT_EWMA_ALPHA
+    };
+    performance.samples = performance.samples.saturating_add(1);
+}
+
+/// Give every provider one initial request, then expand the window for providers
+/// whose measured throughput can keep more data in flight.
+fn adaptive_provider_request_limit(
+    providers: &[libp2p::PeerId],
+    throughput: &HashMap<libp2p::PeerId, ProviderThroughput>,
+    provider: libp2p::PeerId,
+) -> usize {
+    let Some(performance) = throughput.get(&provider)
+        .filter(|sample| sample.samples > 0 && sample.ewma_bytes_per_second.is_finite())
+    else {
+        return 1;
+    };
+    let rate = performance.ewma_bytes_per_second.max(0.0);
+    if rate == 0.0 {
+        return 1;
+    }
+
+    let mut known_rates = providers.iter()
+        .filter_map(|peer| throughput.get(peer))
+        .filter(|sample| sample.samples > 0 && sample.ewma_bytes_per_second.is_finite())
+        .map(|sample| sample.ewma_bytes_per_second)
+        .filter(|sample| *sample > 0.0)
+        .collect::<Vec<_>>();
+    known_rates.sort_by(|left, right| left.total_cmp(right));
+    let median_rate = if known_rates.is_empty() {
+        rate
+    } else if known_rates.len() % 2 == 0 {
+        let middle = known_rates.len() / 2;
+        (known_rates[middle - 1] + known_rates[middle]) / 2.0
+    } else {
+        known_rates[known_rates.len() / 2]
+    };
+
+    // A peer substantially faster than the swarm median earns additional
+    // parallel windows. The absolute bandwidth-delay target also increases
+    // concurrency for a fast sole provider or an equally fast swarm.
+    let relative_rate = rate / median_rate.max(1.0);
+    let relative_limit = if relative_rate < 1.5 {
+        1
+    } else {
+        2 + (relative_rate / 1.5).log2().floor() as usize
+    };
+    let batch_bytes = transfer::CHUNK_SIZE as f64 * MAX_BATCH_CHUNKS as f64;
+    let bandwidth_limit = (rate * PROVIDER_TARGET_BUFFER_SECS / batch_bytes)
+        .ceil()
+        .max(1.0) as usize;
+
+    relative_limit.max(bandwidth_limit).clamp(1, MAX_PROVIDER_IN_FLIGHT_REQUESTS)
+}
+
+fn next_available_provider_offset(
+    providers: &[libp2p::PeerId],
+    provider_index: usize,
+    active_by_provider: &HashMap<libp2p::PeerId, usize>,
+    throughput: &HashMap<libp2p::PeerId, ProviderThroughput>,
+) -> Option<usize> {
+    if providers.is_empty() {
+        return None;
+    }
+    (0..providers.len())
+        .map(|offset| (provider_index + offset) % providers.len())
+        .find(|index| {
+            let provider = providers[*index];
+            let active = active_by_provider.get(&provider).copied().unwrap_or(0);
+            active < adaptive_provider_request_limit(providers, throughput, provider)
+        })
+}
+
 fn start_next_batch(
     swarm: &mut libp2p::Swarm<Behaviour>,
     state: &mut DownloadState,
@@ -4894,21 +5016,19 @@ fn start_next_batch(
     }
 
     loop {
-        let active_for_transfer = pending.values()
-            .filter(|request| request.transfer_id == state.offer.transfer_id)
-            .count();
-        if active_for_transfer >= MAX_PARALLEL_BATCHES {
-            break;
+        // There is deliberately no transfer-wide four-provider ceiling. All
+        // discovered providers receive work; only each provider's adaptive
+        // in-flight window is bounded.
+        let mut active_by_provider = HashMap::<libp2p::PeerId, usize>::new();
+        for request in pending.values().filter(|request| request.transfer_id == state.offer.transfer_id) {
+            *active_by_provider.entry(request.provider).or_default() += 1;
         }
-
-        let active_peers: HashSet<libp2p::PeerId> = pending.values()
-            .filter(|request| request.transfer_id == state.offer.transfer_id)
-            .map(|request| request.provider)
-            .collect();
-        let Some(provider_offset) = (0..state.providers.len())
-            .map(|offset| (state.provider_index + offset) % state.providers.len())
-            .find(|index| !active_peers.contains(&state.providers[*index]))
-        else {
+        let Some(provider_offset) = next_available_provider_offset(
+            &state.providers,
+            state.provider_index,
+            &active_by_provider,
+            &state.provider_throughput,
+        ) else {
             break;
         };
         let provider = state.providers[provider_offset];
@@ -4947,6 +5067,7 @@ fn start_next_batch(
             provider,
             first_chunk,
             chunk_count,
+            started_at: Instant::now(),
         });
         for index in first_chunk..first_chunk + chunk_count {
             state.in_flight_chunks.insert(index);
@@ -5078,6 +5199,7 @@ fn retry_provider(
         }
         state.providers.retain(|provider| *provider != failed_provider);
         state.provider_addresses.remove(&failed_provider);
+        state.provider_throughput.remove(&failed_provider);
 
         let cancelled: Vec<(u32, u32)> = pending.values()
             .filter(|request| request.transfer_id == transfer_id && request.provider == failed_provider)
@@ -6825,6 +6947,71 @@ mod tests {
         assert!(!should_admit_cached_peer_at_startup(false, false, true, true, false));
     }
 
+    #[test]
+    fn adaptive_scheduler_can_use_more_than_four_distinct_seeders() {
+        let providers = (0..9)
+            .map(|_| libp2p::PeerId::random())
+            .collect::<Vec<_>>();
+        let active_by_provider = providers.iter()
+            .take(8)
+            .map(|peer| (*peer, 1_usize))
+            .collect::<HashMap<_, _>>();
+
+        // The ninth peer remains eligible even while eight other seeders are
+        // already contributing to the same transfer.
+        assert_eq!(
+            next_available_provider_offset(
+                &providers,
+                0,
+                &active_by_provider,
+                &HashMap::new(),
+            ),
+            Some(8),
+        );
+    }
+
+    #[test]
+    fn adaptive_scheduler_gives_faster_seeders_a_larger_request_window() {
+        let fast = libp2p::PeerId::random();
+        let slow = libp2p::PeerId::random();
+        let providers = vec![fast, slow];
+        let mut throughput = HashMap::new();
+
+        record_provider_throughput(
+            &mut throughput,
+            fast,
+            8_000_000,
+            Duration::from_secs(1),
+        );
+        record_provider_throughput(
+            &mut throughput,
+            slow,
+            100_000,
+            Duration::from_secs(1),
+        );
+        record_provider_throughput(
+            &mut throughput,
+            fast,
+            4_000_000,
+            Duration::from_secs(1),
+        );
+
+        let fast_rate = throughput.get(&fast).expect("fast provider sample");
+        assert!((fast_rate.ewma_bytes_per_second - 6_600_000.0).abs() < 1.0);
+        assert_eq!(
+            adaptive_provider_request_limit(&providers, &throughput, fast),
+            MAX_PROVIDER_IN_FLIGHT_REQUESTS,
+        );
+        assert_eq!(
+            adaptive_provider_request_limit(&providers, &throughput, slow),
+            1,
+        );
+        assert_eq!(
+            adaptive_provider_request_limit(&providers, &throughput, libp2p::PeerId::random()),
+            1,
+        );
+    }
+
     type TestFileTransfer = request_response::json::Behaviour<FileRequest, FileResponse>;
 
     async fn test_file_swarm() -> Result<(libp2p::Swarm<TestFileTransfer>, Multiaddr)> {
@@ -6918,11 +7105,13 @@ mod tests {
             provider,
             first_chunk: 0,
             chunk_count: 2,
+            started_at: Instant::now(),
         };
         let mut state = DownloadState {
             offer: offer.clone(),
             providers: vec![provider],
             provider_addresses: HashMap::new(),
+            provider_throughput: HashMap::new(),
             provider_index: 0,
             next_chunk: 0,
             ciphertext: None,
@@ -7253,6 +7442,7 @@ mod tests {
             offer,
             providers: vec![first_peer],
             provider_addresses: HashMap::from([(first_peer, first_address)]),
+            provider_throughput: HashMap::new(),
             provider_index: 0,
             next_chunk: 0,
             ciphertext: None,
