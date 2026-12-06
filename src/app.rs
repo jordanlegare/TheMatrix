@@ -80,6 +80,8 @@ pub enum Message {
     RequestDownload(String),
     RetryDownload(String),
     StopSeeding(String),
+    CancelDownload(String),
+    DownloadCancelled { transfer_id: String, result: Result<bool, String> },
     ProviderSearchQueued(Result<(), String>),
     DownloadRequested(Result<(), String>),
     SeedingStopped { transfer_id: String, result: Result<bool, String> },
@@ -516,6 +518,22 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         Message::DownloadRequested(result) => match result {
             Ok(()) => state.set_status("Download requested. Searching advertised peers…".to_owned()),
             Err(error) => return show_alert(state, "Could not start download", &error),
+        },
+        Message::CancelDownload(transfer_id) => {
+            let Some(dht) = state.dht.clone() else {
+                state.set_status("P2P is not running; no active downloads can be cancelled.".to_owned());
+                return Task::none();
+            };
+            return Task::perform(async move {
+                let result = dht.cancel_download(transfer_id.clone())
+                    .await.map_err(|error| format!("{error:#}"));
+                (transfer_id, result)
+            }, |(transfer_id, result)| Message::DownloadCancelled { transfer_id, result });
+        }
+        Message::DownloadCancelled { transfer_id, result } => match result {
+            Ok(true) => state.set_status(format!("Cancelled {transfer_id}. Partial download data was preserved for resuming later.")),
+            Ok(false) => state.set_status("That download was no longer active.".to_owned()),
+            Err(error) => return show_alert(state, "Could not cancel download", &error),
         },
         Message::StopSeeding(transfer_id) => {
             let Some(dht) = state.dht.clone() else {
@@ -1808,6 +1826,7 @@ fn chat_view(state: &App) -> Element<'_, Message> {
                 TransferPhase::Offered => "Offer published",
                 TransferPhase::Complete => "Complete",
                 TransferPhase::Failed => "Failed",
+                TransferPhase::Cancelled => "Cancelled · resumable",
             };
             let ratio = if item.total_bytes == 0 {
                 if item.phase == TransferPhase::Complete { 1.0 } else { 0.0 }
@@ -1842,6 +1861,15 @@ fn chat_view(state: &App) -> Element<'_, Message> {
                         text(format!("{direction} · {}", item.filename)).size(12),
                         space().width(Length::Fill),
                         text(phase).size(11),
+                        if item.direction == TransferDirection::Incoming
+                            && matches!(item.phase, TransferPhase::Preparing | TransferPhase::Transferring | TransferPhase::Discovering)
+                        {
+                            button("Cancel").on_press(Message::CancelDownload(item.transfer_id.clone()))
+                        } else if item.direction == TransferDirection::Outgoing && item.phase == TransferPhase::Offered {
+                            button("Stop sharing").on_press(Message::StopSeeding(item.transfer_id.clone()))
+                        } else {
+                            button(" ").style(button::secondary)
+                        },
                     ],
                     progress,
                     text(amount).size(10),
@@ -2337,7 +2365,7 @@ fn can_retry_p2p_download(
     }
     matches!(
         phase,
-        Some(TransferPhase::Failed | TransferPhase::DiscoveryFailed)
+        Some(TransferPhase::Failed | TransferPhase::DiscoveryFailed | TransferPhase::Cancelled)
     ) || provider_count == Some(0)
 }
 
@@ -2406,6 +2434,7 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                     if item.direction == TransferDirection::Incoming { "DOWNLOADING" } else { "UPLOADING" },
                     if item.direction == TransferDirection::Incoming { "Downloading" } else { "Uploading" },
                 ),
+                TransferPhase::Cancelled => ("CANCELLED", "Cancelled · partial data preserved"),
                 _ => ("ACTIVE", "Transfer in progress"),
             };
             let direction = if item.direction == TransferDirection::Incoming {
