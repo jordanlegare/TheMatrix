@@ -3116,6 +3116,40 @@ mod downloads_tests {
     }
 
     #[test]
+    fn remote_recipient_progress_is_keyed_by_transfer_and_peer() {
+        let mut state = App::default();
+        let first = RemoteRecipientProgress {
+            transfer_id: "same-transfer".to_owned(),
+            filename: "sample.bin".to_owned(),
+            recipient_peer_id: "peer-a".to_owned(),
+            completed_bytes: 40,
+            total_bytes: 100,
+            complete: false,
+        };
+        let mut second = first.clone();
+        second.recipient_peer_id = "peer-b".to_owned();
+        second.completed_bytes = 70;
+        upsert_remote_recipient_progress(&mut state, vec![first.clone(), second]);
+        let mut latest = first;
+        latest.completed_bytes = 60;
+        upsert_remote_recipient_progress(&mut state, vec![latest]);
+
+        assert_eq!(state.remote_recipient_progress.len(), 2);
+        assert_eq!(
+            state.remote_recipient_progress.iter()
+                .find(|item| item.recipient_peer_id == "peer-a")
+                .map(|item| item.completed_bytes),
+            Some(60),
+        );
+        assert_eq!(
+            state.remote_recipient_progress.iter()
+                .find(|item| item.recipient_peer_id == "peer-b")
+                .map(|item| item.completed_bytes),
+            Some(70),
+        );
+    }
+
+    #[test]
     fn swarm_provider_labels_show_room_identity_and_connection_state() {
         let mut state = App::default();
         let peer_id = "12D3KooWSeederPeer";
