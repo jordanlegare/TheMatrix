@@ -6,6 +6,9 @@ rust-version = "1.96"
 description = "An Iced desktop client for encrypted Matrix file distribution with libp2p Kademlia discovery"
 repository = "https://github.com/jordanlegare/TheMatrix"
 
+[features]
+process-test = []
+
 [dependencies]
 aes-gcm = "0.10"
 anyhow = "1"
