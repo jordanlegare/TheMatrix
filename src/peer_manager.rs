@@ -62,9 +62,6 @@ impl PeerDirectory {
   if address.len()>MAX_ADDRESS_LEN{return false;}
   let Some(id)=peer_id_from_address(address) else{return false;};
   if self.is_blocked(&id){return false;}
-  // Do not evict a record without also removing its live Kademlia routes.
-  // The DHT worker owns that coordinated cleanup, so a full directory rejects
-  // new peers until normal lease expiry frees a slot.
   let now=unix_time();
   let r=self.records.entry(id.clone()).or_insert_with(||PeerRecord{peer_id:id,addresses:vec![],first_seen:now,last_seen:now,expires_at:now.saturating_add(ttl),trust:TrustLevel::Unknown,explicit_bootstrap:false,last_connected:None,last_latency_ms:None,consecutive_failures:0,retry_after:None});
   r.last_seen=now;r.expires_at=now.saturating_add(ttl);if !r.addresses.iter().any(|a|a==address){if r.addresses.len()==MAX_ADDRESSES{r.addresses.remove(0);}r.addresses.push(address.to_owned());}true
@@ -73,7 +70,6 @@ impl PeerDirectory {
   if id.parse::<libp2p::PeerId>().is_err()||addresses.len()>MAX_ADDRESSES
    ||addresses.iter().any(|address|!valid_peer_address(address,id)){return false;}
   if self.is_blocked(id){return false;}
-  // Keep routing-table cleanup and peer-record eviction in the DHT worker.
   let now=unix_time();
   let record=self.records.entry(id.to_owned()).or_insert_with(||PeerRecord{
    peer_id:id.to_owned(),addresses:Vec::new(),first_seen:now,last_seen:now,
@@ -153,11 +149,20 @@ impl PeerDirectory {
  /// Return retry addresses for at most `peer_limit` peers so a large room
   /// cannot monopolize the DHT event loop with one unbounded reconnect burst.
   pub fn retry_candidates(&self,now:u64,peer_limit:usize)->Vec<String>{
+   self.retry_candidates_excluding(now,peer_limit,&HashSet::new())
+  }
+  /// Select only peers that are not already connected or being dialed. Applying
+  /// exclusions before the batch limit prevents connected peers from starving
+  /// later entries in a large room directory.
+  pub fn retry_candidates_excluding(
+   &self,now:u64,peer_limit:usize,excluded:&HashSet<String>,
+  )->Vec<String>{
    if peer_limit==0{return Vec::new();}
    let mut candidates=Vec::new();
    let mut selected=0usize;
    for record in self.records.values(){
-    if !(record.trust==TrustLevel::Trusted||!record.is_expired(now))
+    if excluded.contains(&record.peer_id)
+     || !(record.trust==TrustLevel::Trusted||!record.is_expired(now))
      || !record.retry_ready(now) || record.addresses.is_empty(){continue;}
     candidates.extend(record.addresses.iter().cloned());
     selected+=1;
