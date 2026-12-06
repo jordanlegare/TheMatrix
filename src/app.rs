@@ -18,7 +18,7 @@ const MAX_AUTOMATIC_PROVIDER_SEARCHES: usize = 32;
 const MAX_EVENT_LOG_ENTRIES: usize = 2_000;
 
 use crate::{
-    dht::{DhtHandle, PeerHealth, PeerHealthStatus},
+    dht::{DhtHandle, PeerHealth, PeerHealthStatus, RemoteRecipientProgress},
     matrix::{
         InviteStatus, MatrixController, MemberPresence, RoomFileOffer, RoomMemberInfo,
         RoomPeerInfo, RoomSnapshot, RoomTimelineContent, RoomTimelineEntry, RoomUpdate,
@@ -166,6 +166,8 @@ pub struct App {
     dht_download_updates: Option<broadcast::Receiver<String>>,
     matrix_transfer_updates: Option<broadcast::Receiver<TransferProgress>>,
     dht_transfer_updates: Option<broadcast::Receiver<TransferProgress>>,
+    remote_recipient_updates: Option<broadcast::Receiver<RemoteRecipientProgress>>,
+    remote_recipient_progress: Vec<RemoteRecipientProgress>,
     transfer_queue: Vec<TransferProgress>,
     stopping_seed_ids: HashSet<String>,
     drag_drop_hovered: bool,
@@ -228,6 +230,8 @@ impl Default for App {
             dht_download_updates: None,
             matrix_transfer_updates: None,
             dht_transfer_updates: None,
+            remote_recipient_updates: None,
+            remote_recipient_progress: Vec::new(),
             transfer_queue: Vec::new(),
             stopping_seed_ids: HashSet::new(),
             drag_drop_hovered: false,
@@ -904,6 +908,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                     state.bootstrap_address_updates = Some(handle.subscribe_bootstrap_address());
                     state.dht_download_updates = Some(handle.subscribe_download_updates());
                     state.dht_transfer_updates = Some(handle.subscribe_transfer_updates());
+                    state.remote_recipient_updates = Some(handle.subscribe_remote_recipient_progress());
                     upsert_transfer_progress(
                         state,
                         handle.transfer_status_snapshot()
@@ -1148,6 +1153,19 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 transfer_updates = snapshot.into_iter().map(|(_, update)| update).collect();
             }
             upsert_transfer_progress(state, transfer_updates);
+
+            let mut recipient_updates = Vec::new();
+            if let Some(receiver) = state.remote_recipient_updates.as_mut() {
+                loop {
+                    match receiver.try_recv() {
+                        Ok(update) => recipient_updates.push(update),
+                        Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::TryRecvError::Empty)
+                        | Err(broadcast::error::TryRecvError::Closed) => break,
+                    }
+                }
+            }
+            upsert_remote_recipient_progress(state, recipient_updates);
 
             let dht_error = state
                 .dht_errors
@@ -1971,6 +1989,81 @@ fn chat_view(state: &App) -> Element<'_, Message> {
 }
 
 
+
+fn upsert_remote_recipient_progress(
+    state: &mut App,
+    updates: Vec<RemoteRecipientProgress>,
+) {
+    for mut update in updates {
+        update.completed_bytes = update.completed_bytes.min(update.total_bytes);
+        if let Some(existing) = state.remote_recipient_progress.iter_mut().find(|item| {
+            item.transfer_id == update.transfer_id
+                && item.recipient_peer_id == update.recipient_peer_id
+        }) {
+            *existing = update;
+        } else {
+            state.remote_recipient_progress.push(update);
+        }
+    }
+    if state.remote_recipient_progress.len() > 200 {
+        let excess = state.remote_recipient_progress.len() - 200;
+        state.remote_recipient_progress.drain(0..excess);
+    }
+}
+
+fn remote_recipient_progress_view(
+    updates: &[RemoteRecipientProgress],
+) -> Element<'_, Message> {
+    if updates.is_empty() {
+        return container(
+            text("Recipient progress appears here when peers report their download status over libp2p.")
+                .size(11),
+        )
+        .padding(13)
+        .width(Length::Fill)
+        .style(container::rounded_box)
+        .into();
+    }
+
+    updates.iter().rev().take(40).fold(column![], |list, update| {
+        let ratio = if update.total_bytes == 0 {
+            0.0
+        } else {
+            (update.completed_bytes as f64 / update.total_bytes as f64)
+                .clamp(0.0, 1.0) as f32
+        };
+        let status = if update.complete { "COMPLETE" } else { "RECEIVING" };
+        list.push(
+            container(
+                column![
+                    row![
+                        column![
+                            text(update.filename.clone()).size(13),
+                            text(format!("Recipient · {}", update.recipient_peer_id)).size(9),
+                        ]
+                        .spacing(3)
+                        .width(Length::Fill),
+                        text(status).size(9),
+                    ]
+                    .align_y(iced::Alignment::Center),
+                    progress_bar(0.0..=1.0, ratio),
+                    text(format!(
+                        "{} of {} · {:.0}%",
+                        format_bytes(update.completed_bytes),
+                        format_bytes(update.total_bytes),
+                        ratio * 100.0,
+                    ))
+                    .size(10),
+                ]
+                .spacing(7)
+                .width(Length::Fill),
+            )
+            .padding(12)
+            .width(Length::Fill)
+            .style(container::rounded_box),
+        )
+    }).into()
+}
 
 fn upsert_transfer_progress(state: &mut App, updates: Vec<TransferProgress>) {
     for update in updates {
@@ -2816,6 +2909,8 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                 column![
                     section_title("In progress", active_count),
                     active_content,
+                    section_title("Remote recipients", state.remote_recipient_progress.len()),
+                    remote_recipient_progress_view(&state.remote_recipient_progress),
                     section_title("Seeding", seeded_files.len()),
                     seeding_content,
                     section_title("Swarm inventory", offers.len()),
