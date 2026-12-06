@@ -2112,7 +2112,7 @@ async fn run_node(
                 }
                 if let Err(error) = peer_directory.save().await { warn!(%error, "could not save peer retry state"); }
             }
-            _ = announcement_timer.tick(), if matrix.is_some() && announced_any_address => {
+            _ = announcement_timer.tick(), if matrix.is_some() && (!current_announcement_addresses.is_empty() || announced_any_address) => {
                 match publish_peer_announcement_if_online(
      matrix.as_ref(),
      &identity,
@@ -2123,7 +2123,9 @@ async fn run_node(
                     Ok(()) => {
                         announced_any_address = true;
                         public_address_announced = nat_is_public;
-                        candidate_address_announced = !nat_is_public && active_relay_address.is_none();
+                        candidate_address_announced = !nat_is_public
+                            && active_relay_address.is_none()
+                            && !current_announcement_addresses.is_empty();
                     }
                     Err(error) => warn!(%error, "could not refresh the signed Matrix peer announcement"),
                 }
