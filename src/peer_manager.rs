@@ -153,6 +153,7 @@ impl PeerDirectory {
  /// Return retry addresses for at most `peer_limit` peers so a large room
   /// cannot monopolize the DHT event loop with one unbounded reconnect burst.
   pub fn retry_candidates(&self,now:u64,peer_limit:usize)->Vec<String>{
+   if peer_limit==0{return Vec::new();}
    let mut candidates=Vec::new();
    let mut selected=0usize;
    for record in self.records.values(){
