@@ -13,7 +13,24 @@ mod transfer;
 
 use tracing_subscriber::EnvFilter;
 
+#[cfg(feature = "process-test")]
+const PROCESS_TEST_EVENT_PREFIX: &str = "THEMATRIX_PRODUCTION_P2P_EVENT ";
+
 fn main() -> iced::Result {
+    #[cfg(feature = "process-test")]
+    if std::env::args().any(|argument| argument == "--p2p-runtime-test-worker") {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("create production P2P test runtime");
+        if let Err(error) = runtime.block_on(run_process_test_worker()) {
+            eprintln!("{PROCESS_TEST_EVENT_PREFIX}{{\"type\":\"fatal\",\"error\":{}}}",
+                serde_json::to_string(&format!("{error:#}")).unwrap_or_else(|_| "\"unknown error\"".to_owned()));
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     // Matrix SDK logs some recoverable missing-resource responses at ERROR
     // before its helpers convert them into normal absence (for example, a
     // missing account-data event). Keep those low-level implementation details
@@ -37,4 +54,201 @@ fn main() -> iced::Result {
         .title(app::title)
         .theme(app::theme)
         .run()
+}
+
+#[cfg(feature = "process-test")]
+#[derive(serde::Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+enum ProcessTestCommand {
+    Seed {
+        offer: transfer::FileOffer,
+        plaintext_path: String,
+    },
+    Bootstrap { address: String },
+    Download { offer: transfer::FileOffer },
+    Snapshot,
+    Shutdown,
+}
+
+#[cfg(feature = "process-test")]
+fn emit_process_test_event(event: serde_json::Value) {
+    println!("{PROCESS_TEST_EVENT_PREFIX}{event}");
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+}
+
+#[cfg(feature = "process-test")]
+fn transfer_phase_name(phase: transfer::TransferPhase) -> &'static str {
+    match phase {
+        transfer::TransferPhase::Preparing => "preparing",
+        transfer::TransferPhase::Discovering => "discovering",
+        transfer::TransferPhase::DiscoveryFailed => "discovery_failed",
+        transfer::TransferPhase::Transferring => "transferring",
+        transfer::TransferPhase::Available => "available",
+        transfer::TransferPhase::Unavailable => "unavailable",
+        transfer::TransferPhase::FallbackPending => "fallback_pending",
+        transfer::TransferPhase::Offered => "offered",
+        transfer::TransferPhase::Complete => "complete",
+        transfer::TransferPhase::Failed => "failed",
+    }
+}
+
+#[cfg(feature = "process-test")]
+async fn run_process_test_worker() -> anyhow::Result<()> {
+    use anyhow::{Context, bail};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let data_dir = std::path::PathBuf::from(
+        std::env::var("THEMATRIX_PROCESS_TEST_DATA_DIR")
+            .context("THEMATRIX_PROCESS_TEST_DATA_DIR is required")?,
+    );
+    let downloads_dir = std::path::PathBuf::from(
+        std::env::var("THEMATRIX_PROCESS_TEST_DOWNLOADS_DIR")
+            .context("THEMATRIX_PROCESS_TEST_DOWNLOADS_DIR is required")?,
+    );
+    let listen_port = std::env::var("THEMATRIX_PROCESS_TEST_LISTEN_PORT")?
+        .parse::<u16>().context("invalid process-test listen port")?;
+    let handle = dht::start_offline_with_downloads_dir(
+        listen_port,
+        data_dir.clone(),
+        downloads_dir,
+        false,
+    ).await.context("start the production offline DHT worker")?;
+    let peer_id = handle.local_peer_id().to_owned();
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            if let Ok(stream) = tokio::net::TcpStream::connect(("127.0.0.1", listen_port)).await {
+                drop(stream);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }).await.context("production DHT TCP listener did not become ready")?;
+    emit_process_test_event(serde_json::json!({
+        "type": "ready",
+        "peer_id": peer_id,
+        "tcp_address": format!("/ip4/127.0.0.1/tcp/{listen_port}/p2p/{peer_id}")
+    }));
+    let mut emitted_seed_ids = std::collections::HashSet::new();
+    for file in handle.seeded_files() {
+        emitted_seed_ids.insert(file.transfer_id.clone());
+        emit_process_test_event(serde_json::json!({
+            "type": "seeded",
+            "transfer_id": file.transfer_id,
+            "filename": file.filename,
+            "total_bytes": file.total_bytes
+        }));
+    }
+
+    let stdin = tokio::io::stdin();
+    let mut lines = BufReader::new(stdin).lines();
+    let mut updates = handle.subscribe_transfer_updates();
+    let mut errors = handle.subscribe_errors();
+    let mut seed_refresh = tokio::time::interval(std::time::Duration::from_millis(200));
+    loop {
+        tokio::select! {
+            _ = seed_refresh.tick() => {
+                for file in handle.seeded_files() {
+                    if emitted_seed_ids.insert(file.transfer_id.clone()) {
+                        emit_process_test_event(serde_json::json!({
+                            "type":"seeded",
+                            "transfer_id":file.transfer_id,
+                            "filename":file.filename,
+                            "total_bytes":file.total_bytes
+                        }));
+                    }
+                }
+            }
+            line = lines.next_line() => {
+                let Some(line) = line? else { break; };
+                if line.trim().is_empty() { continue; }
+                let command: ProcessTestCommand = serde_json::from_str(&line)
+                    .context("parse process-test command")?;
+                match command {
+                    ProcessTestCommand::Seed { offer, plaintext_path } => {
+                        let snapshot = transfer::create_downloaded_provider_snapshot(
+                            &data_dir,
+                            &offer,
+                            std::path::Path::new(&plaintext_path),
+                        ).await.context("create production encrypted provider snapshot")?;
+                        handle.advertise_file(offer.clone(), snapshot).await
+                            .context("register production provider snapshot")?;
+                        emit_process_test_event(serde_json::json!({
+                            "type":"seed_registered",
+                            "transfer_id":offer.transfer_id,
+                            "filename":offer.filename
+                        }));
+                    }
+                    ProcessTestCommand::Bootstrap { address } => {
+                        handle.add_bootstrap_address(address.clone()).await
+                            .context("add production DHT bootstrap address")?;
+                        emit_process_test_event(serde_json::json!({
+                            "type":"bootstrap_added",
+                            "address":address
+                        }));
+                    }
+                    ProcessTestCommand::Download { offer } => {
+                        handle.download_offer(offer.clone()).await
+                            .context("request production P2P download")?;
+                        emit_process_test_event(serde_json::json!({
+                            "type":"download_requested",
+                            "transfer_id":offer.transfer_id
+                        }));
+                    }
+                    ProcessTestCommand::Snapshot => {
+                        for file in handle.seeded_files() {
+                            emit_process_test_event(serde_json::json!({
+                                "type":"seeded",
+                                "transfer_id":file.transfer_id,
+                                "filename":file.filename,
+                                "total_bytes":file.total_bytes
+                            }));
+                        }
+                    }
+                    ProcessTestCommand::Shutdown => {
+                        handle.shutdown().await.context("stop production DHT worker")?;
+                        return Ok(());
+                    }
+                }
+            }
+            update = updates.recv() => {
+                match update {
+                    Ok(progress) => emit_process_test_event(serde_json::json!({
+                        "type":"transfer",
+                        "transfer_id":progress.transfer_id,
+                        "filename":progress.filename,
+                        "phase":transfer_phase_name(progress.phase),
+                        "completed_bytes":progress.completed_bytes,
+                        "total_bytes":progress.total_bytes,
+                        "sha256":progress.sha256
+                    })),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        for (_, progress) in handle.transfer_status_snapshot() {
+                            emit_process_test_event(serde_json::json!({
+                                "type":"transfer",
+                                "transfer_id":progress.transfer_id,
+                                "filename":progress.filename,
+                                "phase":transfer_phase_name(progress.phase),
+                                "completed_bytes":progress.completed_bytes,
+                                "total_bytes":progress.total_bytes,
+                                "sha256":progress.sha256
+                            }));
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        bail!("production transfer update stream closed unexpectedly");
+                    }
+                }
+            }
+            changed = errors.changed() => {
+                if changed.is_ok()
+                    && let Some(error) = errors.borrow().clone()
+                {
+                    bail!("production DHT worker stopped: {error}");
+                }
+            }
+        }
+    }
+    let _ = handle.shutdown().await;
+    Ok(())
 }
