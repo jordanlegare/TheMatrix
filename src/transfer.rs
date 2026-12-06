@@ -260,6 +260,8 @@ pub enum TransferPhase {
     Offered,
     Complete,
     Failed,
+    /// User cancelled locally; disk-backed partial chunks remain resumable.
+    Cancelled,
 }
 
 #[derive(Debug, Clone)]
@@ -321,6 +323,7 @@ impl TransferUpdateHub {
                             progress.phase,
                             TransferPhase::Complete
                                 | TransferPhase::Failed
+                                | TransferPhase::Cancelled
                                 | TransferPhase::Unavailable
                                 | TransferPhase::DiscoveryFailed
                                 | TransferPhase::Offered
