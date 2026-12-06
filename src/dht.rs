@@ -211,7 +211,13 @@ pub struct DhtHandle {
 
 /// Non-sensitive metadata for one encrypted provider snapshot currently being seeded.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum PeerHealthStatus { Checking, Healthy, Degraded, Unsupported }
+pub enum PeerHealthStatus {
+    #[default]
+    Checking,
+    Healthy,
+    Degraded,
+    Unsupported,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PeerHealth {
