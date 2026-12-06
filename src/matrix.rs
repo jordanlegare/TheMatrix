@@ -130,6 +130,9 @@ struct RoomPeerTracker {
     room_id: Option<String>,
     joined_users: HashSet<String>,
     peer_ids_by_user: HashMap<String, HashSet<String>>,
+    // Retain signed ordering tombstones as well as active routes. Matrix sync
+    // callbacks can be scheduled out of timeline order.
+    latest_announcement_issued_at_by_user: HashMap<String, HashMap<String, u64>>,
 }
 
 #[derive(Clone)]
@@ -903,15 +906,24 @@ impl MatrixController {
                         let online = announcement.kind == discovery::AnnouncementKind::Announce
                             && announcement.lease_is_active();
                         if announcement.kind == discovery::AnnouncementKind::Announce && !online {
-                            // The expired signed record still wins history ordering,
-                            // but it no longer supplies an active route.
-                            announcement = discovery::VerifiedAnnouncement::membership_withdrawal(
-                                user_id.clone(),
-                                peer_id.clone(),
-                            );
+                            // Preserve the signed timestamp: a delayed expired record
+                            // must not masquerade as a fresh membership revocation.
+                            announcement = announcement.expired_announcement_withdrawal();
                         }
                         let capabilities = negotiated_peer_capabilities(&announcement);
-                        record_room_peer_announcement(&tracker, room.room_id().as_ref(), &announcement);
+                        if !record_room_peer_announcement(
+                            &tracker,
+                            room.room_id().as_ref(),
+                            &announcement,
+                        ) {
+                            tracing::debug!(
+                                %peer_id,
+                                sender = %user_id,
+                                issued_at = announcement.issued_at,
+                                "ignored stale or no-longer-authorized Matrix peer announcement"
+                            );
+                            return;
+                        }
                         let (completed, applied) = oneshot::channel();
                         if peers.send(discovery::RoomPeerUpdate::Event {
                             room_id: room.room_id().to_string(),
@@ -1019,6 +1031,8 @@ impl MatrixController {
         let mut seen_transfers = HashSet::new();
         let mut announcements = Vec::new();
         let mut peer_ids_by_user: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut latest_announcement_issued_at_by_user: HashMap<String, HashMap<String, u64>> =
+            HashMap::new();
         let mut replayed_offers = Vec::new();
         let mut replayed_fallback_requests = Vec::new();
         let mut replayed_fallback_completions = Vec::new();
@@ -1056,6 +1070,13 @@ impl MatrixController {
                     if !seen_peers.insert(announcement.peer_id.clone()) {
                         continue;
                     }
+                    // History is read newest-first. Keep the first signed state
+                    // (including withdrawals and expired announces) as a tombstone
+                    // so late live callbacks cannot resurrect older state.
+                    latest_announcement_issued_at_by_user
+                        .entry(user_id.clone())
+                        .or_default()
+                        .insert(announcement.peer_id.clone(), announcement.issued_at);
                     let online = announcement.kind == discovery::AnnouncementKind::Announce
                         && announcement.lease_is_active();
                     if online {
@@ -1111,6 +1132,8 @@ impl MatrixController {
             tracker.room_id = Some(room_id.to_string());
             tracker.joined_users = joined_users;
             tracker.peer_ids_by_user = peer_ids_by_user;
+            tracker.latest_announcement_issued_at_by_user =
+                latest_announcement_issued_at_by_user;
         }
         if let Some(targets) = targets.as_ref() {
             let (completed, applied) = oneshot::channel();
@@ -1271,6 +1294,7 @@ fn reconcile_room_peer_members(
     let mut withdrawn = Vec::new();
 
     if tracker.room_id.as_deref() != Some(room_id) {
+        tracker.latest_announcement_issued_at_by_user.clear();
         for (user_id, peer_ids) in tracker.peer_ids_by_user.drain() {
             withdrawn.extend(peer_ids.into_iter().map(|peer_id| {
                 discovery::VerifiedAnnouncement::membership_withdrawal(
@@ -1285,6 +1309,7 @@ fn reconcile_room_peer_members(
             .cloned()
             .collect();
         for user_id in departed_users {
+            tracker.latest_announcement_issued_at_by_user.remove(&user_id);
             if let Some(peer_ids) = tracker.peer_ids_by_user.remove(&user_id) {
                 withdrawn.extend(peer_ids.into_iter().map(|peer_id| {
                     discovery::VerifiedAnnouncement::membership_withdrawal(
@@ -1305,24 +1330,60 @@ fn record_room_peer_announcement(
     tracker: &Arc<RwLock<RoomPeerTracker>>,
     room_id: &str,
     announcement: &discovery::VerifiedAnnouncement,
-) {
+) -> bool {
     let Ok(mut tracker) = tracker.write() else {
-        return;
+        return false;
     };
     if tracker.room_id.as_deref() != Some(room_id)
         || !tracker.joined_users.contains(&announcement.matrix_user_id)
     {
-        return;
+        return false;
+    }
+
+    let synthetic_membership_withdrawal =
+        announcement.kind == discovery::AnnouncementKind::Withdraw
+            && announcement.issued_at == 0
+            && announcement.expires_at == 0;
+    let latest_issued_at = tracker.latest_announcement_issued_at_by_user
+        .get(&announcement.matrix_user_id)
+        .and_then(|peers| peers.get(&announcement.peer_id))
+        .copied();
+    if !synthetic_membership_withdrawal
+        && latest_issued_at.is_some_and(|latest| announcement.issued_at < latest)
+    {
+        return false;
     }
 
     match announcement.kind {
         discovery::AnnouncementKind::Announce => {
+            tracker.latest_announcement_issued_at_by_user
+                .entry(announcement.matrix_user_id.clone())
+                .or_default()
+                .insert(announcement.peer_id.clone(), announcement.issued_at);
             tracker.peer_ids_by_user
                 .entry(announcement.matrix_user_id.clone())
                 .or_default()
                 .insert(announcement.peer_id.clone());
         }
         discovery::AnnouncementKind::Withdraw => {
+            if synthetic_membership_withdrawal {
+                if let Some(peers) = tracker.latest_announcement_issued_at_by_user
+                    .get_mut(&announcement.matrix_user_id)
+                {
+                    peers.remove(&announcement.peer_id);
+                    if peers.is_empty() {
+                        tracker.latest_announcement_issued_at_by_user
+                            .remove(&announcement.matrix_user_id);
+                    }
+                }
+            } else {
+                // A signed withdrawal or expired announcement is an ordering
+                // tombstone, even though it no longer supplies a route.
+                tracker.latest_announcement_issued_at_by_user
+                    .entry(announcement.matrix_user_id.clone())
+                    .or_default()
+                    .insert(announcement.peer_id.clone(), announcement.issued_at);
+            }
             if let Some(peer_ids) = tracker.peer_ids_by_user.get_mut(&announcement.matrix_user_id) {
                 peer_ids.remove(&announcement.peer_id);
                 if peer_ids.is_empty() {
@@ -1331,6 +1392,7 @@ fn record_room_peer_announcement(
             }
         }
     }
+    true
 }
 
 fn publish_room_peer_withdrawals(
@@ -1601,6 +1663,7 @@ mod tests {
                 ("@alice:example.org".to_owned(), HashSet::from(["peer-a".to_owned(), "peer-b".to_owned()])),
                 ("@bob:example.org".to_owned(), HashSet::from(["peer-c".to_owned()])),
             ]),
+            latest_announcement_issued_at_by_user: HashMap::new(),
         }));
 
         let withdrawn = reconcile_room_peer_members(
@@ -1624,6 +1687,7 @@ mod tests {
             peer_ids_by_user: HashMap::from([
                 ("@alice:example.org".to_owned(), HashSet::from(["peer-a".to_owned(), "peer-b".to_owned()])),
             ]),
+            latest_announcement_issued_at_by_user: HashMap::new(),
         }));
 
         let withdrawn = reconcile_room_peer_members(
@@ -1644,6 +1708,7 @@ mod tests {
             room_id: Some("!room:example.org".to_owned()),
             joined_users: HashSet::from(["@alice:example.org".to_owned()]),
             peer_ids_by_user: HashMap::new(),
+            latest_announcement_issued_at_by_user: HashMap::new(),
         }));
         let mut record = announcement("@alice:example.org", "peer-a");
         record_room_peer_announcement(&tracker, "!other:example.org", &record);
@@ -1658,6 +1723,96 @@ mod tests {
     }
 
     #[test]
+    fn delayed_signed_withdrawal_cannot_evict_a_newer_peer_announcement() {
+        let tracker = Arc::new(RwLock::new(RoomPeerTracker {
+            room_id: Some("!room:example.org".to_owned()),
+            joined_users: HashSet::from(["@alice:example.org".to_owned()]),
+            peer_ids_by_user: HashMap::from([
+                ("@alice:example.org".to_owned(), HashSet::from(["peer-a".to_owned()])),
+            ]),
+            latest_announcement_issued_at_by_user: HashMap::from([
+                ("@alice:example.org".to_owned(), HashMap::from([("peer-a".to_owned(), 20)])),
+            ]),
+        }));
+
+        let mut delayed_withdrawal = announcement("@alice:example.org", "peer-a");
+        delayed_withdrawal.kind = AnnouncementKind::Withdraw;
+        delayed_withdrawal.addresses.clear();
+        delayed_withdrawal.issued_at = 10;
+        delayed_withdrawal.expires_at = 910;
+
+        assert!(!record_room_peer_announcement(
+            &tracker, "!room:example.org", &delayed_withdrawal,
+        ));
+        let state = tracker.read().expect("tracker lock");
+        assert!(state.peer_ids_by_user["@alice:example.org"].contains("peer-a"));
+        assert_eq!(
+            state.latest_announcement_issued_at_by_user["@alice:example.org"]["peer-a"],
+            20,
+        );
+    }
+
+    #[test]
+    fn signed_withdrawal_tombstone_rejects_later_delivery_of_an_older_announce() {
+        let tracker = Arc::new(RwLock::new(RoomPeerTracker {
+            room_id: Some("!room:example.org".to_owned()),
+            joined_users: HashSet::from(["@alice:example.org".to_owned()]),
+            peer_ids_by_user: HashMap::from([
+                ("@alice:example.org".to_owned(), HashSet::from(["peer-a".to_owned()])),
+            ]),
+            latest_announcement_issued_at_by_user: HashMap::from([
+                ("@alice:example.org".to_owned(), HashMap::from([("peer-a".to_owned(), 20)])),
+            ]),
+        }));
+
+        let mut withdrawal = announcement("@alice:example.org", "peer-a");
+        withdrawal.kind = AnnouncementKind::Withdraw;
+        withdrawal.addresses.clear();
+        withdrawal.issued_at = 30;
+        withdrawal.expires_at = 930;
+        assert!(record_room_peer_announcement(&tracker, "!room:example.org", &withdrawal));
+
+        let mut delayed_announce = announcement("@alice:example.org", "peer-a");
+        delayed_announce.issued_at = 25;
+        delayed_announce.expires_at = 925;
+        assert!(!record_room_peer_announcement(&tracker, "!room:example.org", &delayed_announce));
+
+        let state = tracker.read().expect("tracker lock");
+        assert!(!state.peer_ids_by_user.get("@alice:example.org")
+            .is_some_and(|peer_ids| peer_ids.contains("peer-a")));
+        assert_eq!(
+            state.latest_announcement_issued_at_by_user["@alice:example.org"]["peer-a"],
+            30,
+        );
+    }
+
+    #[test]
+    fn membership_withdrawal_is_not_blocked_by_signed_announcement_tombstones() {
+        let tracker = Arc::new(RwLock::new(RoomPeerTracker {
+            room_id: Some("!room:example.org".to_owned()),
+            joined_users: HashSet::from(["@alice:example.org".to_owned()]),
+            peer_ids_by_user: HashMap::from([
+                ("@alice:example.org".to_owned(), HashSet::from(["peer-a".to_owned()])),
+            ]),
+            latest_announcement_issued_at_by_user: HashMap::from([
+                ("@alice:example.org".to_owned(), HashMap::from([("peer-a".to_owned(), 100)])),
+            ]),
+        }));
+
+        let withdrawal = VerifiedAnnouncement::membership_withdrawal(
+            "@alice:example.org".to_owned(),
+            "peer-a".to_owned(),
+        );
+        assert!(record_room_peer_announcement(&tracker, "!room:example.org", &withdrawal));
+        let state = tracker.read().expect("tracker lock");
+        assert!(!state.peer_ids_by_user.get("@alice:example.org")
+            .is_some_and(|peer_ids| peer_ids.contains("peer-a")));
+        assert!(!state.latest_announcement_issued_at_by_user
+            .get("@alice:example.org")
+            .is_some_and(|peers| peers.contains_key("peer-a")));
+    }
+
+    #[test]
     fn signed_withdrawal_removes_only_the_announced_peer() {
         let tracker = Arc::new(RwLock::new(RoomPeerTracker {
             room_id: Some("!room:example.org".to_owned()),
@@ -1665,6 +1820,7 @@ mod tests {
             peer_ids_by_user: HashMap::from([
                 ("@alice:example.org".to_owned(), HashSet::from(["peer-a".to_owned(), "peer-b".to_owned()])),
             ]),
+            latest_announcement_issued_at_by_user: HashMap::new(),
         }));
         let mut withdrawal = announcement("@alice:example.org", "peer-a");
         withdrawal.kind = AnnouncementKind::Withdraw;

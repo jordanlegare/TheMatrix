@@ -126,8 +126,24 @@ impl VerifiedAnnouncement {
         unix_time().is_ok_and(|now| self.expires_at > now)
     }
 
+    /// Convert an expired signed announcement into a withdrawal without
+    /// discarding its signed ordering timestamp. This lets consumers reject
+    /// delayed timeline events that predate a newer announcement.
+    pub fn expired_announcement_withdrawal(&self) -> Self {
+        Self {
+            matrix_user_id: self.matrix_user_id.clone(),
+            peer_id: self.peer_id.clone(),
+            kind: AnnouncementKind::Withdraw,
+            addresses: Vec::new(),
+            capabilities: Vec::new(),
+            issued_at: self.issued_at,
+            expires_at: self.expires_at,
+        }
+    }
+
     /// Build a local withdrawal when Matrix room membership is revoked.
-    /// This is an internal tracker update, not a wire announcement.
+    /// This is an internal tracker update, not a wire announcement. Zero
+    /// timestamps distinguish it from signed announcement state.
     pub fn membership_withdrawal(matrix_user_id: String, peer_id: String) -> Self {
         Self {
             matrix_user_id,
