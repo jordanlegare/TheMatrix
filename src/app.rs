@@ -2541,6 +2541,16 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                 state_label.to_owned()
             };
 
+            let cancel_action: Element<'_, Message> = if item.direction == TransferDirection::Incoming
+                && p2p_offer_for_transfer(state, &item.transfer_id)
+                    .is_some_and(|offer| offer.protocol_version == 3)
+            {
+                button("Cancel")
+                    .on_press(Message::CancelDownload(item.transfer_id.clone()))
+                    .into()
+            } else {
+                space().width(Length::Fixed(0.0)).into()
+            };
             list.push(
                 container(
                     column![
@@ -2554,16 +2564,7 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                             container(text(action).size(9))
                                 .padding([5, 8])
                                 .style(container::rounded_box),
-                            if item.direction == TransferDirection::Incoming
-                                && p2p_offer_for_transfer(state, &item.transfer_id)
-                                    .is_some_and(|offer| offer.protocol_version == 3)
-                            {
-                                button("Cancel")
-                                    .on_press(Message::CancelDownload(item.transfer_id.clone()))
-                                    .into()
-                            } else {
-                                space().width(Length::Fixed(0.0)).into()
-                            },
+                            cancel_action,
                         ]
                         .align_y(iced::Alignment::Center),
                         progress_bar(0.0..=1.0, ratio),
@@ -2688,12 +2689,14 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                 .on_press(Message::RequestDownload(offer.transfer_id.clone()))
                 .into()
         } else if is_discovering {
+            let cancel_button: Element<'_, Message> = button("Cancel")
+                .on_press(Message::CancelDownload(offer.transfer_id.clone()))
+                .into();
             row![
                 container(text("Searching…").size(11))
                     .padding([7, 10])
                     .style(container::rounded_box),
-                button("Cancel")
-                    .on_press(Message::CancelDownload(offer.transfer_id.clone())),
+                cancel_button,
             ]
             .spacing(6)
             .into()
