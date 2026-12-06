@@ -27,7 +27,7 @@ TheMatrix is a Rust desktop application for sharing files through end-to-end enc
 - An opt-in automatic-download setting. It is off on a fresh installation and the preference is saved locally.
 - Automatic startup of the libp2p discovery worker after a room is selected.
 - Kademlia provider discovery, TCP and QUIC transports, AutoNAT reachability checks, Circuit Relay v2, and DCUtR hole punching.
-- Established P2P peer connections are retained for up to five minutes while idle; active transfer streams keep them active, and connection-close events record the libp2p close cause in Activity diagnostics.
+- Admitted P2P peers are retained between transfers while their room/local trust remains valid. A 15-second libp2p ping health check reports RTT and retires unresponsive connections after consecutive failures; the Network window reflects live status and route health.
 - Streaming P2P protocol v3 with independently authenticated 24 KiB chunks, disk-backed receive state, restart resume, and parallel provider requests.
 - Same-session recovery controls: provider searches can be repeated, and failed downloads can be retried while preserving authenticated, durably checkpointed v3 chunks.
 - Automatic seeding of successfully verified P2P downloads, a durable pending-seed handoff, and a per-file **Stop seeding** action in the Downloads window. Stopping a seed removes this device's provider registration and encrypted serving snapshot without deleting the local plaintext download.
