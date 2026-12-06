@@ -1507,6 +1507,9 @@ struct BootstrapRouting<'a> {
     bootstrap_addresses: &'a mut HashMap<libp2p::PeerId, Vec<Multiaddr>>,
     relay_addresses: &'a mut HashMap<libp2p::PeerId, Multiaddr>,
     relay_reservations: &'a mut HashSet<libp2p::PeerId>,
+    accepted_relay_reservations: &'a mut HashSet<libp2p::PeerId>,
+    active_relay_peer: &'a mut Option<libp2p::PeerId>,
+    active_relay_address: &'a mut Option<Multiaddr>,
 }
 
 impl BootstrapRouting<'_> {
@@ -1547,6 +1550,11 @@ impl BootstrapRouting<'_> {
                 .is_some_and(|previous| previous != relay_address);
             if changed {
                 self.relay_reservations.remove(&peer_id);
+                self.accepted_relay_reservations.remove(&peer_id);
+                if *self.active_relay_peer == Some(peer_id) {
+                    *self.active_relay_peer = None;
+                    *self.active_relay_address = None;
+                }
             }
             if !self.relay_reservations.contains(&peer_id) {
                 match self.swarm.listen_on(relay_address.with(Protocol::P2pCircuit)) {
@@ -1659,6 +1667,11 @@ impl BootstrapRouting<'_> {
         } else {
             self.relay_addresses.remove(&peer_id);
             self.relay_reservations.remove(&peer_id);
+            self.accepted_relay_reservations.remove(&peer_id);
+            if *self.active_relay_peer == Some(peer_id) {
+                *self.active_relay_peer = None;
+                *self.active_relay_address = None;
+            }
         }
 
         if !self.swarm.is_connected(&peer_id) && !self.dialing_peer_ids.contains(&peer_id) {
@@ -1691,6 +1704,11 @@ impl BootstrapRouting<'_> {
         self.dialing_peer_ids.remove(&peer_id);
         self.relay_addresses.remove(&peer_id);
         self.relay_reservations.remove(&peer_id);
+        self.accepted_relay_reservations.remove(&peer_id);
+        if *self.active_relay_peer == Some(peer_id) {
+            *self.active_relay_peer = None;
+            *self.active_relay_address = None;
+        }
         if let Some(addresses) = self.bootstrap_addresses.remove(&peer_id) {
             for address in addresses {
                 self.swarm.behaviour_mut().kademlia.remove_address(&peer_id, &address);
@@ -2280,6 +2298,9 @@ async fn run_node(
                         bootstrap_addresses: &mut bootstrap_addresses,
                         relay_addresses: &mut relay_addresses,
                         relay_reservations: &mut relay_reservations,
+                            accepted_relay_reservations: &mut accepted_relay_reservations,
+                            active_relay_peer: &mut active_relay_peer,
+                            active_relay_address: &mut active_relay_address,
                     }).withdraw_room_peer(peer_id);
                     if removed {
                         info!(%peer_id, "Matrix peer announcement lease expired; revoking peer route");
