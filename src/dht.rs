@@ -204,6 +204,7 @@ impl From<std::convert::Infallible> for BehaviourEvent {
 #[derive(Clone)]
 pub struct DhtHandle {
     commands: mpsc::Sender<Command>,
+    local_peer_id: String,
     relay_server_enabled: bool,
     errors: watch::Receiver<Option<String>>,
     bootstrap_address: watch::Receiver<Option<String>>,
@@ -303,6 +304,11 @@ impl DhtHandle {
 
     pub fn is_relay_server_enabled(&self) -> bool {
         self.relay_server_enabled
+    }
+
+    /// Stable libp2p identity for this worker.
+    pub fn local_peer_id(&self) -> &str {
+        &self.local_peer_id
     }
 
     pub fn blocked_peer_ids(&self) -> HashSet<String> { self.blocked_peer_ids.borrow().clone() }
@@ -457,6 +463,16 @@ pub async fn start_offline(
     let downloads_dir = dirs::download_dir()
         .unwrap_or_else(|| data_dir.join("Downloads"))
         .join("TheMatrix");
+    start_offline_with_downloads_dir(listen_port, data_dir, downloads_dir, relay_server_enabled).await
+}
+
+/// Start the offline worker with an explicit download destination.
+pub async fn start_offline_with_downloads_dir(
+    listen_port: u16,
+    data_dir: PathBuf,
+    downloads_dir: PathBuf,
+    relay_server_enabled: bool,
+) -> Result<DhtHandle> {
     start_worker(
         listen_port,
         None,
@@ -486,6 +502,8 @@ async fn start_worker(
     tokio::fs::create_dir_all(&data_dir).await
         .context("could not create P2P application data directory")?;
     restrict_data_directory_permissions(&data_dir)?;
+    let local_peer_id = load_or_create_identity(&data_dir).await?
+        .public().to_peer_id().to_string();
 
     let (tx, rx) = mpsc::channel::<Command>(64);
     let (errors_tx, errors_rx) = watch::channel::<Option<String>>(None);
@@ -560,6 +578,7 @@ async fn start_worker(
 
     Ok(DhtHandle {
         commands: tx,
+        local_peer_id,
         relay_server_enabled,
         errors: errors_rx,
         bootstrap_address: bootstrap_rx,
