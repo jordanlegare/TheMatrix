@@ -52,9 +52,8 @@ const FALLBACK_SEND_COOLDOWN: Duration = Duration::from_secs(30);
 const FALLBACK_ACK_RETRY_DELAY: Duration = Duration::from_secs(10);
 const MAX_FALLBACK_ACKNOWLEDGEMENTS: usize = 10_000;
 const MAX_PROVIDER_DISCOVERY_QUERIES: usize = 32;
-// Keep healthy room peers available between transfers instead of letting libp2p's
-// 10-second default idle timeout churn the overlay after discovery completes.
-// Keep admitted room peers and explicit local bootstraps alive until policy revocation.
+// Keep admitted room peers and explicit local bootstraps available between transfers.
+// Membership, lease, room-switch, and block revocation paths close them immediately.
 const P2P_IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 const P2P_PING_INTERVAL: Duration = Duration::from_secs(15);
 const P2P_PING_TIMEOUT: Duration = Duration::from_secs(20);

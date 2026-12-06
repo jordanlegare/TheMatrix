@@ -1030,6 +1030,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                         state.peer_ids_by_user.clear();
                         state.peer_capabilities_by_id.clear();
                         state.peer_connection_details.clear();
+                        state.peer_health.clear();
                         state.room_timeline.clear();
                         state.peer_offers.clear();
                         state.room_id = room_id.clone();
