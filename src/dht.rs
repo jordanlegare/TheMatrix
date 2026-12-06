@@ -297,6 +297,15 @@ pub struct SeededFile {
     pub total_bytes: u64,
 }
 
+fn select_relay_failover(
+    accepted: &HashSet<libp2p::PeerId>,
+    relay_addresses: &HashMap<libp2p::PeerId, Multiaddr>,
+) -> Option<(libp2p::PeerId, Multiaddr)> {
+    accepted.iter()
+        .filter_map(|peer_id| relay_addresses.get(peer_id).map(|address| (*peer_id, address.clone())))
+        .min_by_key(|(peer_id, _)| peer_id.to_string())
+}
+
 impl fmt::Debug for DhtHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DhtHandle").finish_non_exhaustive()
@@ -1498,6 +1507,10 @@ struct BootstrapRouting<'a> {
     bootstrap_addresses: &'a mut HashMap<libp2p::PeerId, Vec<Multiaddr>>,
     relay_addresses: &'a mut HashMap<libp2p::PeerId, Multiaddr>,
     relay_reservations: &'a mut HashSet<libp2p::PeerId>,
+    accepted_relay_reservations: &'a mut HashSet<libp2p::PeerId>,
+    active_relay_peer: &'a mut Option<libp2p::PeerId>,
+    active_relay_address: &'a mut Option<Multiaddr>,
+    relay_reservation_listeners: &'a mut HashMap<libp2p::core::transport::ListenerId, libp2p::PeerId>,
 }
 
 impl BootstrapRouting<'_> {
@@ -1538,11 +1551,17 @@ impl BootstrapRouting<'_> {
                 .is_some_and(|previous| previous != relay_address);
             if changed {
                 self.relay_reservations.remove(&peer_id);
+                self.accepted_relay_reservations.remove(&peer_id);
+                if *self.active_relay_peer == Some(peer_id) {
+                    *self.active_relay_peer = None;
+                    *self.active_relay_address = None;
+                }
             }
             if !self.relay_reservations.contains(&peer_id) {
                 match self.swarm.listen_on(relay_address.with(Protocol::P2pCircuit)) {
-                    Ok(_) => {
+                    Ok(listener_id) => {
                         self.relay_reservations.insert(peer_id);
+                        self.relay_reservation_listeners.insert(listener_id, peer_id);
                         info!(%peer_id, "requesting a Circuit Relay v2 reservation");
                     }
                     Err(error) => warn!(%error, %peer_id, "could not request a relay reservation"),
@@ -1637,11 +1656,17 @@ impl BootstrapRouting<'_> {
                 .is_some_and(|previous| previous != relay_address);
             if changed {
                 self.relay_reservations.remove(&peer_id);
+                self.accepted_relay_reservations.remove(&peer_id);
+                if *self.active_relay_peer == Some(peer_id) {
+                    *self.active_relay_peer = None;
+                    *self.active_relay_address = None;
+                }
             }
             if !self.relay_reservations.contains(&peer_id) {
                 match self.swarm.listen_on(relay_address.with(Protocol::P2pCircuit)) {
-                    Ok(_) => {
+                    Ok(listener_id) => {
                         self.relay_reservations.insert(peer_id);
+                        self.relay_reservation_listeners.insert(listener_id, peer_id);
                         info!(%peer_id, "requesting a Circuit Relay v2 reservation");
                     }
                     Err(error) => warn!(%error, %peer_id, "could not request a relay reservation"),
@@ -1650,6 +1675,11 @@ impl BootstrapRouting<'_> {
         } else {
             self.relay_addresses.remove(&peer_id);
             self.relay_reservations.remove(&peer_id);
+            self.accepted_relay_reservations.remove(&peer_id);
+            if *self.active_relay_peer == Some(peer_id) {
+                *self.active_relay_peer = None;
+                *self.active_relay_address = None;
+            }
         }
 
         if !self.swarm.is_connected(&peer_id) && !self.dialing_peer_ids.contains(&peer_id) {
@@ -1682,6 +1712,11 @@ impl BootstrapRouting<'_> {
         self.dialing_peer_ids.remove(&peer_id);
         self.relay_addresses.remove(&peer_id);
         self.relay_reservations.remove(&peer_id);
+        self.accepted_relay_reservations.remove(&peer_id);
+        if *self.active_relay_peer == Some(peer_id) {
+            *self.active_relay_peer = None;
+            *self.active_relay_address = None;
+        }
         if let Some(addresses) = self.bootstrap_addresses.remove(&peer_id) {
             for address in addresses {
                 self.swarm.behaviour_mut().kademlia.remove_address(&peer_id, &address);
@@ -1988,7 +2023,12 @@ async fn run_node(
     // Direct bootstrap peers can provide relay reservations. A relayed peer
     // address is a valid DHT route but must not be mistaken for a relay server.
     let mut relay_addresses: HashMap<libp2p::PeerId, Multiaddr> = HashMap::new();
+    // Tracks reservation listeners that are pending or currently active.
+    // Swarm listener lifecycle events identify reservations that need retry.
     let mut relay_reservations = HashSet::new();
+    let mut accepted_relay_reservations = HashSet::new();
+    let mut relay_reservation_listeners = HashMap::<libp2p::core::transport::ListenerId, libp2p::PeerId>::new();
+    let mut active_relay_peer: Option<libp2p::PeerId> = None;
     let mut active_relay_address: Option<Multiaddr> = None;
     let mut public_address_announced = false;
     let mut candidate_address_announced = false;
@@ -2180,6 +2220,10 @@ async fn run_node(
     // enough that a peer is retried shortly after its backoff becomes ready.
     let mut reconnect_timer = tokio::time::interval(Duration::from_secs(5));
     reconnect_timer.tick().await;
+    // Re-request reservations after denial/closure and recover after a relay
+    // address becomes available again. The retry is deliberately rate-limited.
+    let mut relay_reservation_timer = tokio::time::interval(Duration::from_secs(30));
+    relay_reservation_timer.tick().await;
     let mut identify_push_timer = tokio::time::interval(P2P_IDENTIFY_PUSH_INTERVAL);
     identify_push_timer.tick().await;
     // Periodic reconciliation is a safety net for state changes caused by
@@ -2214,6 +2258,56 @@ async fn run_node(
                     }
                 }
             }
+            _ = relay_reservation_timer.tick() => {
+                // A room withdrawal, block, or address replacement can invalidate
+                // the active relay without producing a RelayClient event. Reconcile
+                // the selected route against the currently accepted reservations.
+                if active_relay_peer.is_none()
+                    && let Some((replacement_peer, relay_base)) = select_relay_failover(
+                        &accepted_relay_reservations,
+                        &relay_addresses,
+                    )
+                {
+                    let mut relayed = relay_base;
+                    relayed.push(Protocol::P2pCircuit);
+                    relayed.push(Protocol::P2p(*swarm.local_peer_id()));
+                    active_relay_peer = Some(replacement_peer);
+                    active_relay_address = Some(relayed.clone());
+                    if !nat_is_public {
+                        current_announcement_addresses = vec![relayed.to_string()];
+                        match publish_peer_announcement_if_online(
+                            matrix.as_ref(),
+                            &identity,
+                            "announce",
+                            current_announcement_addresses.clone(),
+                            relay_server_enabled,
+                        ).await {
+                            Ok(()) => {
+                                let _ = bootstrap_address_tx.send(Some(relayed.to_string()));
+                                info!(%relayed, "restored an accepted failover relay route");
+                            }
+                            Err(error) => warn!(%error, "could not publish restored failover relay route"),
+                        }
+                    }
+                }
+                let retry_peers: Vec<(libp2p::PeerId, Multiaddr)> = relay_addresses
+                    .iter()
+                    .filter(|(peer_id, _)| !relay_reservations.contains(*peer_id))
+                    .map(|(peer_id, address)| (*peer_id, address.clone()))
+                    .collect();
+                for (peer_id, relay_address) in retry_peers {
+                    match swarm.listen_on(relay_address.with(Protocol::P2pCircuit)) {
+                        Ok(listener_id) => {
+                            relay_reservations.insert(peer_id);
+                            relay_reservation_listeners.insert(listener_id, peer_id);
+                            info!(%peer_id, "retrying Circuit Relay v2 reservation");
+                        }
+                        Err(error) => {
+                            tracing::debug!(%peer_id, %error, "relay reservation retry could not be started");
+                        }
+                    }
+                }
+            }
             _ = connection_snapshot_timer.tick() => {
                 refresh_connection_watch_state(
                     swarm.connected_peers().cloned(),
@@ -2245,6 +2339,10 @@ async fn run_node(
                         bootstrap_addresses: &mut bootstrap_addresses,
                         relay_addresses: &mut relay_addresses,
                         relay_reservations: &mut relay_reservations,
+                            accepted_relay_reservations: &mut accepted_relay_reservations,
+                            active_relay_peer: &mut active_relay_peer,
+                            active_relay_address: &mut active_relay_address,
+                            relay_reservation_listeners: &mut relay_reservation_listeners,
                     }).withdraw_room_peer(peer_id);
                     if removed {
                         info!(%peer_id, "Matrix peer announcement lease expired; revoking peer route");
@@ -3498,6 +3596,10 @@ async fn run_node(
                                             bootstrap_addresses: &mut bootstrap_addresses,
                                             relay_addresses: &mut relay_addresses,
                                             relay_reservations: &mut relay_reservations,
+                            accepted_relay_reservations: &mut accepted_relay_reservations,
+                            active_relay_peer: &mut active_relay_peer,
+                            active_relay_address: &mut active_relay_address,
+                            relay_reservation_listeners: &mut relay_reservation_listeners,
                                         }).withdraw_room_peer(peer_id);
                                         if removed {
                                             provider_peers_tx.send_modify(|snapshot| {
@@ -3608,6 +3710,10 @@ async fn run_node(
                                         bootstrap_addresses: &mut bootstrap_addresses,
                                         relay_addresses: &mut relay_addresses,
                                         relay_reservations: &mut relay_reservations,
+                            accepted_relay_reservations: &mut accepted_relay_reservations,
+                            active_relay_peer: &mut active_relay_peer,
+                            active_relay_address: &mut active_relay_address,
+                            relay_reservation_listeners: &mut relay_reservation_listeners,
                                     }).withdraw_room_peer(peer_id);
                                     if removed {
                                         info!(
@@ -3642,6 +3748,10 @@ async fn run_node(
                                         bootstrap_addresses: &mut bootstrap_addresses,
                                         relay_addresses: &mut relay_addresses,
                                         relay_reservations: &mut relay_reservations,
+                            accepted_relay_reservations: &mut accepted_relay_reservations,
+                            active_relay_peer: &mut active_relay_peer,
+                            active_relay_address: &mut active_relay_address,
+                            relay_reservation_listeners: &mut relay_reservation_listeners,
                                     }).replace_room_announcement(&announcement, now);
                                     match applied {
                                         Ok(Some(peer_id)) => {
@@ -3787,6 +3897,10 @@ async fn run_node(
                                             bootstrap_addresses: &mut bootstrap_addresses,
                                             relay_addresses: &mut relay_addresses,
                                             relay_reservations: &mut relay_reservations,
+                            accepted_relay_reservations: &mut accepted_relay_reservations,
+                            active_relay_peer: &mut active_relay_peer,
+                            active_relay_address: &mut active_relay_address,
+                            relay_reservation_listeners: &mut relay_reservation_listeners,
                                         }).replace_room_announcement(&announcement, unix_time());
                                         match applied {
                                             Ok(Some(peer_id)) => {
@@ -3831,6 +3945,10 @@ async fn run_node(
                                             bootstrap_addresses: &mut bootstrap_addresses,
                                             relay_addresses: &mut relay_addresses,
                                             relay_reservations: &mut relay_reservations,
+                            accepted_relay_reservations: &mut accepted_relay_reservations,
+                            active_relay_peer: &mut active_relay_peer,
+                            active_relay_address: &mut active_relay_address,
+                            relay_reservation_listeners: &mut relay_reservation_listeners,
                                         }.withdraw_room_peer(peer_id);
                                         if removed {
                                             provider_peers_tx.send_modify(|snapshot| {
@@ -3881,6 +3999,10 @@ async fn run_node(
                             bootstrap_addresses: &mut bootstrap_addresses,
                             relay_addresses: &mut relay_addresses,
                             relay_reservations: &mut relay_reservations,
+                            accepted_relay_reservations: &mut accepted_relay_reservations,
+                            active_relay_peer: &mut active_relay_peer,
+                            active_relay_address: &mut active_relay_address,
+                            relay_reservation_listeners: &mut relay_reservation_listeners,
                         }.add_address(&address, discovery::ANNOUNCEMENT_TTL_SECS, true);
                         match result {
                             Ok(true) => {
@@ -3911,6 +4033,10 @@ async fn run_node(
                             bootstrap_addresses: &mut bootstrap_addresses,
                             relay_addresses: &mut relay_addresses,
                             relay_reservations: &mut relay_reservations,
+                            accepted_relay_reservations: &mut accepted_relay_reservations,
+                            active_relay_peer: &mut active_relay_peer,
+                            active_relay_address: &mut active_relay_address,
+                            relay_reservation_listeners: &mut relay_reservation_listeners,
                         }.add_address(&address, discovery::ANNOUNCEMENT_TTL_SECS, false);
                         match result {
                             Ok(true) => {
@@ -4019,6 +4145,10 @@ async fn run_node(
                                         bootstrap_addresses: &mut bootstrap_addresses,
                                         relay_addresses: &mut relay_addresses,
                                         relay_reservations: &mut relay_reservations,
+                            accepted_relay_reservations: &mut accepted_relay_reservations,
+                            active_relay_peer: &mut active_relay_peer,
+                            active_relay_address: &mut active_relay_address,
+                            relay_reservation_listeners: &mut relay_reservation_listeners,
                                     }.replace_room_announcement(&announcement, unix_time())?;
                                     if restored.is_some() {
                                         active_room_peer_ids.insert(peer_id);
@@ -4037,6 +4167,10 @@ async fn run_node(
                                             bootstrap_addresses: &mut bootstrap_addresses,
                                             relay_addresses: &mut relay_addresses,
                                             relay_reservations: &mut relay_reservations,
+                            accepted_relay_reservations: &mut accepted_relay_reservations,
+                            active_relay_peer: &mut active_relay_peer,
+                            active_relay_address: &mut active_relay_address,
+                            relay_reservation_listeners: &mut relay_reservation_listeners,
                                         }.add_address(
                                             &address,
                                             discovery::ANNOUNCEMENT_TTL_SECS,
@@ -4113,6 +4247,10 @@ async fn run_node(
                                     bootstrap_addresses: &mut bootstrap_addresses,
                                     relay_addresses: &mut relay_addresses,
                                     relay_reservations: &mut relay_reservations,
+                            accepted_relay_reservations: &mut accepted_relay_reservations,
+                            active_relay_peer: &mut active_relay_peer,
+                            active_relay_address: &mut active_relay_address,
+                            relay_reservation_listeners: &mut relay_reservation_listeners,
                                 }).withdraw_room_peer(peer_id);
                                 if removed {
                                     provider_peers_tx.send_modify(|snapshot| {
@@ -4536,22 +4674,30 @@ async fn run_node(
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::RelayClient(
                         relay::client::Event::ReservationReqAccepted { relay_peer_id, .. },
                     )) => {
+                        relay_reservations.insert(relay_peer_id);
+                        accepted_relay_reservations.insert(relay_peer_id);
                         info!(%relay_peer_id, "Circuit Relay v2 reservation accepted");
-                        if let Some(relay_base) = relay_addresses.get(&relay_peer_id) {
+                        // Keep the current working relay stable. A second accepted
+                        // reservation is retained as a failover rather than replacing
+                        // the address already announced to room peers.
+                        if active_relay_peer.is_none()
+                            && let Some(relay_base) = relay_addresses.get(&relay_peer_id)
+                        {
                             let mut relayed = relay_base.clone();
                             relayed.push(Protocol::P2pCircuit);
                             relayed.push(Protocol::P2p(*swarm.local_peer_id()));
+                            active_relay_peer = Some(relay_peer_id);
                             active_relay_address = Some(relayed.clone());
 
                             if !nat_is_public {
                                 current_announcement_addresses = vec![relayed.to_string()];
                                 match publish_peer_announcement_if_online(
-     matrix.as_ref(),
-     &identity,
-     "announce",
-     current_announcement_addresses.clone(),
-     relay_server_enabled,
- ).await {
+                                    matrix.as_ref(),
+                                    &identity,
+                                    "announce",
+                                    current_announcement_addresses.clone(),
+                                    relay_server_enabled,
+                                ).await {
                                     Ok(()) => {
                                         announced_any_address = true;
                                         let _ = bootstrap_address_tx.send(Some(relayed.to_string()));
@@ -4569,6 +4715,94 @@ async fn run_node(
                                 &mut pending_providers,
                                 &mut pending_provider_queries,
                             );
+                        }
+                    }
+                    libp2p::swarm::SwarmEvent::ExpiredListenAddr { listener_id, address } => {
+                        if let Some(relay_peer_id) = relay_reservation_listeners.remove(&listener_id) {
+                            relay_reservations.remove(&relay_peer_id);
+                            accepted_relay_reservations.remove(&relay_peer_id);
+                            warn!(%relay_peer_id, %address, "Circuit Relay v2 reservation expired; recovery scheduled");
+                            if active_relay_peer == Some(relay_peer_id) {
+                                active_relay_peer = None;
+                                active_relay_address = None;
+                                if let Some((replacement_peer, relay_base)) = select_relay_failover(
+                                    &accepted_relay_reservations,
+                                    &relay_addresses,
+                                ) {
+                                    let mut relayed = relay_base;
+                                    relayed.push(Protocol::P2pCircuit);
+                                    relayed.push(Protocol::P2p(*swarm.local_peer_id()));
+                                    active_relay_peer = Some(replacement_peer);
+                                    active_relay_address = Some(relayed);
+                                }
+                                if !nat_is_public {
+                                    current_announcement_addresses = active_relay_address
+                                        .as_ref().map(|value| vec![value.to_string()])
+                                        .unwrap_or_default();
+                                    let replacement = current_announcement_addresses.first().cloned();
+                                    match publish_peer_announcement_if_online(
+                                        matrix.as_ref(),
+                                        &identity,
+                                        "announce",
+                                        current_announcement_addresses.clone(),
+                                        relay_server_enabled,
+                                    ).await {
+                                        Ok(()) => {
+                                            let _ = bootstrap_address_tx.send(replacement.clone());
+                                            if let Some(address) = replacement {
+                                                info!(%address, "published failover relay address after reservation expiry");
+                                            } else {
+                                                warn!("no alternate relay reservation is available; published route-less peer announcement");
+                                            }
+                                        }
+                                        Err(error) => warn!(%error, "could not publish peer route after reservation expiry"),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    libp2p::swarm::SwarmEvent::ListenerClosed { listener_id, addresses, reason } => {
+                        if let Some(relay_peer_id) = relay_reservation_listeners.remove(&listener_id) {
+                            relay_reservations.remove(&relay_peer_id);
+                            accepted_relay_reservations.remove(&relay_peer_id);
+                            warn!(%relay_peer_id, ?reason, ?addresses, "Circuit Relay v2 listener closed; recovery scheduled");
+                            if active_relay_peer == Some(relay_peer_id) {
+                                active_relay_peer = None;
+                                active_relay_address = None;
+                                if let Some((replacement_peer, relay_base)) = select_relay_failover(
+                                    &accepted_relay_reservations,
+                                    &relay_addresses,
+                                ) {
+                                    let mut relayed = relay_base;
+                                    relayed.push(Protocol::P2pCircuit);
+                                    relayed.push(Protocol::P2p(*swarm.local_peer_id()));
+                                    active_relay_peer = Some(replacement_peer);
+                                    active_relay_address = Some(relayed);
+                                }
+                                if !nat_is_public {
+                                    current_announcement_addresses = active_relay_address
+                                        .as_ref().map(|value| vec![value.to_string()])
+                                        .unwrap_or_default();
+                                    let replacement = current_announcement_addresses.first().cloned();
+                                    match publish_peer_announcement_if_online(
+                                        matrix.as_ref(),
+                                        &identity,
+                                        "announce",
+                                        current_announcement_addresses.clone(),
+                                        relay_server_enabled,
+                                    ).await {
+                                        Ok(()) => {
+                                            let _ = bootstrap_address_tx.send(replacement.clone());
+                                            if let Some(address) = replacement {
+                                                info!(%address, "published failover relay address after listener close");
+                                            } else {
+                                                warn!("no alternate relay reservation is available; published route-less peer announcement");
+                                            }
+                                        }
+                                        Err(error) => warn!(%error, "could not publish peer route after relay listener close"),
+                                    }
+                                }
+                            }
                         }
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Dcutr(event)) => {
@@ -6602,6 +6836,25 @@ mod tests {
     use sha2::Digest as _;
     use std::collections::{HashMap, HashSet};
     use std::time::Duration;
+
+    #[test]
+    fn relay_failover_selects_only_another_accepted_reservation() {
+        let first = libp2p::PeerId::random();
+        let second = libp2p::PeerId::random();
+        let unreserved = libp2p::PeerId::random();
+        let addresses = HashMap::from([
+            (first, "/ip4/192.0.2.10/tcp/4001".parse::<Multiaddr>().unwrap()),
+            (second, "/ip4/192.0.2.20/tcp/4001".parse::<Multiaddr>().unwrap()),
+            (unreserved, "/ip4/192.0.2.30/tcp/4001".parse::<Multiaddr>().unwrap()),
+        ]);
+        let accepted = HashSet::from([first, second]);
+        let selected = select_relay_failover(&accepted, &addresses)
+            .expect("one accepted relay should be available");
+        assert!(accepted.contains(&selected.0));
+        assert_ne!(selected.0, unreserved);
+        assert_eq!(selected.1, addresses[&selected.0]);
+        assert_eq!(select_relay_failover(&HashSet::new(), &addresses), None);
+    }
 
     fn seed_offer(transfer_id: &str, digest: &str) -> FileOffer {
         FileOffer {
