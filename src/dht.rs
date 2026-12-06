@@ -8024,7 +8024,7 @@ mod tests {
                             && update.recipient_peer_id == receiver_id.to_string()
                             && update.complete =>
                     {
-                        break update;
+                        break Ok(update);
                     }
                     Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => {
