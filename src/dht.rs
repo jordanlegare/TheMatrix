@@ -1926,6 +1926,16 @@ async fn run_node(
     info!(peer_id = %swarm.local_peer_id(), port = listen_port, "DHT TCP and QUIC listeners started");
     let mut connected_to_bootstrap = false;
     let mut server_mode = false;
+    #[cfg(feature = "process-test")]
+    if std::env::var("THEMATRIX_PROCESS_TEST_FORCE_KADEMLIA_SERVER")
+        .is_ok_and(|value| value == "1")
+    {
+        // Localhost process fixtures cannot pass public AutoNAT. Exercise the
+        // real provider publication path without changing normal runtime policy.
+        promote_to_server(&mut swarm);
+        server_mode = true;
+        nat_is_public = true;
+    }
     let mut pending_providers: Vec<(String, u8)> = restored_providers
         .iter()
         .map(|(offer, _)| (offer.sha256.clone(), offer.protocol_version))
