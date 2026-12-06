@@ -2,7 +2,7 @@
 
 TheMatrix is a Rust desktop application for sharing files through end-to-end encrypted Matrix rooms. Its Iced desktop UI uses the Matrix Rust SDK for login, room membership, chat, synchronization, and room encryption. A libp2p overlay provides peer discovery and an optional peer-to-peer file-data path.
 
-> **Project status: BETA (pre-release).** Core room, discovery, P2P transfer, recovery, and seeding workflows are implemented and covered by automated tests, but the application and its protocols are still evolving. The separate-process suite covers IPv4/IPv6 QUIC, authenticated chunk request/response, provider restart, relay circuits, and specific Docker NAT/relay topologies. It uses a dedicated protocol probe; it does **not** yet exercise the complete production P2P v3 offer, provider scheduling, disk-resume, and seeding pipeline across independent application processes. Production transfer logic has unit and in-process multi-swarm coverage. BETA is a maturity label, not a security certification: there has been no independent security audit, broad consumer-router testing, or production-readiness review. Keep independent backups and do not rely on TheMatrix as the sole copy of valuable or highly sensitive data.
+> **Project status: BETA (pre-release).** Core room, discovery, P2P transfer, recovery, and seeding workflows are implemented and covered by automated tests, but the application and its protocols are still evolving. The separate-process suite now includes a test that launches the actual TheMatrix application binary in independent OS processes and exercises production v3 provider registration, a durable partial-download checkpoint, abrupt receiver/provider termination, provider-catalogue restoration, receiver resume, automatic reseeding, and a third process downloading from that new seed. The suite also retains dedicated transport probes for IPv4/IPv6 QUIC, relay circuits, and specific Docker NAT/relay topologies. This is integration evidence for the exercised loopback topology, not exhaustive NAT coverage or a release certification. There has been no independent security audit, broad consumer-router testing, or production-readiness review. Keep independent backups and do not rely on TheMatrix as the sole copy of valuable or highly sensitive data.
 
 ## Contents
 
@@ -218,18 +218,19 @@ The GitHub Actions workflow currently runs:
 
 1. `cargo fmt --all`
 2. `cargo check --all-targets`
-3. `cargo test --bins`
+3. `cargo test --features process-test --bins`
 4. Docker image builds for the separate-process P2P peer and NAT-router fixtures
-5. `cargo test --test p2p_process -- --test-threads=1 --nocapture` under a 12-minute timeout
-6. `cargo clippy --all-targets -- -D warnings`
+5. `cargo test --features process-test --test p2p_process -- --test-threads=1 --nocapture` under a 12-minute timeout
+6. `cargo clippy --all-targets --features process-test -- -D warnings`
 
 The test layers cover different things:
 
 - Unit tests exercise packet and manifest validation, authentication, duplicate handling, bounded receive budgets, download installation, resume metadata, provider persistence, fallback journals, and peer trust policy.
 - In-process multi-swarm tests exercise the production P2P v2/v3 chunk-serving and receive logic, including more than one provider.
 - Separate OS processes exercise direct IPv4/IPv6 QUIC, authenticated multi-chunk request/response, provider rediscovery after restart, relay-circuit data transfer, and specific Docker NAT/relay arrangements.
+- The production-worker process test launches the actual application executable with a test-only control channel. It validates provider snapshot registration, disk-backed v3 resume after an unclean receiver restart, restoration of a provider after an unclean provider restart, automatic seeding of a completed download, and a third independent application process retrieving that seed. A smaller checkpoint threshold is enabled only by the opt-in `process-test` feature; normal builds retain the production 128 MiB checkpoint interval.
 
-The separate-process fixture still uses a dedicated protocol probe, not the complete production application orchestration. Therefore CI does not yet prove a full production v3 download and resume across separate TheMatrix processes. Automated NAT coverage is representative, not exhaustive. A passing pipeline is a useful regression gate, not a release certification or a substitute for testing on the networks and operating systems where the client will be used.
+The dedicated transport probe and production-worker test are complementary: the former targets network behavior, while the latter exercises TheMatrix's real DHT worker and transfer pipeline. Automated NAT coverage remains representative, not exhaustive. A passing pipeline is a useful regression gate, not a release certification or a substitute for testing on the networks and operating systems where the client will be used.
 
 See [`.github/workflows/ci.yml`](.github/workflows/ci.yml) for the exact pipeline and [`docs/network-resilience.md`](docs/network-resilience.md) for the remaining transport verification matrix.
 
