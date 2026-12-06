@@ -2688,10 +2688,15 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                 .on_press(Message::RequestDownload(offer.transfer_id.clone()))
                 .into()
         } else if is_discovering {
-            container(text("Searching…").size(11))
-                .padding([7, 10])
-                .style(container::rounded_box)
-                .into()
+            row![
+                container(text("Searching…").size(11))
+                    .padding([7, 10])
+                    .style(container::rounded_box),
+                button("Cancel")
+                    .on_press(Message::CancelDownload(offer.transfer_id.clone())),
+            ]
+            .spacing(6)
+            .into()
         } else if can_retry_p2p_download(phase, provider_count) {
             row![
                 button("Search again")
