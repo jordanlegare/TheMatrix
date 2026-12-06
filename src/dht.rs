@@ -1654,6 +1654,11 @@ impl BootstrapRouting<'_> {
                 .is_some_and(|previous| previous != relay_address);
             if changed {
                 self.relay_reservations.remove(&peer_id);
+                self.accepted_relay_reservations.remove(&peer_id);
+                if *self.active_relay_peer == Some(peer_id) {
+                    *self.active_relay_peer = None;
+                    *self.active_relay_address = None;
+                }
             }
             if !self.relay_reservations.contains(&peer_id) {
                 match self.swarm.listen_on(relay_address.with(Protocol::P2pCircuit)) {
