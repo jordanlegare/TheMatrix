@@ -2968,7 +2968,7 @@ async fn run_node(
                             let _ = transfer_updates.send(transfer::TransferProgress {
                                 transfer_id: offer.transfer_id,
                                 origin_room_id: offer.origin_room_id,
-                                filename: offer.filename,
+                                filename: offer.filename.clone(),
                                 direction: transfer::TransferDirection::Incoming,
                                 phase: transfer::TransferPhase::Cancelled,
                                 completed_bytes,
