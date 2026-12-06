@@ -4826,7 +4826,7 @@ async fn run_node(
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::RecipientProgress(request_response::Event::Message { peer, message, .. })) => {
                         match message {
                             request_response::Message::Request { request, channel, .. } => {
-                                let progress_key = (request.transfer_id.clone(), peer.clone());
+                                let progress_key = (request.transfer_id.clone(), peer);
                                 let monotonic = latest_remote_progress.get(&progress_key).is_none_or(
                                     |(previous_bytes, was_complete)| {
                                         (!*was_complete && request.completed_bytes >= *previous_bytes)
@@ -4901,7 +4901,7 @@ async fn run_node(
                                                         request_elapsed,
                                                     );
                                                     let completed_bytes = completed_plaintext_bytes(&state.offer, &state.received_chunks);
-                                                    let progress_key = (state.offer.transfer_id.clone(), pending.provider.clone());
+                                                    let progress_key = (state.offer.transfer_id.clone(), pending.provider);
                                                     let should_report = last_progress_sent.get(&progress_key)
                                                         .is_none_or(|last| last.elapsed() >= RECIPIENT_PROGRESS_INTERVAL);
                                                     if should_report {
