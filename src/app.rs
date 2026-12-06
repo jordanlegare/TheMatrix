@@ -1585,17 +1585,21 @@ fn chat_view(state: &App) -> Element<'_, Message> {
             MemberPresence::Unknown => "Matrix unknown",
         };
         let peer_ids = state.peer_ids_by_user.get(&member.user_id);
-        let p2p_connected = peer_ids.is_some_and(|peers| {
-            peers.iter().any(|peer_id| state.connected_peer_ids.contains(peer_id))
-        });
         let p2p_known = peer_ids.is_some_and(|peers| !peers.is_empty());
-        let p2p_status = if p2p_connected {
-            "P2P connected"
-        } else if p2p_known {
-            "P2P announced, not connected"
-        } else {
-            "P2P unknown"
-        };
+        let p2p_status = peer_ids
+            .and_then(|peers| peers.iter().find(|peer_id| state.connected_peer_ids.contains(*peer_id)))
+            .map(|peer_id| network_peer_status(state, peer_id))
+            .unwrap_or_else(|| {
+                if peer_ids.is_some_and(|peers| {
+                    !peers.is_empty() && peers.iter().all(|peer_id| state.blocked_peer_ids.contains(peer_id))
+                }) {
+                    "P2P BLOCKED".to_owned()
+                } else if p2p_known {
+                    "P2P announced, not connected".to_owned()
+                } else {
+                    "P2P unknown".to_owned()
+                }
+            });
         list.push(
             container(
                 column![
