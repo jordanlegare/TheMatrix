@@ -120,7 +120,9 @@ async fn run_process_test_worker() -> anyhow::Result<()> {
         "peer_id": peer_id,
         "tcp_address": format!("/ip4/127.0.0.1/tcp/{listen_port}/p2p/{peer_id}")
     }));
+    let mut emitted_seed_ids = std::collections::HashSet::new();
     for file in handle.seeded_files() {
+        emitted_seed_ids.insert(file.transfer_id.clone());
         emit_process_test_event(serde_json::json!({
             "type": "seeded",
             "transfer_id": file.transfer_id,
@@ -133,8 +135,21 @@ async fn run_process_test_worker() -> anyhow::Result<()> {
     let mut lines = BufReader::new(stdin).lines();
     let mut updates = handle.subscribe_transfer_updates();
     let mut errors = handle.subscribe_errors();
+    let mut seed_refresh = tokio::time::interval(std::time::Duration::from_millis(200));
     loop {
         tokio::select! {
+            _ = seed_refresh.tick() => {
+                for file in handle.seeded_files() {
+                    if emitted_seed_ids.insert(file.transfer_id.clone()) {
+                        emit_process_test_event(serde_json::json!({
+                            "type":"seeded",
+                            "transfer_id":file.transfer_id,
+                            "filename":file.filename,
+                            "total_bytes":file.total_bytes
+                        }));
+                    }
+                }
+            }
             line = lines.next_line() => {
                 let Some(line) = line? else { break; };
                 if line.trim().is_empty() { continue; }
