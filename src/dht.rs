@@ -3732,6 +3732,7 @@ async fn run_node(
                             &network_available_tx,
                             &connected_peer_ids_tx,
                             &peer_connection_details_tx,
+                            &peer_health_tx,
                             &bootstrap_address_tx,
                         );
                         shutdown_ack = Some(completed);
@@ -6333,14 +6334,23 @@ mod tests {
         let (peer_ids_tx, peer_ids_rx) = watch::channel(HashSet::from(["peer-a".to_owned()]));
         let (details_tx, details_rx) =
             watch::channel(HashMap::from([("peer-a".to_owned(), (true, 42))]));
+        let (health_tx, health_rx) = watch::channel(HashMap::from([(
+            "peer-a".to_owned(),
+            PeerHealth {
+                status: PeerHealthStatus::Healthy,
+                last_rtt_ms: Some(18),
+                consecutive_failures: 0,
+            },
+        )]));
         let (address_tx, address_rx) =
             watch::channel(Some("/ip4/192.0.2.1/tcp/4001".to_owned()));
 
-        clear_network_watch_state(&network_tx, &peer_ids_tx, &details_tx, &address_tx);
+        clear_network_watch_state(&network_tx, &peer_ids_tx, &details_tx, &health_tx, &address_tx);
 
         assert!(!*network_rx.borrow());
         assert!(peer_ids_rx.borrow().is_empty());
         assert!(details_rx.borrow().is_empty());
+        assert!(health_rx.borrow().is_empty());
         assert!(address_rx.borrow().is_none());
     }
 
