@@ -2048,6 +2048,7 @@ async fn run_node(
     // A peer is eligible to report progress only after this node has served it
     // an authenticated chunk request for the corresponding transfer.
     let mut authorized_recipients = HashMap::<String, HashSet<libp2p::PeerId>>::new();
+    let mut latest_remote_progress = HashMap::<(String, libp2p::PeerId), (u64, bool)>::new();
     let mut last_progress_sent = HashMap::<(String, libp2p::PeerId), Instant>::new();
     let completed_transfer_ids_path = data_dir.join("completed-p2p-transfers.json");
     let mut completed_transfer_ids = match load_completed_transfer_ids(&completed_transfer_ids_path).await {
@@ -2443,6 +2444,9 @@ async fn run_node(
                             };
 
                             provided_files.remove(&transfer_id);
+                            authorized_recipients.remove(&transfer_id);
+                            latest_remote_progress.retain(|(id, _), _| id != &transfer_id);
+                            last_progress_sent.retain(|(id, _), _| id != &transfer_id);
                             let provider = (offer.sha256.clone(), offer.protocol_version);
                             let another_seed_uses_same_content = provided_files.values().any(|shared| {
                                 shared.offer.sha256 == provider.0
@@ -4822,12 +4826,23 @@ async fn run_node(
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::RecipientProgress(request_response::Event::Message { peer, message, .. })) => {
                         match message {
                             request_response::Message::Request { request, channel, .. } => {
-                                let accepted = provided_files.get(&request.transfer_id).is_some_and(|shared| {
+                                let progress_key = (request.transfer_id.clone(), peer);
+                                let monotonic = latest_remote_progress.get(&progress_key).is_none_or(
+                                    |(previous_bytes, was_complete)| {
+                                        (!*was_complete && request.completed_bytes >= *previous_bytes)
+                                            || (*was_complete && request.complete && request.completed_bytes == *previous_bytes)
+                                    },
+                                );
+                                let accepted = monotonic && provided_files.get(&request.transfer_id).is_some_and(|shared| {
                                     authorized_recipients.get(&request.transfer_id).is_some_and(|peers| peers.contains(&peer))
                                         && peer_is_allowed_in_active_overlay(&peer, matrix.is_some(), &active_room_peer_ids, &peer_directory)
                                         && valid_recipient_progress(shared, &request)
                                 });
                                 if accepted {
+                                    latest_remote_progress.insert(
+                                        progress_key,
+                                        (request.completed_bytes, request.complete),
+                                    );
                                     let _ = remote_recipient_updates.send(RemoteRecipientProgress {
                                         transfer_id: request.transfer_id.clone(),
                                         filename: request.filename.clone(),
