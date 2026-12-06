@@ -18,7 +18,7 @@ jobs:
       - name: Format sources
         run: cargo fmt --all
       - name: Compile
-        run: cargo check --all-targets
+        run: cargo check --all-targets --features process-test
       - name: Unit tests
         run: cargo test --features process-test --bins
       - name: Build process and NAT integration images
@@ -35,4 +35,4 @@ jobs:
           THEMATRIX_NAT_ROUTER_IMAGE: thematrix-nat-router:ci
         run: timeout --signal=TERM --kill-after=30s 12m cargo test --features process-test --test p2p_process -- --test-threads=1 --nocapture
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --features process-test -- -D warnings
