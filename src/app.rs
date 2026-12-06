@@ -2449,7 +2449,7 @@ fn can_retry_p2p_download(
     }
     matches!(
         phase,
-        Some(TransferPhase::Failed | TransferPhase::DiscoveryFailed)
+        Some(TransferPhase::Failed | TransferPhase::DiscoveryFailed | TransferPhase::Cancelled)
     ) || provider_count == Some(0)
 }
 
@@ -3100,6 +3100,7 @@ mod downloads_tests {
     #[test]
     fn failed_downloads_and_exhausted_lookups_can_be_restarted_in_session() {
         assert!(can_retry_p2p_download(Some(TransferPhase::Failed), None));
+        assert!(can_retry_p2p_download(Some(TransferPhase::Cancelled), None));
         assert!(can_retry_p2p_download(Some(TransferPhase::Failed), Some(0)));
         assert!(can_retry_p2p_download(Some(TransferPhase::DiscoveryFailed), None));
         assert!(can_retry_p2p_download(Some(TransferPhase::Unavailable), Some(0)));
