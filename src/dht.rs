@@ -2024,7 +2024,7 @@ async fn run_node(
     // address is a valid DHT route but must not be mistaken for a relay server.
     let mut relay_addresses: HashMap<libp2p::PeerId, Multiaddr> = HashMap::new();
     // Tracks reservation listeners that are pending or currently active.
-    // libp2p emits ReservationClosed/ReservationReqDenied when these need retry.
+    // Swarm listener lifecycle events identify reservations that need retry.
     let mut relay_reservations = HashSet::new();
     let mut accepted_relay_reservations = HashSet::new();
     let mut relay_reservation_listeners = HashMap::<libp2p::swarm::ListenerId, libp2p::PeerId>::new();
@@ -2292,7 +2292,7 @@ async fn run_node(
                 }
                 let retry_peers: Vec<(libp2p::PeerId, Multiaddr)> = relay_addresses
                     .iter()
-                    .filter(|(peer_id, _)| !relay_reservations.contains(peer_id))
+                    .filter(|(peer_id, _)| !relay_reservations.contains(*peer_id))
                     .map(|(peer_id, address)| (*peer_id, address.clone()))
                     .collect();
                 for (peer_id, relay_address) in retry_peers {
