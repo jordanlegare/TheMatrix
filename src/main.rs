@@ -90,6 +90,7 @@ fn transfer_phase_name(phase: transfer::TransferPhase) -> &'static str {
         transfer::TransferPhase::Offered => "offered",
         transfer::TransferPhase::Complete => "complete",
         transfer::TransferPhase::Failed => "failed",
+        transfer::TransferPhase::Cancelled => "cancelled",
     }
 }
 
