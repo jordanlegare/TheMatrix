@@ -79,6 +79,8 @@ pub enum Message {
     SearchProviders(String),
     RequestDownload(String),
     RetryDownload(String),
+    CancelDownload(String),
+    DownloadCancelled { transfer_id: String, result: Result<bool, String> },
     StopSeeding(String),
     ProviderSearchQueued(Result<(), String>),
     DownloadRequested(Result<(), String>),
@@ -498,6 +500,22 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 Message::ProviderSearchQueued,
             );
         }
+        Message::CancelDownload(transfer_id) => {
+            let Some(dht) = state.dht.clone() else {
+                state.set_status("P2P is not running; no download can be cancelled.".to_owned());
+                return Task::none();
+            };
+            return Task::perform(async move {
+                let result = dht.cancel_download(transfer_id.clone())
+                    .await.map_err(|error| format!("{error:#}"));
+                (transfer_id, result)
+            }, |(transfer_id, result)| Message::DownloadCancelled { transfer_id, result });
+        }
+        Message::DownloadCancelled { transfer_id, result } => match result {
+            Ok(true) => state.set_status(format!("Download cancelled. Verified partial chunks for {transfer_id} were retained for retry.")),
+            Ok(false) => state.set_status("That download is no longer active.".to_owned()),
+            Err(error) => return show_alert(state, "Could not cancel download", &error),
+        },
         Message::RequestDownload(transfer_id) | Message::RetryDownload(transfer_id) => {
             let Some(dht) = state.dht.clone() else {
                 state.set_status("Kademlia is not running; connect to P2P before downloading.".to_owned());
@@ -1826,6 +1844,7 @@ fn chat_view(state: &App) -> Element<'_, Message> {
                 TransferPhase::Offered => "Offer published",
                 TransferPhase::Complete => "Complete",
                 TransferPhase::Failed => "Failed",
+                TransferPhase::Cancelled => "Cancelled",
             };
             let ratio = if item.total_bytes == 0 {
                 if item.phase == TransferPhase::Complete { 1.0 } else { 0.0 }
@@ -2444,7 +2463,7 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
     let completed_count = state.transfer_queue.iter()
         .filter(|item| item.phase == TransferPhase::Complete).count();
     let failed_count = state.transfer_queue.iter()
-        .filter(|item| item.phase == TransferPhase::Failed).count();
+        .filter(|item| matches!(item.phase, TransferPhase::Failed | TransferPhase::Cancelled)).count();
     let offers = p2p_offers(state);
     let seeded_files = state.dht.as_ref()
         .map(DhtHandle::seeded_files)
@@ -2535,6 +2554,15 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                             container(text(action).size(9))
                                 .padding([5, 8])
                                 .style(container::rounded_box),
+                            if item.direction == TransferDirection::Incoming
+                                && p2p_offer_for_transfer(state, &item.transfer_id).is_some()
+                            {
+                                button("Cancel")
+                                    .on_press(Message::CancelDownload(item.transfer_id.clone()))
+                                    .into()
+                            } else {
+                                space().width(Length::Fixed(0.0)).into()
+                            },
                         ]
                         .align_y(iced::Alignment::Center),
                         progress_bar(0.0..=1.0, ratio),
@@ -2716,7 +2744,7 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
     };
 
     let failed_rows = state.transfer_queue.iter()
-        .filter(|item| item.phase == TransferPhase::Failed)
+        .filter(|item| matches!(item.phase, TransferPhase::Failed | TransferPhase::Cancelled))
         .rev()
         .fold(column![], |list, item| {
             let offer_available = p2p_offer_for_transfer(state, &item.transfer_id).is_some();
@@ -2734,7 +2762,7 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                             text(item.filename.clone()).size(13),
                             text(format!(
                                 "{} · {} of {} received",
-                                if item.direction == TransferDirection::Incoming { "Download failed" } else { "Upload failed" },
+                                if item.phase == TransferPhase::Cancelled { "Download cancelled" } else if item.direction == TransferDirection::Incoming { "Download failed" } else { "Upload failed" },
                                 format_bytes(item.completed_bytes),
                                 format_bytes(item.total_bytes),
                             )).size(10),
