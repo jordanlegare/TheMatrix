@@ -2445,7 +2445,7 @@ fn format_duration(seconds: u64) -> String {
 }
 
 fn is_active_transfer_phase(phase: TransferPhase) -> bool {
-    matches!(phase, TransferPhase::Preparing | TransferPhase::Transferring)
+    matches!(phase, TransferPhase::Preparing | TransferPhase::Transferring | TransferPhase::Offered)
 }
 
 /// A failed or exhausted lookup can always be restarted with a manual request.
@@ -2567,8 +2567,8 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                     .on_press(Message::CancelDownload(item.transfer_id.clone()))
                     .into()
             } else if item.direction == TransferDirection::Outgoing
+                && item.phase == TransferPhase::Offered
                 && seeded_files.iter().any(|seeded| seeded.transfer_id == item.transfer_id)
-                && !matches!(item.phase, TransferPhase::Complete | TransferPhase::Cancelled)
             {
                 button("Cancel upload")
                     .on_press(Message::StopSeeding(item.transfer_id.clone()))
@@ -3149,6 +3149,7 @@ mod downloads_tests {
         assert!(!is_active_transfer_phase(TransferPhase::DiscoveryFailed));
         assert!(is_active_transfer_phase(TransferPhase::Preparing));
         assert!(is_active_transfer_phase(TransferPhase::Transferring));
+        assert!(is_active_transfer_phase(TransferPhase::Offered));
         assert!(!is_active_transfer_phase(TransferPhase::Available));
     }
 
