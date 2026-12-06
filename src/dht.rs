@@ -4886,7 +4886,7 @@ async fn run_node(
                                                         request_elapsed,
                                                     );
                                                     let completed_bytes = completed_plaintext_bytes(&state.offer, &state.received_chunks);
-                                                    let progress_key = (state.offer.transfer_id.clone(), pending.provider);
+                                                    let progress_key = (state.offer.transfer_id.clone(), pending.provider.clone());
                                                     let should_report = last_progress_sent.get(&progress_key)
                                                         .is_none_or(|last| last.elapsed() >= RECIPIENT_PROGRESS_INTERVAL);
                                                     if should_report {
