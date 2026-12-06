@@ -2250,6 +2250,37 @@ async fn run_node(
                 }
             }
             _ = relay_reservation_timer.tick() => {
+                // A room withdrawal, block, or address replacement can invalidate
+                // the active relay without producing a RelayClient event. Reconcile
+                // the selected route against the currently accepted reservations.
+                if active_relay_peer.is_none()
+                    && let Some((replacement_peer, relay_base)) = select_relay_failover(
+                        &accepted_relay_reservations,
+                        &relay_addresses,
+                    )
+                {
+                    let mut relayed = relay_base;
+                    relayed.push(Protocol::P2pCircuit);
+                    relayed.push(Protocol::P2p(*swarm.local_peer_id()));
+                    active_relay_peer = Some(replacement_peer);
+                    active_relay_address = Some(relayed.clone());
+                    if !nat_is_public {
+                        current_announcement_addresses = vec![relayed.to_string()];
+                        match publish_peer_announcement_if_online(
+                            matrix.as_ref(),
+                            &identity,
+                            "announce",
+                            current_announcement_addresses.clone(),
+                            relay_server_enabled,
+                        ).await {
+                            Ok(()) => {
+                                let _ = bootstrap_address_tx.send(Some(relayed.to_string()));
+                                info!(%relayed, "restored an accepted failover relay route");
+                            }
+                            Err(error) => warn!(%error, "could not publish restored failover relay route"),
+                        }
+                    }
+                }
                 let retry_peers: Vec<(libp2p::PeerId, Multiaddr)> = relay_addresses
                     .iter()
                     .filter(|(peer_id, _)| !relay_reservations.contains(peer_id))
