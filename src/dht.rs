@@ -7693,6 +7693,7 @@ mod tests {
             receiver_data.clone(),
             receiver_downloads.clone(),
         ).await?;
+        wait_for_test_listener(receiver_port).await?;
         assert!(receiver.seeded_files().iter().any(|file| file.transfer_id == offer.transfer_id));
 
         let third_port = available_test_port();
@@ -7701,6 +7702,7 @@ mod tests {
             third_data.clone(),
             third_downloads.clone(),
         ).await?;
+        wait_for_test_listener(third_port).await?;
         let third_id = load_or_create_identity(&third_data).await?.public().to_peer_id();
         let restarted_receiver_id = load_or_create_identity(&receiver_data).await?.public().to_peer_id();
         let restarted_receiver_address = format!(
