@@ -1,6 +1,7 @@
 #![allow(unreachable_code)]
 
 use std::{
+    collections::HashMap,
     net::IpAddr,
     path::Path,
     process::Stdio,
@@ -284,6 +285,13 @@ impl PeerProcess {
             self.event_history.push(event.clone());
             return Ok(event);
         }
+    }
+
+    async fn terminate(&mut self) -> Result<()> {
+        self.child.start_kill().context("terminate peer process")?;
+        let _ = timeout(Duration::from_secs(10), self.child.wait())
+            .await.context("peer process did not exit after termination")??;
+        Ok(())
     }
 
     fn event_history(&self) -> &[Value] {
@@ -579,11 +587,15 @@ async fn run_peer_process() -> Result<()> {
     swarm.listen_on(tcp_listener.parse()?)?;
     swarm.listen_on(quic_listener.parse()?)?;
 
+    let mut relay_reservation_listeners = HashMap::<libp2p::core::transport::ListenerId, libp2p::PeerId>::new();
     if let Ok(relay_address) = std::env::var("THEMATRIX_P2P_TEST_RESERVE_AT") {
-        let mut reservation_address = relay_address.parse::<Multiaddr>()?;
-        reservation_address.push(Protocol::P2pCircuit);
-        swarm.listen_on(reservation_address)
+        let relay_multiaddr = relay_address.parse::<Multiaddr>()?;
+        let relay_peer_id = relay_multiaddr.iter()
+            .find_map(|protocol| match protocol { Protocol::P2p(peer) => Some(peer), _ => None })
+            .context("relay reservation address must include its Peer ID")?;
+        let listener_id = swarm.listen_on(relay_multiaddr.with(Protocol::P2pCircuit))
             .context("request Circuit Relay v2 reservation")?;
+        relay_reservation_listeners.insert(listener_id, relay_peer_id);
     }
 
     let (command_tx, mut command_rx) = mpsc::unbounded_channel::<Value>();
@@ -619,6 +631,19 @@ async fn run_peer_process() -> Result<()> {
                             .parse::<Multiaddr>()
                             .context("dial command contains an invalid multiaddress")?;
                         swarm.dial(address).context("dial peer from child process")?;
+                    }
+                    "reserve_relay" => {
+                        let address = command["address"].as_str()
+                            .context("relay reservation command has no address")?
+                            .parse::<Multiaddr>()
+                            .context("relay reservation command contains an invalid multiaddress")?;
+                        let relay_peer_id = address.iter()
+                            .find_map(|protocol| match protocol { Protocol::P2p(peer) => Some(peer), _ => None })
+                            .context("relay reservation address must include its Peer ID")?;
+                        let listener_id = swarm.listen_on(address.with(Protocol::P2pCircuit))
+                            .context("request additional Circuit Relay v2 reservation")?;
+                        relay_reservation_listeners.insert(listener_id, relay_peer_id);
+                        emit(json!({"type":"reservation_requested","relay_peer_id":relay_peer_id.to_string()}));
                     }
                     "enable_identify_push" => {
                         identify_push_enabled = true;
@@ -887,6 +912,16 @@ async fn run_peer_process() -> Result<()> {
                             "chunk_lengths":response.chunks.iter().map(|chunk| STANDARD.decode(&chunk.ciphertext_b64).map(|bytes| bytes.len()).unwrap_or_default()).collect::<Vec<_>>(),
                             "chunks":response.chunks
                         }));
+                    }
+                    libp2p::swarm::SwarmEvent::ExpiredListenAddr { listener_id, address } => {
+                        if let Some(relay_peer_id) = relay_reservation_listeners.remove(&listener_id) {
+                            emit(json!({"type":"reservation_lost","relay_peer_id":relay_peer_id.to_string(),"reason":"expired_listen_addr","address":address.to_string()}));
+                        }
+                    }
+                    libp2p::swarm::SwarmEvent::ListenerClosed { listener_id, addresses, reason } => {
+                        if let Some(relay_peer_id) = relay_reservation_listeners.remove(&listener_id) {
+                            emit(json!({"type":"reservation_lost","relay_peer_id":relay_peer_id.to_string(),"reason":format!("{reason:?}"),"addresses":addresses.iter().map(ToString::to_string).collect::<Vec<_>>()}));
+                        }
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(
                         ProcessBehaviourEvent::RelayClient(
@@ -2108,6 +2143,64 @@ async fn production_workers_restart_resume_and_reseed_across_processes() -> Resu
     restarted_provider.shutdown().await?;
     third.shutdown().await?;
     tokio::fs::remove_dir_all(root).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn independent_processes_recover_via_alternate_relay_after_active_relay_loss() -> Result<()> {
+    let mut relay_a = PeerProcess::spawn("relay", None).await?;
+    let ready_a = relay_a.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+    let address_a = ready_a["tcp_address"].as_str().context("first relay address missing")?.to_owned();
+    let relay_a_id = ready_a["peer_id"].as_str().context("first relay Peer ID missing")?.to_owned();
+
+    let mut relay_b = PeerProcess::spawn("relay", None).await?;
+    let ready_b = relay_b.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+    let address_b = ready_b["tcp_address"].as_str().context("second relay address missing")?.to_owned();
+    let relay_b_id = ready_b["peer_id"].as_str().context("second relay Peer ID missing")?.to_owned();
+    assert_ne!(relay_a_id, relay_b_id);
+
+    let mut private_peer = PeerProcess::spawn("peer", None).await?;
+    let private_ready = private_peer.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+    let private_id = private_ready["peer_id"].as_str().context("private peer Peer ID missing")?.to_owned();
+
+    let mut remote_peer = PeerProcess::spawn("peer", None).await?;
+    remote_peer.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+
+    private_peer.send(json!({"command":"reserve_relay","address":address_a})).await?;
+    private_peer.wait_for(Duration::from_secs(30), |event| event["type"] == "reservation_accepted" && event["relay_peer_id"] == relay_a_id)
+        .await.context("private peer did not reserve the primary relay")?;
+    private_peer.send(json!({"command":"reserve_relay","address":address_b})).await?;
+    private_peer.wait_for(Duration::from_secs(30), |event| event["type"] == "reservation_accepted" && event["relay_peer_id"] == relay_b_id)
+        .await.context("private peer did not retain an alternate relay reservation")?;
+
+    // Preserve /p2p/<relay-id>: Circuit Relay v2 requires the relay Peer ID before /p2p-circuit.
+    let circuit_a = format!("{address_a}/p2p-circuit/p2p/{private_id}");
+    remote_peer.send(json!({"command":"dial","address":circuit_a})).await?;
+    remote_peer.wait_for(Duration::from_secs(20), |event| event["type"] == "connection_established"
+        && event["peer_id"] == private_id
+        && event["endpoint"].as_str().is_some_and(|endpoint| endpoint.contains("p2p-circuit")))
+        .await.context("remote peer did not establish the primary relay circuit")?;
+
+    // Abruptly terminate the active relay. The alternate reservation must
+    // remain usable by independent processes without restarting the client.
+    relay_a.terminate().await?;
+    remote_peer.wait_for(Duration::from_secs(20), |event| event["type"] == "connection_closed" && event["peer_id"] == private_id)
+        .await.context("remote peer did not observe the primary relay circuit closing")?;
+    private_peer.wait_for(Duration::from_secs(20), |event| event["type"] == "reservation_lost" && event["relay_peer_id"] == relay_a_id)
+        .await.context("private peer did not observe loss of the primary relay reservation")?;
+
+    let circuit_b = format!("{address_b}/p2p-circuit/p2p/{private_id}");
+    remote_peer.send(json!({"command":"dial","address":circuit_b})).await?;
+    remote_peer.wait_for(Duration::from_secs(25), |event| event["type"] == "connection_established"
+        && event["peer_id"] == private_id
+        && event["endpoint"].as_str().is_some_and(|endpoint| endpoint.contains("p2p-circuit")))
+        .await.context("remote peer could not reconnect through the alternate relay")?;
+
+    remote_peer.send(json!({"command":"request","peer_id":private_id})).await?;
+    let response = remote_peer.wait_for(Duration::from_secs(15), |event| event["type"] == "file_response_received" && event["transfer_id"] == "quic-protocol-probe")
+        .await.context("alternate relay did not carry the file-transfer request/response")?;
+    assert!(response["error"].is_null());
+    assert_eq!(response["chunk_count"], 1);
     Ok(())
 }
 
