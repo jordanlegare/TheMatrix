@@ -3216,6 +3216,23 @@ async fn run_node(
                         match update {
                             discovery::RoomPeerUpdate::BeginSnapshot { room_id, completed } => {
                                 if active_room_id.as_deref() != Some(room_id.as_str()) {
+                                    // Queued offers belong to the room whose history
+                                    // produced them. Do not carry an unstarted transfer
+                                    // across a room switch; the new snapshot will replay
+                                    // that room's own offers.
+                                    for (offer, _, _) in queued_download_offers.drain(..) {
+                                        let _ = transfer_updates.send(transfer::TransferProgress {
+                                            transfer_id: offer.transfer_id,
+                                            origin_room_id: offer.origin_room_id,
+                                            filename: offer.filename,
+                                            direction: transfer::TransferDirection::Incoming,
+                                            phase: transfer::TransferPhase::Failed,
+                                            completed_bytes: 0,
+                                            total_bytes: offer.total_bytes,
+                                            provider_count: None,
+                                            sha256: None,
+                                        });
+                                    }
                                     // Remove every route that was admitted by the
                                     // previous room (or an offline cache) before
                                     // the replacement history is replayed. Explicit
