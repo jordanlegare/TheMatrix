@@ -2098,9 +2098,11 @@ async fn production_workers_restart_resume_and_reseed_across_processes() -> Resu
             && event["transfer_id"] == transfer_id
             && event["phase"] == "complete"
     }).await.context("third production process could not download from the receiver's automatic seed")?;
-    assert_eq!(third_complete["sha256"], digest);
     let third_installed = third_downloads.join("production-restart-resume.bin");
-    assert_eq!(tokio::fs::read(&third_installed).await?, tokio::fs::read(&installed).await?);
+    let third_bytes = tokio::fs::read(&third_installed).await?;
+    assert_eq!(hex::encode(Sha256::digest(&third_bytes)), digest,
+        "third process must install bytes matching the advertised SHA-256");
+    assert_eq!(third_bytes, tokio::fs::read(&installed).await?);
 
     restarted_receiver.shutdown().await?;
     restarted_provider.shutdown().await?;
