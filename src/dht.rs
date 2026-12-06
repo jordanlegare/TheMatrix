@@ -297,6 +297,15 @@ pub struct SeededFile {
     pub total_bytes: u64,
 }
 
+fn select_relay_failover(
+    accepted: &HashSet<libp2p::PeerId>,
+    relay_addresses: &HashMap<libp2p::PeerId, Multiaddr>,
+) -> Option<(libp2p::PeerId, Multiaddr)> {
+    accepted.iter()
+        .filter_map(|peer_id| relay_addresses.get(peer_id).map(|address| (*peer_id, address.clone())))
+        .min_by_key(|(peer_id, _)| peer_id.to_string())
+}
+
 impl fmt::Debug for DhtHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DhtHandle").finish_non_exhaustive()
@@ -4623,9 +4632,10 @@ async fn run_node(
                             active_relay_address = None;
                             // Prefer another already-reserved relay before waiting
                             // for the periodic retry to restore the failed one.
-                            let replacement = accepted_relay_reservations.iter()
-                                .filter_map(|peer_id| relay_addresses.get(peer_id).map(|base| (*peer_id, base.clone())))
-                                .min_by_key(|(peer_id, _)| peer_id.to_string());
+                            let replacement = select_relay_failover(
+                                &accepted_relay_reservations,
+                                &relay_addresses,
+                            );
                             if let Some((replacement_peer, relay_base)) = replacement {
                                 let mut relayed = relay_base;
                                 relayed.push(Protocol::P2pCircuit);
@@ -6689,6 +6699,25 @@ mod tests {
     use sha2::Digest as _;
     use std::collections::{HashMap, HashSet};
     use std::time::Duration;
+
+    #[test]
+    fn relay_failover_selects_only_another_accepted_reservation() {
+        let first = libp2p::PeerId::random();
+        let second = libp2p::PeerId::random();
+        let unreserved = libp2p::PeerId::random();
+        let addresses = HashMap::from([
+            (first, "/ip4/192.0.2.10/tcp/4001".parse::<Multiaddr>().unwrap()),
+            (second, "/ip4/192.0.2.20/tcp/4001".parse::<Multiaddr>().unwrap()),
+            (unreserved, "/ip4/192.0.2.30/tcp/4001".parse::<Multiaddr>().unwrap()),
+        ]);
+        let accepted = HashSet::from([first, second]);
+        let selected = select_relay_failover(&accepted, &addresses)
+            .expect("one accepted relay should be available");
+        assert!(accepted.contains(&selected.0));
+        assert_ne!(selected.0, unreserved);
+        assert_eq!(selected.1, addresses[&selected.0]);
+        assert_eq!(select_relay_failover(&HashSet::new(), &addresses), None);
+    }
 
     fn seed_offer(transfer_id: &str, digest: &str) -> FileOffer {
         FileOffer {
