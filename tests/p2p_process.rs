@@ -360,7 +360,6 @@ struct ProductionWorkerProcess {
     child: Child,
     stdin: ChildStdin,
     output: Lines<BufReader<ChildStdout>>,
-    listen_port: u16,
 }
 
 impl ProductionWorkerProcess {
@@ -389,7 +388,6 @@ impl ProductionWorkerProcess {
             child,
             stdin,
             output: BufReader::new(stdout).lines(),
-            listen_port,
         })
     }
 
@@ -1935,7 +1933,7 @@ async fn production_workers_restart_resume_and_reseed_across_processes() -> Resu
     // The process-test feature lowers the durable checkpoint interval to 48 KiB.
     // The transfer itself still goes through the production v3 scheduler, disk
     // resume store, authenticated receive path, final verifier, and seed journal.
-    let total_bytes = 8 * 1024 * 1024 + 137;
+    let total_bytes: usize = 8 * 1024 * 1024 + 137;
     let total_chunks = total_bytes.div_ceil(PROBE_CHUNK_SIZE) as u32;
     let transfer_id = format!("process-restart-{}", uuid::Uuid::new_v4());
     let mut source = tokio::fs::File::create(&source_path).await?;
@@ -1955,8 +1953,8 @@ async fn production_workers_restart_resume_and_reseed_across_processes() -> Resu
         "transfer_id": transfer_id,
         "origin_room_id": null,
         "filename": "production-restart-resume.bin",
-        "total_bytes": total_bytes,
-        "encrypted_bytes": total_bytes + u64::from(total_chunks) * PROBE_GCM_TAG_LEN as u64,
+        "total_bytes": total_bytes as u64,
+        "encrypted_bytes": total_bytes as u64 + u64::from(total_chunks) * PROBE_GCM_TAG_LEN as u64,
         "total_chunks": total_chunks,
         "sha256": digest,
         "key_b64": STANDARD.encode(PROBE_TRANSFER_KEY),
@@ -2016,7 +2014,7 @@ async fn production_workers_restart_resume_and_reseed_across_processes() -> Resu
     }).await.context("provider catalogue did not restore the production seed after process restart")?;
 
     let mut restarted_receiver = ProductionWorkerProcess::spawn(&receiver_data, &receiver_downloads).await?;
-    restarted_receiver.wait_for(Duration::from_secs(30), |event| event["type"] == "ready").await?;
+    let restarted_receiver_ready = restarted_receiver.wait_for(Duration::from_secs(30), |event| event["type"] == "ready").await?;
     restarted_receiver.send(json!({
         "command":"bootstrap",
         "address":restarted_provider_ready["tcp_address"]
@@ -2065,7 +2063,7 @@ async fn production_workers_restart_resume_and_reseed_across_processes() -> Resu
     third.wait_for(Duration::from_secs(30), |event| event["type"] == "ready").await?;
     third.send(json!({
         "command":"bootstrap",
-        "address":restarted_receiver_ready_address(&receiver_data, &receiver_downloads, &restarted_receiver).await?
+        "address":restarted_receiver_ready["tcp_address"]
     })).await?;
     third.wait_for(Duration::from_secs(15), |event| event["type"] == "bootstrap_added").await?;
     third.send(json!({"command":"download","offer":offer})).await?;
