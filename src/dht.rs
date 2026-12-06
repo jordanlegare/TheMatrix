@@ -1767,11 +1767,23 @@ async fn run_node(
     });
 
     // A discovered public address is only a candidate until AutoNAT verifies it.
-    let candidate_address = match discover_external_address(listen_port).await {
-        Ok(address) => Some(address),
-        Err(error) => {
-            warn!(%error, "could not discover a public dial candidate; relay and Matrix fallback remain available");
-            None
+    // Unit integration tests bypass this external lookup and inject a local
+    // public-NAT assumption so they can exercise the real provider path offline.
+    let skip_external_lookup = {
+        #[cfg(test)]
+        { TEST_SKIP_EXTERNAL_IP_LOOKUP.load(std::sync::atomic::Ordering::Relaxed) }
+        #[cfg(not(test))]
+        { false }
+    };
+    let candidate_address = if skip_external_lookup {
+        None
+    } else {
+        match discover_external_address(listen_port).await {
+            Ok(address) => Some(address),
+            Err(error) => {
+                warn!(%error, "could not discover a public dial candidate; relay and Matrix fallback remain available");
+                None
+            }
         }
     };
 
@@ -1877,14 +1889,23 @@ async fn run_node(
     let mut public_address_announced = false;
     let mut candidate_address_announced = false;
     let mut announced_any_address = false;
-    let mut nat_is_public = false;
+    let test_assume_public = {
+        #[cfg(test)]
+        { TEST_ASSUME_PUBLIC_NETWORK.load(std::sync::atomic::Ordering::Relaxed) }
+        #[cfg(not(test))]
+        { false }
+    };
+    let mut nat_is_public = test_assume_public;
     let mut current_announcement_addresses = Vec::<String>::new();
     let mut announcement_timer = tokio::time::interval(Duration::from_secs(5 * 60));
     announcement_timer.tick().await;
 
     info!(peer_id = %swarm.local_peer_id(), port = listen_port, "DHT TCP and QUIC listeners started");
     let mut connected_to_bootstrap = false;
-    let mut server_mode = false;
+    let mut server_mode = test_assume_public;
+    if test_assume_public {
+        promote_to_server(&mut swarm);
+    }
     let mut pending_providers: Vec<(String, u8)> = restored_providers
         .iter()
         .map(|(offer, _)| (offer.sha256.clone(), offer.protocol_version))
@@ -6168,6 +6189,13 @@ fn provider_key(digest: &str, protocol_version: u8) -> kad::RecordKey {
 
 
 #[cfg(test)]
+static TEST_ASSUME_PUBLIC_NETWORK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static TEST_SKIP_EXTERNAL_IP_LOOKUP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use base64::Engine as _;
@@ -7476,6 +7504,198 @@ mod tests {
             "replaying an identical Kademlia result must not emit a second count increase"
         );
         assert_eq!(state.providers.len(), 2);
+    }
+
+
+    async fn start_offline_test_worker(
+        listen_port: u16,
+        data_dir: PathBuf,
+        downloads_dir: PathBuf,
+    ) -> Result<DhtHandle> {
+        TEST_ASSUME_PUBLIC_NETWORK.store(true, std::sync::atomic::Ordering::Relaxed);
+        TEST_SKIP_EXTERNAL_IP_LOOKUP.store(true, std::sync::atomic::Ordering::Relaxed);
+        start_worker(listen_port, None, data_dir, downloads_dir, false, false).await
+    }
+
+    fn available_test_port() -> u16 {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .expect("reserve an ephemeral TCP port");
+        listener.local_addr().expect("read ephemeral port").port()
+    }
+
+    async fn wait_for_test_peer(handle: &DhtHandle, peer_id: &str) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if handle.connected_peer_ids().contains(peer_id) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await.context("timed out waiting for production DHT peer connection")
+    }
+
+    async fn wait_for_test_download(
+        handle: &DhtHandle,
+        offer: &FileOffer,
+        updates: &mut broadcast::Receiver<transfer::TransferProgress>,
+    ) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(90), async {
+            loop {
+                match updates.recv().await {
+                    Ok(update) if update.transfer_id == offer.transfer_id
+                        && update.phase == transfer::TransferPhase::Complete => return,
+                    Ok(update) if update.transfer_id == offer.transfer_id
+                        && update.phase == transfer::TransferPhase::Failed =>
+                    {
+                        panic!("production P2P download failed: {update:?}");
+                    }
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => {
+                        panic!("production transfer update stream closed");
+                    }
+                }
+            }
+        }).await.context("timed out waiting for production P2P download completion")?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !handle.seeded_files().iter().any(|file| file.transfer_id == offer.transfer_id) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await.context("verified download did not enter the automatic seed catalogue")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn production_v3_download_resumes_from_disk_and_reseeds_after_worker_restart() -> Result<()> {
+        let root = std::env::temp_dir()
+            .join(format!("thematrix-production-p2p-{}", uuid::Uuid::new_v4()));
+        let provider_data = root.join("provider-data");
+        let receiver_data = root.join("receiver-data");
+        let receiver_downloads = root.join("receiver-downloads");
+        let third_data = root.join("third-data");
+        let third_downloads = root.join("third-downloads");
+        tokio::fs::create_dir_all(&provider_data).await?;
+        tokio::fs::create_dir_all(&receiver_data).await?;
+        tokio::fs::create_dir_all(&receiver_downloads).await?;
+        tokio::fs::create_dir_all(&third_data).await?;
+        tokio::fs::create_dir_all(&third_downloads).await?;
+
+        let plaintext = (0..(transfer::CHUNK_SIZE * 7 + 913))
+            .map(|index| ((index * 31 + 17) % 251) as u8)
+            .collect::<Vec<_>>();
+        let digest = hex::encode(sha2::Sha256::digest(&plaintext));
+        let (key, nonce_prefix) = crate::crypto::generate_transfer_material()?;
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let total_chunks = plaintext.len().max(1).div_ceil(transfer::CHUNK_SIZE) as u32;
+        let offer = FileOffer {
+            protocol_version: 3,
+            transfer_id: transfer_id.clone(),
+            origin_room_id: None,
+            filename: "production-resume.bin".to_owned(),
+            total_bytes: plaintext.len() as u64,
+            encrypted_bytes: plaintext.len() as u64
+                + total_chunks as u64 * crate::crypto::GCM_TAG_LEN as u64,
+            total_chunks,
+            sha256: digest,
+            key_b64: STANDARD.encode(key.0),
+            nonce_b64: STANDARD.encode(nonce_prefix),
+            capability_b64: STANDARD.encode([0x5A_u8; 32]),
+        };
+        transfer::validate_file_offer(&offer)?;
+
+        let source_path = provider_data.join("source.bin");
+        tokio::fs::write(&source_path, &plaintext).await?;
+        let provider_snapshot = transfer::create_downloaded_provider_snapshot(
+            &provider_data,
+            &offer,
+            &source_path,
+        ).await?;
+
+        // Simulate a prior process having durably authenticated and checkpointed
+        // the first chunk. A fresh worker must reuse it and request only the rest.
+        let mut resume = resume_store::prepare(&receiver_downloads, &offer).await?;
+        resume_store::write_chunk(
+            &resume.partial_path,
+            0,
+            &plaintext[..transfer::CHUNK_SIZE],
+        ).await?;
+        resume.received_chunks[0] = true;
+        resume.unsaved_bytes = transfer::CHUNK_SIZE as u64;
+        resume_store::save_progress(&offer, &mut resume).await?;
+
+        let provider_port = available_test_port();
+        let mut receiver_port = available_test_port();
+        while receiver_port == provider_port {
+            receiver_port = available_test_port();
+        }
+        let provider = start_offline_test_worker(
+            provider_port,
+            provider_data.clone(),
+            root.join("provider-downloads"),
+        ).await?;
+        let receiver = start_offline_test_worker(
+            receiver_port,
+            receiver_data.clone(),
+            receiver_downloads.clone(),
+        ).await?;
+        let provider_id = load_or_create_identity(&provider_data).await?.public().to_peer_id();
+        let receiver_id = load_or_create_identity(&receiver_data).await?.public().to_peer_id();
+        let provider_address = format!("/ip4/127.0.0.1/tcp/{provider_port}/p2p/{provider_id}");
+        let receiver_address = format!("/ip4/127.0.0.1/tcp/{receiver_port}/p2p/{receiver_id}");
+
+        provider.add_bootstrap_address(receiver_address.clone()).await?;
+        receiver.add_bootstrap_address(provider_address.clone()).await?;
+        wait_for_test_peer(&provider, &receiver_id.to_string()).await?;
+        wait_for_test_peer(&receiver, &provider_id.to_string()).await?;
+
+        provider.advertise_file(offer.clone(), provider_snapshot).await?;
+        let mut first_updates = receiver.subscribe_transfer_updates();
+        receiver.download_offer(offer.clone()).await?;
+        wait_for_test_download(&receiver, &offer, &mut first_updates).await?;
+
+        let installed = receiver_downloads.join(&offer.filename);
+        let installed_bytes = tokio::fs::read(&installed).await?;
+        assert_eq!(installed_bytes, plaintext, "resumed production download must match the source");
+        assert_eq!(hex::encode(sha2::Sha256::digest(&installed_bytes)), offer.sha256);
+
+        // The receiver is now a real provider. Restarting its worker must restore
+        // the encrypted provider catalogue and republish the same transfer.
+        receiver.shutdown().await?;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let receiver = start_offline_test_worker(
+            receiver_port,
+            receiver_data.clone(),
+            receiver_downloads.clone(),
+        ).await?;
+        assert!(receiver.seeded_files().iter().any(|file| file.transfer_id == offer.transfer_id));
+
+        let third_port = available_test_port();
+        let third = start_offline_test_worker(
+            third_port,
+            third_data.clone(),
+            third_downloads.clone(),
+        ).await?;
+        let third_id = load_or_create_identity(&third_data).await?.public().to_peer_id();
+        let restarted_receiver_id = load_or_create_identity(&receiver_data).await?.public().to_peer_id();
+        let restarted_receiver_address = format!(
+            "/ip4/127.0.0.1/tcp/{receiver_port}/p2p/{restarted_receiver_id}"
+        );
+        let third_address = format!("/ip4/127.0.0.1/tcp/{third_port}/p2p/{third_id}");
+        receiver.add_bootstrap_address(third_address).await?;
+        third.add_bootstrap_address(restarted_receiver_address).await?;
+        wait_for_test_peer(&receiver, &third_id.to_string()).await?;
+        wait_for_test_peer(&third, &restarted_receiver_id.to_string()).await?;
+
+        let mut third_updates = third.subscribe_transfer_updates();
+        third.download_offer(offer.clone()).await?;
+        wait_for_test_download(&third, &offer, &mut third_updates).await?;
+        let third_installed = third_downloads.join(&offer.filename);
+        assert_eq!(tokio::fs::read(&third_installed).await?, plaintext);
+
+        third.shutdown().await?;
+        receiver.shutdown().await?;
+        provider.shutdown().await?;
+        tokio::fs::remove_dir_all(&root).await?;
+        Ok(())
     }
 
 }
