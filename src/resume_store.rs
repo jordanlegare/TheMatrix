@@ -12,6 +12,20 @@ const RESUME_VERSION: u8 = 2;
 pub const RESUME_CHECKPOINT_BYTES: u64 = 128 * 1024 * 1024;
 const HASH_BUFFER_SIZE: usize = 64 * 1024;
 
+/// The production checkpoint interval is fixed at 128 MiB. The opt-in
+/// process-test feature permits a smaller interval so restart recovery can be
+/// exercised with modest fixtures; release builds do not contain this override.
+pub fn checkpoint_threshold_bytes() -> u64 {
+    #[cfg(feature = "process-test")]
+    if let Ok(value) = std::env::var("THEMATRIX_TEST_RESUME_CHECKPOINT_BYTES")
+        && let Ok(bytes) = value.parse::<u64>()
+        && bytes > 0
+    {
+        return bytes;
+    }
+    RESUME_CHECKPOINT_BYTES
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct ResumeRecord {
     version: u8,

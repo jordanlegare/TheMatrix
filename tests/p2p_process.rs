@@ -2,6 +2,7 @@
 
 use std::{
     net::IpAddr,
+    path::Path,
     process::Stdio,
     time::Duration,
 };
@@ -350,6 +351,105 @@ impl Drop for PeerProcess {
                 .stderr(Stdio::null())
                 .status();
         }
+        let _ = self.child.start_kill();
+    }
+}
+
+const PRODUCTION_EVENT_PREFIX: &str = "THEMATRIX_PRODUCTION_P2P_EVENT ";
+
+struct ProductionWorkerProcess {
+    child: Child,
+    stdin: ChildStdin,
+    output: Lines<BufReader<ChildStdout>>,
+}
+
+impl ProductionWorkerProcess {
+    async fn spawn(data_dir: &Path, downloads_dir: &Path) -> Result<Self> {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .context("reserve a production-worker TCP port")?;
+        let listen_port = listener.local_addr()?.port();
+        drop(listener);
+
+        let mut command = Command::new(env!("CARGO_BIN_EXE_thematrix"));
+        command
+            .arg("--p2p-runtime-test-worker")
+            .env("THEMATRIX_PROCESS_TEST_DATA_DIR", data_dir)
+            .env("THEMATRIX_PROCESS_TEST_DOWNLOADS_DIR", downloads_dir)
+            .env("THEMATRIX_PROCESS_TEST_LISTEN_PORT", listen_port.to_string())
+            .env("THEMATRIX_TEST_RESUME_CHECKPOINT_BYTES", "49152")
+            .env("THEMATRIX_PROCESS_TEST_FORCE_KADEMLIA_SERVER", "1")
+            .env("THEMATRIX_ENABLE_IPV6", "0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut child = command.spawn().context("spawn actual TheMatrix production worker process")?;
+        let stdin = child.stdin.take().context("open production worker stdin")?;
+        let stdout = child.stdout.take().context("open production worker stdout")?;
+        Ok(Self {
+            child,
+            stdin,
+            output: BufReader::new(stdout).lines(),
+        })
+    }
+
+    async fn send(&mut self, message: Value) -> Result<()> {
+        let mut encoded = serde_json::to_vec(&message)?;
+        encoded.push(b'\n');
+        timeout(Duration::from_secs(10), async {
+            self.stdin.write_all(&encoded).await?;
+            self.stdin.flush().await
+        }).await.context("timed out sending command to production worker")??;
+        Ok(())
+    }
+
+    async fn next_event(&mut self) -> Result<Value> {
+        loop {
+            let Some(line) = self.output.next_line().await.context("read production worker output")? else {
+                bail!("production worker process exited before expected event");
+            };
+            let Some(payload) = line.strip_prefix(PRODUCTION_EVENT_PREFIX) else {
+                continue;
+            };
+            return serde_json::from_str(payload).context("parse production worker event");
+        }
+    }
+
+    async fn wait_for<F>(&mut self, limit: Duration, mut predicate: F) -> Result<Value>
+    where
+        F: FnMut(&Value) -> bool,
+    {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            match timeout_at(deadline, self.next_event()).await {
+                Ok(Ok(event)) if predicate(&event) => return Ok(event),
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => return Err(error),
+                Err(_) => bail!("timed out waiting for production worker event"),
+            }
+        }
+    }
+
+    async fn terminate(&mut self) -> Result<()> {
+        self.child.start_kill().context("kill production worker process")?;
+        let _ = timeout(Duration::from_secs(10), self.child.wait())
+            .await.context("production worker did not exit after kill")??;
+        Ok(())
+    }
+
+    async fn shutdown(&mut self) -> Result<()> {
+        self.send(json!({"command":"shutdown"})).await?;
+        let status = timeout(Duration::from_secs(20), self.child.wait())
+            .await.context("production worker did not exit after graceful shutdown")??;
+        if !status.success() {
+            bail!("production worker exited unsuccessfully during graceful shutdown: {status}");
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ProductionWorkerProcess {
+    fn drop(&mut self) {
         let _ = self.child.start_kill();
     }
 }
@@ -1822,6 +1922,192 @@ async fn independent_processes_establish_direct_ipv6_quic() -> Result<()> {
             && event["endpoint"].as_str().is_some_and(|endpoint| endpoint.contains("quic-v1") && endpoint.contains("ip6"))
     }).await.context("independent processes could not establish IPv6 QUIC")?;
     assert!(connection["endpoint"].as_str().unwrap_or_default().contains("ip6"));
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn production_workers_restart_resume_and_reseed_across_processes() -> Result<()> {
+    eprintln!("[p2p] production worker process restart/resume/reseed scenario: starting");
+    let root = std::env::temp_dir()
+        .join(format!("thematrix-production-process-{}", uuid::Uuid::new_v4()));
+    let provider_data = root.join("provider-data");
+    let provider_downloads = root.join("provider-downloads");
+    let receiver_data = root.join("receiver-data");
+    let receiver_downloads = root.join("receiver-downloads");
+    let third_data = root.join("third-data");
+    let third_downloads = root.join("third-downloads");
+    let source_path = root.join("source.bin");
+    for path in [&provider_data, &provider_downloads, &receiver_data, &receiver_downloads, &third_data, &third_downloads] {
+        tokio::fs::create_dir_all(path).await?;
+    }
+
+    // The process-test feature lowers the durable checkpoint interval to 48 KiB.
+    // The transfer itself still goes through the production v3 scheduler, disk
+    // resume store, authenticated receive path, final verifier, and seed journal.
+    let total_bytes: usize = 8 * 1024 * 1024 + 137;
+    let total_chunks = total_bytes.div_ceil(PROBE_CHUNK_SIZE) as u32;
+    let transfer_id = format!("process-restart-{}", uuid::Uuid::new_v4());
+    let mut source = tokio::fs::File::create(&source_path).await?;
+    let mut hasher = Sha256::new();
+    for offset in (0..total_bytes).step_by(PROBE_CHUNK_SIZE) {
+        let length = PROBE_CHUNK_SIZE.min(total_bytes - offset);
+        let chunk = (0..length)
+            .map(|index| ((offset + index) % 251) as u8)
+            .collect::<Vec<_>>();
+        hasher.update(&chunk);
+        tokio::io::AsyncWriteExt::write_all(&mut source, &chunk).await?;
+    }
+    source.sync_all().await?;
+    let digest = hex::encode(hasher.finalize());
+    let offer = json!({
+        "protocol_version": 3,
+        "transfer_id": transfer_id,
+        "origin_room_id": null,
+        "filename": "production-restart-resume.bin",
+        "total_bytes": total_bytes as u64,
+        "encrypted_bytes": total_bytes as u64 + u64::from(total_chunks) * PROBE_GCM_TAG_LEN as u64,
+        "total_chunks": total_chunks,
+        "sha256": digest,
+        "key_b64": STANDARD.encode(PROBE_TRANSFER_KEY),
+        "nonce_b64": STANDARD.encode(PROBE_NONCE_PREFIX),
+        "capability_b64": STANDARD.encode([0x39_u8; 32])
+    });
+    let transfer_id = offer["transfer_id"].as_str().context("transfer ID missing")?.to_owned();
+    let resume_suffix = hex::encode(Sha256::digest(transfer_id.as_bytes()));
+    let resume_metadata = receiver_downloads.join(format!(".thematrix-{resume_suffix}.resume.json"));
+
+    let mut provider = ProductionWorkerProcess::spawn(&provider_data, &provider_downloads).await?;
+    let provider_ready = provider.wait_for(Duration::from_secs(30), |event| event["type"] == "ready").await?;
+    assert_ne!(provider_ready["peer_id"], Value::Null);
+    provider.send(json!({
+        "command":"seed",
+        "offer":offer,
+        "plaintext_path":source_path
+    })).await?;
+    provider.wait_for(Duration::from_secs(60), |event| {
+        event["type"] == "seed_registered" && event["transfer_id"] == transfer_id
+    }).await.context("production worker did not register its encrypted provider snapshot")?;
+
+    let mut receiver = ProductionWorkerProcess::spawn(&receiver_data, &receiver_downloads).await?;
+    let receiver_ready = receiver.wait_for(Duration::from_secs(30), |event| event["type"] == "ready").await?;
+    receiver.send(json!({
+        "command":"bootstrap",
+        "address":provider_ready["tcp_address"]
+    })).await?;
+    receiver.wait_for(Duration::from_secs(15), |event| event["type"] == "bootstrap_added").await?;
+    // The production allow-list is bilateral: each offline worker must
+    // explicitly admit its bootstrap peer before the TCP connection is accepted.
+    provider.send(json!({
+        "command":"bootstrap",
+        "address":receiver_ready["tcp_address"]
+    })).await?;
+    provider.wait_for(Duration::from_secs(15), |event| event["type"] == "bootstrap_added").await?;
+    receiver.send(json!({"command":"download","offer":offer})).await?;
+    receiver.wait_for(Duration::from_secs(15), |event| event["type"] == "download_requested").await?;
+
+    timeout(Duration::from_secs(180), async {
+        loop {
+            if tokio::fs::try_exists(&resume_metadata).await.unwrap_or(false) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }).await.context("production receiver never committed a durable partial-download checkpoint")?;
+    let checkpoint: Value = serde_json::from_slice(&tokio::fs::read(&resume_metadata).await?)?;
+    assert_eq!(checkpoint["transfer_id"], transfer_id);
+    assert!(checkpoint["received_chunks_bits_b64"].as_str().is_some(), "checkpoint must contain the compact durable chunk bitmap");
+    eprintln!("[p2p] production receiver committed a durable resume checkpoint; terminating process");
+
+    // Abruptly terminate both OS processes. The provider must reconstruct its
+    // seed from the encrypted provider catalogue; the receiver must reload its
+    // persisted bitmap and continue without discarding already authenticated chunks.
+    receiver.terminate().await?;
+    provider.terminate().await?;
+
+    let mut restarted_provider = ProductionWorkerProcess::spawn(&provider_data, &provider_downloads).await?;
+    let restarted_provider_ready = restarted_provider.wait_for(Duration::from_secs(30), |event| event["type"] == "ready").await?;
+    assert_eq!(restarted_provider_ready["peer_id"], provider_ready["peer_id"], "provider identity must survive an unclean process restart");
+    restarted_provider.wait_for(Duration::from_secs(30), |event| {
+        event["type"] == "seeded" && event["transfer_id"] == transfer_id
+    }).await.context("provider catalogue did not restore the production seed after process restart")?;
+
+    let mut restarted_receiver = ProductionWorkerProcess::spawn(&receiver_data, &receiver_downloads).await?;
+    let restarted_receiver_ready = restarted_receiver.wait_for(Duration::from_secs(30), |event| event["type"] == "ready").await?;
+    restarted_receiver.send(json!({
+        "command":"bootstrap",
+        "address":restarted_provider_ready["tcp_address"]
+    })).await?;
+    restarted_receiver.wait_for(Duration::from_secs(15), |event| event["type"] == "bootstrap_added").await?;
+    restarted_receiver.send(json!({"command":"download","offer":offer})).await?;
+
+    let mut observed_resume = false;
+    let completion = timeout(Duration::from_secs(300), async {
+        loop {
+            let event = restarted_receiver.next_event().await?;
+            if event["type"] == "transfer"
+                && event["transfer_id"] == transfer_id
+                && event["phase"] == "transferring"
+                && event["completed_bytes"].as_u64().unwrap_or(0) > 0
+            {
+                observed_resume = true;
+            }
+            if event["type"] == "transfer"
+                && event["transfer_id"] == transfer_id
+                && event["phase"] == "complete"
+            {
+                return Ok::<Value, anyhow::Error>(event);
+            }
+        }
+    }).await.context("restarted production receiver did not finish the resumed transfer")??;
+    assert!(observed_resume, "restarted worker should report already durable bytes before fetching the remainder");
+    let installed = receiver_downloads.join("production-restart-resume.bin");
+    let installed_bytes = tokio::fs::read(&installed).await?;
+    assert_eq!(hex::encode(Sha256::digest(&installed_bytes)), digest,
+        "restarted receiver must install bytes matching the advertised SHA-256");
+    assert_eq!(tokio::fs::read(&installed).await?, {
+        let mut bytes = Vec::with_capacity(total_bytes);
+        for offset in 0..total_bytes {
+            bytes.push((offset % 251) as u8);
+        }
+        bytes
+    });
+
+    restarted_receiver.send(json!({"command":"snapshot"})).await?;
+    restarted_receiver.wait_for(Duration::from_secs(30), |event| {
+        event["type"] == "seeded" && event["transfer_id"] == transfer_id
+    }).await.context("completed production download was not automatically registered as a seed")?;
+
+    // A third independent application process must discover and download the
+    // completed receiver's newly generated provider snapshot.
+    let mut third = ProductionWorkerProcess::spawn(&third_data, &third_downloads).await?;
+    let third_ready = third.wait_for(Duration::from_secs(30), |event| event["type"] == "ready").await?;
+    third.send(json!({
+        "command":"bootstrap",
+        "address":restarted_receiver_ready["tcp_address"]
+    })).await?;
+    third.wait_for(Duration::from_secs(15), |event| event["type"] == "bootstrap_added").await?;
+    restarted_receiver.send(json!({
+        "command":"bootstrap",
+        "address":third_ready["tcp_address"]
+    })).await?;
+    restarted_receiver.wait_for(Duration::from_secs(15), |event| event["type"] == "bootstrap_added").await?;
+    third.send(json!({"command":"download","offer":offer})).await?;
+    let third_complete = third.wait_for(Duration::from_secs(300), |event| {
+        event["type"] == "transfer"
+            && event["transfer_id"] == transfer_id
+            && event["phase"] == "complete"
+    }).await.context("third production process could not download from the receiver's automatic seed")?;
+    let third_installed = third_downloads.join("production-restart-resume.bin");
+    let third_bytes = tokio::fs::read(&third_installed).await?;
+    assert_eq!(hex::encode(Sha256::digest(&third_bytes)), digest,
+        "third process must install bytes matching the advertised SHA-256");
+    assert_eq!(third_bytes, tokio::fs::read(&installed).await?);
+
+    restarted_receiver.shutdown().await?;
+    restarted_provider.shutdown().await?;
+    third.shutdown().await?;
+    tokio::fs::remove_dir_all(root).await?;
     Ok(())
 }
 
