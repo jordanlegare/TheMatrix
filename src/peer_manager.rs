@@ -72,7 +72,7 @@ impl PeerDirectory {
   r.last_seen=now;r.expires_at=now.saturating_add(ttl);if !r.addresses.iter().any(|a|a==address){if r.addresses.len()==MAX_ADDRESSES{r.addresses.remove(0);}r.addresses.push(address.to_owned());}true
  }
  pub fn replace_addresses(&mut self,id:&str,addresses:&[String],ttl:u64)->bool{
-  if id.parse::<libp2p::PeerId>().is_err()||addresses.is_empty()||addresses.len()>MAX_ADDRESSES
+  if id.parse::<libp2p::PeerId>().is_err()||addresses.len()>MAX_ADDRESSES
    ||addresses.iter().any(|address|!valid_peer_address(address,id)){return false;}
   if self.is_blocked(id){return false;}
   // Keep routing-table cleanup and peer-record eviction in the DHT worker.
@@ -329,6 +329,20 @@ pub fn retry_delay(failures:u32)->Duration{let e=failures.saturating_sub(1).min(
  assert_eq!(d.expired_untrusted_peer_ids(now+601),vec![key.clone()]);
  assert!(!d.retry_candidates(now+601).contains(&address));
  assert_eq!(d.expire(now+601),1);
+}
+
+#[test]fn room_trusted_peer_can_remain_admitted_without_a_dial_address(){
+ let mut d=PeerDirectory{path:PathBuf::from("unused"),records:HashMap::new()};
+ let key=libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string();
+ let address=format!("/ip4/203.0.113.10/tcp/4001/p2p/{key}");
+ assert!(d.replace_addresses(&key,std::slice::from_ref(&address),600));
+ assert!(d.mark_room_trusted(&key));
+ assert!(d.replace_addresses(&key,&[],600));
+ let record=d.records().find(|record|record.peer_id==key).expect("room peer record remains");
+ assert!(record.addresses.is_empty());
+ assert_eq!(record.trust,TrustLevel::RoomTrusted);
+ assert!(!d.retry_candidates(unix_time()).contains(&address));
+ assert!(d.untrusted_peer_ids().contains(&key));
 }
 
 #[tokio::test]async fn room_trust_survives_restart_without_becoming_a_bootstrap_override(){
