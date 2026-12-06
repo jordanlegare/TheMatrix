@@ -811,7 +811,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 // pending live updates so a full inventory cannot evict newer offers.
                 let pending_offers = std::mem::take(&mut state.peer_offers);
                 state.peer_offers.clear();
-            state.provider_peers_by_transfer.clear();
+                state.provider_peers_by_transfer.clear();
                 for offer in snapshot.offers {
                     upsert_room_offer(&mut state.peer_offers, offer);
                 }
@@ -1048,7 +1048,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                         state.peer_health.clear();
                         state.room_timeline.clear();
                         state.peer_offers.clear();
-            state.provider_peers_by_transfer.clear();
+                        state.provider_peers_by_transfer.clear();
                         state.room_id = room_id.clone();
                         state.room_id_copy_field = room_id;
                         state.room_selection_changed = true;
@@ -2474,7 +2474,6 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
             .unwrap_or_else(|| "Room peer".to_owned());
         let progress = state.transfer_queue.iter()
             .find(|item| item.transfer_id == offer.transfer_id);
-        let provider_count = progress.and_then(|item| item.provider_count);
         let mut provider_ids = state.provider_peers_by_transfer
             .get(&offer.transfer_id)
             .cloned()
@@ -2482,6 +2481,10 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
         provider_ids.retain(|peer_id| !state.blocked_peer_ids.contains(peer_id));
         provider_ids.sort();
         provider_ids.dedup();
+        let provider_count = state.provider_peers_by_transfer
+            .contains_key(&offer.transfer_id)
+            .then_some(provider_ids.len())
+            .or_else(|| progress.and_then(|item| item.provider_count));
         let provider_detail = if provider_ids.is_empty() {
             match provider_count {
                 Some(0) => "Seeder peers: no provider records found in the latest lookup.".to_owned(),

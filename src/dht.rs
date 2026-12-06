@@ -569,6 +569,29 @@ async fn start_worker(
     })
 }
 
+fn remove_provider_peer_from_snapshot(
+    snapshot: &mut HashMap<String, Vec<String>>,
+    peer_id: &str,
+) {
+    for providers in snapshot.values_mut() {
+        providers.retain(|provider| provider != peer_id);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn removing_a_peer_prunes_its_provider_record_from_every_offer() {
+    let mut snapshot = HashMap::from([
+        ("file-a".to_owned(), vec!["peer-a".to_owned(), "peer-b".to_owned()]),
+        ("file-b".to_owned(), vec!["peer-a".to_owned()]),
+        ("file-c".to_owned(), vec!["peer-c".to_owned()]),
+    ]);
+    remove_provider_peer_from_snapshot(&mut snapshot, "peer-a");
+    assert_eq!(snapshot["file-a"], vec!["peer-b"]);
+    assert!(snapshot["file-b"].is_empty());
+    assert_eq!(snapshot["file-c"], vec!["peer-c"]);
+}
+
 fn clear_network_watch_state(
     network_available: &watch::Sender<bool>,
     connected_peer_ids: &watch::Sender<HashSet<String>>,
@@ -2066,6 +2089,9 @@ async fn run_node(
                     for (_, found) in pending_discovery_queries.values_mut() {
                         found.remove(&peer_id);
                     }
+                    provider_peers_tx.send_modify(|snapshot| {
+                        remove_provider_peer_from_snapshot(snapshot, &peer_id.to_string());
+                    });
                 }
                 let expired_records = peer_directory.expire(now) > 0;
                 if (expired_records || removed_connection)
@@ -2809,14 +2835,14 @@ async fn run_node(
                         pending_discovery_queries.insert(query, (offer, HashSet::new()));
                     }
                     Command::DownloadOffer { offer, attempt, manual } => {
-                        provider_peers_tx.send_modify(|snapshot| {
-                            snapshot.remove(&offer.transfer_id);
-                        });
                         if !manual
                             && !matrix.as_ref().map(|controller| controller.auto_download_enabled()).unwrap_or(offline_auto_download)
                         {
                             continue;
                         }
+                        provider_peers_tx.send_modify(|snapshot| {
+                            snapshot.remove(&offer.transfer_id);
+                        });
                         if !completed_transfer_ids.contains(&offer.transfer_id)
                             && !provided_files.contains_key(&offer.transfer_id)
                         {
@@ -3159,6 +3185,9 @@ async fn run_node(
                                             relay_reservations: &mut relay_reservations,
                                         }).withdraw_room_peer(peer_id);
                                         if removed {
+                                            provider_peers_tx.send_modify(|snapshot| {
+                                                remove_provider_peer_from_snapshot(snapshot, &peer_id.to_string());
+                                            });
                                             connected_peer_ids.remove(&peer_id.to_string());
                                             peer_connection_details.remove(&peer_id.to_string());
                                             removed_connection = true;
@@ -3489,6 +3518,9 @@ async fn run_node(
                                             relay_reservations: &mut relay_reservations,
                                         }.withdraw_room_peer(peer_id);
                                         if removed {
+                                            provider_peers_tx.send_modify(|snapshot| {
+                                                remove_provider_peer_from_snapshot(snapshot, &peer_id.to_string());
+                                            });
                                             connected_peer_ids.remove(&peer_id.to_string());
                                             peer_connection_details.remove(&peer_id.to_string());
                                             let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
@@ -3608,6 +3640,9 @@ async fn run_node(
                                 let _ = peer_connection_details_tx.send(peer_connection_details.clone());
                                 let _ = swarm.disconnect_peer_id(peer_id);
                                 swarm.behaviour_mut().kademlia.remove_peer(&peer_id);
+                                provider_peers_tx.send_modify(|snapshot| {
+                                    remove_provider_peer_from_snapshot(snapshot, &peer_id.to_string());
+                                });
                                 // Retire availability lookups that may already include
                                 // this peer; an open Downloads window will re-query using
                                 // the updated trust list.
@@ -3763,6 +3798,9 @@ async fn run_node(
                                     relay_reservations: &mut relay_reservations,
                                 }).withdraw_room_peer(peer_id);
                                 if removed {
+                                    provider_peers_tx.send_modify(|snapshot| {
+                                        remove_provider_peer_from_snapshot(snapshot, &peer_id.to_string());
+                                    });
                                     connected_peer_ids.remove(&peer_id.to_string());
                                     peer_connection_details.remove(&peer_id.to_string());
                                     removed_connection = true;
