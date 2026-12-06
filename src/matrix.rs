@@ -296,7 +296,13 @@ impl MatrixController {
         let membership_dht_targets = dht_announcement_targets.clone();
         let membership_update_lock = tracker_update_lock.clone();
         client.add_event_handler(
-            move |_event: SyncRoomMemberEvent, room: matrix_sdk::room::Room| {
+            move |event: SyncRoomMemberEvent, room: matrix_sdk::room::Room| {
+                // Apply the state transition for this exact member. Re-fetching
+                // the entire active-member list for every member event can expose
+                // a transient/incomplete roster while a sync batch is being
+                // applied, which must not revoke unrelated peers.
+                let membership_user_id = event.state_key().to_string();
+                let membership_is_joined = event.membership() == &MembershipState::Join;
                 let active_room = membership_room.clone();
                 let updates = membership_updates.clone();
                 let allowed = membership_authorized.clone();
@@ -311,22 +317,39 @@ impl MatrixController {
                     if selected_room.as_deref() != Some(room.room_id()) {
                         return;
                     }
+
+                    let room_id = room.room_id().to_owned();
+                    let withdrawals = reconcile_room_peer_membership_event(
+                        &tracker,
+                        room_id.as_str(),
+                        &membership_user_id,
+                        membership_is_joined,
+                    );
+                    if !withdrawals.is_empty() {
+                        let withdrawn_peer_ids: Vec<&str> = withdrawals
+                            .iter()
+                            .map(|announcement| announcement.peer_id.as_str())
+                            .collect();
+                        info!(
+                            %room_id,
+                            affected_user = %membership_user_id,
+                            membership = if membership_is_joined { "join" } else { "not_joined" },
+                            ?withdrawn_peer_ids,
+                            "Matrix membership event withdrew peer routes"
+                        );
+                    }
+                    publish_membership_withdrawals(
+                        &dht_targets,
+                        room_id.as_str(),
+                        withdrawals.clone(),
+                    ).await;
+                    publish_room_peer_withdrawals(&updates, &withdrawals);
+
                     match collect_room_members(&room, &allowed, &presences, &directory).await {
                         Ok(members) => {
-                            let withdrawals = reconcile_room_peer_members(
-                                &tracker,
-                                room.room_id().as_str(),
-                                &members,
-                            );
-                            publish_membership_withdrawals(
-                                &dht_targets,
-                                room.room_id().as_str(),
-                                withdrawals.clone(),
-                            ).await;
-                            publish_room_peer_withdrawals(&updates, &withdrawals);
                             let _ = updates.send(RoomUpdate::Members(members));
                         }
-                        Err(error) => warn!(%error, "could not refresh Matrix room members"),
+                        Err(error) => warn!(%error, %room_id, "could not refresh Matrix room members"),
                     }
                 }
             },
@@ -1404,6 +1427,40 @@ fn reconcile_room_peer_members(
     withdrawn
 }
 
+fn reconcile_room_peer_membership_event(
+    tracker: &Arc<RwLock<RoomPeerTracker>>,
+    room_id: &str,
+    user_id: &str,
+    joined: bool,
+) -> Vec<discovery::VerifiedAnnouncement> {
+    let Ok(mut tracker) = tracker.write() else {
+        return Vec::new();
+    };
+    // A delayed event from a room that is no longer selected must not affect
+    // the peer set for the current room. The next full snapshot initializes it.
+    if tracker.room_id.as_deref() != Some(room_id) {
+        return Vec::new();
+    }
+    if joined {
+        tracker.joined_users.insert(user_id.to_owned());
+        return Vec::new();
+    }
+
+    tracker.joined_users.remove(user_id);
+    tracker.latest_announcement_issued_at_by_user.remove(user_id);
+    tracker.peer_ids_by_user
+        .remove(user_id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|peer_id| {
+            discovery::VerifiedAnnouncement::membership_withdrawal(
+                user_id.to_owned(),
+                peer_id,
+            )
+        })
+        .collect()
+}
+
 fn record_room_peer_announcement(
     tracker: &Arc<RwLock<RoomPeerTracker>>,
     room_id: &str,
@@ -1661,7 +1718,7 @@ fn set_private_file_permissions(path: &Path) -> Result<()> {
 mod tests {
     use super::{
         MemberPresence, RoomMemberInfo, RoomPeerTracker, reconcile_room_peer_members,
-        validate_room_members_authorized,
+        reconcile_room_peer_membership_event, validate_room_members_authorized,
         record_room_peer_announcement,
     };
     use crate::discovery::{AnnouncementKind, VerifiedAnnouncement};
@@ -1755,6 +1812,94 @@ mod tests {
             tracker.read().expect("tracker lock").peer_ids_by_user.keys().cloned().collect::<HashSet<_>>(),
             HashSet::from(["@alice:example.org".to_owned()])
         );
+    }
+
+    #[test]
+    fn membership_event_withdraws_only_the_affected_users_peers() {
+        let tracker = Arc::new(RwLock::new(RoomPeerTracker {
+            room_id: Some("!room:example.org".to_owned()),
+            joined_users: HashSet::from([
+                "@alice:example.org".to_owned(),
+                "@bob:example.org".to_owned(),
+            ]),
+            peer_ids_by_user: HashMap::from([
+                ("@alice:example.org".to_owned(), HashSet::from(["peer-a".to_owned()])),
+                ("@bob:example.org".to_owned(), HashSet::from(["peer-b".to_owned()])),
+            ]),
+            latest_announcement_issued_at_by_user: HashMap::new(),
+        }));
+
+        let withdrawn = reconcile_room_peer_membership_event(
+            &tracker,
+            "!room:example.org",
+            "@bob:example.org",
+            false,
+        );
+
+        assert_eq!(
+            withdrawn.into_iter().map(|record| record.peer_id).collect::<HashSet<_>>(),
+            HashSet::from(["peer-b".to_owned()])
+        );
+        let state = tracker.read().expect("tracker lock");
+        assert_eq!(
+            state.joined_users,
+            HashSet::from(["@alice:example.org".to_owned()])
+        );
+        assert_eq!(
+            state.peer_ids_by_user,
+            HashMap::from([
+                ("@alice:example.org".to_owned(), HashSet::from(["peer-a".to_owned()])),
+            ])
+        );
+    }
+
+    #[test]
+    fn join_membership_event_adds_only_that_user_without_withdrawing_peers() {
+        let tracker = Arc::new(RwLock::new(RoomPeerTracker {
+            room_id: Some("!room:example.org".to_owned()),
+            joined_users: HashSet::from(["@alice:example.org".to_owned()]),
+            peer_ids_by_user: HashMap::from([
+                ("@alice:example.org".to_owned(), HashSet::from(["peer-a".to_owned()])),
+            ]),
+            latest_announcement_issued_at_by_user: HashMap::new(),
+        }));
+
+        let withdrawn = reconcile_room_peer_membership_event(
+            &tracker,
+            "!room:example.org",
+            "@bob:example.org",
+            true,
+        );
+
+        assert!(withdrawn.is_empty());
+        let state = tracker.read().expect("tracker lock");
+        assert!(state.joined_users.contains("@alice:example.org"));
+        assert!(state.joined_users.contains("@bob:example.org"));
+        assert!(state.peer_ids_by_user.contains_key("@alice:example.org"));
+    }
+
+    #[test]
+    fn stale_membership_event_from_another_room_cannot_revoke_current_peers() {
+        let tracker = Arc::new(RwLock::new(RoomPeerTracker {
+            room_id: Some("!current:example.org".to_owned()),
+            joined_users: HashSet::from(["@alice:example.org".to_owned()]),
+            peer_ids_by_user: HashMap::from([
+                ("@alice:example.org".to_owned(), HashSet::from(["peer-a".to_owned()])),
+            ]),
+            latest_announcement_issued_at_by_user: HashMap::new(),
+        }));
+
+        let withdrawn = reconcile_room_peer_membership_event(
+            &tracker,
+            "!previous:example.org",
+            "@alice:example.org",
+            false,
+        );
+
+        assert!(withdrawn.is_empty());
+        let state = tracker.read().expect("tracker lock");
+        assert!(state.joined_users.contains("@alice:example.org"));
+        assert!(state.peer_ids_by_user.contains_key("@alice:example.org"));
     }
 
     #[test]
