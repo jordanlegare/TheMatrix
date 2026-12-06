@@ -8010,8 +8010,34 @@ mod tests {
 
         provider.advertise_file(offer.clone(), provider_snapshot).await?;
         let mut first_updates = receiver.subscribe_transfer_updates();
+        let mut recipient_progress = provider.subscribe_remote_recipient_progress();
         receiver.download_offer(offer.clone()).await?;
         wait_for_test_download(&receiver, &offer, &mut first_updates).await?;
+
+        // Verify that the real production workers exchange recipient progress
+        // over the dedicated libp2p protocol, including the terminal update.
+        let reported_progress = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match recipient_progress.recv().await {
+                    Ok(update)
+                        if update.transfer_id == offer.transfer_id
+                            && update.recipient_peer_id == receiver_id.to_string()
+                            && update.complete =>
+                    {
+                        break update;
+                    }
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => {
+                        bail!("recipient progress stream closed before completion");
+                    }
+                }
+            }
+        })
+        .await
+        .context("provider did not receive the recipient completion report")??;
+        assert_eq!(reported_progress.filename, offer.filename);
+        assert_eq!(reported_progress.completed_bytes, offer.total_bytes);
+        assert_eq!(reported_progress.total_bytes, offer.total_bytes);
 
         let installed = receiver_downloads.join(&offer.filename);
         let installed_bytes = tokio::fs::read(&installed).await?;
