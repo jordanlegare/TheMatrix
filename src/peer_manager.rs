@@ -227,6 +227,18 @@ pub fn retry_delay(failures:u32)->Duration{let e=failures.saturating_sub(1).min(
  assert!(original_ids.iter().all(|id|directory.records.contains_key(id)));
 }
 
+#[test]fn trusted_peer_remains_a_retry_candidate_after_connection_failure(){
+ let mut d=PeerDirectory{path:PathBuf::from("unused"),records:HashMap::new()};
+ let key=libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string();
+ let address=format!("/ip4/203.0.113.9/tcp/4001/p2p/{key}");
+ assert!(d.remember(&address,600));
+ assert!(d.set_trust(&key,TrustLevel::Trusted));
+ d.mark_failed(&key);
+ let retry_at=d.records().find(|record|record.peer_id==key).unwrap().retry_after.unwrap();
+ assert!(d.retry_candidates(retry_at.saturating_sub(1)).is_empty());
+ assert_eq!(d.retry_candidates(retry_at+1),vec![address]);
+}
+
 #[test]fn remembers_valid_peer_multiaddresses(){
  let mut d=PeerDirectory{path:PathBuf::from("unused"),records:HashMap::new()};
  let key=libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string();
