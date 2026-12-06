@@ -96,6 +96,9 @@ const PROVIDER_THROUGHPUT_EWMA_ALPHA: f64 = 0.35;
 const PROVIDER_TARGET_BUFFER_SECS: f64 = 0.25;
 const FILE_TRANSFER_PROTOCOL_V2: &str = "/thematrix/file-transfer/2";
 const FILE_TRANSFER_PROTOCOL_V3: &str = "/thematrix/file-transfer/3";
+const RECIPIENT_PROGRESS_PROTOCOL: &str = "/thematrix/transfer-progress/1.0.0";
+const RECIPIENT_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_AUTHORIZED_RECIPIENTS_PER_TRANSFER: usize = 256;
 fn default_file_protocol_version() -> u8 { 2 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,6 +121,30 @@ struct FileResponse {
     error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RecipientProgressRequest {
+    transfer_id: String,
+    filename: String,
+    completed_bytes: u64,
+    total_bytes: u64,
+    complete: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RecipientProgressResponse {
+    accepted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteRecipientProgress {
+    pub transfer_id: String,
+    pub filename: String,
+    pub recipient_peer_id: String,
+    pub completed_bytes: u64,
+    pub total_bytes: u64,
+    pub complete: bool,
+}
+
 #[allow(unreachable_code)]
 #[derive(NetworkBehaviour)]
 #[behaviour(to_swarm = "BehaviourEvent")]
@@ -125,6 +152,7 @@ struct Behaviour {
     kademlia: kad::Behaviour<MemoryStore>,
     ping: ping::Behaviour,
     file_transfer: request_response::json::Behaviour<FileRequest, FileResponse>,
+    recipient_progress: request_response::json::Behaviour<RecipientProgressRequest, RecipientProgressResponse>,
     autonat: autonat::Behaviour,
     dcutr: dcutr::Behaviour,
     identify: identify::Behaviour,
@@ -138,6 +166,7 @@ enum BehaviourEvent {
     Kademlia(kad::Event),
     Ping(ping::Event),
     FileTransfer(request_response::Event<FileRequest, FileResponse>),
+    RecipientProgress(request_response::Event<RecipientProgressRequest, RecipientProgressResponse>),
     Autonat(autonat::Event),
     Dcutr(dcutr::Event),
     Identify(Box<identify::Event>),
@@ -156,6 +185,12 @@ impl From<kad::Event> for BehaviourEvent {
 impl From<ping::Event> for BehaviourEvent {
     fn from(event: ping::Event) -> Self {
         Self::Ping(event)
+    }
+}
+
+impl From<request_response::Event<RecipientProgressRequest, RecipientProgressResponse>> for BehaviourEvent {
+    fn from(event: request_response::Event<RecipientProgressRequest, RecipientProgressResponse>) -> Self {
+        Self::RecipientProgress(event)
     }
 }
 
@@ -215,6 +250,7 @@ pub struct DhtHandle {
     peer_health: watch::Receiver<HashMap<String, PeerHealth>>,
     download_updates: broadcast::Sender<String>,
     transfer_updates: transfer::TransferUpdateHub,
+    remote_recipient_updates: broadcast::Sender<RemoteRecipientProgress>,
     seeded_files: watch::Receiver<HashMap<String, SeededFile>>,
     provider_peers: watch::Receiver<HashMap<String, Vec<String>>>,
 }
@@ -322,6 +358,10 @@ impl DhtHandle {
 
     pub fn subscribe_download_updates(&self) -> broadcast::Receiver<String> {
         self.download_updates.subscribe()
+    }
+
+    pub fn subscribe_remote_recipient_progress(&self) -> broadcast::Receiver<RemoteRecipientProgress> {
+        self.remote_recipient_updates.subscribe()
     }
 
     pub fn subscribe_transfer_updates(
@@ -517,6 +557,7 @@ async fn start_worker(
     let (provider_peers_tx, provider_peers_rx) = watch::channel(HashMap::<String, Vec<String>>::new());
     let (download_updates, _) = broadcast::channel::<String>(128);
     let transfer_updates = transfer::TransferUpdateHub::new(128);
+    let (remote_recipient_updates, _) = broadcast::channel::<RemoteRecipientProgress>(256);
 
     if let Some(controller) = matrix.as_ref() {
         spawn_matrix_bridges(controller.clone(), tx.clone());
@@ -531,6 +572,7 @@ async fn start_worker(
     let worker_provider_peers = provider_peers_tx.clone();
     let worker_bootstrap_address = bootstrap_tx.clone();
     let worker_transfer_updates = transfer_updates.clone();
+    let worker_remote_recipient_updates = remote_recipient_updates.clone();
     let worker_command_sender = tx.clone();
     let worker_matrix = matrix.clone();
     tokio::spawn(async move {
@@ -554,6 +596,7 @@ async fn start_worker(
                 provider_peers_tx: provider_peers_tx.clone(),
                 download_updates: worker_updates.clone(),
                 transfer_updates: worker_transfer_updates.clone(),
+                remote_recipient_updates: worker_remote_recipient_updates.clone(),
             },
         )
         .await;
@@ -589,6 +632,7 @@ async fn start_worker(
         peer_health: peer_health_rx,
         download_updates,
         transfer_updates,
+        remote_recipient_updates,
         seeded_files: seeded_files_rx,
         provider_peers: provider_peers_rx,
     })
@@ -1427,6 +1471,7 @@ struct WorkerChannels {
     provider_peers_tx: watch::Sender<HashMap<String, Vec<String>>>,
     download_updates: broadcast::Sender<String>,
     transfer_updates: transfer::TransferUpdateHub,
+    remote_recipient_updates: broadcast::Sender<RemoteRecipientProgress>,
 }
 
 struct RetryProviderContext {
@@ -1740,6 +1785,7 @@ async fn run_node(
         provider_peers_tx,
         download_updates,
         transfer_updates,
+        remote_recipient_updates,
         relay_server_enabled,
     } = channels;
     let retry_context = RetryProviderContext {
@@ -1847,6 +1893,13 @@ async fn run_node(
             Behaviour {
                 kademlia: kad::Behaviour::new(peer_id, MemoryStore::new(peer_id)),
                 ping: ping::Behaviour::new(ping::Config::new().with_interval(P2P_PING_INTERVAL).with_timeout(P2P_PING_TIMEOUT)),
+                recipient_progress: request_response::json::Behaviour::<RecipientProgressRequest, RecipientProgressResponse>::new(
+                    [(
+                        StreamProtocol::new(RECIPIENT_PROGRESS_PROTOCOL),
+                        request_response::ProtocolSupport::Full,
+                    )],
+                    request_response::Config::default(),
+                ),
                 file_transfer: request_response::json::Behaviour::<FileRequest, FileResponse>::new(
                     [
                         (
@@ -1992,6 +2045,10 @@ async fn run_node(
     };
     let mut pending_requests: HashMap<request_response::OutboundRequestId, PendingFileRequest> =
         HashMap::new();
+    // A peer is eligible to report progress only after this node has served it
+    // an authenticated chunk request for the corresponding transfer.
+    let mut authorized_recipients = HashMap::<String, HashSet<libp2p::PeerId>>::new();
+    let mut last_progress_sent = HashMap::<(String, libp2p::PeerId), Instant>::new();
     let completed_transfer_ids_path = data_dir.join("completed-p2p-transfers.json");
     let mut completed_transfer_ids = match load_completed_transfer_ids(&completed_transfer_ids_path).await {
         Ok(ids) => ids,
@@ -4762,10 +4819,44 @@ async fn run_node(
                             }
                         }
                     }
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::RecipientProgress(request_response::Event::Message { peer, message, .. })) => {
+                        match message {
+                            request_response::Message::Request { request, channel, .. } => {
+                                let accepted = provided_files.get(&request.transfer_id).is_some_and(|shared| {
+                                    authorized_recipients.get(&request.transfer_id).is_some_and(|peers| peers.contains(&peer))
+                                        && peer_is_allowed_in_active_overlay(&peer, matrix.is_some(), &active_room_peer_ids, &peer_directory)
+                                        && valid_recipient_progress(shared, &request)
+                                });
+                                if accepted {
+                                    let _ = remote_recipient_updates.send(RemoteRecipientProgress {
+                                        transfer_id: request.transfer_id.clone(),
+                                        filename: request.filename.clone(),
+                                        recipient_peer_id: peer.to_string(),
+                                        completed_bytes: request.completed_bytes,
+                                        total_bytes: request.total_bytes,
+                                        complete: request.complete,
+                                    });
+                                }
+                                let _ = swarm.behaviour_mut().recipient_progress.send_response(
+                                    channel,
+                                    RecipientProgressResponse { accepted },
+                                );
+                            }
+                            request_response::Message::Response { .. } => {}
+                        }
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::RecipientProgress(_)) => {}
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::FileTransfer(request_response::Event::Message { peer, message, .. })) => {
                         match message {
                             request_response::Message::Request { request, channel, .. } => {
+                                let transfer_id = request.transfer_id.clone();
                                 let response = serve_file_request(&provided_files, peer, request).await;
+                                if response.error.is_none() {
+                                    let recipients = authorized_recipients.entry(transfer_id).or_default();
+                                    if recipients.len() < MAX_AUTHORIZED_RECIPIENTS_PER_TRANSFER {
+                                        recipients.insert(peer);
+                                    }
+                                }
                                 let _ = swarm.behaviour_mut().file_transfer.send_response(channel, response);
                             }
                             request_response::Message::Response { request_id, response } => {
@@ -4795,6 +4886,22 @@ async fn run_node(
                                                         request_elapsed,
                                                     );
                                                     let completed_bytes = completed_plaintext_bytes(&state.offer, &state.received_chunks);
+                                                    let progress_key = (state.offer.transfer_id.clone(), pending.provider);
+                                                    let should_report = last_progress_sent.get(&progress_key)
+                                                        .is_none_or(|last| last.elapsed() >= RECIPIENT_PROGRESS_INTERVAL);
+                                                    if should_report {
+                                                        last_progress_sent.insert(progress_key, Instant::now());
+                                                        let _ = swarm.behaviour_mut().recipient_progress.send_request(
+                                                            &pending.provider,
+                                                            RecipientProgressRequest {
+                                                                transfer_id: state.offer.transfer_id.clone(),
+                                                                filename: state.offer.filename.clone(),
+                                                                completed_bytes,
+                                                                total_bytes: state.offer.total_bytes,
+                                                                complete: false,
+                                                            },
+                                                        );
+                                                    }
                                                     let _ = transfer_updates.send(transfer::TransferProgress {
                                                         transfer_id: state.offer.transfer_id.clone(),
                                                         origin_room_id: None,
@@ -4809,6 +4916,18 @@ async fn run_node(
                                                 }
                                                 if complete {
                                                     if let Some(mut finished) = downloads.remove(&pending.transfer_id) {
+                                                        for provider in &finished.providers {
+                                                            let _ = swarm.behaviour_mut().recipient_progress.send_request(
+                                                                provider,
+                                                                RecipientProgressRequest {
+                                                                    transfer_id: finished.offer.transfer_id.clone(),
+                                                                    filename: finished.offer.filename.clone(),
+                                                                    completed_bytes: finished.offer.total_bytes,
+                                                                    total_bytes: finished.offer.total_bytes,
+                                                                    complete: true,
+                                                                },
+                                                            );
+                                                        }
                                                         let result = if finished.offer.protocol_version == 3 {
                                                             match finished.resume_files.as_mut() {
                                                                 Some(files) => resume_store::finalize(&downloads_dir, &finished.offer, files).await,
