@@ -764,6 +764,25 @@ async fn run_peer_process() -> Result<()> {
                         }));
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(
+                        ProcessBehaviourEvent::RelayClient(event)
+                    ) => {
+                        // Preserve denials, reservation failures, and circuit
+                        // lifecycle events in the process harness. Without this
+                        // fallback, a missing ReservationReqAccepted is opaque.
+                        emit(json!({
+                            "type":"relay_client_event",
+                            "event":format!("{event:?}")
+                        }));
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(
+                        ProcessBehaviourEvent::RelayServer(event)
+                    ) => {
+                        emit(json!({
+                            "type":"relay_server_event",
+                            "event":format!("{event:?}")
+                        }));
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(
                         ProcessBehaviourEvent::Dcutr(event)
                     ) => {
                         emit(json!({
@@ -1765,11 +1784,21 @@ async fn separate_processes_reserve_relay_and_transfer_files_over_a_circuit() ->
     );
     remote_peer.send(json!({"command":"dial","address":circuit_address})).await?;
 
-    let circuit_connection = remote_peer.wait_for(Duration::from_secs(20), |event| {
+    let circuit_connection = match remote_peer.wait_for(Duration::from_secs(20), |event| {
         event["type"] == "connection_established"
             && event["peer_id"] == private_ready["peer_id"]
             && event["endpoint"].as_str().is_some_and(|endpoint| endpoint.contains("p2p-circuit"))
-    }).await?;
+    }).await {
+        Ok(event) => event,
+        Err(error) => bail!(
+            "remote peer did not establish the requested relay circuit to {} via {}: {error:#}; remote_events={:?}; private_peer_events={:?}; relay_events={:?}",
+            private_ready["peer_id"],
+            circuit_address,
+            remote_peer.event_history(),
+            private_peer.event_history(),
+            relay_peer.event_history(),
+        ),
+    };
     assert!(circuit_connection["endpoint"].as_str().unwrap_or_default().contains("p2p-circuit"));
 
     // Validate the actual relayed data path. DCUtR success is exercised by

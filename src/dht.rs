@@ -930,6 +930,13 @@ fn peer_is_allowed_in_active_overlay(
             || peer_directory.is_trusted(&peer_id.to_string()))
 }
 
+fn peer_has_remaining_connections(num_established: u32) -> bool {
+    // Use the count attached to ConnectionClosed rather than querying the Swarm
+    // while it is draining a batch of queued close events. The live Swarm view
+    // may already reflect later events and can prematurely mark this peer down.
+    num_established > 0
+}
+
 fn connected_peer_snapshot(
     connected_peers: impl IntoIterator<Item = libp2p::PeerId>,
     matrix_attached: bool,
@@ -1956,7 +1963,9 @@ async fn run_node(
         HashMap::<libp2p::PeerId, HashMap<ConnectionId, (bool, u64)>>::new();
     let mut peer_cache_timer = tokio::time::interval(Duration::from_secs(60));
     peer_cache_timer.tick().await;
-    let mut reconnect_timer = tokio::time::interval(Duration::from_secs(20));
+    // The retry policy itself applies exponential backoff per peer. Scan often
+    // enough that a peer is retried shortly after its backoff becomes ready.
+    let mut reconnect_timer = tokio::time::interval(Duration::from_secs(5));
     reconnect_timer.tick().await;
     // Periodic reconciliation is a safety net for state changes caused by
     // commands (room replacement, block/unblock, shutdown) as well as swarm
@@ -2061,12 +2070,17 @@ async fn run_node(
                     {
                         continue;
                     }
+                    tracing::debug!(%peer_id, %address, "retrying admitted disconnected peer from its saved address");
                     match address.parse::<Multiaddr>().map_err(anyhow::Error::from).and_then(|addr| swarm.dial(addr).map_err(anyhow::Error::from)) {
                         Ok(_) => {
                             if !bootstrap_ids.contains(&peer_id) { bootstrap_ids.push(peer_id); }
                             peer_directory.mark_dialing(&peer_id.to_string(), unix_time());
+                            info!(%peer_id, %address, "automatic P2P reconnection dial started");
                         }
-                        Err(error) => { peer_directory.mark_failed(&peer_id.to_string()); tracing::debug!(%error, "cached peer retry failed"); }
+                        Err(error) => {
+                            peer_directory.mark_failed(&peer_id.to_string());
+                            warn!(%error, %peer_id, %address, "automatic P2P reconnection dial failed");
+                        }
                     }
                 }
                 if let Err(error) = peer_directory.save().await { warn!(%error, "could not save peer retry state"); }
@@ -3824,9 +3838,9 @@ async fn run_node(
                         num_established,
                         cause,
                     } => {
-                        // libp2p reports None for a clean active close (including
-                        // idle-timeout expiry); Some(cause) identifies a transport/
-                        // protocol failure. Keep this detail in the Activity log.
+                        // libp2p reports None for a successful active close (it
+                        // does not identify which side initiated it); Some(cause)
+                        // identifies an error. Keep this detail in the Activity log.
                         tracing::info!(
                             %peer_id,
                             ?endpoint,
@@ -3848,7 +3862,10 @@ async fn run_node(
                         }
                         let _ = peer_connection_details_tx.send(peer_connection_details.clone());
 
-                        let still_connected = swarm.is_connected(&peer_id);
+                        // The event's num_established is authoritative here.
+                        // Avoid a stale/advanced Swarm query while several close
+                        // events for the same peer are being drained.
+                        let still_connected = peer_has_remaining_connections(num_established);
                         ping_failures_by_connection.remove(&(peer_id, connection_id));
                         if !still_connected {
                             peer_health_by_id.remove(&peer_id.to_string());
@@ -6326,6 +6343,13 @@ mod tests {
             active_v2_buffer_bytes(&downloads, &pending_queries, &pending_room_offers)
                 > transfer::MAX_P2P_V2_BUFFER_BYTES
         );
+    }
+
+    #[test]
+    fn connection_closed_uses_event_remaining_count_for_peer_state() {
+        assert!(peer_has_remaining_connections(1));
+        assert!(peer_has_remaining_connections(2));
+        assert!(!peer_has_remaining_connections(0));
     }
 
     #[test]
