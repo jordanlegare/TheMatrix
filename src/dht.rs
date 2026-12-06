@@ -62,7 +62,7 @@ const MAX_CONFIGURED_QUEUED_DOWNLOADS: usize = 1_000_000;
 const MAX_RECONNECT_PEERS_PER_TICK: usize = 32;
 // Keep admitted room peers and explicit local bootstraps available between transfers.
 // Membership, lease, room-switch, and block revocation paths close them immediately.
-const P2P_IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+const P2P_IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const P2P_PING_INTERVAL: Duration = Duration::from_secs(15);
 const P2P_PING_TIMEOUT: Duration = Duration::from_secs(20);
 // Older builds use libp2p's default 10-second idle timeout. Identify Push opens
@@ -1694,7 +1694,9 @@ impl BootstrapRouting<'_> {
                     *self.active_relay_address = None;
                 }
             }
-            if !self.relay_reservations.contains(&peer_id) {
+            if !self.relay_reservations.contains(&peer_id)
+                && self.relay_reservations.len() < MAX_ROOM_PEER_CONNECTIONS
+            {
                 match self.swarm.listen_on(relay_address.with(Protocol::P2pCircuit)) {
                     Ok(listener_id) => {
                         self.relay_reservations.insert(peer_id);
@@ -2440,12 +2442,22 @@ async fn run_node(
                 );
             }
             _ = identify_push_timer.tick() => {
-                let connected = swarm.connected_peers().copied().collect::<Vec<_>>();
+                // Keep only the bounded idle working set warm. Active transfer
+                // peers stay connected while requests are in flight; once idle,
+                // excess provider connections are allowed to expire.
+                let connected = swarm.connected_peers()
+                    .filter(|peer| {
+                        peer_directory.is_room_trusted(&peer.to_string())
+                            || peer_directory.is_trusted(&peer.to_string())
+                    })
+                    .take(MAX_ROOM_PEER_CONNECTIONS)
+                    .copied()
+                    .collect::<Vec<_>>();
                 if !connected.is_empty() {
                     let peer_count = connected.len();
                     swarm.behaviour_mut().identify.push(connected);
                     tracing::debug!(peer_count, interval_seconds = P2P_IDENTIFY_PUSH_INTERVAL.as_secs(),
-                        "sent Identify Push to retain idle P2P connections");
+                        "sent Identify Push to retain the bounded idle peer working set");
                 }
             }
             _ = reconnect_timer.tick() => {
