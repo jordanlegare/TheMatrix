@@ -60,8 +60,8 @@ const MAX_ROOM_PEER_CONNECTIONS: usize = 32;
 const MAX_CONFIGURED_ACTIVE_DOWNLOADS: usize = 4_096;
 const MAX_CONFIGURED_QUEUED_DOWNLOADS: usize = 1_000_000;
 const MAX_RECONNECT_PEERS_PER_TICK: usize = 32;
-// Keep admitted room peers and explicit local bootstraps available between transfers.
-// Membership, lease, room-switch, and block revocation paths close them immediately.
+// Keep a bounded room/bootstrap working set warm; excess idle provider
+// connections expire after the ten-minute swarm idle timeout.
 const P2P_IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const P2P_PING_INTERVAL: Duration = Duration::from_secs(15);
 const P2P_PING_TIMEOUT: Duration = Duration::from_secs(20);
@@ -2471,6 +2471,7 @@ async fn run_node(
                     .map(ToString::to_string)
                     .chain(dialing_peer_ids.iter().map(ToString::to_string))
                     .collect::<HashSet<_>>();
+                let mut retry_state_changed = false;
                 for address in peer_directory.retry_candidates_excluding(
                     unix_time(),
                     MAX_RECONNECT_PEERS_PER_TICK,
@@ -2502,15 +2503,21 @@ async fn run_node(
                             dialing_peer_ids.insert(peer_id);
                             if is_room_peer { dialing_room_peers += 1; }
                             peer_directory.mark_dialing(&peer_id.to_string(), unix_time());
+                            retry_state_changed = true;
                             info!(%peer_id, %address, "automatic P2P reconnection dial started");
                         }
                         Err(error) => {
                             peer_directory.mark_failed(&peer_id.to_string());
+                            retry_state_changed = true;
                             warn!(%error, %peer_id, %address, "automatic P2P reconnection dial failed");
                         }
                     }
                 }
-                if let Err(error) = peer_directory.save().await { warn!(%error, "could not save peer retry state"); }
+                if retry_state_changed
+                    && let Err(error) = peer_directory.save().await
+                {
+                    warn!(%error, "could not save peer retry state");
+                }
             }
             _ = announcement_timer.tick(), if matrix.is_some() && (!current_announcement_addresses.is_empty() || announced_any_address) => {
                 match publish_peer_announcement_if_online(
