@@ -309,6 +309,7 @@ enum Command {
     CompletedDownloadSeedingFinished { transfer_id: String, success: bool },
     DiscoverProviders { offer: FileOffer },
     DownloadOffer { offer: FileOffer, attempt: u8, manual: bool },
+    CancelDownload { transfer_id: String, completed: oneshot::Sender<Result<bool>> },
     AddBootstrap(String),
     AddCachedBootstrap(String),
     RoomPeerUpdate(discovery::RoomPeerUpdate),
@@ -437,6 +438,14 @@ impl DhtHandle {
 
     /// Stop advertising one completed download while retaining its plaintext
     /// file in the user's Downloads directory.
+    /// Cancel an active or queued P2P download. Authenticated v3 resume data is retained.
+    pub async fn cancel_download(&self, transfer_id: String) -> Result<bool> {
+        let (completed, result) = oneshot::channel();
+        self.commands.send(Command::CancelDownload { transfer_id, completed }).await
+            .context("DHT worker is not running while cancelling a download")?;
+        result.await.context("DHT worker stopped before confirming download cancellation")?
+    }
+
     pub async fn stop_seeding(&self, transfer_id: String) -> Result<bool> {
         let (completed, result) = oneshot::channel();
         self.commands.send(Command::StopSeeding { transfer_id, completed }).await
@@ -2032,6 +2041,9 @@ async fn run_node(
         (FileOffer, HashSet<libp2p::PeerId>),
     > = HashMap::new();
     let mut downloads: HashMap<String, DownloadState> = HashMap::new();
+    // Explicit cancellation suppresses automatic replay/retry of the same offer;
+    // a user-initiated retry clears this marker.
+    let mut cancelled_download_ids = HashSet::<String>::new();
     // Keep excess room offers in a bounded FIFO instead of failing them merely
     // because all active download/discovery slots are occupied.
     let mut queued_download_offers = VecDeque::<(FileOffer, u8, bool)>::new();
@@ -2899,6 +2911,70 @@ async fn run_node(
                             }).await;
                         });
                     }
+                    Command::CancelDownload { transfer_id, completed } => {
+                        let mut cancelled_offer = None;
+                        let mut completed_bytes = 0_u64;
+                        if let Some(state) = downloads.remove(&transfer_id) {
+                            completed_bytes = completed_plaintext_bytes(&state.offer, &state.received_chunks);
+                            cancelled_offer = Some(state.offer);
+                        }
+                        if cancelled_offer.is_none() {
+                            cancelled_offer = pending_offer_queries.values()
+                                .find(|(offer, _, _)| offer.transfer_id == transfer_id)
+                                .map(|(offer, _, _)| offer.clone());
+                        }
+                        if cancelled_offer.is_none() {
+                            cancelled_offer = pending_discovery_queries.values()
+                                .find(|(offer, _)| offer.transfer_id == transfer_id)
+                                .map(|(offer, _)| offer.clone());
+                        }
+                        if cancelled_offer.is_none() {
+                            cancelled_offer = pending_room_offers.iter()
+                                .find(|(offer, _, _)| offer.transfer_id == transfer_id)
+                                .map(|(offer, _, _)| offer.clone());
+                        }
+                        if cancelled_offer.is_none() {
+                            cancelled_offer = pending_room_discoveries.iter()
+                                .find(|offer| offer.transfer_id == transfer_id)
+                                .cloned();
+                        }
+                        if cancelled_offer.is_none() {
+                            cancelled_offer = queued_download_offers.iter()
+                                .find(|(offer, _, _)| offer.transfer_id == transfer_id)
+                                .map(|(offer, _, _)| offer.clone());
+                        }
+                        pending_offer_queries.retain(|_, (offer, _, _)| offer.transfer_id != transfer_id);
+                        pending_discovery_queries.retain(|_, (offer, _)| offer.transfer_id != transfer_id);
+                        pending_room_offers.retain(|(offer, _, _)| offer.transfer_id != transfer_id);
+                        pending_room_discoveries.retain(|offer| offer.transfer_id != transfer_id);
+                        queued_download_offers.retain(|(offer, _, _)| offer.transfer_id != transfer_id);
+                        // Late request-response completions no longer have a pending
+                        // request entry and are ignored by the normal response path.
+                        pending_requests.retain(|_, request| request.transfer_id != transfer_id);
+                        provider_peers_tx.send_modify(|snapshot| {
+                            snapshot.remove(&transfer_id);
+                        });
+                        let cancelled = cancelled_offer.is_some();
+                        if let Some(offer) = cancelled_offer {
+                            cancelled_download_ids.insert(transfer_id.clone());
+                            let _ = transfer_updates.send(transfer::TransferProgress {
+                                transfer_id: offer.transfer_id,
+                                origin_room_id: offer.origin_room_id,
+                                filename: offer.filename,
+                                direction: transfer::TransferDirection::Incoming,
+                                phase: transfer::TransferPhase::Cancelled,
+                                completed_bytes,
+                                total_bytes: offer.total_bytes,
+                                provider_count: None,
+                                sha256: None,
+                            });
+                            let _ = download_updates.send(format!(
+                                "Cancelled download {}; verified partial P2P chunks were retained for retry.",
+                                offer.filename
+                            ));
+                        }
+                        let _ = completed.send(Ok(cancelled));
+                    }
                     Command::DiscoverProviders { offer } => {
                         provider_peers_tx.send_modify(|snapshot| {
                             snapshot.remove(&offer.transfer_id);
@@ -3009,6 +3085,13 @@ async fn run_node(
                         pending_discovery_queries.insert(query, (offer, HashSet::new()));
                     }
                     Command::DownloadOffer { offer, attempt, manual } => {
+                        if cancelled_download_ids.contains(&offer.transfer_id) {
+                            if manual {
+                                cancelled_download_ids.remove(&offer.transfer_id);
+                            } else {
+                                continue;
+                            }
+                        }
                         if !manual
                             && !matrix.as_ref().map(|controller| controller.auto_download_enabled()).unwrap_or(offline_auto_download)
                         {
