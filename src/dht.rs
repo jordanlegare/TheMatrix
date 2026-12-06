@@ -270,6 +270,7 @@ impl fmt::Debug for DhtHandle {
 enum Command {
     ProvideFile { offer: FileOffer, path: PathBuf, completed: oneshot::Sender<Result<()>> },
     StopSeeding { transfer_id: String, completed: oneshot::Sender<Result<bool>> },
+    CancelDownload { transfer_id: String, completed: oneshot::Sender<Result<bool>> },
     CompletedDownloadSeedingFinished { transfer_id: String, success: bool },
     DiscoverProviders { offer: FileOffer },
     DownloadOffer { offer: FileOffer, attempt: u8, manual: bool },
@@ -402,6 +403,14 @@ impl DhtHandle {
         self.commands.send(Command::StopSeeding { transfer_id, completed }).await
             .context("DHT worker is not running while stopping a file seed")?;
         result.await.context("DHT worker stopped before confirming the seed was removed")?
+    }
+
+    /// Cancel an incoming transfer without deleting its resumable partial files.
+    pub async fn cancel_download(&self, transfer_id: String) -> Result<bool> {
+        let (completed, result) = oneshot::channel();
+        self.commands.send(Command::CancelDownload { transfer_id, completed }).await
+            .context("DHT worker is not running while cancelling a download")?;
+        result.await.context("DHT worker stopped before confirming download cancellation")?
     }
 
     /// Publish a fresh signed peer record after a Matrix room invitation.
@@ -2429,6 +2438,51 @@ async fn run_node(
                             Ok(true)
                         }.await;
                         let _ = completed.send(result);
+                    }
+                    Command::CancelDownload { transfer_id, completed } => {
+                        let mut cancelled = false;
+                        let mut offer = None;
+                        let mut completed_bytes = 0;
+                        if let Some(state) = downloads.remove(&transfer_id) {
+                            completed_bytes = completed_plaintext_bytes(&state.offer, &state.received_chunks);
+                            offer = Some(state.offer.clone());
+                            cancelled = true;
+                            // Dropping DownloadState closes open resume files but deliberately
+                            // leaves the .part data and checkpoint journal intact.
+                        }
+                        let query_ids = pending_offer_queries.iter()
+                            .filter_map(|(query, (pending, _, _))| (pending.transfer_id == transfer_id).then_some(*query))
+                            .collect::<Vec<_>>();
+                        for query in query_ids {
+                            if let Some((pending, _, _)) = pending_offer_queries.remove(&query) {
+                                offer.get_or_insert(pending);
+                            }
+                            swarm.behaviour_mut().kademlia.stop_query(query);
+                            cancelled = true;
+                        }
+                        pending_requests.retain(|_, request| {
+                            request.transfer_id != transfer_id
+                        });
+                        let before = queued_download_offers.len();
+                        queued_download_offers.retain(|(pending, _, _)| pending.transfer_id != transfer_id);
+                        cancelled |= before != queued_download_offers.len();
+                        let before = pending_room_offers.len();
+                        pending_room_offers.retain(|(pending, _, _)| pending.transfer_id != transfer_id);
+                        cancelled |= before != pending_room_offers.len();
+                        if let Some(offer) = offer {
+                            let _ = transfer_updates.send(transfer::TransferProgress {
+                                transfer_id: offer.transfer_id.clone(),
+                                origin_room_id: offer.origin_room_id.clone(),
+                                filename: offer.filename.clone(),
+                                direction: transfer::TransferDirection::Incoming,
+                                phase: transfer::TransferPhase::Cancelled,
+                                completed_bytes,
+                                total_bytes: offer.total_bytes,
+                                provider_count: None,
+                                sha256: None,
+                            });
+                        }
+                        let _ = completed.send(Ok(cancelled));
                     }
                     Command::CompletedDownloadSeedingFinished { transfer_id, success } => {
                         if let Err(error) = pending_download_seeds.finish(&transfer_id, success).await {
