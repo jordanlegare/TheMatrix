@@ -4481,6 +4481,24 @@ async fn run_node(
                         let still_connected = peer_has_remaining_connections(num_established);
                         ping_failures_by_connection.remove(&(peer_id, connection_id));
                         if !still_connected {
+                            // Fail active downloads over immediately when the last
+                            // connection to a provider disappears. Do not wait for
+                            // request-response timeouts: release its in-flight chunks
+                            // now so another discovered provider can fetch them.
+                            for failed_request in pending_requests_for_peer(
+                                peer_id,
+                                &downloads,
+                                &pending_requests,
+                            ) {
+                                retry_provider(
+                                    &mut swarm,
+                                    &mut downloads,
+                                    &mut pending_requests,
+                                    failed_request,
+                                    &retry_context,
+                                    "provider disconnected",
+                                );
+                            }
                             peer_health_by_id.remove(&peer_id.to_string());
                             let _ = peer_health_tx.send(peer_health_by_id.clone());
                             // A final transport close is not a trust revocation.
@@ -5796,6 +5814,32 @@ async fn accept_download_batch(
     Ok(state.received_chunks.iter().all(|received| *received))
 }
 
+fn release_failed_provider(
+    state: &mut DownloadState,
+    pending: &mut HashMap<request_response::OutboundRequestId, PendingFileRequest>,
+    failed_provider: libp2p::PeerId,
+) {
+    state.providers.retain(|provider| *provider != failed_provider);
+    state.provider_addresses.remove(&failed_provider);
+    state.provider_throughput.remove(&failed_provider);
+
+    // Requests from this peer may cover disjoint batches. Release every one
+    // before scheduling the missing chunks against the remaining providers.
+    let cancelled: Vec<(u32, u32)> = pending.values()
+        .filter(|request| request.transfer_id == state.offer.transfer_id && request.provider == failed_provider)
+        .map(|request| (request.first_chunk, request.chunk_count))
+        .collect();
+    for (first_chunk, chunk_count) in &cancelled {
+        for index in *first_chunk..first_chunk.saturating_add(*chunk_count) {
+            state.in_flight_chunks.remove(&index);
+        }
+    }
+    pending.retain(|_, request| {
+        !(request.transfer_id == state.offer.transfer_id && request.provider == failed_provider)
+    });
+    state.next_chunk = 0;
+}
+
 fn retry_provider(
     swarm: &mut libp2p::Swarm<Behaviour>,
     downloads: &mut HashMap<String, DownloadState>,
@@ -5810,21 +5854,7 @@ fn retry_provider(
         for index in failed_request.first_chunk..failed_request.first_chunk.saturating_add(failed_request.chunk_count) {
             state.in_flight_chunks.remove(&index);
         }
-        state.providers.retain(|provider| *provider != failed_provider);
-        state.provider_addresses.remove(&failed_provider);
-        state.provider_throughput.remove(&failed_provider);
-
-        let cancelled: Vec<(u32, u32)> = pending.values()
-            .filter(|request| request.transfer_id == transfer_id && request.provider == failed_provider)
-            .map(|request| (request.first_chunk, request.chunk_count))
-            .collect();
-        for (first_chunk, chunk_count) in &cancelled {
-            for index in *first_chunk..first_chunk.saturating_add(*chunk_count) {
-                state.in_flight_chunks.remove(&index);
-            }
-        }
-        pending.retain(|_, request| !(request.transfer_id == transfer_id && request.provider == failed_provider));
-        state.next_chunk = 0;
+        release_failed_provider(state, pending, failed_provider);
 
         if !state.providers.is_empty() {
             let _ = context.updates.send(format!(
@@ -5878,6 +5908,72 @@ fn retry_provider(
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn failed_provider_releases_in_flight_chunks_without_discarding_verified_chunks() {
+    let failed = libp2p::PeerId::random();
+    let alternate = libp2p::PeerId::random();
+    let offer = FileOffer {
+        protocol_version: 3,
+        transfer_id: "provider-failover-resume".to_owned(),
+        origin_room_id: None,
+        filename: "resume.bin".to_owned(),
+        total_bytes: (3 * transfer::CHUNK_SIZE) as u64,
+        encrypted_bytes: (3 * (transfer::CHUNK_SIZE + crate::crypto::GCM_TAG_LEN)) as u64,
+        total_chunks: 3,
+        sha256: "a".repeat(64),
+        key_b64: String::new(),
+        nonce_b64: String::new(),
+        capability_b64: String::new(),
+    };
+    let mut state = DownloadState {
+        offer,
+        providers: vec![failed, alternate],
+        provider_addresses: HashMap::from([
+            (failed, vec!["/ip4/127.0.0.1/tcp/4101".parse().unwrap()]),
+            (alternate, vec!["/ip4/127.0.0.1/tcp/4102".parse().unwrap()]),
+        ]),
+        provider_throughput: HashMap::new(),
+        provider_index: 0,
+        next_chunk: 2,
+        ciphertext: None,
+        received_chunks: vec![true, false, false],
+        in_flight_chunks: HashSet::from([1, 2]),
+        resume_files: None,
+        manual: true,
+    };
+    let failed_request_id = request_response::OutboundRequestId::new(1);
+    let alternate_request_id = request_response::OutboundRequestId::new(2);
+    let mut pending = HashMap::from([
+        (failed_request_id, PendingFileRequest {
+            transfer_id: state.offer.transfer_id.clone(),
+            provider: failed,
+            first_chunk: 1,
+            chunk_count: 1,
+            started_at: Instant::now(),
+        }),
+        (alternate_request_id, PendingFileRequest {
+            transfer_id: state.offer.transfer_id.clone(),
+            provider: alternate,
+            first_chunk: 2,
+            chunk_count: 1,
+            started_at: Instant::now(),
+        }),
+    ]);
+
+    release_failed_provider(&mut state, &mut pending, failed);
+
+    assert_eq!(state.providers, vec![alternate]);
+    assert!(!state.provider_addresses.contains_key(&failed));
+    assert_eq!(state.received_chunks, vec![true, false, false],
+        "verified chunks must survive provider failure");
+    assert_eq!(state.in_flight_chunks, HashSet::from([2]),
+        "only the failed provider's chunks should be released");
+    assert_eq!(pending.len(), 1);
+    assert!(pending.values().all(|request| request.provider == alternate));
+    assert_eq!(state.next_chunk, 0);
 }
 
 fn valid_recipient_progress(shared: &SharedFile, request: &RecipientProgressRequest) -> bool {
