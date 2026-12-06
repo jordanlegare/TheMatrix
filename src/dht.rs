@@ -39,6 +39,7 @@ use crate::{
 pub const DEFAULT_LISTEN_PORT: u16 = 4001;
 const MAX_ACTIVE_P2P_DOWNLOADS: usize = 4;
 const MAX_QUEUED_P2P_DOWNLOADS: usize = 256;
+const MAX_CANCELLED_DOWNLOAD_IDS: usize = 2_500;
 const MAX_PENDING_MATRIX_FALLBACKS: usize = 1_000;
 const MAX_ACTIVE_PROVIDER_PUBLICATION_QUERIES: usize = 64;
 const MAX_PENDING_PROVIDER_PUBLICATIONS: usize = 10_000;
@@ -436,8 +437,6 @@ impl DhtHandle {
         }).await.context("DHT worker is not running while starting a download")
     }
 
-    /// Stop advertising one completed download while retaining its plaintext
-    /// file in the user's Downloads directory.
     /// Cancel an active or queued P2P download. Authenticated v3 resume data is retained.
     pub async fn cancel_download(&self, transfer_id: String) -> Result<bool> {
         let (completed, result) = oneshot::channel();
@@ -446,6 +445,8 @@ impl DhtHandle {
         result.await.context("DHT worker stopped before confirming download cancellation")?
     }
 
+    /// Stop advertising one completed download while retaining its plaintext
+    /// file in the user's Downloads directory.
     pub async fn stop_seeding(&self, transfer_id: String) -> Result<bool> {
         let (completed, result) = oneshot::channel();
         self.commands.send(Command::StopSeeding { transfer_id, completed }).await
@@ -2043,7 +2044,9 @@ async fn run_node(
     let mut downloads: HashMap<String, DownloadState> = HashMap::new();
     // Explicit cancellation suppresses automatic replay/retry of the same offer;
     // a user-initiated retry clears this marker.
-    let mut cancelled_download_ids = HashSet::<String>::new();
+    // Bounded session-local suppression prevents automatic room replay from
+    // immediately restarting a transfer the user just cancelled.
+    let mut cancelled_download_ids = VecDeque::<String>::new();
     // Keep excess room offers in a bounded FIFO instead of failing them merely
     // because all active download/discovery slots are occupied.
     let mut queued_download_offers = VecDeque::<(FileOffer, u8, bool)>::new();
@@ -2956,7 +2959,12 @@ async fn run_node(
                         });
                         let cancelled = cancelled_offer.is_some();
                         if let Some(offer) = cancelled_offer {
-                            cancelled_download_ids.insert(transfer_id.clone());
+                            if !cancelled_download_ids.contains(&transfer_id) {
+                                if cancelled_download_ids.len() >= MAX_CANCELLED_DOWNLOAD_IDS {
+                                    cancelled_download_ids.pop_front();
+                                }
+                                cancelled_download_ids.push_back(transfer_id.clone());
+                            }
                             let _ = transfer_updates.send(transfer::TransferProgress {
                                 transfer_id: offer.transfer_id,
                                 origin_room_id: offer.origin_room_id,
@@ -3087,7 +3095,7 @@ async fn run_node(
                     Command::DownloadOffer { offer, attempt, manual } => {
                         if cancelled_download_ids.contains(&offer.transfer_id) {
                             if manual {
-                                cancelled_download_ids.remove(&offer.transfer_id);
+                                cancelled_download_ids.retain(|id| id != &offer.transfer_id);
                             } else {
                                 continue;
                             }
