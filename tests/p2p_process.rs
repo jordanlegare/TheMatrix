@@ -1990,12 +1990,19 @@ async fn production_workers_restart_resume_and_reseed_across_processes() -> Resu
     }).await.context("production worker did not register its encrypted provider snapshot")?;
 
     let mut receiver = ProductionWorkerProcess::spawn(&receiver_data, &receiver_downloads).await?;
-    receiver.wait_for(Duration::from_secs(30), |event| event["type"] == "ready").await?;
+    let receiver_ready = receiver.wait_for(Duration::from_secs(30), |event| event["type"] == "ready").await?;
     receiver.send(json!({
         "command":"bootstrap",
         "address":provider_ready["tcp_address"]
     })).await?;
     receiver.wait_for(Duration::from_secs(15), |event| event["type"] == "bootstrap_added").await?;
+    // The production allow-list is bilateral: each offline worker must
+    // explicitly admit its bootstrap peer before the TCP connection is accepted.
+    provider.send(json!({
+        "command":"bootstrap",
+        "address":receiver_ready["tcp_address"]
+    })).await?;
+    provider.wait_for(Duration::from_secs(15), |event| event["type"] == "bootstrap_added").await?;
     receiver.send(json!({"command":"download","offer":offer})).await?;
     receiver.wait_for(Duration::from_secs(15), |event| event["type"] == "download_requested").await?;
 
@@ -2072,12 +2079,17 @@ async fn production_workers_restart_resume_and_reseed_across_processes() -> Resu
     // A third independent application process must discover and download the
     // completed receiver's newly generated provider snapshot.
     let mut third = ProductionWorkerProcess::spawn(&third_data, &third_downloads).await?;
-    third.wait_for(Duration::from_secs(30), |event| event["type"] == "ready").await?;
+    let third_ready = third.wait_for(Duration::from_secs(30), |event| event["type"] == "ready").await?;
     third.send(json!({
         "command":"bootstrap",
         "address":restarted_receiver_ready["tcp_address"]
     })).await?;
     third.wait_for(Duration::from_secs(15), |event| event["type"] == "bootstrap_added").await?;
+    restarted_receiver.send(json!({
+        "command":"bootstrap",
+        "address":third_ready["tcp_address"]
+    })).await?;
+    restarted_receiver.wait_for(Duration::from_secs(15), |event| event["type"] == "bootstrap_added").await?;
     third.send(json!({"command":"download","offer":offer})).await?;
     let third_complete = third.wait_for(Duration::from_secs(300), |event| {
         event["type"] == "transfer"
