@@ -7539,7 +7539,7 @@ mod tests {
     }
 
     async fn wait_for_test_peer(handle: &DhtHandle, peer_id: &str) -> Result<()> {
-        let mut errors = handle.subscribe_errors();
+        let errors = handle.subscribe_errors();
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if let Some(error) = errors.borrow().clone() {
