@@ -57,6 +57,8 @@ const MAX_PROVIDER_DISCOVERY_QUERIES: usize = 32;
 // Keep a sparse, bounded set of idle room connections instead of building an
 // all-to-all mesh. File providers are dialed on demand by request-response.
 const MAX_ROOM_PEER_CONNECTIONS: usize = 32;
+const MAX_CONFIGURED_ACTIVE_DOWNLOADS: usize = 4_096;
+const MAX_CONFIGURED_QUEUED_DOWNLOADS: usize = 1_000_000;
 const MAX_RECONNECT_PEERS_PER_TICK: usize = 32;
 // Keep admitted room peers and explicit local bootstraps available between transfers.
 // Membership, lease, room-switch, and block revocation paths close them immediately.
@@ -104,6 +106,30 @@ const FILE_TRANSFER_PROTOCOL_V3: &str = "/thematrix/file-transfer/3";
 const RECIPIENT_PROGRESS_PROTOCOL: &str = "/thematrix/transfer-progress/1.0.0";
 const RECIPIENT_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 fn default_file_protocol_version() -> u8 { 2 }
+
+fn configured_download_limit(name: &str, default: usize, maximum: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| (1..=maximum).contains(value))
+        .unwrap_or(default)
+}
+
+fn active_p2p_download_limit() -> usize {
+    configured_download_limit(
+        "THEMATRIX_MAX_ACTIVE_P2P_DOWNLOADS",
+        MAX_ACTIVE_P2P_DOWNLOADS,
+        MAX_CONFIGURED_ACTIVE_DOWNLOADS,
+    )
+}
+
+fn queued_p2p_download_limit() -> usize {
+    configured_download_limit(
+        "THEMATRIX_MAX_QUEUED_P2P_DOWNLOADS",
+        MAX_QUEUED_P2P_DOWNLOADS,
+        MAX_CONFIGURED_QUEUED_DOWNLOADS,
+    )
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct FileRequest {
@@ -987,7 +1013,7 @@ fn queue_download_offer(
         *queued_manual |= manual;
         return true;
     }
-    if queue.len() >= MAX_QUEUED_P2P_DOWNLOADS {
+    if queue.len() >= queued_p2p_download_limit() {
         return false;
     }
     queue.push_back((offer, attempt, manual));
@@ -2258,7 +2284,7 @@ async fn run_node(
                     &pending_offer_queries,
                     &pending_room_offers,
                 );
-                let available = MAX_ACTIVE_P2P_DOWNLOADS.saturating_sub(active);
+                let available = active_p2p_download_limit().saturating_sub(active);
                 for _ in 0..available {
                     let Some((offer, attempt, manual)) = queued_download_offers.pop_front() else {
                         break;
@@ -3354,7 +3380,7 @@ async fn run_node(
                             continue;
                         }
                         if active_download_slots_used(&downloads, &pending_offer_queries, &pending_room_offers)
-                            >= MAX_ACTIVE_P2P_DOWNLOADS
+                            >= active_p2p_download_limit()
                         {
                             if queue_download_offer(
                                 &mut queued_download_offers,
@@ -3377,7 +3403,7 @@ async fn run_node(
                                     "Download queue: {} is waiting for an active slot ({}/{} queued).",
                                     offer.filename,
                                     queued_download_offers.len(),
-                                    MAX_QUEUED_P2P_DOWNLOADS,
+                                    queued_p2p_download_limit(),
                                 ));
                             } else {
                                 let _ = transfer_updates.send(transfer::TransferProgress {
@@ -3392,7 +3418,8 @@ async fn run_node(
                                     sha256: None,
                                 });
                                 let _ = download_updates.send(format!(
-                                    "Download queue is full ({MAX_QUEUED_P2P_DOWNLOADS} waiting); retry {} when capacity is available.",
+                                    "Download queue is full ({} waiting); retry {} when capacity is available.",
+                                    queued_p2p_download_limit(),
                                     offer.filename
                                 ));
                             }
