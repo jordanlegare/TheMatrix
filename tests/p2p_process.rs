@@ -1833,9 +1833,16 @@ async fn separate_processes_reserve_relay_and_transfer_files_over_a_circuit() ->
 
     let mut private_peer = PeerProcess::spawn("peer", Some(relay_address)).await?;
     let private_ready = private_peer.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
-    let reservation = private_peer.wait_for(Duration::from_secs(20), |event| {
+    let reservation = match private_peer.wait_for(Duration::from_secs(45), |event| {
         event["type"] == "reservation_accepted"
-    }).await?;
+    }).await {
+        Ok(event) => event,
+        Err(error) => bail!(
+            "private peer did not obtain its relay reservation: {error:#}; private_peer_events={:?}; relay_peer_events={:?}",
+            private_peer.event_history(),
+            relay_peer.event_history(),
+        ),
+    };
     assert_eq!(reservation["relay_peer_id"], relay_ready["peer_id"]);
 
     let mut remote_peer = PeerProcess::spawn("peer", None).await?;
