@@ -5278,7 +5278,7 @@ async fn accept_download_batch(
         let previous_unsaved_bytes = resume.unsaved_bytes;
         resume.unsaved_bytes = resume.unsaved_bytes.saturating_add(newly_received_bytes);
         let all_chunks_received = state.received_chunks.iter().all(|received| *received);
-        let checkpoint_due = resume.unsaved_bytes >= resume_store::RESUME_CHECKPOINT_BYTES
+        let checkpoint_due = resume.unsaved_bytes >= resume_store::checkpoint_threshold_bytes()
             || all_chunks_received
             || processing_error.is_some();
         if checkpoint_due
