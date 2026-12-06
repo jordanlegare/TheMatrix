@@ -241,10 +241,10 @@ async fn run_process_test_worker() -> anyhow::Result<()> {
                 }
             }
             changed = errors.changed() => {
-                if changed.is_ok() {
-                    if let Some(error) = errors.borrow().clone() {
-                        bail!("production DHT worker stopped: {error}");
-                    }
+                if changed.is_ok()
+                    && let Some(error) = errors.borrow().clone()
+                {
+                    bail!("production DHT worker stopped: {error}");
                 }
             }
         }
