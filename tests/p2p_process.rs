@@ -2173,8 +2173,8 @@ async fn independent_processes_recover_via_alternate_relay_after_active_relay_lo
     private_peer.wait_for(Duration::from_secs(30), |event| event["type"] == "reservation_accepted" && event["relay_peer_id"] == relay_b_id)
         .await.context("private peer did not retain an alternate relay reservation")?;
 
-    let base_a = address_a.rsplit_once("/p2p/").map(|(base, _)| base).context("first relay address has no Peer ID")?;
-    let circuit_a = format!("{base_a}/p2p-circuit/p2p/{private_id}");
+    // Preserve /p2p/<relay-id>: Circuit Relay v2 requires the relay Peer ID before /p2p-circuit.
+    let circuit_a = format!("{address_a}/p2p-circuit/p2p/{private_id}");
     remote_peer.send(json!({"command":"dial","address":circuit_a})).await?;
     remote_peer.wait_for(Duration::from_secs(20), |event| event["type"] == "connection_established"
         && event["peer_id"] == private_id
@@ -2189,8 +2189,7 @@ async fn independent_processes_recover_via_alternate_relay_after_active_relay_lo
     private_peer.wait_for(Duration::from_secs(20), |event| event["type"] == "reservation_lost" && event["relay_peer_id"] == relay_a_id)
         .await.context("private peer did not observe loss of the primary relay reservation")?;
 
-    let base_b = address_b.rsplit_once("/p2p/").map(|(base, _)| base).context("second relay address has no Peer ID")?;
-    let circuit_b = format!("{base_b}/p2p-circuit/p2p/{private_id}");
+    let circuit_b = format!("{address_b}/p2p-circuit/p2p/{private_id}");
     remote_peer.send(json!({"command":"dial","address":circuit_b})).await?;
     remote_peer.wait_for(Duration::from_secs(25), |event| event["type"] == "connection_established"
         && event["peer_id"] == private_id
