@@ -13,9 +13,11 @@ mod transfer;
 
 use tracing_subscriber::EnvFilter;
 
+#[cfg(feature = "process-test")]
 const PROCESS_TEST_EVENT_PREFIX: &str = "THEMATRIX_PRODUCTION_P2P_EVENT ";
 
 fn main() -> iced::Result {
+    #[cfg(feature = "process-test")]
     if std::env::args().any(|argument| argument == "--p2p-runtime-test-worker") {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -54,6 +56,7 @@ fn main() -> iced::Result {
         .run()
 }
 
+#[cfg(feature = "process-test")]
 #[derive(serde::Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 enum ProcessTestCommand {
@@ -67,12 +70,14 @@ enum ProcessTestCommand {
     Shutdown,
 }
 
+#[cfg(feature = "process-test")]
 fn emit_process_test_event(event: serde_json::Value) {
     println!("{PROCESS_TEST_EVENT_PREFIX}{event}");
     use std::io::Write as _;
     let _ = std::io::stdout().flush();
 }
 
+#[cfg(feature = "process-test")]
 fn transfer_phase_name(phase: transfer::TransferPhase) -> &'static str {
     match phase {
         transfer::TransferPhase::Preparing => "preparing",
@@ -88,6 +93,7 @@ fn transfer_phase_name(phase: transfer::TransferPhase) -> &'static str {
     }
 }
 
+#[cfg(feature = "process-test")]
 async fn run_process_test_worker() -> anyhow::Result<()> {
     use anyhow::{Context, bail};
     use tokio::io::{AsyncBufReadExt, BufReader};
