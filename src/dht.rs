@@ -4938,23 +4938,12 @@ fn record_provider_throughput(
     performance.samples = performance.samples.saturating_add(1);
 }
 
-/// Give every provider one initial request, then expand the window for providers
-/// whose measured throughput can keep more data in flight.
-fn adaptive_provider_request_limit(
+/// Calculate all provider windows once per scheduling pass. This keeps larger
+/// swarms linear after the one-time throughput sort.
+fn adaptive_provider_request_limits(
     providers: &[libp2p::PeerId],
     throughput: &HashMap<libp2p::PeerId, ProviderThroughput>,
-    provider: libp2p::PeerId,
-) -> usize {
-    let Some(performance) = throughput.get(&provider)
-        .filter(|sample| sample.samples > 0 && sample.ewma_bytes_per_second.is_finite())
-    else {
-        return 1;
-    };
-    let rate = performance.ewma_bytes_per_second.max(0.0);
-    if rate == 0.0 {
-        return 1;
-    }
-
+) -> HashMap<libp2p::PeerId, usize> {
     let mut known_rates = providers.iter()
         .filter_map(|peer| throughput.get(peer))
         .filter(|sample| sample.samples > 0 && sample.ewma_bytes_per_second.is_finite())
@@ -4963,36 +4952,50 @@ fn adaptive_provider_request_limit(
         .collect::<Vec<_>>();
     known_rates.sort_by(|left, right| left.total_cmp(right));
     let median_rate = if known_rates.is_empty() {
-        rate
+        1.0
     } else if known_rates.len() % 2 == 0 {
         let middle = known_rates.len() / 2;
         (known_rates[middle - 1] + known_rates[middle]) / 2.0
     } else {
         known_rates[known_rates.len() / 2]
-    };
+    }.max(1.0);
 
-    // A peer substantially faster than the swarm median earns additional
-    // parallel windows. The absolute bandwidth-delay target also increases
-    // concurrency for a fast sole provider or an equally fast swarm.
-    let relative_rate = rate / median_rate.max(1.0);
-    let relative_limit = if relative_rate < 1.5 {
-        1
-    } else {
-        2 + (relative_rate / 1.5).log2().floor() as usize
-    };
-    let batch_bytes = transfer::CHUNK_SIZE as f64 * MAX_BATCH_CHUNKS as f64;
-    let bandwidth_limit = (rate * PROVIDER_TARGET_BUFFER_SECS / batch_bytes)
-        .ceil()
-        .max(1.0) as usize;
+    providers.iter().map(|provider| {
+        let Some(performance) = throughput.get(provider)
+            .filter(|sample| sample.samples > 0 && sample.ewma_bytes_per_second.is_finite())
+        else {
+            return (*provider, 1);
+        };
+        let rate = performance.ewma_bytes_per_second.max(0.0);
+        if rate == 0.0 {
+            return (*provider, 1);
+        }
 
-    relative_limit.max(bandwidth_limit).clamp(1, MAX_PROVIDER_IN_FLIGHT_REQUESTS)
+        // Relative speed rewards providers above the swarm median. The absolute
+        // bandwidth-delay target also pipelines a fast sole provider or a swarm
+        // whose providers are similarly fast.
+        let relative_rate = rate / median_rate;
+        let relative_limit = if relative_rate < 1.5 {
+            1
+        } else {
+            2 + (relative_rate / 1.5).log2().floor() as usize
+        };
+        let batch_bytes = transfer::CHUNK_SIZE as f64 * MAX_BATCH_CHUNKS as f64;
+        let bandwidth_limit = (rate * PROVIDER_TARGET_BUFFER_SECS / batch_bytes)
+            .ceil()
+            .max(1.0) as usize;
+        (
+            *provider,
+            relative_limit.max(bandwidth_limit).clamp(1, MAX_PROVIDER_IN_FLIGHT_REQUESTS),
+        )
+    }).collect()
 }
 
 fn next_available_provider_offset(
     providers: &[libp2p::PeerId],
     provider_index: usize,
     active_by_provider: &HashMap<libp2p::PeerId, usize>,
-    throughput: &HashMap<libp2p::PeerId, ProviderThroughput>,
+    request_limits: &HashMap<libp2p::PeerId, usize>,
 ) -> Option<usize> {
     if providers.is_empty() {
         return None;
@@ -5002,7 +5005,7 @@ fn next_available_provider_offset(
         .find(|index| {
             let provider = providers[*index];
             let active = active_by_provider.get(&provider).copied().unwrap_or(0);
-            active < adaptive_provider_request_limit(providers, throughput, provider)
+            active < request_limits.get(&provider).copied().unwrap_or(1)
         })
 }
 
@@ -5015,19 +5018,24 @@ fn start_next_batch(
         return;
     }
 
+    let request_limits = adaptive_provider_request_limits(
+        &state.providers,
+        &state.provider_throughput,
+    );
+    let mut active_by_provider = HashMap::<libp2p::PeerId, usize>::new();
+    for request in pending.values().filter(|request| request.transfer_id == state.offer.transfer_id) {
+        *active_by_provider.entry(request.provider).or_default() += 1;
+    }
+
     loop {
         // There is deliberately no transfer-wide four-provider ceiling. All
         // discovered providers receive work; only each provider's adaptive
         // in-flight window is bounded.
-        let mut active_by_provider = HashMap::<libp2p::PeerId, usize>::new();
-        for request in pending.values().filter(|request| request.transfer_id == state.offer.transfer_id) {
-            *active_by_provider.entry(request.provider).or_default() += 1;
-        }
         let Some(provider_offset) = next_available_provider_offset(
             &state.providers,
             state.provider_index,
             &active_by_provider,
-            &state.provider_throughput,
+            &request_limits,
         ) else {
             break;
         };
@@ -5069,6 +5077,7 @@ fn start_next_batch(
             chunk_count,
             started_at: Instant::now(),
         });
+        *active_by_provider.entry(provider).or_default() += 1;
         for index in first_chunk..first_chunk + chunk_count {
             state.in_flight_chunks.insert(index);
         }
@@ -6964,7 +6973,7 @@ mod tests {
                 &providers,
                 0,
                 &active_by_provider,
-                &HashMap::new(),
+                &adaptive_provider_request_limits(&providers, &HashMap::new()),
             ),
             Some(8),
         );
@@ -6998,18 +7007,10 @@ mod tests {
 
         let fast_rate = throughput.get(&fast).expect("fast provider sample");
         assert!((fast_rate.ewma_bytes_per_second - 6_600_000.0).abs() < 1.0);
-        assert_eq!(
-            adaptive_provider_request_limit(&providers, &throughput, fast),
-            MAX_PROVIDER_IN_FLIGHT_REQUESTS,
-        );
-        assert_eq!(
-            adaptive_provider_request_limit(&providers, &throughput, slow),
-            1,
-        );
-        assert_eq!(
-            adaptive_provider_request_limit(&providers, &throughput, libp2p::PeerId::random()),
-            1,
-        );
+        let limits = adaptive_provider_request_limits(&providers, &throughput);
+        assert_eq!(limits.get(&fast), Some(&MAX_PROVIDER_IN_FLIGHT_REQUESTS));
+        assert_eq!(limits.get(&slow), Some(&1));
+        assert!(!limits.contains_key(&libp2p::PeerId::random()));
     }
 
     type TestFileTransfer = request_response::json::Behaviour<FileRequest, FileResponse>;
