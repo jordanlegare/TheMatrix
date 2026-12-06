@@ -115,6 +115,15 @@ async fn run_process_test_worker() -> anyhow::Result<()> {
         false,
     ).await.context("start the production offline DHT worker")?;
     let peer_id = handle.local_peer_id().to_owned();
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            if let Ok(stream) = tokio::net::TcpStream::connect(("127.0.0.1", listen_port)).await {
+                drop(stream);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }).await.context("production DHT TCP listener did not become ready")?;
     emit_process_test_event(serde_json::json!({
         "type": "ready",
         "peer_id": peer_id,
