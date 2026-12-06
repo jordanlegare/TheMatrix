@@ -946,6 +946,7 @@ struct DownloadState {
     in_flight_chunks: HashSet<u32>,
     resume_files: Option<ResumeFiles>,
     manual: bool,
+    discovery_attempt: u8,
 }
 
 #[cfg(test)]
@@ -4970,6 +4971,7 @@ async fn run_node(
                                     in_flight_chunks: HashSet::new(),
                                     resume_files,
                                     manual: *manual,
+                                    discovery_attempt: *attempt,
                                 });
                             }
                             let Some(entry) = downloads.get_mut(&offer.transfer_id) else {
@@ -5844,6 +5846,19 @@ fn release_failed_provider<K: Eq + std::hash::Hash>(
     state.next_chunk = 0;
 }
 
+fn next_provider_discovery_attempt(attempt: u8) -> Option<u8> {
+    attempt.checked_add(1).filter(|next| *next <= MAX_LOOKUP_RETRIES)
+}
+
+#[cfg(test)]
+#[test]
+fn provider_exhaustion_rediscovery_is_bounded() {
+    assert_eq!(next_provider_discovery_attempt(0), Some(1));
+    assert_eq!(next_provider_discovery_attempt(MAX_LOOKUP_RETRIES - 1), Some(MAX_LOOKUP_RETRIES));
+    assert_eq!(next_provider_discovery_attempt(MAX_LOOKUP_RETRIES), None);
+    assert_eq!(next_provider_discovery_attempt(u8::MAX), None);
+}
+
 fn retry_provider(
     swarm: &mut libp2p::Swarm<Behaviour>,
     downloads: &mut HashMap<String, DownloadState>,
@@ -5885,35 +5900,65 @@ fn retry_provider(
         } else {
             let active_requests = pending.values().any(|request| request.transfer_id == transfer_id);
             if !active_requests {
-                let failed = transfer::TransferProgress {
-                    transfer_id: state.offer.transfer_id.clone(),
-                    origin_room_id: None,
-                    filename: state.offer.filename.clone(),
-                    direction: transfer::TransferDirection::Incoming,
-                    phase: transfer::TransferPhase::Failed,
-                    completed_bytes: completed_plaintext_bytes(&state.offer, &state.received_chunks),
-                    total_bytes: state.offer.total_bytes,
-                    provider_count: Some(state.providers.len()),
-                    sha256: None,
-                };
                 let name = state.offer.filename.clone();
-                let automatic_fallback = !state.manual;
-                let fallback_allowed = automatic_fallback
-                    && state.offer.total_bytes <= transfer::MATRIX_MAX_FILE_SIZE as u64;
-                let fallback_offer = state.offer.clone();
+                let offer = state.offer.clone();
+                let manual = state.manual;
+                let completed_bytes = completed_plaintext_bytes(&state.offer, &state.received_chunks);
+                let next_attempt = next_provider_discovery_attempt(state.discovery_attempt);
                 downloads.remove(transfer_id);
-                let _ = context.updates.send(format!("No usable providers remain for {name}; verified partial chunks remain resumable."));
-                if fallback_allowed {
+
+                if let Some(attempt) = next_attempt {
+                    let _ = context.updates.send(format!(
+                        "All known providers for {name} failed; retaining verified chunks and rediscovering providers ({attempt}/{MAX_LOOKUP_RETRIES})…"
+                    ));
+                    let _ = context.transfer_updates.send(transfer::TransferProgress {
+                        transfer_id: offer.transfer_id.clone(),
+                        origin_room_id: None,
+                        filename: name,
+                        direction: transfer::TransferDirection::Incoming,
+                        phase: transfer::TransferPhase::Discovering,
+                        completed_bytes,
+                        total_bytes: offer.total_bytes,
+                        provider_count: Some(0),
+                        sha256: None,
+                    });
                     let sender = context.command_sender.clone();
                     tokio::spawn(async move {
-                        let _ = sender.send(Command::RequestMatrixFallback {
-                            offer: fallback_offer,
+                        tokio::time::sleep(LOOKUP_RETRY_DELAY).await;
+                        let _ = sender.send(Command::DownloadOffer {
+                            offer,
+                            attempt,
+                            manual,
                         }).await;
                     });
-                } else if automatic_fallback {
-                    let _ = context.updates.send(format!("Matrix fallback is unavailable for {name} because it exceeds the 512 MiB limit."));
+                } else {
+                    let failed = transfer::TransferProgress {
+                        transfer_id: offer.transfer_id.clone(),
+                        origin_room_id: None,
+                        filename: name.clone(),
+                        direction: transfer::TransferDirection::Incoming,
+                        phase: transfer::TransferPhase::Failed,
+                        completed_bytes,
+                        total_bytes: offer.total_bytes,
+                        provider_count: Some(0),
+                        sha256: None,
+                    };
+                    let automatic_fallback = !manual;
+                    let fallback_allowed = automatic_fallback
+                        && offer.total_bytes <= transfer::MATRIX_MAX_FILE_SIZE as u64;
+                    let _ = context.updates.send(format!(
+                        "No usable providers remain for {name} after {MAX_LOOKUP_RETRIES} rediscovery attempts; verified partial chunks remain resumable."
+                    ));
+                    if fallback_allowed {
+                        let sender = context.command_sender.clone();
+                        tokio::spawn(async move {
+                            let _ = sender.send(Command::RequestMatrixFallback { offer }).await;
+                        });
+                    } else if automatic_fallback {
+                        let _ = context.updates.send(format!("Matrix fallback is unavailable for {name} because it exceeds the 512 MiB limit."));
+                    }
+                    let _ = context.transfer_updates.send(failed);
                 }
-                let _ = context.transfer_updates.send(failed);
             }
         }
     }
@@ -5952,6 +5997,7 @@ fn failed_provider_releases_in_flight_chunks_without_discarding_verified_chunks(
         in_flight_chunks: HashSet::from([1, 2]),
         resume_files: None,
         manual: true,
+        discovery_attempt: 0,
     };
     let mut pending = HashMap::from([(
         7_u8,
@@ -7921,6 +7967,7 @@ mod tests {
             in_flight_chunks: HashSet::from([0, 1]),
             resume_files: Some(resume_files),
             manual: false,
+            discovery_attempt: 0,
         };
 
         let result = accept_download_batch(&mut state, &pending, &chunks).await;
@@ -8252,6 +8299,7 @@ mod tests {
             in_flight_chunks: HashSet::new(),
             resume_files: None,
             manual: true,
+            discovery_attempt: 0,
         };
 
         let incremental = HashSet::from([first_peer, second_peer, local_peer, blocked_peer]);
