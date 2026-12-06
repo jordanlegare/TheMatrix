@@ -209,6 +209,7 @@ pub struct DhtHandle {
     download_updates: broadcast::Sender<String>,
     transfer_updates: transfer::TransferUpdateHub,
     seeded_files: watch::Receiver<HashMap<String, SeededFile>>,
+    provider_peers: watch::Receiver<HashMap<String, Vec<String>>>,
 }
 
 /// Non-sensitive metadata for one encrypted provider snapshot currently being seeded.
@@ -328,6 +329,12 @@ impl DhtHandle {
         files.sort_by(|left, right| left.filename.cmp(&right.filename)
             .then_with(|| left.transfer_id.cmp(&right.transfer_id)));
         files
+    }
+
+    /// Latest room-authorized Kademlia provider IDs for each advertised file.
+    /// Provider records do not guarantee that every peer is currently reachable.
+    pub fn provider_peers(&self) -> HashMap<String, Vec<String>> {
+        self.provider_peers.borrow().clone()
     }
 
     pub fn is_connected_to_network(&self) -> bool {
@@ -483,6 +490,7 @@ async fn start_worker(
     let (peer_connection_details_tx, peer_connection_details_rx) = watch::channel(HashMap::<String, (bool, u64)>::new());
     let (peer_health_tx, peer_health_rx) = watch::channel(HashMap::<String, PeerHealth>::new());
     let (seeded_files_tx, seeded_files_rx) = watch::channel(HashMap::<String, SeededFile>::new());
+    let (provider_peers_tx, provider_peers_rx) = watch::channel(HashMap::<String, Vec<String>>::new());
     let (download_updates, _) = broadcast::channel::<String>(128);
     let transfer_updates = transfer::TransferUpdateHub::new(128);
 
@@ -496,6 +504,7 @@ async fn start_worker(
     let worker_connected_peers = peer_ids_tx.clone();
     let worker_connection_details = peer_connection_details_tx.clone();
     let worker_peer_health = peer_health_tx.clone();
+    let worker_provider_peers = provider_peers_tx.clone();
     let worker_bootstrap_address = bootstrap_tx.clone();
     let worker_transfer_updates = transfer_updates.clone();
     let worker_command_sender = tx.clone();
@@ -518,6 +527,7 @@ async fn start_worker(
                 peer_connection_details_tx,
                 peer_health_tx,
                 seeded_files_tx,
+                provider_peers_tx: provider_peers_tx.clone(),
                 download_updates: worker_updates.clone(),
                 transfer_updates: worker_transfer_updates.clone(),
             },
@@ -533,6 +543,7 @@ async fn start_worker(
             &worker_peer_health,
             &worker_bootstrap_address,
         );
+        let _ = worker_provider_peers.send(HashMap::new());
         if let Err(error) = result {
             let message = format!("{error:#}");
             let _ = worker_errors.send(Some(message.clone()));
@@ -554,6 +565,7 @@ async fn start_worker(
         download_updates,
         transfer_updates,
         seeded_files: seeded_files_rx,
+        provider_peers: provider_peers_rx,
     })
 }
 
@@ -1333,6 +1345,7 @@ struct WorkerChannels {
     peer_connection_details_tx: watch::Sender<HashMap<String, (bool, u64)>>,
     peer_health_tx: watch::Sender<HashMap<String, PeerHealth>>,
     seeded_files_tx: watch::Sender<HashMap<String, SeededFile>>,
+    provider_peers_tx: watch::Sender<HashMap<String, Vec<String>>>,
     download_updates: broadcast::Sender<String>,
     transfer_updates: transfer::TransferUpdateHub,
 }
@@ -1645,6 +1658,7 @@ async fn run_node(
         peer_connection_details_tx,
         peer_health_tx,
         seeded_files_tx,
+        provider_peers_tx,
         download_updates,
         transfer_updates,
         relay_server_enabled,
@@ -2686,6 +2700,9 @@ async fn run_node(
                         });
                     }
                     Command::DiscoverProviders { offer } => {
+                        provider_peers_tx.send_modify(|snapshot| {
+                            snapshot.remove(&offer.transfer_id);
+                        });
                         if completed_transfer_ids.contains(&offer.transfer_id) {
                             if !provided_files.contains_key(&offer.transfer_id)
                                 && let Err(error) = pending_download_seeds.enqueue_and_schedule(
@@ -2792,6 +2809,9 @@ async fn run_node(
                         pending_discovery_queries.insert(query, (offer, HashSet::new()));
                     }
                     Command::DownloadOffer { offer, attempt, manual } => {
+                        provider_peers_tx.send_modify(|snapshot| {
+                            snapshot.remove(&offer.transfer_id);
+                        });
                         if !manual
                             && !matrix.as_ref().map(|controller| controller.auto_download_enabled()).unwrap_or(offline_auto_download)
                         {
@@ -3160,6 +3180,7 @@ async fn run_node(
                                         }
                                     }
                                     pending_discovery_queries.clear();
+                                    let _ = provider_peers_tx.send(HashMap::new());
                                     connected_to_bootstrap =
                                         bootstrap_ids.iter().any(|known| swarm.is_connected(known));
                                     if removed_connection {
@@ -3174,6 +3195,7 @@ async fn run_node(
                                 let _ = completed.send(());
                             }
                             discovery::RoomPeerUpdate::Snapshot { room_id, announcements, completed } => {
+                                let _ = provider_peers_tx.send(HashMap::new());
                                 let now = unix_time();
                                 let mut next_peer_ids = HashSet::new();
                                 let mut next_peer_owners = HashMap::new();
@@ -4262,6 +4284,13 @@ async fn run_node(
                                 }
                             }
                             let count = found.len();
+                            let mut provider_ids = found.iter()
+                                .map(|provider| provider.to_string())
+                                .collect::<Vec<_>>();
+                            provider_ids.sort();
+                            provider_peers_tx.send_modify(|snapshot| {
+                                snapshot.insert(offer.transfer_id.clone(), provider_ids);
+                            });
                             let download_in_progress = downloads.contains_key(&offer.transfer_id)
                                 || pending_offer_queries.values().any(|(pending, _, _)| pending.transfer_id == offer.transfer_id);
                             if !download_in_progress {
@@ -4346,6 +4375,13 @@ async fn run_node(
                                 &blocked_provider_ids,
                             ) {
                                 let provider_count = entry.providers.len();
+                                let mut provider_ids = entry.providers.iter()
+                                    .map(|provider| provider.to_string())
+                                    .collect::<Vec<_>>();
+                                provider_ids.sort();
+                                provider_peers_tx.send_modify(|snapshot| {
+                                    snapshot.insert(offer.transfer_id.clone(), provider_ids);
+                                });
                                 // Kademlia may stream provider results over several
                                 // query-progress events. Publish every increase, not
                                 // just the first batch, and let the scheduler use newly
