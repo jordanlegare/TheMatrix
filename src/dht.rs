@@ -38,6 +38,7 @@ use crate::{
 
 pub const DEFAULT_LISTEN_PORT: u16 = 4001;
 const MAX_ACTIVE_P2P_DOWNLOADS: usize = 4;
+const MAX_QUEUED_P2P_DOWNLOADS: usize = 256;
 const MAX_PENDING_MATRIX_FALLBACKS: usize = 1_000;
 const MAX_ACTIVE_PROVIDER_PUBLICATION_QUERIES: usize = 64;
 const MAX_PENDING_PROVIDER_PUBLICATIONS: usize = 10_000;
@@ -884,6 +885,27 @@ fn pending_provider_queue_is_deduplicated_and_bounded() {
         ("f".repeat(64), 2),
     ));
     assert_eq!(pending.len(), MAX_PENDING_PROVIDER_PUBLICATIONS);
+}
+
+fn queue_download_offer(
+    queue: &mut VecDeque<(FileOffer, u8, bool)>,
+    offer: FileOffer,
+    attempt: u8,
+    manual: bool,
+) -> bool {
+    if let Some((_, queued_attempt, queued_manual)) = queue
+        .iter_mut()
+        .find(|(queued, _, _)| queued.transfer_id == offer.transfer_id)
+    {
+        *queued_attempt = (*queued_attempt).min(attempt);
+        *queued_manual |= manual;
+        return true;
+    }
+    if queue.len() >= MAX_QUEUED_P2P_DOWNLOADS {
+        return false;
+    }
+    queue.push_back((offer, attempt, manual));
+    true
 }
 
 fn active_download_slots_used(
@@ -1907,6 +1929,9 @@ async fn run_node(
         (FileOffer, HashSet<libp2p::PeerId>),
     > = HashMap::new();
     let mut downloads: HashMap<String, DownloadState> = HashMap::new();
+    // Keep excess room offers in a bounded FIFO instead of failing them merely
+    // because all active download/discovery slots are occupied.
+    let mut queued_download_offers = VecDeque::<(FileOffer, u8, bool)>::new();
     let pending_download_seeds_path = data_dir.join("pending-download-seeds.json");
     let mut pending_download_seeds = match PendingDownloadSeeds::load(pending_download_seeds_path.clone()).await {
         Ok(journal) => journal,
@@ -2039,10 +2064,33 @@ async fn run_node(
     // events. The Swarm's established-peer iterator is the source of truth.
     let mut connection_snapshot_timer = tokio::time::interval(Duration::from_secs(1));
     connection_snapshot_timer.tick().await;
+    let mut download_queue_timer = tokio::time::interval(Duration::from_secs(1));
+    download_queue_timer.tick().await;
 
     let mut shutdown_ack = None;
     loop {
         tokio::select! {
+            _ = download_queue_timer.tick(), if !queued_download_offers.is_empty() => {
+                let active = active_download_slots_used(
+                    &downloads,
+                    &pending_offer_queries,
+                    &pending_room_offers,
+                );
+                let available = MAX_ACTIVE_P2P_DOWNLOADS.saturating_sub(active);
+                for _ in 0..available {
+                    let Some((offer, attempt, manual)) = queued_download_offers.pop_front() else {
+                        break;
+                    };
+                    if command_sender.send(Command::DownloadOffer {
+                        offer: offer.clone(),
+                        attempt,
+                        manual,
+                    }).await.is_err() {
+                        queued_download_offers.push_front((offer, attempt, manual));
+                        break;
+                    }
+                }
+            }
             _ = connection_snapshot_timer.tick() => {
                 refresh_connection_watch_state(
                     swarm.connected_peers().cloned(),
@@ -2961,6 +3009,14 @@ async fn run_node(
                         {
                             warn!(%error, transfer_id = %offer.transfer_id, "could not persist manual P2P override");
                         }
+                        if let Some((_, queued_attempt, queued_manual)) = queued_download_offers
+                            .iter_mut()
+                            .find(|(existing, _, _)| existing.transfer_id == offer.transfer_id)
+                        {
+                            *queued_attempt = (*queued_attempt).min(attempt);
+                            *queued_manual |= manual;
+                            continue;
+                        }
                         if downloads.contains_key(&offer.transfer_id)
                             || pending_offer_queries.values().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id)
                             || pending_room_offers.iter().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id)
@@ -2970,21 +3026,46 @@ async fn run_node(
                         if active_download_slots_used(&downloads, &pending_offer_queries, &pending_room_offers)
                             >= MAX_ACTIVE_P2P_DOWNLOADS
                         {
-                            let _ = transfer_updates.send(transfer::TransferProgress {
-                                transfer_id: offer.transfer_id.clone(),
-                                origin_room_id: None,
-                                filename: offer.filename.clone(),
-                                direction: transfer::TransferDirection::Incoming,
-                                phase: transfer::TransferPhase::Failed,
-                                completed_bytes: 0,
-                                total_bytes: offer.total_bytes,
-                                provider_count: None,
-                                sha256: None,
-                            });
-                            let _ = download_updates.send(format!(
-                                "Download limit reached ({MAX_ACTIVE_P2P_DOWNLOADS} active); retry {} when another transfer finishes.",
-                                offer.filename
-                            ));
+                            if queue_download_offer(
+                                &mut queued_download_offers,
+                                offer.clone(),
+                                attempt,
+                                manual,
+                            ) {
+                                let _ = transfer_updates.send(transfer::TransferProgress {
+                                    transfer_id: offer.transfer_id.clone(),
+                                    origin_room_id: offer.origin_room_id.clone(),
+                                    filename: offer.filename.clone(),
+                                    direction: transfer::TransferDirection::Incoming,
+                                    phase: transfer::TransferPhase::Preparing,
+                                    completed_bytes: 0,
+                                    total_bytes: offer.total_bytes,
+                                    provider_count: None,
+                                    sha256: None,
+                                });
+                                let _ = download_updates.send(format!(
+                                    "Download queue: {} is waiting for an active slot ({}/{} queued).",
+                                    offer.filename,
+                                    queued_download_offers.len(),
+                                    MAX_QUEUED_P2P_DOWNLOADS,
+                                ));
+                            } else {
+                                let _ = transfer_updates.send(transfer::TransferProgress {
+                                    transfer_id: offer.transfer_id.clone(),
+                                    origin_room_id: offer.origin_room_id.clone(),
+                                    filename: offer.filename.clone(),
+                                    direction: transfer::TransferDirection::Incoming,
+                                    phase: transfer::TransferPhase::Failed,
+                                    completed_bytes: 0,
+                                    total_bytes: offer.total_bytes,
+                                    provider_count: None,
+                                    sha256: None,
+                                });
+                                let _ = download_updates.send(format!(
+                                    "Download queue is full ({MAX_QUEUED_P2P_DOWNLOADS} waiting); retry {} when capacity is available.",
+                                    offer.filename
+                                ));
+                            }
                             continue;
                         }
                         if offer.protocol_version == 2 {
@@ -3135,6 +3216,23 @@ async fn run_node(
                         match update {
                             discovery::RoomPeerUpdate::BeginSnapshot { room_id, completed } => {
                                 if active_room_id.as_deref() != Some(room_id.as_str()) {
+                                    // Queued offers belong to the room whose history
+                                    // produced them. Do not carry an unstarted transfer
+                                    // across a room switch; the new snapshot will replay
+                                    // that room's own offers.
+                                    for (offer, _, _) in queued_download_offers.drain(..) {
+                                        let _ = transfer_updates.send(transfer::TransferProgress {
+                                            transfer_id: offer.transfer_id,
+                                            origin_room_id: offer.origin_room_id,
+                                            filename: offer.filename,
+                                            direction: transfer::TransferDirection::Incoming,
+                                            phase: transfer::TransferPhase::Failed,
+                                            completed_bytes: 0,
+                                            total_bytes: offer.total_bytes,
+                                            provider_count: None,
+                                            sha256: None,
+                                        });
+                                    }
                                     // Remove every route that was admitted by the
                                     // previous room (or an offline cache) before
                                     // the replacement history is replayed. Explicit
@@ -6247,6 +6345,32 @@ mod tests {
             nonce_b64: String::new(),
             capability_b64: String::new(),
         }
+    }
+
+    #[test]
+    fn queued_download_offers_are_bounded_deduplicated_and_manual_retry_wins() {
+        let mut queue = VecDeque::new();
+        assert!(queue_download_offer(&mut queue, v2_offer("queued-first", 32), 4, false));
+        assert!(queue_download_offer(&mut queue, v2_offer("queued-first", 32), 1, true));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.front().map(|(_, attempt, manual)| (*attempt, *manual)), Some((1, true)));
+
+        for index in 0..(MAX_QUEUED_P2P_DOWNLOADS - 1) {
+            assert!(queue_download_offer(
+                &mut queue,
+                v2_offer(&format!("queued-{index}"), 32),
+                0,
+                false,
+            ));
+        }
+        assert_eq!(queue.len(), MAX_QUEUED_P2P_DOWNLOADS);
+        assert!(!queue_download_offer(
+            &mut queue,
+            v2_offer("queue-overflow", 32),
+            0,
+            false,
+        ));
+        assert_eq!(queue.len(), MAX_QUEUED_P2P_DOWNLOADS);
     }
 
     #[test]
