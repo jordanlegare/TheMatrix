@@ -3808,6 +3808,12 @@ async fn run_node(
                         let _ = completed.send(result);
                     }
                     Command::Shutdown { completed } => {
+                        info!(
+                            local_peer_id = %swarm.local_peer_id(),
+                            announced_any_address,
+                            matrix_attached = matrix.is_some(),
+                            "DHT worker received an explicit application shutdown command"
+                        );
                         if announced_any_address
                             && let Err(error) = publish_peer_announcement_if_online(
      matrix.as_ref(),
