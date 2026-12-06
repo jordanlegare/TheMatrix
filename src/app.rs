@@ -2555,7 +2555,8 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                                 .padding([5, 8])
                                 .style(container::rounded_box),
                             if item.direction == TransferDirection::Incoming
-                                && p2p_offer_for_transfer(state, &item.transfer_id).is_some()
+                                && p2p_offer_for_transfer(state, &item.transfer_id)
+                                    .is_some_and(|offer| offer.protocol_version == 3)
                             {
                                 button("Cancel")
                                     .on_press(Message::CancelDownload(item.transfer_id.clone()))
