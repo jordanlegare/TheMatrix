@@ -436,6 +436,16 @@ impl ProductionWorkerProcess {
             .await.context("production worker did not exit after kill")??;
         Ok(())
     }
+
+    async fn shutdown(&mut self) -> Result<()> {
+        self.send(json!({"command":"shutdown"})).await?;
+        let status = timeout(Duration::from_secs(20), self.child.wait())
+            .await.context("production worker did not exit after graceful shutdown")??;
+        if !status.success() {
+            bail!("production worker exited unsuccessfully during graceful shutdown: {status}");
+        }
+        Ok(())
+    }
 }
 
 impl Drop for ProductionWorkerProcess {
@@ -2078,10 +2088,10 @@ async fn production_workers_restart_resume_and_reseed_across_processes() -> Resu
     let third_installed = third_downloads.join("production-restart-resume.bin");
     assert_eq!(tokio::fs::read(&third_installed).await?, tokio::fs::read(&installed).await?);
 
-    let _ = restarted_receiver.send(json!({"command":"shutdown"})).await;
-    let _ = restarted_provider.send(json!({"command":"shutdown"})).await;
-    let _ = third.send(json!({"command":"shutdown"})).await;
-    let _ = tokio::fs::remove_dir_all(root).await;
+    restarted_receiver.shutdown().await?;
+    restarted_provider.shutdown().await?;
+    third.shutdown().await?;
+    tokio::fs::remove_dir_all(root).await?;
     Ok(())
 }
 
