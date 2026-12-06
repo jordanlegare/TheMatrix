@@ -764,6 +764,25 @@ async fn run_peer_process() -> Result<()> {
                         }));
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(
+                        ProcessBehaviourEvent::RelayClient(event)
+                    ) => {
+                        // Preserve denials, reservation failures, and circuit
+                        // lifecycle events in the process harness. Without this
+                        // fallback, a missing ReservationReqAccepted is opaque.
+                        emit(json!({
+                            "type":"relay_client_event",
+                            "event":format!("{event:?}")
+                        }));
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(
+                        ProcessBehaviourEvent::RelayServer(event)
+                    ) => {
+                        emit(json!({
+                            "type":"relay_server_event",
+                            "event":format!("{event:?}")
+                        }));
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(
                         ProcessBehaviourEvent::Dcutr(event)
                     ) => {
                         emit(json!({
