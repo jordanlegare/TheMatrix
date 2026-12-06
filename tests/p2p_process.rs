@@ -2061,10 +2061,10 @@ async fn production_workers_restart_resume_and_reseed_across_processes() -> Resu
         }
     }).await.context("restarted production receiver did not finish the resumed transfer")??;
     assert!(observed_resume, "restarted worker should report already durable bytes before fetching the remainder");
+    let installed = receiver_downloads.join("production-restart-resume.bin");
     let installed_bytes = tokio::fs::read(&installed).await?;
     assert_eq!(hex::encode(Sha256::digest(&installed_bytes)), digest,
         "restarted receiver must install bytes matching the advertised SHA-256");
-    let installed = receiver_downloads.join("production-restart-resume.bin");
     assert_eq!(tokio::fs::read(&installed).await?, {
         let mut bytes = Vec::with_capacity(total_bytes);
         for offset in 0..total_bytes {
