@@ -1988,7 +1988,11 @@ async fn run_node(
     // Direct bootstrap peers can provide relay reservations. A relayed peer
     // address is a valid DHT route but must not be mistaken for a relay server.
     let mut relay_addresses: HashMap<libp2p::PeerId, Multiaddr> = HashMap::new();
+    // Tracks reservation listeners that are pending or currently active.
+    // libp2p emits ReservationClosed/ReservationReqDenied when these need retry.
     let mut relay_reservations = HashSet::new();
+    let mut accepted_relay_reservations = HashSet::new();
+    let mut active_relay_peer: Option<libp2p::PeerId> = None;
     let mut active_relay_address: Option<Multiaddr> = None;
     let mut public_address_announced = false;
     let mut candidate_address_announced = false;
@@ -2180,6 +2184,10 @@ async fn run_node(
     // enough that a peer is retried shortly after its backoff becomes ready.
     let mut reconnect_timer = tokio::time::interval(Duration::from_secs(5));
     reconnect_timer.tick().await;
+    // Re-request reservations after denial/closure and recover after a relay
+    // address becomes available again. The retry is deliberately rate-limited.
+    let mut relay_reservation_timer = tokio::time::interval(Duration::from_secs(30));
+    relay_reservation_timer.tick().await;
     let mut identify_push_timer = tokio::time::interval(P2P_IDENTIFY_PUSH_INTERVAL);
     identify_push_timer.tick().await;
     // Periodic reconciliation is a safety net for state changes caused by
@@ -2211,6 +2219,24 @@ async fn run_node(
                     }).await.is_err() {
                         queued_download_offers.push_front((offer, attempt, manual));
                         break;
+                    }
+                }
+            }
+            _ = relay_reservation_timer.tick() => {
+                let retry_peers: Vec<(libp2p::PeerId, Multiaddr)> = relay_addresses
+                    .iter()
+                    .filter(|(peer_id, _)| !relay_reservations.contains(peer_id))
+                    .map(|(peer_id, address)| (*peer_id, address.clone()))
+                    .collect();
+                for (peer_id, relay_address) in retry_peers {
+                    match swarm.listen_on(relay_address.with(Protocol::P2pCircuit)) {
+                        Ok(_) => {
+                            relay_reservations.insert(peer_id);
+                            info!(%peer_id, "retrying Circuit Relay v2 reservation");
+                        }
+                        Err(error) => {
+                            tracing::debug!(%peer_id, %error, "relay reservation retry could not be started");
+                        }
                     }
                 }
             }
@@ -4536,22 +4562,30 @@ async fn run_node(
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::RelayClient(
                         relay::client::Event::ReservationReqAccepted { relay_peer_id, .. },
                     )) => {
+                        relay_reservations.insert(relay_peer_id);
+                        accepted_relay_reservations.insert(relay_peer_id);
                         info!(%relay_peer_id, "Circuit Relay v2 reservation accepted");
-                        if let Some(relay_base) = relay_addresses.get(&relay_peer_id) {
+                        // Keep the current working relay stable. A second accepted
+                        // reservation is retained as a failover rather than replacing
+                        // the address already announced to room peers.
+                        if active_relay_peer.is_none()
+                            && let Some(relay_base) = relay_addresses.get(&relay_peer_id)
+                        {
                             let mut relayed = relay_base.clone();
                             relayed.push(Protocol::P2pCircuit);
                             relayed.push(Protocol::P2p(*swarm.local_peer_id()));
+                            active_relay_peer = Some(relay_peer_id);
                             active_relay_address = Some(relayed.clone());
 
                             if !nat_is_public {
                                 current_announcement_addresses = vec![relayed.to_string()];
                                 match publish_peer_announcement_if_online(
-     matrix.as_ref(),
-     &identity,
-     "announce",
-     current_announcement_addresses.clone(),
-     relay_server_enabled,
- ).await {
+                                    matrix.as_ref(),
+                                    &identity,
+                                    "announce",
+                                    current_announcement_addresses.clone(),
+                                    relay_server_enabled,
+                                ).await {
                                     Ok(()) => {
                                         announced_any_address = true;
                                         let _ = bootstrap_address_tx.send(Some(relayed.to_string()));
@@ -4569,6 +4603,59 @@ async fn run_node(
                                 &mut pending_providers,
                                 &mut pending_provider_queries,
                             );
+                        }
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::RelayClient(
+                        relay::client::Event::ReservationReqDenied { relay_peer_id, error, .. },
+                    )) => {
+                        relay_reservations.remove(&relay_peer_id);
+                        accepted_relay_reservations.remove(&relay_peer_id);
+                        warn!(%relay_peer_id, %error, "Circuit Relay v2 reservation denied; it will be retried");
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::RelayClient(
+                        relay::client::Event::ReservationClosed { relay_peer_id, error },
+                    )) => {
+                        relay_reservations.remove(&relay_peer_id);
+                        accepted_relay_reservations.remove(&relay_peer_id);
+                        warn!(%relay_peer_id, ?error, "Circuit Relay v2 reservation closed; recovery scheduled");
+                        if active_relay_peer == Some(relay_peer_id) {
+                            active_relay_peer = None;
+                            active_relay_address = None;
+                            // Prefer another already-reserved relay before waiting
+                            // for the periodic retry to restore the failed one.
+                            let replacement = accepted_relay_reservations.iter()
+                                .filter_map(|peer_id| relay_addresses.get(peer_id).map(|base| (*peer_id, base.clone())))
+                                .min_by_key(|(peer_id, _)| peer_id.to_string());
+                            if let Some((replacement_peer, relay_base)) = replacement {
+                                let mut relayed = relay_base;
+                                relayed.push(Protocol::P2pCircuit);
+                                relayed.push(Protocol::P2p(*swarm.local_peer_id()));
+                                active_relay_peer = Some(replacement_peer);
+                                active_relay_address = Some(relayed);
+                            }
+                            if !nat_is_public {
+                                current_announcement_addresses = active_relay_address
+                                    .as_ref().map(|address| vec![address.to_string()])
+                                    .unwrap_or_default();
+                                let replacement = current_announcement_addresses.first().cloned();
+                                match publish_peer_announcement_if_online(
+                                    matrix.as_ref(),
+                                    &identity,
+                                    "announce",
+                                    current_announcement_addresses.clone(),
+                                    relay_server_enabled,
+                                ).await {
+                                    Ok(()) => {
+                                        let _ = bootstrap_address_tx.send(replacement.clone());
+                                        if let Some(address) = replacement {
+                                            info!(%address, "published failover relay address after reservation loss");
+                                        } else {
+                                            warn!("no alternate relay reservation is available; published route-less peer announcement");
+                                        }
+                                    }
+                                    Err(error) => warn!(%error, "could not publish peer route after relay reservation loss"),
+                                }
+                            }
                         }
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Dcutr(event)) => {
