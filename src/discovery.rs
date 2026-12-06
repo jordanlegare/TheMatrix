@@ -158,9 +158,11 @@ impl VerifiedAnnouncement {
 }
 
 /// Verify an announcement against the actual Matrix event sender. The entire
-/// address set must be well-formed and end in the signed Peer ID. Withdrawals
-/// contain no dial addresses. Expired signed announcements remain verifiable
-/// as historical state, but their leases are not active for routing.
+/// address set must be well-formed and end in the signed Peer ID. An announce
+/// may contain no addresses when the peer is online but currently unreachable;
+/// a withdrawal with no addresses removes room admission. Expired signed
+/// announcements remain verifiable as historical state, but their leases are
+/// not active for routing.
 pub fn verify_announcement_details(
     body: &str,
     matrix_sender: &str,
@@ -182,7 +184,7 @@ pub fn verify_announcement_details(
     }
 
     let kind = match payload.kind.as_str() {
-        "announce" if !payload.addresses.is_empty() => AnnouncementKind::Announce,
+        "announce" => AnnouncementKind::Announce,
         "withdraw" if payload.addresses.is_empty() => AnnouncementKind::Withdraw,
         _ => return None,
     };
@@ -348,6 +350,26 @@ mod tests {
             .expect("verify signed withdrawal");
         assert_eq!(verified.peer_id, peer_id.to_string());
         assert_eq!(verified.kind, AnnouncementKind::Withdraw);
+        assert!(verified.addresses.is_empty());
+    }
+
+    #[test]
+    fn signed_announcement_without_addresses_keeps_peer_online() {
+        let identity = Keypair::generate_ed25519();
+        let peer_id = identity.public().to_peer_id();
+        let message = create_announcement(
+            &identity,
+            "@alice:example.org",
+            "announce",
+            Vec::new(),
+            false,
+        )
+        .expect("create route-less signed announcement");
+
+        let verified = verify_announcement_details(&message, "@alice:example.org")
+            .expect("verify route-less signed announcement");
+        assert_eq!(verified.peer_id, peer_id.to_string());
+        assert_eq!(verified.kind, AnnouncementKind::Announce);
         assert!(verified.addresses.is_empty());
     }
 
