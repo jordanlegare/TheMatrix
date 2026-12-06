@@ -5814,9 +5814,9 @@ async fn accept_download_batch(
     Ok(state.received_chunks.iter().all(|received| *received))
 }
 
-fn release_failed_provider(
+fn release_failed_provider<K: Eq + std::hash::Hash>(
     state: &mut DownloadState,
-    pending: &mut HashMap<request_response::OutboundRequestId, PendingFileRequest>,
+    pending: &mut HashMap<K, PendingFileRequest>,
     failed_provider: libp2p::PeerId,
     failed_range: (u32, u32),
 ) {
@@ -5953,7 +5953,16 @@ fn failed_provider_releases_in_flight_chunks_without_discarding_verified_chunks(
         resume_files: None,
         manual: true,
     };
-    let mut pending = HashMap::new();
+    let mut pending = HashMap::from([(
+        7_u8,
+        PendingFileRequest {
+            transfer_id: state.offer.transfer_id.clone(),
+            provider: alternate,
+            first_chunk: 2,
+            chunk_count: 1,
+            started_at: Instant::now(),
+        },
+    )]);
 
     release_failed_provider(&mut state, &mut pending, failed, (1, 1));
 
