@@ -3018,7 +3018,7 @@ mod downloads_tests {
         assert_eq!(network_peer_status(&state, peer_id), "ANNOUNCED · NOT CONNECTED");
 
         state.connected_peer_ids.insert(peer_id.to_owned());
-        assert_eq!(network_peer_status(&state, peer_id), "CONNECTED");
+        assert_eq!(network_peer_status(&state, peer_id), "CONNECTED · route pending · CHECKING");
 
         state.peer_connection_details.insert(peer_id.to_owned(), (false, 27));
         assert_eq!(
