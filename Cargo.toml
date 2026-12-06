@@ -15,7 +15,7 @@ futures = "0.3"
 hex = "0.4"
 iced = { version = "0.14", features = ["tokio"] }
 igd-next = { version = "0.18.0", default-features = false, features = ["aio_tokio"] }
-libp2p = { version = "0.56.0", features = ["tokio", "tcp", "quic", "noise", "yamux", "kad", "ed25519", "request-response", "json", "macros", "autonat", "identify", "relay", "dcutr"] }
+libp2p = { version = "0.56.0", features = ["tokio", "tcp", "quic", "noise", "yamux", "kad", "ed25519", "request-response", "json", "macros", "autonat", "identify", "relay", "dcutr", "ping"] }
 matrix-sdk = { version = "0.20", features = ["e2e-encryption", "sqlite", "bundled-sqlite"] }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }

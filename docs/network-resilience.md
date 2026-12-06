@@ -25,6 +25,10 @@ A signed announcement from a sender who is currently joined in the selected room
 
 Disconnected peers are retried with bounded exponential backoff (starting at five seconds and capped at five minutes), plus deterministic per-peer jitter. A successful dial is temporarily marked in-flight to prevent repeated dials on every retry tick. Outgoing dial errors and final connection closures update the retry schedule.
 
+The swarm retains connections for admitted peers while their authorization remains valid. Its idle timeout is set to one year as a safety ceiling; room switches, membership withdrawals, announcement lease expiry, and local blocks explicitly revoke and close those connections rather than relying on idle expiry.
+
+The libp2p application-level ping protocol (/ipfs/ping/1.0.0, not ICMP) sends a health check every 15 seconds and waits up to 20 seconds for a response. Two consecutive reported ping failures close the affected connection, after which the existing bounded reconnect schedule attempts recovery. The ping handler suppresses its first consecutive failure event, so the application threshold allows more than one missed exchange before closing. Older peers that do not implement the ping protocol are reported as **ping unsupported** but are not disconnected solely for that reason; transport-level close events still update the UI and reconnect schedule. The Network window displays live connection state, route, and latest ping result/RTT. Connection-close events include endpoint and libp2p close cause in Activity diagnostics.
+
 All active room-announced peers can be added to the Kademlia address book. Each successful connection to a discovered bootstrap candidate triggers a Kademlia bootstrap query. The Network window also accepts a pasted multiaddress so an operator can manually add a bootstrap peer. The local advertised multiaddress remains selectable for sharing.
 
 The application does not hard-code a public bootstrap service. A room member is a candidate; Kademlia server mode and provider publication continue to depend on the existing AutoNAT/relay reachability rules.

@@ -18,7 +18,7 @@ const MAX_AUTOMATIC_PROVIDER_SEARCHES: usize = 32;
 const MAX_EVENT_LOG_ENTRIES: usize = 2_000;
 
 use crate::{
-    dht::DhtHandle,
+    dht::{DhtHandle, PeerHealth, PeerHealthStatus},
     matrix::{
         InviteStatus, MatrixController, MemberPresence, RoomFileOffer, RoomMemberInfo,
         RoomPeerInfo, RoomSnapshot, RoomTimelineContent, RoomTimelineEntry, RoomUpdate,
@@ -154,6 +154,7 @@ pub struct App {
     peer_ids_by_user: HashMap<String, HashSet<String>>,
     connected_peer_ids: HashSet<String>,
     peer_connection_details: HashMap<String, (bool, u64)>,
+    peer_health: HashMap<String, PeerHealth>,
     room_timeline: Vec<RoomTimelineEntry>,
     peer_offers: Vec<RoomFileOffer>,
     room_events: Option<broadcast::Receiver<RoomUpdate>>,
@@ -214,6 +215,7 @@ impl Default for App {
             peer_ids_by_user: HashMap::new(),
             connected_peer_ids: HashSet::new(),
             peer_connection_details: HashMap::new(),
+            peer_health: HashMap::new(),
             room_timeline: Vec::new(),
             peer_offers: Vec::new(),
             room_events: None,
@@ -705,6 +707,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             state.peer_capabilities_by_id.clear();
             state.connected_peer_ids.clear();
             state.peer_connection_details.clear();
+            state.peer_health.clear();
             state.room_timeline.clear();
             state.peer_offers.clear();
             state.busy = true;
@@ -745,6 +748,8 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             state.room_members.clear();
             state.peer_ids_by_user.clear();
             state.connected_peer_ids.clear();
+            state.peer_connection_details.clear();
+            state.peer_health.clear();
             state.room_timeline.clear();
             state.peer_offers.clear();
             state.busy = true;
@@ -880,6 +885,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                     state.dht_errors = Some(handle.subscribe_errors());
                     state.blocked_peer_ids = handle.blocked_peer_ids();
                     state.peer_connection_details = handle.peer_connection_details();
+                    state.peer_health = handle.peer_health();
                     state.bootstrap_address_updates = Some(handle.subscribe_bootstrap_address());
                     state.dht_download_updates = Some(handle.subscribe_download_updates());
                     state.dht_transfer_updates = Some(handle.subscribe_transfer_updates());
@@ -1024,6 +1030,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                         state.peer_ids_by_user.clear();
                         state.peer_capabilities_by_id.clear();
                         state.peer_connection_details.clear();
+                        state.peer_health.clear();
                         state.room_timeline.clear();
                         state.peer_offers.clear();
                         state.room_id = room_id.clone();
@@ -1058,9 +1065,11 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 state.connected_peer_ids = dht.connected_peer_ids();
                 state.blocked_peer_ids = dht.blocked_peer_ids();
                 state.peer_connection_details = dht.peer_connection_details();
+                state.peer_health = dht.peer_health();
             } else {
                 state.connected_peer_ids.clear();
                 state.peer_connection_details.clear();
+                state.peer_health.clear();
             }
 
             let bootstrap_address = state.bootstrap_address_updates.as_ref()
@@ -1138,6 +1147,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 state.dht_offline = false;
                 state.connected_peer_ids.clear();
                 state.peer_connection_details.clear();
+                state.peer_health.clear();
                 state.bootstrap_address_copy_field.clear();
                 return show_alert(state, "Kademlia worker stopped", &error);
             }
@@ -1576,17 +1586,21 @@ fn chat_view(state: &App) -> Element<'_, Message> {
             MemberPresence::Unknown => "Matrix unknown",
         };
         let peer_ids = state.peer_ids_by_user.get(&member.user_id);
-        let p2p_connected = peer_ids.is_some_and(|peers| {
-            peers.iter().any(|peer_id| state.connected_peer_ids.contains(peer_id))
-        });
         let p2p_known = peer_ids.is_some_and(|peers| !peers.is_empty());
-        let p2p_status = if p2p_connected {
-            "P2P connected"
-        } else if p2p_known {
-            "P2P announced, not connected"
-        } else {
-            "P2P unknown"
-        };
+        let p2p_status = peer_ids
+            .and_then(|peers| peers.iter().find(|peer_id| state.connected_peer_ids.contains(*peer_id)))
+            .map(|peer_id| network_peer_status(state, peer_id))
+            .unwrap_or_else(|| {
+                if peer_ids.is_some_and(|peers| {
+                    !peers.is_empty() && peers.iter().all(|peer_id| state.blocked_peer_ids.contains(peer_id))
+                }) {
+                    "P2P BLOCKED".to_owned()
+                } else if p2p_known {
+                    "P2P announced, not connected".to_owned()
+                } else {
+                    "P2P unknown".to_owned()
+                }
+            });
         list.push(
             container(
                 column![
@@ -2042,7 +2056,7 @@ fn network_view(state: &App) -> Element<'_, Message> {
             column![
                 text("Network").size(25),
                 text(network_status).size(12),
-                text("Live peer and transport status · refreshes every 200 ms").size(10),
+                text("Live connection and libp2p ping health · refreshes every 200 ms").size(10),
                 text(relay_status).size(11),
             ].spacing(3),
             space().width(Length::Fill),
@@ -2057,8 +2071,12 @@ fn network_view(state: &App) -> Element<'_, Message> {
                 .on_input(Message::BootstrapAddressInputChanged).width(Length::Fill),
             button("Add peer").on_press_maybe((!state.bootstrap_address_input.trim().is_empty() && state.dht.is_some()).then_some(Message::AddBootstrapAddress)),
         ].spacing(8),
-        text(format!("Known room peers · {} · Connected · {} · Blocked · {}",
-            peers_count(&state.peer_ids_by_user), state.connected_peer_ids.len(), state.blocked_peer_ids.len())).size(12),
+        text(format!("Known room peers · {} · Connected · {} · Healthy · {} · Degraded · {} · Blocked · {}",
+            peers_count(&state.peer_ids_by_user),
+            state.connected_peer_ids.len(),
+            state.peer_health.values().filter(|health| health.status == PeerHealthStatus::Healthy).count(),
+            state.peer_health.values().filter(|health| health.status == PeerHealthStatus::Degraded).count(),
+            state.blocked_peer_ids.len())).size(12),
         text("Select a peer ID below to copy it. Blocking persists locally and suppresses future dials.").size(11),
         text_input("Selected Peer ID · select and copy", &state.selected_peer_id)
             .on_input(Message::SelectPeer),
@@ -2067,20 +2085,24 @@ fn network_view(state: &App) -> Element<'_, Message> {
         .width(Length::Fill).height(Length::Fill).into()
 }
 fn network_peer_status(state: &App, peer_id: &str) -> String {
-    if state.blocked_peer_ids.contains(peer_id) {
-        return "BLOCKED".to_owned();
-    }
-    if let Some((relayed, established_ms)) = state.peer_connection_details.get(peer_id) {
-        return format!(
-            "CONNECTED · {} · established in {established_ms} ms",
+    if state.blocked_peer_ids.contains(peer_id) { return "BLOCKED".to_owned(); }
+    if !state.connected_peer_ids.contains(peer_id) { return "ANNOUNCED · NOT CONNECTED".to_owned(); }
+
+    let route = state.peer_connection_details.get(peer_id)
+        .map(|(relayed, established_ms)| format!(
+            "{} · established in {established_ms} ms",
             if *relayed { "RELAYED" } else { "DIRECT" }
-        );
-    }
-    if state.connected_peer_ids.contains(peer_id) {
-        "CONNECTED".to_owned()
-    } else {
-        "ANNOUNCED · NOT CONNECTED".to_owned()
-    }
+        )).unwrap_or_else(|| "route pending".to_owned());
+    let health = match state.peer_health.get(peer_id) {
+        Some(health) => match health.status {
+            PeerHealthStatus::Checking => "CHECKING".to_owned(),
+            PeerHealthStatus::Healthy => format!("HEALTHY · RTT {} ms", health.last_rtt_ms.unwrap_or_default()),
+            PeerHealthStatus::Degraded => format!("DEGRADED · {} consecutive ping failures", health.consecutive_failures),
+            PeerHealthStatus::Unsupported => "PING UNSUPPORTED".to_owned(),
+        },
+        None => "CHECKING".to_owned(),
+    };
+    format!("CONNECTED · {route} · {health}")
 }
 
 fn network_relay_status(
@@ -2138,14 +2160,7 @@ fn diagnostics_report(state: &App) -> String {
         .flat_map(|(user_id, ids)| ids.iter().map(move |id| (user_id, id))).collect::<Vec<_>>();
     peers.sort_by(|a,b| a.1.cmp(b.1));
     for (user_id, peer_id) in peers {
-        let status = if state.blocked_peer_ids.contains(peer_id) { "blocked".to_owned() }
-            else if let Some((relayed, established_ms)) = state.peer_connection_details.get(peer_id) {
-                format!(
-                    "{} · connection established in {established_ms} ms",
-                    if *relayed { "relayed" } else { "direct" }
-                )
-            } else if state.connected_peer_ids.contains(peer_id) { "connected".to_owned() }
-            else { "announced".to_owned() };
+        let status = network_peer_status(state, peer_id);
         let caps = state.peer_capabilities_by_id.get(peer_id).map(|v| v.join(", ")).unwrap_or_default();
         report.push_str(&format!("{user_id} / {peer_id} / {status} / {caps}\n"));
     }
@@ -3003,12 +3018,12 @@ mod downloads_tests {
         assert_eq!(network_peer_status(&state, peer_id), "ANNOUNCED · NOT CONNECTED");
 
         state.connected_peer_ids.insert(peer_id.to_owned());
-        assert_eq!(network_peer_status(&state, peer_id), "CONNECTED");
+        assert_eq!(network_peer_status(&state, peer_id), "CONNECTED · route pending · CHECKING");
 
         state.peer_connection_details.insert(peer_id.to_owned(), (false, 27));
         assert_eq!(
             network_peer_status(&state, peer_id),
-            "CONNECTED · DIRECT · established in 27 ms"
+            "CONNECTED · DIRECT · established in 27 ms · CHECKING"
         );
 
         state.peer_connection_details.clear();
@@ -3017,6 +3032,25 @@ mod downloads_tests {
 
         state.blocked_peer_ids.insert(peer_id.to_owned());
         assert_eq!(network_peer_status(&state, peer_id), "BLOCKED");
+    }
+
+    #[test]
+    fn network_peer_status_reports_ping_health_transitions() {
+        let peer_id = "12D3KooWHealthPeer";
+        let mut state = App::default();
+        state.connected_peer_ids.insert(peer_id.to_owned());
+        state.peer_connection_details.insert(peer_id.to_owned(), (true, 42));
+        assert_eq!(network_peer_status(&state, peer_id), "CONNECTED · RELAYED · established in 42 ms · CHECKING");
+
+        state.peer_health.insert(peer_id.to_owned(), PeerHealth {
+            status: PeerHealthStatus::Healthy, last_rtt_ms: Some(18), consecutive_failures: 0,
+        });
+        assert_eq!(network_peer_status(&state, peer_id), "CONNECTED · RELAYED · established in 42 ms · HEALTHY · RTT 18 ms");
+
+        state.peer_health.insert(peer_id.to_owned(), PeerHealth {
+            status: PeerHealthStatus::Degraded, last_rtt_ms: Some(18), consecutive_failures: 2,
+        });
+        assert!(network_peer_status(&state, peer_id).contains("DEGRADED · 2 consecutive ping failures"));
     }
 
     #[test]

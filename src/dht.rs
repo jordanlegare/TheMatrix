@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use libp2p::{
-    Multiaddr, StreamProtocol, SwarmBuilder,
+    Multiaddr, StreamProtocol, SwarmBuilder, ping,
     identity::Keypair,
     autonat, dcutr, identify,
     kad::{self, store::{MemoryStore, RecordStore}},
@@ -52,6 +52,12 @@ const FALLBACK_SEND_COOLDOWN: Duration = Duration::from_secs(30);
 const FALLBACK_ACK_RETRY_DELAY: Duration = Duration::from_secs(10);
 const MAX_FALLBACK_ACKNOWLEDGEMENTS: usize = 10_000;
 const MAX_PROVIDER_DISCOVERY_QUERIES: usize = 32;
+// Keep admitted room peers and explicit local bootstraps available between transfers.
+// Membership, lease, room-switch, and block revocation paths close them immediately.
+const P2P_IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+const P2P_PING_INTERVAL: Duration = Duration::from_secs(15);
+const P2P_PING_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_REPORTED_PING_FAILURES: u8 = 2;
 
 /// Resolve the configured TCP/UDP listener port once at startup.
 pub fn configured_listen_port() -> u16 {
@@ -108,6 +114,7 @@ struct FileResponse {
 #[behaviour(to_swarm = "BehaviourEvent")]
 struct Behaviour {
     kademlia: kad::Behaviour<MemoryStore>,
+    ping: ping::Behaviour,
     file_transfer: request_response::json::Behaviour<FileRequest, FileResponse>,
     autonat: autonat::Behaviour,
     dcutr: dcutr::Behaviour,
@@ -120,6 +127,7 @@ struct Behaviour {
 #[derive(Debug)]
 enum BehaviourEvent {
     Kademlia(kad::Event),
+    Ping(ping::Event),
     FileTransfer(request_response::Event<FileRequest, FileResponse>),
     Autonat(autonat::Event),
     Dcutr(dcutr::Event),
@@ -133,6 +141,12 @@ enum BehaviourEvent {
 impl From<kad::Event> for BehaviourEvent {
     fn from(event: kad::Event) -> Self {
         Self::Kademlia(event)
+    }
+}
+
+impl From<ping::Event> for BehaviourEvent {
+    fn from(event: ping::Event) -> Self {
+        Self::Ping(event)
     }
 }
 
@@ -188,12 +202,46 @@ pub struct DhtHandle {
     connected_peer_ids: watch::Receiver<HashSet<String>>,
     blocked_peer_ids: watch::Receiver<HashSet<String>>,
     peer_connection_details: watch::Receiver<HashMap<String, (bool, u64)>>,
+    peer_health: watch::Receiver<HashMap<String, PeerHealth>>,
     download_updates: broadcast::Sender<String>,
     transfer_updates: transfer::TransferUpdateHub,
     seeded_files: watch::Receiver<HashMap<String, SeededFile>>,
 }
 
 /// Non-sensitive metadata for one encrypted provider snapshot currently being seeded.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PeerHealthStatus {
+    #[default]
+    Checking,
+    Healthy,
+    Degraded,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PeerHealth {
+    pub status: PeerHealthStatus,
+    pub last_rtt_ms: Option<u64>,
+    pub consecutive_failures: u8,
+}
+
+fn record_ping_success(health: &mut PeerHealth, rtt: Duration) {
+    health.status = PeerHealthStatus::Healthy;
+    health.last_rtt_ms = Some(rtt.as_millis().min(u128::from(u64::MAX)) as u64);
+    health.consecutive_failures = 0;
+}
+
+fn next_ping_failure_count(failures: &mut u8) -> bool {
+    *failures = (*failures).saturating_add(1);
+    *failures >= MAX_REPORTED_PING_FAILURES
+}
+
+fn record_ping_unsupported(health: &mut PeerHealth) {
+    if health.last_rtt_ms.is_none() && health.consecutive_failures == 0 {
+        health.status = PeerHealthStatus::Unsupported;
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeededFile {
     pub transfer_id: String,
@@ -250,6 +298,10 @@ impl DhtHandle {
     pub fn blocked_peer_ids(&self) -> HashSet<String> { self.blocked_peer_ids.borrow().clone() }
     pub fn peer_connection_details(&self) -> HashMap<String, (bool, u64)> {
         self.peer_connection_details.borrow().clone()
+    }
+
+    pub fn peer_health(&self) -> HashMap<String, PeerHealth> {
+        self.peer_health.borrow().clone()
     }
 
     pub fn subscribe_download_updates(&self) -> broadcast::Receiver<String> {
@@ -426,6 +478,7 @@ async fn start_worker(
     let (peer_ids_tx, peer_ids_rx) = watch::channel(HashSet::<String>::new());
     let (blocked_peer_ids_tx, blocked_peer_ids_rx) = watch::channel(HashSet::<String>::new());
     let (peer_connection_details_tx, peer_connection_details_rx) = watch::channel(HashMap::<String, (bool, u64)>::new());
+    let (peer_health_tx, peer_health_rx) = watch::channel(HashMap::<String, PeerHealth>::new());
     let (seeded_files_tx, seeded_files_rx) = watch::channel(HashMap::<String, SeededFile>::new());
     let (download_updates, _) = broadcast::channel::<String>(128);
     let transfer_updates = transfer::TransferUpdateHub::new(128);
@@ -439,6 +492,7 @@ async fn start_worker(
     let worker_network_status = network_tx.clone();
     let worker_connected_peers = peer_ids_tx.clone();
     let worker_connection_details = peer_connection_details_tx.clone();
+    let worker_peer_health = peer_health_tx.clone();
     let worker_bootstrap_address = bootstrap_tx.clone();
     let worker_transfer_updates = transfer_updates.clone();
     let worker_command_sender = tx.clone();
@@ -458,6 +512,7 @@ async fn start_worker(
                 connected_peer_ids_tx: peer_ids_tx,
                 blocked_peer_ids_tx,
                 peer_connection_details_tx,
+                peer_health_tx,
                 seeded_files_tx,
                 download_updates: worker_updates.clone(),
                 transfer_updates: worker_transfer_updates.clone(),
@@ -468,6 +523,7 @@ async fn start_worker(
             &worker_network_status,
             &worker_connected_peers,
             &worker_connection_details,
+            &worker_peer_health,
             &worker_bootstrap_address,
         );
         if let Err(error) = result {
@@ -487,6 +543,7 @@ async fn start_worker(
         connected_peer_ids: peer_ids_rx,
         blocked_peer_ids: blocked_peer_ids_rx,
         peer_connection_details: peer_connection_details_rx,
+        peer_health: peer_health_rx,
         download_updates,
         transfer_updates,
         seeded_files: seeded_files_rx,
@@ -497,11 +554,13 @@ fn clear_network_watch_state(
     network_available: &watch::Sender<bool>,
     connected_peer_ids: &watch::Sender<HashSet<String>>,
     peer_connection_details: &watch::Sender<HashMap<String, (bool, u64)>>,
+    peer_health: &watch::Sender<HashMap<String, PeerHealth>>,
     bootstrap_address: &watch::Sender<Option<String>>,
 ) {
     let _ = network_available.send(false);
     let _ = connected_peer_ids.send(HashSet::new());
     let _ = peer_connection_details.send(HashMap::new());
+    let _ = peer_health.send(HashMap::new());
     let _ = bootstrap_address.send(None);
 }
 
@@ -1258,6 +1317,7 @@ struct WorkerChannels {
     connected_peer_ids_tx: watch::Sender<HashSet<String>>,
     blocked_peer_ids_tx: watch::Sender<HashSet<String>>,
     peer_connection_details_tx: watch::Sender<HashMap<String, (bool, u64)>>,
+    peer_health_tx: watch::Sender<HashMap<String, PeerHealth>>,
     seeded_files_tx: watch::Sender<HashMap<String, SeededFile>>,
     download_updates: broadcast::Sender<String>,
     transfer_updates: transfer::TransferUpdateHub,
@@ -1564,6 +1624,7 @@ async fn run_node(
         connected_peer_ids_tx,
         blocked_peer_ids_tx,
         peer_connection_details_tx,
+        peer_health_tx,
         seeded_files_tx,
         download_updates,
         transfer_updates,
@@ -1661,6 +1722,7 @@ async fn run_node(
 
             Behaviour {
                 kademlia: kad::Behaviour::new(peer_id, MemoryStore::new(peer_id)),
+                ping: ping::Behaviour::new(ping::Config::new().with_interval(P2P_PING_INTERVAL).with_timeout(P2P_PING_TIMEOUT)),
                 file_transfer: request_response::json::Behaviour::<FileRequest, FileResponse>::new(
                     [
                         (
@@ -1691,6 +1753,9 @@ async fn run_node(
                 },
             }
         })?
+        .with_swarm_config(|config| {
+            config.with_idle_connection_timeout(P2P_IDLE_CONNECTION_TIMEOUT)
+        })
         .build();
 
     swarm.behaviour_mut().kademlia.set_mode(Some(kad::Mode::Client));
@@ -1885,6 +1950,8 @@ async fn run_node(
 
     let mut connected_peer_ids = HashSet::<String>::new();
     let mut peer_connection_details = HashMap::<String, (bool, u64)>::new();
+    let mut peer_health_by_id = HashMap::<String, PeerHealth>::new();
+    let mut ping_failures_by_connection = HashMap::<(libp2p::PeerId, ConnectionId), u8>::new();
     let mut peer_connection_routes =
         HashMap::<libp2p::PeerId, HashMap<ConnectionId, (bool, u64)>>::new();
     let mut peer_cache_timer = tokio::time::interval(Duration::from_secs(60));
@@ -1913,6 +1980,8 @@ async fn run_node(
                     &connected_peer_ids_tx,
                     &peer_connection_details_tx,
                 );
+                peer_health_by_id.retain(|peer_id, _| connected_peer_ids.contains(peer_id));
+                let _ = peer_health_tx.send(peer_health_by_id.clone());
             }
             _ = peer_cache_timer.tick() => {
                 let now = unix_time();
@@ -3663,6 +3732,7 @@ async fn run_node(
                             &network_available_tx,
                             &connected_peer_ids_tx,
                             &peer_connection_details_tx,
+                            &peer_health_tx,
                             &bootstrap_address_tx,
                         );
                         shutdown_ack = Some(completed);
@@ -3714,6 +3784,8 @@ async fn run_node(
                         }
                         let _ = network_available_tx.send(true);
                         connected_peer_ids.insert(peer_id.to_string());
+                        peer_health_by_id.entry(peer_id.to_string()).or_default();
+                        let _ = peer_health_tx.send(peer_health_by_id.clone());
                         let route_details = (endpoint.is_relayed(), established_in.as_millis() as u64);
                         let routes = peer_connection_routes.entry(peer_id).or_default();
                         routes.insert(connection_id, route_details);
@@ -3748,8 +3820,20 @@ async fn run_node(
                     libp2p::swarm::SwarmEvent::ConnectionClosed {
                         peer_id,
                         connection_id,
-                        ..
+                        endpoint,
+                        num_established,
+                        cause,
                     } => {
+                        // libp2p reports None for a clean active close (including
+                        // idle-timeout expiry); Some(cause) identifies a transport/
+                        // protocol failure. Keep this detail in the Activity log.
+                        tracing::info!(
+                            %peer_id,
+                            ?endpoint,
+                            num_established,
+                            ?cause,
+                            "P2P connection closed"
+                        );
                         let preferred = peer_connection_routes
                             .get_mut(&peer_id)
                             .and_then(|routes| {
@@ -3765,7 +3849,10 @@ async fn run_node(
                         let _ = peer_connection_details_tx.send(peer_connection_details.clone());
 
                         let still_connected = swarm.is_connected(&peer_id);
+                        ping_failures_by_connection.remove(&(peer_id, connection_id));
                         if !still_connected {
+                            peer_health_by_id.remove(&peer_id.to_string());
+                            let _ = peer_health_tx.send(peer_health_by_id.clone());
                             bootstrap_ids.retain(|known| *known != peer_id);
                             connected_peer_ids.remove(&peer_id.to_string());
                             peer_directory.mark_failed(&peer_id.to_string());
@@ -3780,6 +3867,42 @@ async fn run_node(
                     }
                     libp2p::swarm::SwarmEvent::NewListenAddr { address, .. } => {
                         info!(%address, "DHT transport is listening");
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Ping(event)) => {
+                        let peer_id = event.peer;
+                        let connection_id = event.connection;
+                        if !swarm.is_connected(&peer_id)
+                            || !peer_is_allowed_in_active_overlay(
+                                &peer_id, matrix.is_some(), &active_room_peer_ids, &peer_directory,
+                            )
+                        {
+                            continue;
+                        }
+                        let health = peer_health_by_id.entry(peer_id.to_string()).or_default();
+                        match event.result {
+                            Ok(rtt) => {
+                                ping_failures_by_connection.remove(&(peer_id, connection_id));
+                                record_ping_success(health, rtt);
+                                tracing::debug!(%peer_id, ?connection_id, ?rtt, "P2P libp2p ping succeeded");
+                            }
+                            Err(ping::Failure::Unsupported) => {
+                                ping_failures_by_connection.remove(&(peer_id, connection_id));
+                                record_ping_unsupported(health);
+                                tracing::info!(%peer_id, ?connection_id, "peer does not support libp2p ping; retaining connection");
+                            }
+                            Err(error) => {
+                                let failures = ping_failures_by_connection.entry((peer_id, connection_id)).or_default();
+                                let close = next_ping_failure_count(failures);
+                                health.status = PeerHealthStatus::Degraded;
+                                health.consecutive_failures = *failures;
+                                tracing::warn!(%peer_id, ?connection_id, consecutive_failures = *failures, %error, "P2P health check failed");
+                                if close {
+                                    tracing::warn!(%peer_id, ?connection_id, "closing unresponsive P2P connection after consecutive health-check failures");
+                                    let _ = swarm.close_connection(connection_id);
+                                }
+                            }
+                        }
+                        let _ = peer_health_tx.send(peer_health_by_id.clone());
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Identify(event)) => {
                         if let identify::Event::Received { info, .. } = *event {
@@ -6211,14 +6334,23 @@ mod tests {
         let (peer_ids_tx, peer_ids_rx) = watch::channel(HashSet::from(["peer-a".to_owned()]));
         let (details_tx, details_rx) =
             watch::channel(HashMap::from([("peer-a".to_owned(), (true, 42))]));
+        let (health_tx, health_rx) = watch::channel(HashMap::from([(
+            "peer-a".to_owned(),
+            PeerHealth {
+                status: PeerHealthStatus::Healthy,
+                last_rtt_ms: Some(18),
+                consecutive_failures: 0,
+            },
+        )]));
         let (address_tx, address_rx) =
             watch::channel(Some("/ip4/192.0.2.1/tcp/4001".to_owned()));
 
-        clear_network_watch_state(&network_tx, &peer_ids_tx, &details_tx, &address_tx);
+        clear_network_watch_state(&network_tx, &peer_ids_tx, &details_tx, &health_tx, &address_tx);
 
         assert!(!*network_rx.borrow());
         assert!(peer_ids_rx.borrow().is_empty());
         assert!(details_rx.borrow().is_empty());
+        assert!(health_rx.borrow().is_empty());
         assert!(address_rx.borrow().is_none());
     }
 
@@ -6300,6 +6432,34 @@ mod tests {
             ]),
         );
         let _ = tokio::fs::remove_dir_all(directory_path).await;
+    }
+
+    #[test]
+    fn peer_health_success_resets_prior_failures() {
+        let mut health = PeerHealth { status: PeerHealthStatus::Degraded, last_rtt_ms: Some(99), consecutive_failures: 1 };
+        record_ping_success(&mut health, Duration::from_millis(37));
+        assert_eq!(health.status, PeerHealthStatus::Healthy);
+        assert_eq!(health.last_rtt_ms, Some(37));
+        assert_eq!(health.consecutive_failures, 0);
+    }
+
+    #[test]
+    fn health_check_requires_multiple_reported_failures_before_retiring_connection() {
+        let mut failures = 0;
+        assert!(!next_ping_failure_count(&mut failures));
+        assert_eq!(failures, 1);
+        assert!(next_ping_failure_count(&mut failures));
+        assert_eq!(failures, MAX_REPORTED_PING_FAILURES);
+    }
+
+    #[test]
+    fn unsupported_ping_does_not_downgrade_an_already_healthy_peer() {
+        let mut health = PeerHealth::default();
+        record_ping_unsupported(&mut health);
+        assert_eq!(health.status, PeerHealthStatus::Unsupported);
+        record_ping_success(&mut health, Duration::from_millis(19));
+        record_ping_unsupported(&mut health);
+        assert_eq!(health.status, PeerHealthStatus::Healthy);
     }
 
     #[tokio::test]
