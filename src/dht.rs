@@ -2024,6 +2024,7 @@ async fn run_node(
                         relay_reservations: &mut relay_reservations,
                     }).withdraw_room_peer(peer_id);
                     if removed {
+                        info!(%peer_id, "Matrix peer announcement lease expired; revoking peer route");
                         expired_peer_ids.push(peer_id);
                         active_room_peer_ids.remove(&peer_id);
                         active_room_peer_owners.remove(&peer_id);
@@ -3241,6 +3242,11 @@ async fn run_node(
                                         relay_reservations: &mut relay_reservations,
                                     }).withdraw_room_peer(peer_id);
                                     if removed {
+                                        info!(
+                                            %peer_id,
+                                            %room_id,
+                                            "peer absent from selected Matrix room snapshot; revoking stale route"
+                                        );
                                         connected_peer_ids.remove(&peer_id.to_string());
                                         peer_connection_details.remove(&peer_id.to_string());
                                         removed_connection = true;
@@ -3439,6 +3445,13 @@ async fn run_node(
                                             let _ = completed.send(());
                                             continue;
                                         }
+                                        info!(
+                                            %room_id,
+                                            %peer_id,
+                                            sender = %announcement.matrix_user_id,
+                                            issued_at = announcement.issued_at,
+                                            "received signed Matrix peer withdrawal"
+                                        );
                                         active_room_peer_ids.remove(&peer_id);
                                         active_room_peer_owners.remove(&peer_id);
                                         active_room_announcements.remove(&peer_id);
