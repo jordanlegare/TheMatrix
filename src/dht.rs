@@ -1541,6 +1541,7 @@ impl BootstrapRouting<'_> {
             }
         }
         self.swarm.behaviour_mut().kademlia.remove_peer(&peer_id);
+        info!(%peer_id, "revoking Matrix room peer admission and closing its P2P connections");
         if let Some(admission) = self.swarm.behaviour_mut().peer_admission.as_mut() {
             admission.disallow_peer(peer_id);
         }
@@ -3888,6 +3889,7 @@ async fn run_node(
                         // identifies an error. Keep this detail in the Activity log.
                         tracing::info!(
                             %peer_id,
+                            %connection_id,
                             ?endpoint,
                             num_established,
                             ?cause,
@@ -3968,9 +3970,10 @@ async fn run_node(
                         let _ = peer_health_tx.send(peer_health_by_id.clone());
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Identify(event)) => {
-                        if let identify::Event::Received { peer_id, info, .. } = *event {
+                        if let identify::Event::Received { peer_id, connection_id, info } = *event {
                             info!(
                                 %peer_id,
+                                %connection_id,
                                 agent_version = %info.agent_version,
                                 protocol_version = %info.protocol_version,
                                 protocols = ?info.protocols,
