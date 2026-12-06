@@ -395,7 +395,7 @@ impl ProductionWorkerProcess {
 
     async fn send(&mut self, message: Value) -> Result<()> {
         let mut encoded = serde_json::to_vec(&message)?;
-        encoded.push(b'\\n');
+        encoded.push(b'\n');
         timeout(Duration::from_secs(10), async {
             self.stdin.write_all(&encoded).await?;
             self.stdin.flush().await
