@@ -6,6 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use futures::StreamExt;
 use matrix_sdk::{
     Client, RoomMemberships,
     authentication::matrix::MatrixSession,
@@ -434,6 +435,12 @@ impl MatrixController {
             },
         );
 
+        // Subscribe before starting sync so no room-key notification is lost.
+        // The SDK can decrypt a timeline event after the original sync callback
+        // has already run; it updates the event cache, but does not replay normal
+        // SyncRoomMessageEvent handlers for that recovered event.
+        let mut room_keys_stream = client.encryption().room_keys_received_stream().await;
+
         let sync_client = client.clone();
         tokio::spawn(async move {
             if let Err(sync_error) = sync_client.sync(SyncSettings::default()).await {
@@ -442,7 +449,7 @@ impl MatrixController {
         });
 
         info!(user = ?client.user_id(), "Matrix session is connected");
-        Ok(Self {
+        let controller = Self {
             client,
             room_id,
             authorized_users,
@@ -457,7 +464,63 @@ impl MatrixController {
             tracker_update_lock,
             data_dir,
             downloads_dir,
-        })
+        };
+
+        if let Some(mut room_keys) = room_keys_stream.take() {
+            let key_controller = controller.clone();
+            tokio::spawn(async move {
+                while let Some(update) = room_keys.next().await {
+                    let selected_room = key_controller.active_room_id();
+                    let (should_replay, received_key_count) = match update {
+                        Ok(keys) => {
+                            let matching = keys.iter().filter(|key| {
+                                selected_room.as_deref() == Some(key.room_id.as_str())
+                            }).count();
+                            (matching > 0, matching)
+                        }
+                        Err(error) => {
+                            warn!(%error, "Matrix room-key notification stream lagged; reconciling current room history");
+                            (true, 0)
+                        }
+                    };
+                    if !should_replay {
+                        continue;
+                    }
+                    let Some(room_id) = selected_room else {
+                        continue;
+                    };
+
+                    // Let the SDK persist the received key and finish its own
+                    // event-cache redecryption before fetching room history again.
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    if key_controller.active_room_id().as_deref() != Some(room_id.as_str()) {
+                        continue;
+                    }
+                    let targets_available = key_controller.dht_announcement_targets
+                        .read()
+                        .map(|targets| targets.is_some())
+                        .unwrap_or(false);
+                    if !targets_available {
+                        // DHT startup performs its own authoritative room replay
+                        // after installing the bridge.
+                        continue;
+                    }
+
+                    info!(
+                        %room_id,
+                        received_key_count,
+                        "Matrix room key arrived; replaying peer announcements to recover delayed decryption"
+                    );
+                    if let Err(error) = key_controller.replay_dht_announcements().await {
+                        warn!(%error, %room_id, "could not replay Matrix peer announcements after receiving a room key");
+                    }
+                }
+            });
+        } else {
+            warn!("Matrix room-key notifications are unavailable; delayed peer-announcement recovery is disabled");
+        }
+
+        Ok(controller)
     }
 
     pub fn user_id(&self) -> String {
@@ -1033,6 +1096,8 @@ impl MatrixController {
         let mut peer_ids_by_user: HashMap<String, HashSet<String>> = HashMap::new();
         let mut latest_announcement_issued_at_by_user: HashMap<String, HashMap<String, u64>> =
             HashMap::new();
+        let mut verified_peer_state_count = 0usize;
+        let mut skipped_peer_sender_count = 0usize;
         let mut replayed_offers = Vec::new();
         let mut replayed_fallback_requests = Vec::new();
         let mut replayed_fallback_completions = Vec::new();
@@ -1061,12 +1126,14 @@ impl MatrixController {
                 if !joined_users.contains(&user_id)
                     || !allowed_users.get(&user_id).copied().unwrap_or(false)
                 {
+                    skipped_peer_sender_count += 1;
                     continue;
                 }
                 let body = original.content.body();
                 if let Some(announcement) =
                     discovery::verify_announcement_details(body, &user_id)
                 {
+                    verified_peer_state_count += 1;
                     if !seen_peers.insert(announcement.peer_id.clone()) {
                         continue;
                     }
@@ -1112,6 +1179,17 @@ impl MatrixController {
             }
             cursor = Some(next_cursor);
         }
+
+        info!(
+            %room_id,
+            joined_users = joined_users.len(),
+            authorized_users = allowed_users.values().filter(|approved| **approved).count(),
+            verified_peer_states = verified_peer_state_count,
+            unique_peer_states = seen_peers.len(),
+            active_peer_announcements = announcements.len(),
+            skipped_unjoined_or_unauthorized_senders = skipped_peer_sender_count,
+            "replayed Matrix room peer announcements"
+        );
 
         // The pages were read newest-first. Keep the inventory in chronological
         // order so later live offers can evict the oldest entries from its front.

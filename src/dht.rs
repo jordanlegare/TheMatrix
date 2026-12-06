@@ -3264,13 +3264,30 @@ async fn run_node(
                                         swarm: &mut swarm,
                                         peer_directory: &mut peer_directory,
                                         bootstrap_ids: &mut bootstrap_ids,
-                                            dialing_peer_ids: &mut dialing_peer_ids,
+                                        dialing_peer_ids: &mut dialing_peer_ids,
                                         bootstrap_addresses: &mut bootstrap_addresses,
                                         relay_addresses: &mut relay_addresses,
                                         relay_reservations: &mut relay_reservations,
                                     }).replace_room_announcement(&announcement, now);
-                                    if let Some(peer_id) = applied.ok().flatten() {
-                                        active_room_peer_ids.insert(peer_id);
+                                    match applied {
+                                        Ok(Some(peer_id)) => {
+                                            active_room_peer_ids.insert(peer_id);
+                                        }
+                                        Ok(None) => {
+                                            tracing::debug!(
+                                                peer_id = %announcement.peer_id,
+                                                sender = %announcement.matrix_user_id,
+                                                "verified Matrix room peer announcement did not produce an active route"
+                                            );
+                                        }
+                                        Err(error) => {
+                                            warn!(
+                                                %error,
+                                                peer_id = %announcement.peer_id,
+                                                sender = %announcement.matrix_user_id,
+                                                "could not apply verified Matrix room peer announcement"
+                                            );
+                                        }
                                     }
                                 }
 
@@ -3397,11 +3414,24 @@ async fn run_node(
                                             relay_addresses: &mut relay_addresses,
                                             relay_reservations: &mut relay_reservations,
                                         }).replace_room_announcement(&announcement, unix_time());
-                                        if let Some(peer_id) = applied.ok().flatten() {
-                                            active_room_peer_ids.insert(peer_id);
-                                            if let Err(error) = peer_directory.save().await {
-                                                warn!(%error, "could not persist a live Matrix peer announcement");
+                                        match applied {
+                                            Ok(Some(peer_id)) => {
+                                                active_room_peer_ids.insert(peer_id);
+                                                if let Err(error) = peer_directory.save().await {
+                                                    warn!(%error, "could not persist a live Matrix peer announcement");
+                                                }
                                             }
+                                            Ok(None) => tracing::debug!(
+                                                %peer_id,
+                                                sender = %announcement.matrix_user_id,
+                                                "live Matrix peer announcement did not produce an active route"
+                                            ),
+                                            Err(error) => warn!(
+                                                %error,
+                                                %peer_id,
+                                                sender = %announcement.matrix_user_id,
+                                                "could not apply live Matrix peer announcement"
+                                            ),
                                         }
                                     }
                                     discovery::AnnouncementKind::Withdraw => {
