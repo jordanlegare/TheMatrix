@@ -326,7 +326,7 @@ mod tests {
 
     #[test]
     fn omitted_fields_in_existing_config_use_registered_defaults() {
-        let config: AppConfig = toml::from_str("[network]\\nlisten_port = 4500\\n")
+        let config: AppConfig = toml::from_str("[network]\nlisten_port = 4500\n")
             .expect("partial config should inherit defaults");
         assert_eq!(config.network.listen_port, 4500);
         assert_eq!(config.network.max_idle_room_peer_connections, 32);
