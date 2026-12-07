@@ -86,6 +86,7 @@ pub enum Message {
     DownloadCancelled { transfer_id: String, result: Result<bool, String> },
     StopSeeding(String),
     ProviderSearchQueued(Result<(), String>),
+    RoomSeedInventoryRefreshFinished(Result<(), String>),
     DownloadRequested(Result<(), String>),
     SeedingStopped { transfer_id: String, result: Result<bool, String> },
     SelectPeer(String),
@@ -393,7 +394,7 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
                     close_task,
                     Task::perform(
                         async move { dht.refresh_room_seed_inventory().await.map_err(|error| format!("{error:#}")) },
-                        Message::ProviderSearchQueued,
+                        Message::RoomSeedInventoryRefreshFinished,
                     ),
                 ]);
             }
@@ -509,7 +510,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 if let Some(dht) = state.dht.clone() {
                     tasks.push(Task::perform(
                         async move { dht.refresh_room_seed_inventory().await.map_err(|error| format!("{error:#}")) },
-                        Message::ProviderSearchQueued,
+                        Message::RoomSeedInventoryRefreshFinished,
                     ));
                 } else {
                     state.set_status("P2P is offline. Live room seed inventory is unavailable until the P2P worker connects.".to_owned());
@@ -579,6 +580,11 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         Message::ProviderSearchQueued(result) => {
             if let Err(error) = result {
                 return show_alert(state, "Could not search for file providers", &error);
+            }
+        }
+        Message::RoomSeedInventoryRefreshFinished(result) => {
+            if let Err(error) = result {
+                return show_alert(state, "Could not refresh the live room seed inventory", &error);
             }
         }
         Message::DownloadRequested(result) => match result {
