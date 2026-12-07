@@ -13,7 +13,6 @@ use iced::{
 };
 use tokio::sync::{broadcast, watch};
 
-const MAX_ROOM_OFFER_INVENTORY: usize = 2_500;
 const MAX_AUTOMATIC_PROVIDER_SEARCHES: usize = 32;
 const MAX_EVENT_LOG_ENTRIES: usize = 2_000;
 
@@ -55,6 +54,7 @@ pub enum WindowKind {
     Alert,
     Network,
     Downloads,
+    Swarm,
 }
 
 #[derive(Debug, Clone)]
@@ -75,6 +75,9 @@ pub enum Message {
     CloseNetwork,
     OpenDownloads,
     CloseDownloads,
+    OpenSwarm,
+    CloseSwarm,
+    SwarmSearchChanged(String),
     ToggleDownloadsFullscreen,
     SearchProviders(String),
     RequestDownload(String),
@@ -188,6 +191,8 @@ pub struct App {
     alert_window: Option<window::Id>,
     network_window: Option<window::Id>,
     downloads_window: Option<window::Id>,
+    swarm_window: Option<window::Id>,
+    swarm_search: String,
     downloads_fullscreen: bool,
     transfer_started_at: HashMap<String, (Instant, u64)>,
     dht_starting: bool,
@@ -252,6 +257,8 @@ impl Default for App {
             alert_window: None,
             network_window: None,
             downloads_window: None,
+            swarm_window: None,
+            swarm_search: String::new(),
             downloads_fullscreen: false,
             transfer_started_at: HashMap::new(),
             dht_starting: false,
@@ -334,6 +341,7 @@ pub fn title(state: &App, id: window::Id) -> String {
         Some(WindowKind::Alert) => "TheMatrix — Activity log".to_owned(),
         Some(WindowKind::Network) => "TheMatrix — Network".to_owned(),
         Some(WindowKind::Downloads) => "TheMatrix — Downloads".to_owned(),
+        Some(WindowKind::Swarm) => "TheMatrix — Room swarm".to_owned(),
         None => "TheMatrix".to_owned(),
     }
 }
@@ -357,6 +365,7 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
                     state.downloads_window = Some(id);
                     state.downloads_fullscreen = false;
                 }
+                WindowKind::Swarm => state.swarm_window = Some(id),
             }
             let close_task = if let Some(previous_window) = close_after {
                 window::close(previous_window)
@@ -377,7 +386,7 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
                 state.set_status("Automatically accepted a Matrix room invitation.".to_owned());
                 return Task::batch(vec![close_task, load_room_snapshot(state)]);
             }
-            if kind == WindowKind::Downloads
+            if matches!(kind, WindowKind::Downloads | WindowKind::Swarm)
                 && let Some(dht) = state.dht.clone()
             {
                 // Scan again after the window exists so offers arriving between the
@@ -408,6 +417,7 @@ pub fn update(state: &mut App, message: Message) -> Task<Message> {
                 state.downloads_window = None;
                 state.downloads_fullscreen = false;
             }
+            if state.swarm_window == Some(id) { state.swarm_window = None; }
             if state.windows.is_empty() {
                 tracing::warn!(
                     shutting_down = state.shutting_down,
@@ -479,6 +489,27 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         Message::CloseDownloads => {
             if let Some(id) = state.downloads_window { return window::close(id); }
         }
+        Message::OpenSwarm => {
+            let mut tasks = Vec::new();
+            let already_open = state.swarm_window.is_some();
+            if !already_open {
+                tasks.push(open_window(WindowKind::Swarm, None));
+            }
+            // WindowOpened performs the initial scan. Reusing this action while
+            // the catalogue is visible is an explicit availability refresh.
+            if already_open {
+                if let Some(dht) = state.dht.clone() {
+                    tasks.extend(provider_discovery_tasks(dht, p2p_offers(state)));
+                } else {
+                    state.set_status("P2P is offline. Room offers are shown, but provider discovery requires a running P2P worker.".to_owned());
+                }
+            }
+            return Task::batch(tasks);
+        }
+        Message::CloseSwarm => {
+            if let Some(id) = state.swarm_window { return window::close(id); }
+        }
+        Message::SwarmSearchChanged(query) => state.swarm_search = query,
         Message::ToggleDownloadsFullscreen => {
             if let Some(id) = state.downloads_window {
                 state.downloads_fullscreen = !state.downloads_fullscreen;
@@ -1537,6 +1568,7 @@ pub fn view(state: &App, window_id: window::Id) -> Element<'_, Message> {
         Some(WindowKind::Alert) => alert_view(state),
         Some(WindowKind::Network) => network_view(state),
         Some(WindowKind::Downloads) => downloads_view(state),
+        Some(WindowKind::Swarm) => swarm_view(state),
         None => column![text("Window unavailable")].into()
     };
     content.map(move |message| Message::Ui(window_id, Box::new(message)))
@@ -2374,11 +2406,10 @@ fn upsert_room_offer(offers: &mut Vec<RoomFileOffer>, item: RoomFileOffer) -> bo
     if offers.iter().any(|existing| existing.offer.transfer_id == item.offer.transfer_id) {
         return false;
     }
+    // Keep the complete authorized room offer history. The old fixed 2,500
+    // item truncation hid older files even though Matrix history had replayed
+    // them and their P2P provider records could still be live.
     offers.push(item);
-    if offers.len() > MAX_ROOM_OFFER_INVENTORY {
-        let excess = offers.len() - MAX_ROOM_OFFER_INVENTORY;
-        offers.drain(0..excess);
-    }
     true
 }
 
@@ -2919,6 +2950,7 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                 column![
                     row![
                         button("Refresh peers").on_press(Message::OpenDownloads),
+                        button("Browse swarm").on_press(Message::OpenSwarm),
                         button(if state.downloads_fullscreen { "Exit full screen" } else { "Full screen" })
                             .on_press(Message::ToggleDownloadsFullscreen),
                     ]
@@ -2996,6 +3028,148 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
     .into()
 }
 
+
+/// A dedicated catalogue of files offered by members authorized in the
+/// currently selected Matrix room. Matrix supplies the room-scoped manifest
+/// and authorization; provider lookup and file bytes remain on libp2p.
+fn swarm_view(state: &App) -> Element<'_, Message> {
+    let query = state.swarm_search.trim().to_lowercase();
+    let offers = state.peer_offers.iter().rev().filter(|item| {
+        query.is_empty()
+            || item.offer.filename.to_lowercase().contains(&query)
+            || item.sender.to_lowercase().contains(&query)
+            || item.offer.transfer_id.to_lowercase().contains(&query)
+    }).collect::<Vec<_>>();
+    let rows = offers.iter().fold(column![], |list, item| {
+        let offer = &item.offer;
+        let progress = state.transfer_queue.iter()
+            .find(|entry| entry.transfer_id == offer.transfer_id);
+        let mut providers = state.provider_peers_by_transfer
+            .get(&offer.transfer_id)
+            .cloned()
+            .unwrap_or_default();
+        providers.retain(|peer| !state.blocked_peer_ids.contains(peer));
+        providers.sort();
+        providers.dedup();
+        let provider_count = state.provider_peers_by_transfer
+            .contains_key(&offer.transfer_id)
+            .then_some(providers.len())
+            .or_else(|| progress.and_then(|entry| entry.provider_count));
+        let connected_count = providers.iter()
+            .filter(|peer| state.connected_peer_ids.contains(*peer))
+            .count();
+        let availability = match provider_count {
+            Some(0) => "No provider records found".to_owned(),
+            Some(count) => format!(
+                "{count} seeder(s) discovered · {connected_count} currently connected"
+            ),
+            None => "Availability not checked yet".to_owned(),
+        };
+        let provider_labels = if providers.is_empty() {
+            "Seeder identities appear after Kademlia discovery.".to_owned()
+        } else {
+            providers.iter()
+                .map(|peer| swarm_provider_label(state, peer))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        };
+        let phase = progress.map(|entry| entry.phase);
+        let downloaded = phase == Some(TransferPhase::Complete);
+        let active = phase.is_some_and(is_active_transfer_phase);
+        let action: Element<'_, Message> = if downloaded {
+            text("Already downloaded").size(11).into()
+        } else if active {
+            text("Download in progress").size(11).into()
+        } else {
+            button("Download via P2P")
+                .on_press(Message::RequestDownload(offer.transfer_id.clone()))
+                .into()
+        };
+        let search: Element<'_, Message> = if downloaded || active {
+            space().width(Length::Fixed(0.0)).into()
+        } else {
+            button("Find seeders")
+                .on_press(Message::SearchProviders(offer.transfer_id.clone()))
+                .into()
+        };
+        list.push(
+            container(
+                row![
+                    column![
+                        text(offer.filename.clone()).size(14),
+                        text(format!(
+                            "Offered by {} · {} · {}",
+                            item.sender,
+                            format_bytes(offer.total_bytes),
+                            availability,
+                        )).size(10),
+                        text(provider_labels).size(10),
+                    ]
+                    .spacing(5)
+                    .width(Length::Fill),
+                    column![search, action].spacing(6),
+                ]
+                .spacing(12)
+                .align_y(iced::Alignment::Center)
+                .width(Length::Fill),
+            )
+            .padding(13)
+            .width(Length::Fill)
+            .style(container::rounded_box),
+        )
+    });
+    let content: Element<'_, Message> = if offers.is_empty() {
+        container(
+            column![
+                text("No room-shared files found").size(15),
+                text("Files advertised by authorized members of the selected Matrix room will appear here.").size(11),
+            ]
+            .spacing(6)
+            .align_x(iced::Alignment::Center)
+            .width(Length::Fill),
+        )
+        .padding(24)
+        .width(Length::Fill)
+        .style(container::rounded_box)
+        .into()
+    } else {
+        rows.into()
+    };
+    let connected = state.connected_peer_ids.len();
+    container(
+        column![
+            row![
+                column![
+                    text("Room swarm downloads").size(25),
+                    text("Browse every file offer known from authorized members of the selected Matrix room. Seeder discovery and file transfers use P2P; nothing downloads until you choose it.").size(11),
+                    row![
+                        text(format!("{} room offers", offers.len())).size(10),
+                        text(format!("{connected} P2P peers connected")).size(10),
+                    ].spacing(12),
+                ]
+                .spacing(6)
+                .width(Length::Fill),
+                column![
+                    button("Refresh availability").on_press(Message::OpenSwarm),
+                    button("Close").on_press(Message::CloseSwarm),
+                ].spacing(7),
+            ]
+            .spacing(14)
+            .align_y(iced::Alignment::Center),
+            text_input("Filter files, room members, or transfer ID", &state.swarm_search)
+                .on_input(Message::SwarmSearchChanged),
+            scrollable(content).height(Length::Fill),
+        ]
+        .spacing(14)
+        .padding(20)
+        .width(Length::Fill)
+        .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
 fn alert_view(state: &App) -> Element<'_, Message> {
     let log_text = state
         .event_log
@@ -3059,10 +3233,11 @@ fn open_window(kind: WindowKind, close_after: Option<window::Id>) -> Task<Messag
         WindowKind::Alert => iced::Size::new(900.0, 700.0),
         WindowKind::Network => iced::Size::new(980.0, 760.0),
         WindowKind::Downloads => iced::Size::new(1040.0, 820.0),
+        WindowKind::Swarm => iced::Size::new(920.0, 760.0),
     };
     let (id, open) = window::open(window::Settings {
         size,
-        min_size: (kind == WindowKind::Downloads).then_some(iced::Size::new(640.0, 480.0)),
+        min_size: matches!(kind, WindowKind::Downloads | WindowKind::Swarm).then_some(iced::Size::new(640.0, 480.0)),
         resizable: true,
         ..window::Settings::default()
     });
@@ -3451,9 +3626,9 @@ mod downloads_tests {
     }
 
     #[test]
-    fn room_offer_inventory_keeps_a_bounded_recent_window() {
+    fn room_offer_inventory_retains_all_authorized_room_offers() {
         let mut offers = Vec::new();
-        for index in 0..=MAX_ROOM_OFFER_INVENTORY {
+        for index in 0..=2_500 {
             assert!(upsert_room_offer(
                 &mut offers,
                 RoomFileOffer {
@@ -3462,9 +3637,9 @@ mod downloads_tests {
                 },
             ));
         }
-        assert_eq!(offers.len(), MAX_ROOM_OFFER_INVENTORY);
-        assert!(!offers.iter().any(|item| item.offer.transfer_id == "offer-0"));
-        assert!(offers.iter().any(|item| item.offer.transfer_id == format!("offer-{MAX_ROOM_OFFER_INVENTORY}")));
+        assert_eq!(offers.len(), 2_501);
+        assert!(offers.iter().any(|item| item.offer.transfer_id == "offer-0"));
+        assert!(offers.iter().any(|item| item.offer.transfer_id == "offer-2500"));
     }
 
     #[test]
