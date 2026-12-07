@@ -56,7 +56,7 @@ const MAX_FALLBACK_ACKNOWLEDGEMENTS: usize = 10_000;
 const MAX_PROVIDER_DISCOVERY_QUERIES: usize = 32;
 // Keep a sparse, bounded set of idle room connections instead of building an
 // all-to-all mesh. File providers are dialed on demand by request-response.
-const MAX_ROOM_PEER_CONNECTIONS: usize = 32;
+const DEFAULT_ROOM_PEER_CONNECTIONS: usize = 32;
 const MAX_CONFIGURED_ACTIVE_DOWNLOADS: usize = 4_096;
 const MAX_CONFIGURED_QUEUED_DOWNLOADS: usize = 1_000_000;
 const MAX_RECONNECT_PEERS_PER_TICK: usize = 32;
@@ -123,6 +123,14 @@ fn configured_download_limit(name: &str, default: usize, maximum: usize) -> usiz
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|value| (1..=maximum).contains(value))
         .unwrap_or(default)
+}
+
+fn room_peer_connection_limit() -> usize {
+    configured_download_limit(
+        "THEMATRIX_MAX_IDLE_ROOM_PEER_CONNECTIONS",
+        DEFAULT_ROOM_PEER_CONNECTIONS,
+        MAX_CONFIGURED_ACTIVE_DOWNLOADS,
+    )
 }
 
 fn active_p2p_download_limit() -> usize {
@@ -1598,7 +1606,7 @@ impl BootstrapRouting<'_> {
                 }
             }
             if !self.relay_reservations.contains(&peer_id)
-                && self.relay_reservations.len() < MAX_ROOM_PEER_CONNECTIONS
+                && self.relay_reservations.len() < room_peer_connection_limit()
             {
                 match self.swarm.listen_on(relay_address.with(Protocol::P2pCircuit)) {
                     Ok(listener_id) => {
