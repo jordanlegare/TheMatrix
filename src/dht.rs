@@ -111,8 +111,10 @@ fn kademlia_memory_store(peer_id: libp2p::PeerId) -> MemoryStore {
     // TheMatrix already persists its provider catalogue and snapshots on disk;
     // keep every locally seeded content key advertisable instead of imposing
     // a second, unrelated in-memory ceiling.
-    let mut config = kad::store::MemoryStoreConfig::default();
-    config.max_provided_keys = usize::MAX;
+    let config = kad::store::MemoryStoreConfig {
+        max_provided_keys: usize::MAX,
+        ..Default::default()
+    };
     MemoryStore::with_config(peer_id, config)
 }
 
