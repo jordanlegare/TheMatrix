@@ -2167,8 +2167,16 @@ async fn independent_processes_recover_via_alternate_relay_after_active_relay_lo
     remote_peer.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
 
     private_peer.send(json!({"command":"reserve_relay","address":address_a})).await?;
-    private_peer.wait_for(Duration::from_secs(30), |event| event["type"] == "reservation_accepted" && event["relay_peer_id"] == relay_a_id)
-        .await.context("private peer did not reserve the primary relay")?;
+    if let Err(error) = private_peer.wait_for(Duration::from_secs(30), |event| {
+        event["type"] == "reservation_accepted" && event["relay_peer_id"] == relay_a_id
+    }).await {
+        bail!(
+            "private peer did not reserve the primary relay: {error:#}; private_peer_events={:?}; relay_a_events={:?}; relay_b_events={:?}",
+            private_peer.event_history(),
+            relay_a.event_history(),
+            relay_b.event_history(),
+        );
+    }
     private_peer.send(json!({"command":"reserve_relay","address":address_b})).await?;
     private_peer.wait_for(Duration::from_secs(30), |event| event["type"] == "reservation_accepted" && event["relay_peer_id"] == relay_b_id)
         .await.context("private peer did not retain an alternate relay reservation")?;
