@@ -3729,16 +3729,16 @@ async fn run_node(
                             discovery::RoomPeerUpdate::RefreshInventory { room_id, completed } => {
                                 if active_room_id.as_deref() == Some(room_id.as_str()) {
                                     schedule_room_seed_inventory_refresh(
-                            &mut swarm,
-                            &active_room_peer_ids,
-                            &bootstrap_addresses,
-                            &mut pending_seed_inventory_requests,
-                            &mut refreshing_seed_inventory_peers,
-                            &mut queued_seed_inventory_peers,
-                            &mut queued_seed_inventory_peer_ids,
-                            &mut inventory_probe_peer_ids,
-                            &mut dialing_peer_ids,
-                        );
+                                        &mut swarm,
+                                        &active_room_peer_ids,
+                                        &bootstrap_addresses,
+                                        &mut pending_seed_inventory_requests,
+                                        &mut refreshing_seed_inventory_peers,
+                                        &mut queued_seed_inventory_peers,
+                                        &mut queued_seed_inventory_peer_ids,
+                                        &mut inventory_probe_peer_ids,
+                                        &mut dialing_peer_ids,
+                                    );
                                     publish_room_seed_inventory(
                                         &room_seed_inventory_tx,
                                         &room_seed_inventory_by_peer,
@@ -4073,16 +4073,16 @@ async fn run_node(
                                     &active_room_peer_ids,
                                 );
                                 schedule_room_seed_inventory_refresh(
-                            &mut swarm,
-                            &active_room_peer_ids,
-                            &bootstrap_addresses,
-                            &mut pending_seed_inventory_requests,
-                            &mut refreshing_seed_inventory_peers,
-                            &mut queued_seed_inventory_peers,
-                            &mut queued_seed_inventory_peer_ids,
-                            &mut inventory_probe_peer_ids,
-                            &mut dialing_peer_ids,
-                        );
+                                    &mut swarm,
+                                    &active_room_peer_ids,
+                                    &bootstrap_addresses,
+                                    &mut pending_seed_inventory_requests,
+                                    &mut refreshing_seed_inventory_peers,
+                                    &mut queued_seed_inventory_peers,
+                                    &mut queued_seed_inventory_peer_ids,
+                                    &mut inventory_probe_peer_ids,
+                                    &mut dialing_peer_ids,
+                                );
                                 if let Err(error) = peer_directory.save().await {
                                     warn!(%error, "could not persist the active Matrix room peer snapshot");
                                 }
@@ -4175,16 +4175,16 @@ async fn run_node(
                                             Ok(Some(peer_id)) => {
                                                 active_room_peer_ids.insert(peer_id);
                                                 schedule_room_seed_inventory_refresh(
-                            &mut swarm,
-                            &active_room_peer_ids,
-                            &bootstrap_addresses,
-                            &mut pending_seed_inventory_requests,
-                            &mut refreshing_seed_inventory_peers,
-                            &mut queued_seed_inventory_peers,
-                            &mut queued_seed_inventory_peer_ids,
-                            &mut inventory_probe_peer_ids,
-                            &mut dialing_peer_ids,
-                        );
+                                                    &mut swarm,
+                                                    &active_room_peer_ids,
+                                                    &bootstrap_addresses,
+                                                    &mut pending_seed_inventory_requests,
+                                                    &mut refreshing_seed_inventory_peers,
+                                                    &mut queued_seed_inventory_peers,
+                                                    &mut queued_seed_inventory_peer_ids,
+                                                    &mut inventory_probe_peer_ids,
+                                                    &mut dialing_peer_ids,
+                                                );
                                                 if let Err(error) = peer_directory.save().await {
                                                     warn!(%error, "could not persist a live Matrix peer announcement");
                                                 }
@@ -4800,14 +4800,14 @@ async fn run_node(
                                 refreshing_seed_inventory_peers.remove(&peer_id);
                                 pending_seed_inventory_requests.retain(|_, (peer, _)| *peer != peer_id);
                                 drive_room_seed_inventory_queue(
-                            &mut swarm,
-                            &active_room_peer_ids,
-                            &bootstrap_addresses,
-                            &mut queued_seed_inventory_peers,
-                            &mut queued_seed_inventory_peer_ids,
-                            &mut inventory_probe_peer_ids,
-                            &mut dialing_peer_ids,
-                        );
+                                    &mut swarm,
+                                    &active_room_peer_ids,
+                                    &bootstrap_addresses,
+                                    &mut queued_seed_inventory_peers,
+                                    &mut queued_seed_inventory_peer_ids,
+                                    &mut inventory_probe_peer_ids,
+                                    &mut dialing_peer_ids,
+                                );
                             }
                             // Fail active downloads over immediately when the last
                             // connection to a provider disappears. Do not wait for
@@ -5615,14 +5615,14 @@ async fn run_node(
                                                 }
                                             }
                                             drive_room_seed_inventory_queue(
-                            &mut swarm,
-                            &active_room_peer_ids,
-                            &bootstrap_addresses,
-                            &mut queued_seed_inventory_peers,
-                            &mut queued_seed_inventory_peer_ids,
-                            &mut inventory_probe_peer_ids,
-                            &mut dialing_peer_ids,
-                        );
+                                                &mut swarm,
+                                                &active_room_peer_ids,
+                                                &bootstrap_addresses,
+                                                &mut queued_seed_inventory_peers,
+                                                &mut queued_seed_inventory_peer_ids,
+                                                &mut inventory_probe_peer_ids,
+                                                &mut dialing_peer_ids,
+                                            );
                                         }
                                     } else {
                                         refreshing_seed_inventory_peers.remove(&peer);
@@ -5630,14 +5630,14 @@ async fn run_node(
                                             let _ = swarm.disconnect_peer_id(peer);
                                         }
                                         drive_room_seed_inventory_queue(
-                            &mut swarm,
-                            &active_room_peer_ids,
-                            &bootstrap_addresses,
-                            &mut queued_seed_inventory_peers,
-                            &mut queued_seed_inventory_peer_ids,
-                            &mut inventory_probe_peer_ids,
-                            &mut dialing_peer_ids,
-                        );
+                                            &mut swarm,
+                                            &active_room_peer_ids,
+                                            &bootstrap_addresses,
+                                            &mut queued_seed_inventory_peers,
+                                            &mut queued_seed_inventory_peer_ids,
+                                            &mut inventory_probe_peer_ids,
+                                            &mut dialing_peer_ids,
+                                        );
                                     }
                                 }
                             }
