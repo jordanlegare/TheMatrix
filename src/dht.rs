@@ -2186,6 +2186,7 @@ async fn run_node(
     pending_providers.sort_unstable();
     pending_providers.dedup();
     let mut pending_provider_queries: HashMap<kad::QueryId, (String, u8)> = HashMap::new();
+    let mut published_providers = HashSet::<(String, u8)>::new();
     let mut provider_retry_timer = tokio::time::interval(Duration::from_secs(30));
     provider_retry_timer.tick().await;
     let mut provided_files: HashMap<String, SharedFile> = restored_providers
@@ -2758,6 +2759,7 @@ async fn run_node(
                                 swarm.behaviour_mut().kademlia.stop_providing(
                                     &provider_key(&provider.0, provider.1),
                                 );
+                                published_providers.remove(&provider);
                             }
 
                             let _ = seeded_files_tx.send(
@@ -5097,6 +5099,7 @@ async fn run_node(
                         ..
                     })) => {
                         if let Some((digest, protocol_version)) = pending_provider_queries.remove(&id) {
+                            published_providers.insert((digest.clone(), protocol_version));
                             info!(%digest, protocol_version, "Kademlia provider announcement completed");
                             if server_mode && (nat_is_public || active_relay_address.is_some()) {
                                 publish_pending_providers(
@@ -5466,6 +5469,10 @@ async fn run_node(
                                     && !peer_directory.is_blocked(&peer.to_string())
                                 {
                                     let mut offers = provided_files.values()
+                                        .filter(|shared| published_providers.contains(&(
+                                            shared.offer.sha256.clone(),
+                                            shared.offer.protocol_version,
+                                        )))
                                         .map(|shared| shared.offer.clone())
                                         .collect::<Vec<_>>();
                                     offers.sort_by(|left, right| left.filename.cmp(&right.filename)
@@ -5503,7 +5510,6 @@ async fn run_node(
                                         }
                                         for mut offer in response.offers {
                                             if transfer::validate_file_offer(&offer).is_ok() {
-                                                offer.origin_room_id = active_room_id.clone();
                                                 entries.insert(offer.transfer_id.clone(), offer);
                                             }
                                         }
