@@ -1,0 +1,89 @@
+# TheMatrix runtime configuration
+#
+# This file is generated beside the TheMatrix executable the first time it runs.
+# It is the authoritative source for runtime settings; environment variables such
+# as THEMATRIX_LISTEN_PORT and RUST_LOG are no longer read by the desktop app.
+#
+# Edit values in this file and restart TheMatrix for changes to take effect.
+# Values omitted from an older config file use the defaults documented below.
+# Unknown keys, invalid TOML, invalid values, and invalid logging filters are
+# reported at startup; the program does not silently overwrite a broken config.
+#
+# The config is read from: <directory containing the TheMatrix executable>/config.toml
+# Ensure that directory is writable on first launch so this file can be created.
+
+[logging]
+# Tracing filter. Common choices: "error", "warn", "info", "debug", "trace".
+# You can also target individual crates/modules, for example:
+# "info,thematrix=debug,matrix_sdk=warn,libp2p=debug"
+# The default hides two noisy Matrix SDK diagnostic targets while keeping
+# application-level errors and other informational messages visible.
+filter = "info,matrix_sdk::http_client=off,matrix_sdk::latest_events::room_latest_events=off"
+
+[network]
+# TCP and UDP listener port. IPv4 TCP and QUIC bind to this port; IPv6 uses
+# the same port when enable_ipv6 is true. Valid range: 1..=65535.
+listen_port = 4001
+
+# Add best-effort IPv6 TCP and QUIC listeners. IPv4 listeners remain required.
+# IPv6 bind failures are non-fatal. Set false to disable IPv6 listeners.
+enable_ipv6 = true
+
+# Maximum idle room-peer connections retained in the bounded connection working
+# set. Other authorized peers can still be dialed on demand for a transfer.
+# Higher values use more sockets and memory. Valid range: 1..=4096.
+max_idle_room_peer_connections = 32
+
+# Maximum active or starting P2P downloads. Increasing this raises concurrent
+# network, CPU, disk-I/O, and memory demand. Valid range: 1..=4096.
+max_active_p2p_downloads = 4
+
+# Maximum P2P downloads waiting for an active slot. This is a per-client queue,
+# not a room-wide limit. Valid range: 1..=1000000.
+max_queued_p2p_downloads = 256
+
+[relay]
+# Enable this device as a Circuit Relay v2 server. Disabled by default.
+# Relay-client behavior remains available while this is false, so this device
+# can still reserve and use another peer's relay.
+server_enabled = false
+
+# Require an authenticated room member or explicit locally-added bootstrap peer
+# before accepting connections when operating as a relay. Keep true unless you
+# intentionally want a less restrictive relay admission policy.
+# This gate applies to all libp2p connections on this relay node, not only
+# reservation requests. Matrix-attached nodes separately enforce their active
+# room's signed peer allow-list regardless of this setting.
+require_room_members = true
+
+# Maximum simultaneous reservations on this relay node. Zero disables relay
+# reservations; default 32.
+max_reservations = 32
+
+# Maximum reservations held by one remote Peer ID. Zero disables reservations;
+# default 1.
+max_reservations_per_peer = 1
+
+# Maximum simultaneous relay circuits on this node. Zero disables circuits;
+# default 8.
+max_circuits = 8
+
+# Maximum simultaneous circuits sourced by one remote Peer ID. Zero disables
+# circuits for that peer; default 2.
+max_circuits_per_peer = 2
+
+# Maximum circuit lifetime in seconds. Minimum 1; default 3600 (one hour).
+max_circuit_seconds = 3600
+
+# Maximum bytes forwarded over each individual circuit. Zero means unlimited
+# bytes for each circuit; it is not a global bandwidth or aggregate-byte limit.
+# Default 68719476736 bytes (64 GiB) per circuit.
+max_circuit_bytes = 68719476736
+
+# Per-remote-Peer-ID reservation creation rate in a rolling 60-second policy
+# window. Minimum 1; default 4 reservations per minute.
+reservations_per_minute = 4
+
+# Per-remote-Peer-ID circuit sourcing rate in a rolling 60-second policy
+# window. Minimum 1; default 12 circuits per minute.
+circuits_per_minute = 12
