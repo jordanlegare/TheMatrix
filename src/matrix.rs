@@ -891,9 +891,18 @@ impl MatrixController {
             .map_err(|_| anyhow::anyhow!("room state lock poisoned"))?
             .clone();
 
-        let room = room_id
-            .as_ref()
-            .and_then(|room_id| self.client.get_room(room_id));
+        let (room, room_lookup_error) = match room_id.as_ref() {
+            Some(room_id) => match self.client.get_room(room_id) {
+                Some(room) => (Some(room), None),
+                None => (
+                    None,
+                    Some(anyhow::anyhow!(
+                        "selected Matrix room is not available during shutdown"
+                    )),
+                ),
+            },
+            None => (None, None),
+        };
 
         // Stop syncing at a response boundary before the leave request mutates
         // membership and crypto state in the same SQLite store.
@@ -956,6 +965,7 @@ impl MatrixController {
 
         let errors = [
             sync_stop_error.map(|error| format!("Matrix sync shutdown: {error:#}")),
+            room_lookup_error.map(|error| format!("room lookup: {error:#}")),
             send_error.map(|error| format!("shutdown notice: {error:#}")),
             leave_error.map(|error| format!("room leave: {error:#}")),
             pause_error.map(|error| format!("Matrix store shutdown: {error:#}")),
