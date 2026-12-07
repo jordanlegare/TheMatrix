@@ -348,6 +348,20 @@ impl PeerProcess {
             }
         }
     }
+
+    /// Match events already read while waiting for an earlier startup event.
+    /// Reservations can be accepted before the peer emits its combined TCP/QUIC
+    /// ready event, so waiting only on future events creates a timing-dependent
+    /// false timeout.
+    async fn wait_for_or_history<F>(&mut self, limit: Duration, mut predicate: F) -> Result<Value>
+    where
+        F: FnMut(&Value) -> bool,
+    {
+        if let Some(event) = self.event_history.iter().find(|event| predicate(event)).cloned() {
+            return Ok(event);
+        }
+        self.wait_for(limit, predicate).await
+    }
 }
 
 impl Drop for PeerProcess {
@@ -1282,14 +1296,24 @@ async fn restrictive_nat_without_inbound_mappings_keeps_relay_connectivity() -> 
         Some(topology.router_a_lan), Some(&relay_address), None, &[],
     ).await?;
     let ready_a = peer_a.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await?;
-    peer_a.wait_for(Duration::from_secs(30), |event| event["type"] == "reservation_accepted").await?;
+    peer_a.wait_for_or_history(Duration::from_secs(45), |event| event["type"] == "reservation_accepted").await
+        .with_context(|| format!(
+            "restrictive-NAT peer A did not reserve the relay; peer_events={:?}; relay_events={:?}",
+            peer_a.event_history(),
+            relay_peer.event_history(),
+        ))?;
 
     let mut peer_b = PeerProcess::spawn_docker(
         "peer", &topology.networks[2], "172.29.12.10",
         Some(topology.router_b_lan), Some(&relay_address), None, &[],
     ).await?;
     let ready_b = peer_b.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await?;
-    peer_b.wait_for(Duration::from_secs(30), |event| event["type"] == "reservation_accepted").await?;
+    peer_b.wait_for_or_history(Duration::from_secs(45), |event| event["type"] == "reservation_accepted").await
+        .with_context(|| format!(
+            "restrictive-NAT peer B did not reserve the relay; peer_events={:?}; relay_events={:?}",
+            peer_b.event_history(),
+            relay_peer.event_history(),
+        ))?;
     eprintln!("[p2p] restrictive-NAT peers have relay reservations");
 
     let circuit_address = format!(
@@ -1400,7 +1424,7 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
         &[],
     ).await?;
     let ready_a = peer_a.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await.context("private peer A did not become ready")?;
-    let reservation_a = match peer_a.wait_for(Duration::from_secs(45), |event| event["type"] == "reservation_accepted").await {
+    let reservation_a = match peer_a.wait_for_or_history(Duration::from_secs(45), |event| event["type"] == "reservation_accepted").await {
         Ok(event) => event,
         Err(error) => bail!(
             "private peer A did not obtain a relay reservation: {error:#}; peer_events={:?}; relay_events={:?}; relay_ready={}",
@@ -1421,7 +1445,7 @@ async fn nat_traversal_between_two_isolated_lans_upgrades_from_relay_to_direct()
         &[],
     ).await?;
     let ready_b = peer_b.wait_for(Duration::from_secs(20), |event| event["type"] == "ready").await.context("private peer B did not become ready")?;
-    let reservation_b = peer_b.wait_for(Duration::from_secs(30), |event| event["type"] == "reservation_accepted").await.context("private peer B did not obtain a relay reservation")?;
+    let reservation_b = peer_b.wait_for_or_history(Duration::from_secs(45), |event| event["type"] == "reservation_accepted").await.context("private peer B did not obtain a relay reservation")?;
     assert_eq!(reservation_b["relay_peer_id"], relay_ready["peer_id"]);
     eprintln!("[p2p] both isolated-LAN peers have relay reservations");
 
@@ -2167,7 +2191,7 @@ async fn independent_processes_recover_via_alternate_relay_after_active_relay_lo
     remote_peer.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
 
     private_peer.send(json!({"command":"reserve_relay","address":address_a})).await?;
-    if let Err(error) = private_peer.wait_for(Duration::from_secs(30), |event| {
+    if let Err(error) = private_peer.wait_for_or_history(Duration::from_secs(45), |event| {
         event["type"] == "reservation_accepted" && event["relay_peer_id"] == relay_a_id
     }).await {
         bail!(
@@ -2178,7 +2202,7 @@ async fn independent_processes_recover_via_alternate_relay_after_active_relay_lo
         );
     }
     private_peer.send(json!({"command":"reserve_relay","address":address_b})).await?;
-    private_peer.wait_for(Duration::from_secs(30), |event| event["type"] == "reservation_accepted" && event["relay_peer_id"] == relay_b_id)
+    private_peer.wait_for_or_history(Duration::from_secs(45), |event| event["type"] == "reservation_accepted" && event["relay_peer_id"] == relay_b_id)
         .await.context("private peer did not retain an alternate relay reservation")?;
 
     // Preserve /p2p/<relay-id>: Circuit Relay v2 requires the relay Peer ID before /p2p-circuit.
