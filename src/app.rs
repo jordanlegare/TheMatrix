@@ -245,7 +245,7 @@ impl Default for App {
             drag_drop_hovered: false,
             dht_error_reported: false,
             auto_download: false,
-            relay_mode: false,
+            relay_mode: crate::config::current().relay.server_enabled,
             modal: Modal::None,
             composer_popup: ComposerPopup::None,
             event_log: vec!["Application started. Sign in to connect to Matrix.".to_owned()],
@@ -951,7 +951,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                     tasks.push(Task::perform(
                         async move {
                             controller
-                                .start_dht(crate::dht::configured_listen_port(), relay_server_enabled)
+                                .start_dht(crate::config::current().network.listen_port, relay_server_enabled)
                                 .await
                                 .map_err(|error| format!("{error:#}"))
                         },
@@ -2247,13 +2247,8 @@ fn network_view(state: &App) -> Element<'_, Message> {
     let network_status = if state.dht.is_none() { "DHT worker not running" }
         else if network_connected { "At least one libp2p connection is active" }
         else { "DHT worker running · waiting for peers" };
-    let relay_selected = state.relay_mode
-        || std::env::var("THEMATRIX_RELAY_SERVER")
-            .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-            .unwrap_or(false);
-    let relay_bytes = std::env::var("THEMATRIX_RELAY_MAX_CIRCUIT_BYTES")
-        .ok().and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(64_u64 * 1024 * 1024 * 1024);
+    let relay_selected = state.relay_mode;
+    let relay_bytes = crate::config::current().relay.max_circuit_bytes;
     let active_relay_server = state.dht.as_ref().map(DhtHandle::is_relay_server_enabled);
     let relay_status = network_relay_status(
         active_relay_server,

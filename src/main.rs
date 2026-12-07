@@ -1,6 +1,7 @@
 #![recursion_limit = "512"]
 
 mod app;
+mod config;
 mod crypto;
 mod download_store;
 mod dht;
@@ -31,19 +32,19 @@ fn main() -> iced::Result {
         return Ok(());
     }
 
+    // Load the documented executable-adjacent file before constructing any
+    // application subsystem. From this point onward config.toml is authoritative;
+    // production runtime settings are not read from environment variables.
+    let runtime_config = config::AppConfig::load_or_create()
+        .unwrap_or_else(|error| panic!("TheMatrix could not load config.toml: {error:#}"));
+    config::install(runtime_config.clone())
+        .unwrap_or_else(|error| panic!("TheMatrix configuration initialization failed: {error:#}"));
+
     // Matrix SDK logs some recoverable missing-resource responses at ERROR
-    // before its helpers convert them into normal absence (for example, a
-    // missing account-data event). Keep those low-level implementation details
-    // out of the default console while retaining application-level errors.
-    // Setting RUST_LOG explicitly opts into the requested SDK diagnostics.
-    let log_filter = std::env::var_os("RUST_LOG").map_or_else(
-        || {
-            EnvFilter::new(
-                "info,matrix_sdk::http_client=off,matrix_sdk::latest_events::room_latest_events=off",
-            )
-        },
-        |_| EnvFilter::from_default_env(),
-    );
+    // before its helpers convert them into normal absence. Keep those two noisy
+    // implementation details filtered by default; users can edit logging.filter.
+    let log_filter = EnvFilter::try_new(&runtime_config.logging.filter)
+        .expect("config.toml logging.filter was validated before startup");
 
     let _ = tracing_subscriber::fmt()
         .with_env_filter(log_filter)

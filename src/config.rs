@@ -1,0 +1,333 @@
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    path::PathBuf,
+    sync::OnceLock,
+};
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+
+static APP_CONFIG: OnceLock<AppConfig> = OnceLock::new();
+
+/// Complete, immutable runtime configuration loaded before the UI starts.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AppConfig {
+    pub logging: LoggingConfig,
+    pub network: NetworkConfig,
+    pub relay: RelayConfig,
+}
+
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LoggingConfig {
+    /// Tracing filter syntax. Examples: "info", "debug", or
+    /// "info,matrix_sdk=debug,thematrix=trace".
+    pub filter: String,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            filter: "info,matrix_sdk::http_client=off,matrix_sdk::latest_events::room_latest_events=off".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NetworkConfig {
+    /// TCP and UDP listener port. Both transports use the same port.
+    pub listen_port: u16,
+    /// Enable best-effort IPv6 TCP and QUIC listeners in addition to required IPv4 listeners.
+    pub enable_ipv6: bool,
+    /// Maximum number of idle room-peer connections retained in the working set (1..=4096).
+    pub max_idle_room_peer_connections: usize,
+    /// Maximum number of active or starting P2P downloads (1..=4096).
+    pub max_active_p2p_downloads: usize,
+    /// Maximum number of P2P downloads waiting in the local queue (1..=1,000,000).
+    pub max_queued_p2p_downloads: usize,
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        Self {
+            listen_port: 4001,
+            enable_ipv6: true,
+            max_idle_room_peer_connections: 32,
+            max_active_p2p_downloads: 4,
+            max_queued_p2p_downloads: 256,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RelayConfig {
+    /// Enable this installation's Circuit Relay v2 server at startup.
+    /// Relay-client behavior remains enabled for ordinary clients when this is false.
+    pub server_enabled: bool,
+    /// Require a verified selected-room peer or explicit local bootstrap trust before
+    /// accepting connections to this relay. This gate applies to all libp2p connections
+    /// on the node, not only relay reservations. Matrix-attached nodes always apply
+    /// their selected-room allow-list independently.
+    pub require_room_members: bool,
+    /// Maximum simultaneous reservations on this relay. Zero disables reservations.
+    pub max_reservations: usize,
+    /// Maximum reservations held by one remote Peer ID. Zero disables reservations.
+    pub max_reservations_per_peer: usize,
+    /// Maximum simultaneous relay circuits. Zero disables circuits.
+    pub max_circuits: usize,
+    /// Maximum circuits sourced by one remote Peer ID. Zero disables circuits.
+    pub max_circuits_per_peer: usize,
+    /// Maximum lifetime of a circuit in seconds (minimum 1).
+    pub max_circuit_seconds: u64,
+    /// Maximum bytes relayed per circuit. Zero means unlimited bytes per circuit.
+    pub max_circuit_bytes: u64,
+    /// Maximum new reservations per remote Peer ID in each 60-second window (minimum 1).
+    pub reservations_per_minute: u32,
+    /// Maximum new circuits sourced per remote Peer ID in each 60-second window (minimum 1).
+    pub circuits_per_minute: u32,
+}
+
+impl Default for RelayConfig {
+    fn default() -> Self {
+        Self {
+            server_enabled: false,
+            require_room_members: true,
+            max_reservations: 32,
+            max_reservations_per_peer: 1,
+            max_circuits: 8,
+            max_circuits_per_peer: 2,
+            max_circuit_seconds: 3600,
+            max_circuit_bytes: 64 * 1024 * 1024 * 1024,
+            reservations_per_minute: 4,
+            circuits_per_minute: 12,
+        }
+    }
+}
+
+/// Keep this human-maintained template in sync with the defaults above. Unlike a
+/// serializer-generated file, it preserves the operational documentation comments.
+const DEFAULT_CONFIG_TOML: &str = r#"# TheMatrix runtime configuration
+#
+# This file is generated beside the TheMatrix executable the first time it runs.
+# It is the authoritative source for runtime settings; environment variables such
+# as THEMATRIX_LISTEN_PORT and RUST_LOG are no longer read by the desktop app.
+#
+# Edit values in this file and restart TheMatrix for changes to take effect.
+# Values omitted from an older config file use the defaults documented below.
+# Unknown keys, invalid TOML, invalid values, and invalid logging filters are
+# reported at startup; the program does not silently overwrite a broken config.
+#
+# The config is read from: <directory containing the TheMatrix executable>/config.toml
+# Ensure that directory is writable on first launch so this file can be created.
+
+[logging]
+# Tracing filter. Common choices: "error", "warn", "info", "debug", "trace".
+# You can also target individual crates/modules, for example:
+# "info,thematrix=debug,matrix_sdk=warn,libp2p=debug"
+# The default hides two noisy Matrix SDK diagnostic targets while keeping
+# application-level errors and other informational messages visible.
+filter = "info,matrix_sdk::http_client=off,matrix_sdk::latest_events::room_latest_events=off"
+
+[network]
+# TCP and UDP listener port. IPv4 TCP and QUIC bind to this port; IPv6 uses
+# the same port when enable_ipv6 is true. Valid range: 1..=65535.
+listen_port = 4001
+
+# Add best-effort IPv6 TCP and QUIC listeners. IPv4 listeners remain required.
+# IPv6 bind failures are non-fatal. Set false to disable IPv6 listeners.
+enable_ipv6 = true
+
+# Maximum idle room-peer connections retained in the bounded connection working
+# set. Other authorized peers can still be dialed on demand for a transfer.
+# Higher values use more sockets and memory. Valid range: 1..=4096.
+max_idle_room_peer_connections = 32
+
+# Maximum active or starting P2P downloads. Increasing this raises concurrent
+# network, CPU, disk-I/O, and memory demand. Valid range: 1..=4096.
+max_active_p2p_downloads = 4
+
+# Maximum P2P downloads waiting for an active slot. This is a per-client queue,
+# not a room-wide limit. Valid range: 1..=1000000.
+max_queued_p2p_downloads = 256
+
+[relay]
+# Enable this device as a Circuit Relay v2 server. Disabled by default.
+# Relay-client behavior remains available while this is false, so this device
+# can still reserve and use another peer's relay.
+server_enabled = false
+
+# Require an authenticated room member or explicit locally-added bootstrap peer
+# before accepting connections when operating as a relay. Keep true unless you
+# intentionally want a less restrictive relay admission policy.
+# This gate applies to all libp2p connections on this relay node, not only
+# reservation requests. Matrix-attached nodes separately enforce their active
+# room's signed peer allow-list regardless of this setting.
+require_room_members = true
+
+# Maximum simultaneous reservations on this relay node. Zero disables relay
+# reservations; default 32.
+max_reservations = 32
+
+# Maximum reservations held by one remote Peer ID. Zero disables reservations;
+# default 1.
+max_reservations_per_peer = 1
+
+# Maximum simultaneous relay circuits on this node. Zero disables circuits;
+# default 8.
+max_circuits = 8
+
+# Maximum simultaneous circuits sourced by one remote Peer ID. Zero disables
+# circuits for that peer; default 2.
+max_circuits_per_peer = 2
+
+# Maximum circuit lifetime in seconds. Minimum 1; default 3600 (one hour).
+max_circuit_seconds = 3600
+
+# Maximum bytes forwarded over each individual circuit. Zero means unlimited
+# bytes for each circuit; it is not a global bandwidth or aggregate-byte limit.
+# Default 68719476736 bytes (64 GiB) per circuit.
+max_circuit_bytes = 68719476736
+
+# Per-remote-Peer-ID reservation creation rate in a rolling 60-second policy
+# window. Minimum 1; default 4 reservations per minute.
+reservations_per_minute = 4
+
+# Per-remote-Peer-ID circuit sourcing rate in a rolling 60-second policy
+# window. Minimum 1; default 12 circuits per minute.
+circuits_per_minute = 12
+"#;
+
+impl AppConfig {
+    /// Load config.toml beside the executable, creating a documented default file
+    /// on first boot. An existing file is never replaced automatically.
+    pub fn load_or_create() -> Result<Self> {
+        let path = config_path()?;
+        if !path.exists() {
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    if let Err(error) = file
+                        .write_all(DEFAULT_CONFIG_TOML.as_bytes())
+                        .and_then(|()| file.sync_all())
+                    {
+                        let _ = fs::remove_file(&path);
+                        return Err(error).with_context(|| {
+                            format!("could not write first-run configuration at {}", path.display())
+                        });
+                    }
+                    info_config_created(&path);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("could not create first-run configuration at {}", path.display())
+                    });
+                }
+            }
+        }
+
+        let source = fs::read_to_string(&path)
+            .with_context(|| format!("could not read configuration at {}", path.display()))?;
+        let config: Self = toml::from_str(&source)
+            .with_context(|| format!("configuration at {} is not valid TOML", path.display()))?;
+        config.validate()
+            .with_context(|| format!("configuration at {} contains invalid values", path.display()))?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.network.listen_port == 0 {
+            bail!("network.listen_port must be between 1 and 65535");
+        }
+        if !(1..=4096).contains(&self.network.max_idle_room_peer_connections) {
+            bail!("network.max_idle_room_peer_connections must be between 1 and 4096");
+        }
+        if !(1..=4096).contains(&self.network.max_active_p2p_downloads) {
+            bail!("network.max_active_p2p_downloads must be between 1 and 4096");
+        }
+        if !(1..=1_000_000).contains(&self.network.max_queued_p2p_downloads) {
+            bail!("network.max_queued_p2p_downloads must be between 1 and 1000000");
+        }
+        if self.relay.max_circuit_seconds == 0 {
+            bail!("relay.max_circuit_seconds must be at least 1");
+        }
+        if self.relay.reservations_per_minute == 0 {
+            bail!("relay.reservations_per_minute must be at least 1");
+        }
+        if self.relay.circuits_per_minute == 0 {
+            bail!("relay.circuits_per_minute must be at least 1");
+        }
+        if self.logging.filter.trim().is_empty() {
+            bail!("logging.filter must not be empty");
+        }
+        tracing_subscriber::EnvFilter::try_new(&self.logging.filter)
+            .context("logging.filter is not a valid tracing EnvFilter")?;
+        Ok(())
+    }
+}
+
+fn info_config_created(path: &std::path::Path) {
+    eprintln!("TheMatrix created its first-run configuration at {}", path.display());
+}
+
+/// Resolve the configuration next to the actual executable, not the current
+/// working directory, so desktop shortcuts and terminal launches behave equally.
+pub fn config_path() -> Result<PathBuf> {
+    let executable = std::env::current_exe().context("could not resolve TheMatrix executable path")?;
+    let directory = executable.parent()
+        .context("TheMatrix executable path has no parent directory")?;
+    Ok(directory.join("config.toml"))
+}
+
+/// Install the startup-loaded configuration. This is intentionally write-once:
+/// all runtime subsystems observe the same immutable configuration snapshot.
+pub fn install(config: AppConfig) -> Result<()> {
+    APP_CONFIG.set(config)
+        .map_err(|_| anyhow::anyhow!("TheMatrix runtime configuration was already initialized"))
+}
+
+/// Get the process configuration. Unit tests and the process-test worker use
+/// documented defaults unless their test harness explicitly exercises loading.
+pub fn current() -> &'static AppConfig {
+    APP_CONFIG.get_or_init(AppConfig::default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_default_template_parses_and_matches_registered_defaults() {
+        let config: AppConfig = toml::from_str(DEFAULT_CONFIG_TOML)
+            .expect("the generated config template must be valid TOML");
+        assert_eq!(config.network.listen_port, 4001);
+        assert!(config.network.enable_ipv6);
+        assert_eq!(config.network.max_idle_room_peer_connections, 32);
+        assert_eq!(config.network.max_active_p2p_downloads, 4);
+        assert_eq!(config.network.max_queued_p2p_downloads, 256);
+        assert!(!config.relay.server_enabled);
+        assert_eq!(config.relay.max_reservations, 32);
+        assert_eq!(config.relay.max_circuit_bytes, 64 * 1024 * 1024 * 1024);
+        config.validate().expect("default config is valid");
+    }
+
+    #[test]
+    fn omitted_fields_in_existing_config_use_registered_defaults() {
+        let config: AppConfig = toml::from_str("[network]\nlisten_port = 4500\n")
+            .expect("partial config should inherit defaults");
+        assert_eq!(config.network.listen_port, 4500);
+        assert_eq!(config.network.max_idle_room_peer_connections, 32);
+        assert_eq!(config.relay.max_circuits, 8);
+    }
+
+    #[test]
+    fn invalid_runtime_limits_are_rejected() {
+        let mut config = AppConfig::default();
+        config.network.max_active_p2p_downloads = 0;
+        assert!(config.validate().is_err());
+    }
+}
