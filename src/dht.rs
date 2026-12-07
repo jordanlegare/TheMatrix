@@ -7380,6 +7380,31 @@ mod tests {
         assert_eq!(select_relay_failover(&HashSet::new(), &addresses), None);
     }
 
+    #[test]
+    fn room_seed_inventory_merges_seeders_and_excludes_non_members() {
+        let first_peer = libp2p::PeerId::random();
+        let second_peer = libp2p::PeerId::random();
+        let outside_peer = libp2p::PeerId::random();
+        let offer = seed_offer("room-shared-seed", &"a".repeat(64));
+        let outside_offer = seed_offer("outside-room-seed", &"b".repeat(64));
+        let by_peer = HashMap::from([
+            (first_peer, HashMap::from([(offer.transfer_id.clone(), offer.clone())])),
+            (second_peer, HashMap::from([(offer.transfer_id.clone(), offer.clone())])),
+            (outside_peer, HashMap::from([(outside_offer.transfer_id.clone(), outside_offer)])),
+        ]);
+        let active_room_peer_ids = HashSet::from([first_peer, second_peer]);
+        let (output, snapshot) = watch::channel(Vec::new());
+
+        publish_room_seed_inventory(&output, &by_peer, &active_room_peer_ids);
+
+        let files = snapshot.borrow().clone();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].offer.transfer_id, offer.transfer_id);
+        let mut expected_providers = vec![first_peer.to_string(), second_peer.to_string()];
+        expected_providers.sort();
+        assert_eq!(files[0].provider_peer_ids, expected_providers);
+    }
+
     fn seed_offer(transfer_id: &str, digest: &str) -> FileOffer {
         FileOffer {
             protocol_version: 3,
