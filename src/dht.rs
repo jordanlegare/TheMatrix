@@ -106,6 +106,9 @@ const FILE_TRANSFER_PROTOCOL_V2: &str = "/thematrix/file-transfer/2";
 const FILE_TRANSFER_PROTOCOL_V3: &str = "/thematrix/file-transfer/3";
 const RECIPIENT_PROGRESS_PROTOCOL: &str = "/thematrix/transfer-progress/1.0.0";
 const RECIPIENT_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
+const SEED_INVENTORY_PROTOCOL: &str = "/thematrix/seed-inventory/1.0.0";
+const SEED_INVENTORY_PAGE_SIZE: usize = 64;
+const SEED_INVENTORY_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 fn kademlia_memory_store(peer_id: libp2p::PeerId) -> MemoryStore {
     // libp2p's default MemoryStore silently caps local provider keys at 1,024.
     // TheMatrix already persists its provider catalogue and snapshots on disk;
@@ -186,6 +189,25 @@ struct RecipientProgressResponse {
     accepted: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SeedInventoryRequest {
+    cursor: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SeedInventoryResponse {
+    offers: Vec<FileOffer>,
+    next_cursor: Option<u32>,
+    error: Option<String>,
+}
+
+/// A file currently registered in another authorized room peer's live seed set.
+#[derive(Debug, Clone)]
+pub struct RoomSeededFile {
+    pub offer: FileOffer,
+    pub provider_peer_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteRecipientProgress {
     pub transfer_id: String,
@@ -204,6 +226,7 @@ struct Behaviour {
     ping: ping::Behaviour,
     file_transfer: request_response::json::Behaviour<FileRequest, FileResponse>,
     recipient_progress: request_response::json::Behaviour<RecipientProgressRequest, RecipientProgressResponse>,
+    seed_inventory: request_response::json::Behaviour<SeedInventoryRequest, SeedInventoryResponse>,
     autonat: autonat::Behaviour,
     dcutr: dcutr::Behaviour,
     identify: identify::Behaviour,
@@ -218,6 +241,7 @@ enum BehaviourEvent {
     Ping(ping::Event),
     FileTransfer(request_response::Event<FileRequest, FileResponse>),
     RecipientProgress(request_response::Event<RecipientProgressRequest, RecipientProgressResponse>),
+    SeedInventory(request_response::Event<SeedInventoryRequest, SeedInventoryResponse>),
     Autonat(autonat::Event),
     Dcutr(dcutr::Event),
     Identify(Box<identify::Event>),
@@ -242,6 +266,12 @@ impl From<ping::Event> for BehaviourEvent {
 impl From<request_response::Event<RecipientProgressRequest, RecipientProgressResponse>> for BehaviourEvent {
     fn from(event: request_response::Event<RecipientProgressRequest, RecipientProgressResponse>) -> Self {
         Self::RecipientProgress(event)
+    }
+}
+
+impl From<request_response::Event<SeedInventoryRequest, SeedInventoryResponse>> for BehaviourEvent {
+    fn from(event: request_response::Event<SeedInventoryRequest, SeedInventoryResponse>) -> Self {
+        Self::SeedInventory(event)
     }
 }
 
@@ -304,6 +334,7 @@ pub struct DhtHandle {
     remote_recipient_updates: broadcast::Sender<RemoteRecipientProgress>,
     seeded_files: watch::Receiver<HashMap<String, SeededFile>>,
     provider_peers: watch::Receiver<HashMap<String, Vec<String>>>,
+    room_seed_inventory: watch::Receiver<Vec<RoomSeededFile>>,
 }
 
 /// Non-sensitive metadata for one encrypted provider snapshot currently being seeded.
@@ -368,6 +399,7 @@ enum Command {
     StopSeeding { transfer_id: String, completed: oneshot::Sender<Result<bool>> },
     CompletedDownloadSeedingFinished { transfer_id: String, success: bool },
     DiscoverProviders { offer: FileOffer },
+    RefreshRoomSeedInventory,
     DownloadOffer { offer: FileOffer, attempt: u8, manual: bool },
     CancelDownload { transfer_id: String, completed: oneshot::Sender<Result<bool>> },
     AddBootstrap(String),
@@ -448,6 +480,17 @@ impl DhtHandle {
     /// Provider records do not guarantee that every peer is currently reachable.
     pub fn provider_peers(&self) -> HashMap<String, Vec<String>> {
         self.provider_peers.borrow().clone()
+    }
+
+    /// Current live seed inventory reported directly by authorized room peers over libp2p.
+    pub fn room_seed_inventory(&self) -> Vec<RoomSeededFile> {
+        self.room_seed_inventory.borrow().clone()
+    }
+
+    /// Ask currently connected peers in the active Matrix room to refresh their live seed catalogue.
+    pub async fn refresh_room_seed_inventory(&self) -> Result<()> {
+        self.commands.send(Command::RefreshRoomSeedInventory).await
+            .context("DHT worker is not running while refreshing the room seed inventory")
     }
 
     pub fn is_connected_to_network(&self) -> bool {
@@ -624,6 +667,7 @@ async fn start_worker(
     let (peer_health_tx, peer_health_rx) = watch::channel(HashMap::<String, PeerHealth>::new());
     let (seeded_files_tx, seeded_files_rx) = watch::channel(HashMap::<String, SeededFile>::new());
     let (provider_peers_tx, provider_peers_rx) = watch::channel(HashMap::<String, Vec<String>>::new());
+    let (room_seed_inventory_tx, room_seed_inventory_rx) = watch::channel(Vec::<RoomSeededFile>::new());
     let (download_updates, _) = broadcast::channel::<String>(128);
     let transfer_updates = transfer::TransferUpdateHub::new(128);
     let (remote_recipient_updates, _) = broadcast::channel::<RemoteRecipientProgress>(256);
@@ -663,6 +707,7 @@ async fn start_worker(
                 peer_health_tx,
                 seeded_files_tx,
                 provider_peers_tx: provider_peers_tx.clone(),
+                room_seed_inventory_tx: room_seed_inventory_tx.clone(),
                 download_updates: worker_updates.clone(),
                 transfer_updates: worker_transfer_updates.clone(),
                 remote_recipient_updates: worker_remote_recipient_updates.clone(),
@@ -704,6 +749,7 @@ async fn start_worker(
         remote_recipient_updates,
         seeded_files: seeded_files_rx,
         provider_peers: provider_peers_rx,
+        room_seed_inventory: room_seed_inventory_rx,
     })
 }
 
@@ -1539,6 +1585,7 @@ struct WorkerChannels {
     peer_health_tx: watch::Sender<HashMap<String, PeerHealth>>,
     seeded_files_tx: watch::Sender<HashMap<String, SeededFile>>,
     provider_peers_tx: watch::Sender<HashMap<String, Vec<String>>>,
+    room_seed_inventory_tx: watch::Sender<Vec<RoomSeededFile>>,
     download_updates: broadcast::Sender<String>,
     transfer_updates: transfer::TransferUpdateHub,
     remote_recipient_updates: broadcast::Sender<RemoteRecipientProgress>,
@@ -1892,6 +1939,7 @@ async fn run_node(
         peer_health_tx,
         seeded_files_tx,
         provider_peers_tx,
+        room_seed_inventory_tx,
         download_updates,
         transfer_updates,
         remote_recipient_updates,
@@ -2005,6 +2053,13 @@ async fn run_node(
                 recipient_progress: request_response::json::Behaviour::<RecipientProgressRequest, RecipientProgressResponse>::new(
                     [(
                         StreamProtocol::new(RECIPIENT_PROGRESS_PROTOCOL),
+                        request_response::ProtocolSupport::Full,
+                    )],
+                    request_response::Config::default(),
+                ),
+                seed_inventory: request_response::json::Behaviour::<SeedInventoryRequest, SeedInventoryResponse>::new(
+                    [(
+                        StreamProtocol::new(SEED_INVENTORY_PROTOCOL),
                         request_response::ProtocolSupport::Full,
                     )],
                     request_response::Config::default(),
@@ -2140,6 +2195,9 @@ async fn run_node(
             SharedFile { offer, path },
         ))
         .collect();
+    let mut room_seed_inventory_by_peer = HashMap::<libp2p::PeerId, HashMap<String, FileOffer>>::new();
+    let mut pending_seed_inventory_requests = HashMap::<request_response::OutboundRequestId, (libp2p::PeerId, u32)>::new();
+    let mut refreshing_seed_inventory_peers = HashSet::<libp2p::PeerId>::new();
     let mut pending_offer_queries: HashMap<kad::QueryId, (FileOffer, u8, bool)> = HashMap::new();
     let mut pending_discovery_queries: HashMap<
         kad::QueryId,
@@ -2290,6 +2348,8 @@ async fn run_node(
     relay_reservation_timer.tick().await;
     let mut identify_push_timer = tokio::time::interval(P2P_IDENTIFY_PUSH_INTERVAL);
     identify_push_timer.tick().await;
+    let mut seed_inventory_timer = tokio::time::interval(SEED_INVENTORY_REFRESH_INTERVAL);
+    seed_inventory_timer.tick().await;
     // Periodic reconciliation is a safety net for state changes caused by
     // commands (room replacement, block/unblock, shutdown) as well as swarm
     // events. The Swarm's established-peer iterator is the source of truth.
