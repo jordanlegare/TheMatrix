@@ -152,6 +152,8 @@ pub struct MatrixController {
     client: Client,
     sync_shutdown: watch::Sender<bool>,
     sync_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    room_keys_shutdown: watch::Sender<bool>,
+    room_keys_stopped: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
     room_id: Arc<RwLock<Option<OwnedRoomId>>>,
     authorized_users: Arc<RwLock<HashMap<String, bool>>>,
     member_presence: Arc<RwLock<HashMap<String, MemberPresence>>>,
@@ -469,6 +471,9 @@ impl MatrixController {
         // has already run; it updates the event cache, but does not replay normal
         // SyncRoomMessageEvent handlers for that recovered event.
         let mut room_keys_stream = client.encryption().room_keys_received_stream().await;
+        let (room_keys_shutdown, room_keys_shutdown_rx) = watch::channel(false);
+        let (room_keys_stopped_tx, room_keys_stopped_rx) = oneshot::channel();
+        let room_keys_stopped = Arc::new(Mutex::new(Some(room_keys_stopped_rx)));
 
         // Use the SDK's callback-based sync loop so shutdown can stop only after
         // the current response has been fully processed. Aborting `Client::sync`
@@ -500,6 +505,8 @@ impl MatrixController {
             client,
             sync_shutdown,
             sync_task,
+            room_keys_shutdown,
+            room_keys_stopped,
             room_id,
             authorized_users,
             member_presence,
@@ -518,7 +525,22 @@ impl MatrixController {
         if let Some(mut room_keys) = room_keys_stream.take() {
             let key_controller = controller.clone();
             tokio::spawn(async move {
-                while let Some(update) = room_keys.next().await {
+                let mut shutdown = room_keys_shutdown_rx;
+                loop {
+                    let update = tokio::select! {
+                        biased;
+                        changed = shutdown.changed() => {
+                            if changed.is_err() || *shutdown.borrow() {
+                                break;
+                            }
+                            continue;
+                        }
+                        update = room_keys.next() => update,
+                    };
+                    let Some(update) = update else {
+                        break;
+                    };
+
                     let selected_room = key_controller.active_room_id();
                     let (should_replay, received_key_count) = match update {
                         Ok(keys) => {
@@ -564,8 +586,10 @@ impl MatrixController {
                         warn!(%error, %room_id, "could not replay Matrix peer announcements after receiving a room key");
                     }
                 }
+                let _ = room_keys_stopped_tx.send(());
             });
         } else {
+            let _ = room_keys_stopped_tx.send(());
             warn!("Matrix room-key notifications are unavailable; delayed peer-announcement recovery is disabled");
         }
 
@@ -885,6 +909,18 @@ impl MatrixController {
         Ok(())
     }
 
+    async fn stop_room_key_worker(&self) -> Result<()> {
+        self.room_keys_shutdown.send_replace(true);
+        let stopped = self.room_keys_stopped.lock().await.take();
+        if let Some(stopped) = stopped {
+            tokio::time::timeout(std::time::Duration::from_secs(15), stopped)
+                .await
+                .context("timed out waiting for the Matrix room-key worker to stop")?
+                .context("Matrix room-key worker stopped without acknowledging shutdown")?;
+        }
+        Ok(())
+    }
+
     pub async fn leave_room_with_notice(&self) -> Result<()> {
         let room_id = self.room_id
             .read()
@@ -907,6 +943,7 @@ impl MatrixController {
         // Stop syncing at a response boundary before the leave request mutates
         // membership and crypto state in the same SQLite store.
         let sync_stop_error = self.stop_sync_loop().await.err();
+        let room_key_stop_error = self.stop_room_key_worker().await.err();
 
         let send_error = if let Some(room) = room.as_ref() {
             let notice = format!(
@@ -965,6 +1002,7 @@ impl MatrixController {
 
         let errors = [
             sync_stop_error.map(|error| format!("Matrix sync shutdown: {error:#}")),
+            room_key_stop_error.map(|error| format!("Matrix room-key worker shutdown: {error:#}")),
             room_lookup_error.map(|error| format!("room lookup: {error:#}")),
             send_error.map(|error| format!("shutdown notice: {error:#}")),
             leave_error.map(|error| format!("room leave: {error:#}")),
