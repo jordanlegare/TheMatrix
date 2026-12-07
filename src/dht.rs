@@ -4762,6 +4762,12 @@ async fn run_node(
                         if inventory_probe_peer_ids.remove(&peer_id) {
                             refreshing_seed_inventory_peers.remove(&peer_id);
                             pending_seed_inventory_requests.retain(|_, (peer, _)| *peer != peer_id);
+                            room_seed_inventory_by_peer.remove(&peer_id);
+                            publish_room_seed_inventory(
+                                &room_seed_inventory_tx,
+                                &room_seed_inventory_by_peer,
+                                &active_room_peer_ids,
+                            );
                         }
                         drive_room_seed_inventory_queue(
                             &mut swarm,
@@ -4819,6 +4825,14 @@ async fn run_node(
                             if inventory_probe_peer_ids.remove(&peer_id) {
                                 refreshing_seed_inventory_peers.remove(&peer_id);
                                 pending_seed_inventory_requests.retain(|_, (peer, _)| *peer != peer_id);
+                                if !completed_inventory_probe_peer_ids.contains(&peer_id) {
+                                    room_seed_inventory_by_peer.remove(&peer_id);
+                                    publish_room_seed_inventory(
+                                        &room_seed_inventory_tx,
+                                        &room_seed_inventory_by_peer,
+                                        &active_room_peer_ids,
+                                    );
+                                }
                                 drive_room_seed_inventory_queue(
                                     &mut swarm,
                                     &active_room_peer_ids,
@@ -5646,6 +5660,12 @@ async fn run_node(
                                         }
                                     } else {
                                         refreshing_seed_inventory_peers.remove(&peer);
+                                        room_seed_inventory_by_peer.remove(&peer);
+                                        publish_room_seed_inventory(
+                                            &room_seed_inventory_tx,
+                                            &room_seed_inventory_by_peer,
+                                            &active_room_peer_ids,
+                                        );
                                         if inventory_probe_peer_ids.remove(&peer) {
                                             completed_inventory_probe_peer_ids.insert(peer);
                                             let _ = swarm.disconnect_peer_id(peer);
