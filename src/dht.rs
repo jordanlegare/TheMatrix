@@ -58,6 +58,7 @@ const MAX_PROVIDER_DISCOVERY_QUERIES: usize = 32;
 // all-to-all mesh. File providers are dialed on demand by request-response.
 const DEFAULT_ROOM_PEER_CONNECTIONS: usize = 32;
 const MAX_CONFIGURED_ACTIVE_DOWNLOADS: usize = 4_096;
+const MAX_CONFIGURED_ROOM_PEERS: usize = 4_096;
 const MAX_CONFIGURED_QUEUED_DOWNLOADS: usize = 1_000_000;
 const MAX_RECONNECT_PEERS_PER_TICK: usize = 32;
 // Keep a bounded room/bootstrap working set warm; excess idle provider
@@ -117,7 +118,7 @@ fn kademlia_memory_store(peer_id: libp2p::PeerId) -> MemoryStore {
 
 fn default_file_protocol_version() -> u8 { 2 }
 
-fn configured_download_limit(name: &str, default: usize, maximum: usize) -> usize {
+fn configured_limit(name: &str, default: usize, maximum: usize) -> usize {
     std::env::var(name)
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
@@ -129,7 +130,7 @@ fn room_peer_connection_limit() -> usize {
     configured_download_limit(
         "THEMATRIX_MAX_IDLE_ROOM_PEER_CONNECTIONS",
         DEFAULT_ROOM_PEER_CONNECTIONS,
-        MAX_CONFIGURED_ACTIVE_DOWNLOADS,
+        MAX_CONFIGURED_ROOM_PEERS,
     )
 }
 
