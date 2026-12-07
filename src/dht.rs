@@ -108,7 +108,7 @@ const RECIPIENT_PROGRESS_PROTOCOL: &str = "/thematrix/transfer-progress/1.0.0";
 const RECIPIENT_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 const SEED_INVENTORY_PROTOCOL: &str = "/thematrix/seed-inventory/1.0.0";
 const SEED_INVENTORY_PAGE_SIZE: usize = 64;
-const SEED_INVENTORY_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+const SEED_INVENTORY_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 // Inventory discovery walks the signed room peer directory in small batches,
 // without turning the room overlay into an all-to-all connection mesh.
 const MAX_CONCURRENT_ROOM_INVENTORY_PROBES: usize = 4;
@@ -2205,6 +2205,7 @@ async fn run_node(
     let mut queued_seed_inventory_peers = VecDeque::<libp2p::PeerId>::new();
     let mut queued_seed_inventory_peer_ids = HashSet::<libp2p::PeerId>::new();
     let mut inventory_probe_peer_ids = HashSet::<libp2p::PeerId>::new();
+    let mut completed_inventory_probe_peer_ids = HashSet::<libp2p::PeerId>::new();
     let mut pending_offer_queries: HashMap<kad::QueryId, (FileOffer, u8, bool)> = HashMap::new();
     let mut pending_discovery_queries: HashMap<
         kad::QueryId,
@@ -2486,6 +2487,7 @@ async fn run_node(
                         queued_seed_inventory_peers.retain(|peer| *peer != peer_id);
                         queued_seed_inventory_peer_ids.remove(&peer_id);
                         if inventory_probe_peer_ids.remove(&peer_id) {
+                            completed_inventory_probe_peer_ids.insert(peer_id);
                             let _ = swarm.disconnect_peer_id(peer_id);
                         }
                         pending_seed_inventory_requests.retain(|_, (peer, _)| *peer != peer_id);
@@ -3812,7 +3814,10 @@ async fn run_node(
                                     refreshing_seed_inventory_peers.clear();
                                     queued_seed_inventory_peers.clear();
                                     queued_seed_inventory_peer_ids.clear();
-                                    inventory_probe_peer_ids.clear();
+                                    for peer in inventory_probe_peer_ids.drain() {
+                                        completed_inventory_probe_peer_ids.insert(peer);
+                                        let _ = swarm.disconnect_peer_id(peer);
+                                    }
                                     pending_seed_inventory_requests.clear();
                                     let _ = room_seed_inventory_tx.send(Vec::new());
                                     active_room_peer_owners.clear();
@@ -4060,7 +4065,10 @@ async fn run_node(
                                     refreshing_seed_inventory_peers.clear();
                                     queued_seed_inventory_peers.clear();
                                     queued_seed_inventory_peer_ids.clear();
-                                    inventory_probe_peer_ids.clear();
+                                    for peer in inventory_probe_peer_ids.drain() {
+                                        completed_inventory_probe_peer_ids.insert(peer);
+                                        let _ = swarm.disconnect_peer_id(peer);
+                                    }
                                     pending_seed_inventory_requests.clear();
                                 } else {
                                     room_seed_inventory_by_peer.retain(|peer, _| active_room_peer_ids.contains(peer));
@@ -4220,6 +4228,7 @@ async fn run_node(
                                         queued_seed_inventory_peers.retain(|peer| *peer != peer_id);
                                         queued_seed_inventory_peer_ids.remove(&peer_id);
                                         if inventory_probe_peer_ids.remove(&peer_id) {
+                                            completed_inventory_probe_peer_ids.insert(peer_id);
                                             let _ = swarm.disconnect_peer_id(peer_id);
                                         }
                                         pending_seed_inventory_requests.retain(|_, (peer, _)| *peer != peer_id);
@@ -4833,8 +4842,10 @@ async fn run_node(
                             // Keep the candidate for the retry loop; dialing state is
                             // cleared only by ConnectionEstablished/OutgoingConnectionError.
                             connected_peer_ids.remove(&peer_id.to_string());
-                            peer_directory.mark_failed(&peer_id.to_string());
-                            if let Err(error) = peer_directory.save().await { warn!(%error, "could not persist peer failure"); }
+                            if !completed_inventory_probe_peer_ids.remove(&peer_id) {
+                                peer_directory.mark_failed(&peer_id.to_string());
+                                if let Err(error) = peer_directory.save().await { warn!(%error, "could not persist peer failure"); }
+                            }
                             let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
                             connected_to_bootstrap = bootstrap_ids.iter().any(|known| swarm.is_connected(known));
                             if connected_to_bootstrap {
@@ -5611,6 +5622,7 @@ async fn run_node(
                                                         bootstrap_ids.push(peer);
                                                     }
                                                 } else {
+                                                    completed_inventory_probe_peer_ids.insert(peer);
                                                     let _ = swarm.disconnect_peer_id(peer);
                                                 }
                                             }
@@ -5627,6 +5639,7 @@ async fn run_node(
                                     } else {
                                         refreshing_seed_inventory_peers.remove(&peer);
                                         if inventory_probe_peer_ids.remove(&peer) {
+                                            completed_inventory_probe_peer_ids.insert(peer);
                                             let _ = swarm.disconnect_peer_id(peer);
                                         }
                                         drive_room_seed_inventory_queue(
