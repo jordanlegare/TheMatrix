@@ -56,21 +56,29 @@ The application presents one active Matrix room at a time. A restored Matrix ses
 
 This is a pre-release workflow: provider availability, direct connectivity, and relay reachability depend on other peers and the network path. A listed provider is not a guarantee that a transfer will succeed.
 
+## Runtime configuration
+
+On first launch, TheMatrix creates `config.toml` in the same directory as the running executable. That file is the authoritative source for runtime settings; the desktop app no longer reads `THEMATRIX_*` or `RUST_LOG` environment variables for application configuration. Edit the documented values and restart TheMatrix.
+
+The generated file contains comments for every setting, its purpose, default, and relevant limits. Missing keys in an older or hand-edited file inherit the program's registered defaults. Invalid TOML, unknown keys, invalid values, or an invalid tracing filter stop startup with an error rather than silently reverting to defaults or overwriting the file. Make sure the executable directory is writable on first launch so the config can be generated.
+
+The file covers logging, IPv4/IPv6 listener settings, connection and download concurrency, relay enablement, room-member admission policy, relay capacity, circuit lifetime and bytes, and per-peer request rates. Test-only process fixture variables used by CI are not runtime application settings.
+
 ## Room and peer scalability
 
 A Matrix room is the shared membership, authorization, and chat space; it is not implemented as a full-mesh libp2p network. A full mesh would require every client to maintain a direct connection to every other client, causing connection state and network overhead to grow approximately quadratically as membership increases. TheMatrix therefore keeps the signed peer directory for the selected room, but maintains only a bounded set of idle room-peer connections. Other peers remain eligible for Kademlia discovery and are dialed when a transfer actually needs them. This keeps room membership and chat independent from the number of simultaneously open P2P sockets.
 
 The default idle room-peer connection and relay-reservation budget is 32 per client. Reconnect work is limited to batches of 32 candidate peers per timer pass. Peer history replay continues until the homeserver has no earlier page, so the old 2,500-event replay ceiling no longer drops older joined members' current peer state. The local Kademlia provider store also overrides libp2p's default 1,024-key limit for locally seeded files, and the durable provider catalogue no longer truncates at 10,000 shares. Room peer-state and file-offer replay paginate through the full available Matrix history. The application retains every unique offer from authorized senders in the selected room; the separate chat timeline remains bounded for UI responsiveness. These are local resource budgets, not limits on Matrix room membership, chat participants, peer announcements, or the number of providers that can contribute to a transfer. A provider can be connected on demand for an active transfer even when it is outside the idle working set.
 
-P2P download concurrency is intentionally conservative by default and can be raised per client with environment variables:
+P2P download concurrency is intentionally conservative by default and can be tuned per client in the executable-adjacent `config.toml` file. Edit `[network]`:
 
-| Variable | Default | Accepted range | Purpose |
+| TOML key | Default | Accepted range | Purpose |
 | --- | ---: | ---: | --- |
-| `THEMATRIX_MAX_IDLE_ROOM_PEER_CONNECTIONS` | 32 | 1–4,096 | Idle room-peer connections and relay reservations retained per client |
-| `THEMATRIX_MAX_ACTIVE_P2P_DOWNLOADS` | 4 | 1–4,096 | Maximum active or starting P2P downloads per client |
-| `THEMATRIX_MAX_QUEUED_P2P_DOWNLOADS` | 256 | 1–1,000,000 | Maximum waiting P2P downloads per client |
+| `max_idle_room_peer_connections` | 32 | 1–4,096 | Idle room-peer connections and relay reservations retained per client |
+| `max_active_p2p_downloads` | 4 | 1–4,096 | Maximum active or starting P2P downloads per client |
+| `max_queued_p2p_downloads` | 256 | 1–1,000,000 | Maximum waiting P2P downloads per client |
 
-For example, a machine with sufficient CPU, memory, disk I/O, and network capacity can set `THEMATRIX_MAX_IDLE_ROOM_PEER_CONNECTIONS=64`, `THEMATRIX_MAX_ACTIVE_P2P_DOWNLOADS=16`, and `THEMATRIX_MAX_QUEUED_P2P_DOWNLOADS=4096` before launching TheMatrix. Increasing these values does not increase the capacity of the Matrix homeserver, the local network, or remote seeders; benchmark the target deployment before raising them substantially.
+For example, set these fields to `64`, `16`, and `4096` respectively on a machine with sufficient CPU, memory, disk I/O, and network capacity. Save the file and restart TheMatrix. Increasing these values does not increase the capacity of the Matrix homeserver, the local network, or remote seeders; benchmark the target deployment before raising them substantially.
 
 There is no literal unlimited capacity. Matrix homeserver policy and resources, peer bandwidth, operating-system socket limits, memory, disk throughput, and the local CPU remain finite. The scalable design target is to avoid arbitrary room-member ceilings and all-to-all P2P connections, while keeping per-client work bounded and configurable.
 
@@ -152,7 +160,7 @@ Kademlia starts in client mode. It promotes to server mode after connecting to a
 
 ### Listener and firewall ports
 
-The application starts the worker on **port 4001** by default. Configure the TCP/UDP port with `THEMATRIX_LISTEN_PORT`. IPv4 listeners are required; IPv6 TCP and QUIC listeners are enabled by default where the host supports IPv6. Set `THEMATRIX_ENABLE_IPV6=false` to disable them:
+The application starts the worker on **port 4001** by default. Configure the TCP/UDP port with `[network].listen_port` in `config.toml`. IPv4 listeners are required; IPv6 TCP and QUIC listeners are enabled by default where the host supports IPv6. Set `[network].enable_ipv6 = false` to disable them:
 
 | Address family | Transport | Default listener |
 |---|---|---|
@@ -174,7 +182,7 @@ The NAT strategy uses several libp2p behaviours:
 3. **Circuit Relay v2:** each node includes relay client and relay server behaviours. A node that is reachable on its listener can accept relay reservations; a private node can request a reservation through a directly reachable room peer. Once a reservation is accepted, the client publishes its relayed multiaddress to the encrypted room.
 4. **DCUtR:** after peers connect through a relay, libp2p attempts a coordinated hole punch to establish a direct connection. If that attempt fails, the relay connection remains the fallback path for that peer connection.
 
-Relay server mode can be enabled from the login screen before connecting or starting offline P2P. When enabled, the worker advertises the relay capability in its signed discovery record. By default, the relay admission gate accepts peers learned through the active Matrix room or explicitly added bootstrap entries. Setting THEMATRIX_RELAY_REQUIRE_ROOM_MEMBERS=false disables that additional relay-behaviour gate; it does not bypass the selected-room allow-list used by a Matrix-attached P2P worker or make an unannounced peer eligible for room provider tracking. The THEMATRIX_RELAY_SERVER=true environment setting remains available for headless or operator-managed deployments.
+Relay server mode can be enabled from the login screen before connecting or starting offline P2P, or preselected with `[relay].server_enabled = true` in `config.toml`. When enabled, the worker advertises the relay capability in its signed discovery record. By default, the relay admission gate accepts peers learned through the active Matrix room or explicitly added bootstrap entries. Setting `[relay].require_room_members = false` disables that additional relay-behaviour gate; it does not bypass the selected-room allow-list used by a Matrix-attached P2P worker or make an unannounced peer eligible for room provider tracking.
 
 After sending a Matrix invitation, the client publishes a fresh signed peer announcement as a new encrypted room event. The recipient is not admitted merely because it was invited: the recipient must join the selected encrypted room. Once joined, the room snapshot/history replay makes the signed peer record available without relying on access to pre-invitation encrypted history.
 
@@ -202,18 +210,18 @@ The built-in relay service has these configured limits:
 - A maximum circuit duration of one hour.
 - Circuit lifetime defaults to one hour.
 - Relay serving is disabled by default. Relay-client behavior remains available so ordinary clients can request reservations through another node.
-- The default per-circuit byte budget is 64 GiB; setting **THEMATRIX_RELAY_MAX_CIRCUIT_BYTES=0** disables the byte counter and permits unlimited circuit bytes.
+- The default per-circuit byte budget is 64 GiB; setting `[relay].max_circuit_bytes = 0` disables the byte counter and permits unlimited circuit bytes.
 
-Enable public relay serving explicitly with **THEMATRIX_RELAY_SERVER=true**. Capacity and exposure can be adjusted with:
-- **THEMATRIX_RELAY_MAX_RESERVATIONS** (default 32)
-- **THEMATRIX_RELAY_MAX_RESERVATIONS_PER_PEER** (default 1)
-- **THEMATRIX_RELAY_MAX_CIRCUITS** (default 8)
-- **THEMATRIX_RELAY_MAX_CIRCUITS_PER_PEER** (default 2)
-- **THEMATRIX_RELAY_MAX_CIRCUIT_SECONDS** (default 3600)
-- **THEMATRIX_RELAY_MAX_CIRCUIT_BYTES** (default 68719476736; zero means unlimited)
-- **THEMATRIX_RELAY_RESERVATIONS_PER_MINUTE** (default 4 per peer)
-- **THEMATRIX_RELAY_CIRCUITS_PER_MINUTE** (default 12 per peer)
-- **THEMATRIX_RELAY_REQUIRE_ROOM_MEMBERS=true** to require a verified room announcement or an explicit operator-added bootstrap entry before accepting a libp2p connection to this relay node
+Enable public relay serving with `[relay].server_enabled = true` in `config.toml` or with the login-screen relay toggle. Tune capacity and exposure in the same `[relay]` section:
+- `max_reservations` (default 32)
+- `max_reservations_per_peer` (default 1)
+- `max_circuits` (default 8)
+- `max_circuits_per_peer` (default 2)
+- `max_circuit_seconds` (default 3600)
+- `max_circuit_bytes` (default 68719476736; zero means unlimited)
+- `reservations_per_minute` (default 4 per peer)
+- `circuits_per_minute` (default 12 per peer)
+- `require_room_members = true` to require a verified room announcement or an explicit operator-added bootstrap entry before accepting a libp2p connection to this relay node
 
 The rate limiters are keyed by remote libp2p Peer ID. Relay v2 does not expose a per-reservation Matrix-membership hook, so relay serving also uses libp2p's connection-admission behaviour. Whenever Matrix is attached, the selected-room peer allow-list is enforced for **all inbound and outbound P2P connections** even when relay serving is disabled; this is not only a relay reservation check. In offline relay-server mode, **THEMATRIX_RELAY_REQUIRE_ROOM_MEMBERS=true** enables the same gate using explicit local bootstrap entries because no Matrix room is attached. Admitted Matrix-mode peers come from signed announcements by currently joined members of the selected room or a multiaddress explicitly entered by the local operator. An old untrusted peer-cache entry is not enough to admit a connection after Matrix is attached. Withdrawn, expired, previous-room, and locally blocked peers are removed from the allow-list. Keep relay serving disabled unless you intend to operate a relay for a known group. The byte budget is per circuit, not a global interface bandwidth cap.
 
@@ -316,7 +324,7 @@ If a release build is terminated while compiling a dependency, try the developme
 The default console filter suppresses two noisy low-level Matrix SDK targets: **matrix_sdk::http_client** and **matrix_sdk::latest_events::room_latest_events**. To include those diagnostics while troubleshooting:
 
 ~~~bash
-RUST_LOG=debug cargo run
+Edit `[logging].filter = "debug"` in the executable-adjacent `config.toml`, then restart TheMatrix to enable debug logging.
 ~~~
 
 ## Troubleshooting
@@ -370,8 +378,8 @@ When migrating an older **peer-directory.json**, records whose legacy trust leve
 - P2P offers are replayed from the available Matrix room history for the selected room, and every unique offer from an authorized sender is retained in the room-scoped swarm inventory. Completed transfer IDs are recorded locally. V3 partial chunks survive restarts through the disk-backed resume bitmap; old v2 P2P downloads still restart from the beginning if interrupted.
 - New P2P shares use streaming protocol v3 and do not use the legacy whole-file 512 MiB buffering limit. They are bounded by the 32-bit chunk-count representation, disk capacity, and filesystem limits. Legacy v2 P2P offers remain readable up to 512 MiB per offer, with a 512 MiB aggregate in-memory receive budget.
 - The P2P worker permits up to four active downloads globally and 32 simultaneous provider-discovery queries. Excess offers enter a bounded FIFO queue of up to 256 items and start automatically as capacity becomes available. Each active transfer can use every discovered provider, with up to eight four-chunk request windows per provider, allocated according to observed throughput. Offers arriving after the queue is full are reported so the user can retry after capacity is available. P2P downloads retain authenticated chunks when one provider fails. If discovery or all providers fail, the receiver requests Matrix fallback and records it as pending rather than complete. The Downloads card shows that it is waiting for fallback bytes; it becomes downloaded only after the Matrix receive verifies and saves the file. Users can manually override a pending fallback and retry P2P. A sender must still have the encrypted provider snapshot available; it verifies and reconstructs the file before sending a Matrix v2 transfer under the original transfer ID. Failed fallback sends are eligible for another request. Matrix fallback is limited to 512 MiB; larger files remain P2P-only. Transport cancellation and remote recipient progress for outgoing offers are not implemented.
-- Relay serving is opt-in. By default, relay resource limits (capacity, duration, byte budgets, and per-peer request-rate limits) do not authenticate room membership. Setting **THEMATRIX_RELAY_REQUIRE_ROOM_MEMBERS=true** enables a node-wide libp2p connection allow-list based on authenticated, authorized Matrix peer announcements and explicit local bootstrap entries. This gate applies to all inbound and outbound P2P connections on that node, not only relay reservations; it is not a per-reservation Matrix authorization callback.
-- IPv4 TCP/QUIC and best-effort IPv6 TCP/QUIC listeners use the configured port (default 4001). Set **THEMATRIX_LISTEN_PORT** to change it and **THEMATRIX_ENABLE_IPV6=false** to disable IPv6. On startup, the client attempts UPnP IGD port mappings for both IPv4 protocols when a compatible router is discoverable. Application-created mappings use a one-hour lease, are refreshed every 30 minutes, and are removed on clean shutdown. Existing router rules are left unchanged. UPnP is best-effort: disabled or unsupported routers, host firewalls, double NAT/CGNAT, and ISP filtering can still prevent inbound connections; relay and Matrix connectivity remain available as fallbacks.
+- Relay serving is opt-in. By default, relay resource limits (capacity, duration, byte budgets, and per-peer request-rate limits) do not authenticate room membership. Setting `[relay].require_room_members = true` enables a node-wide libp2p connection allow-list based on authenticated, authorized Matrix peer announcements and explicit local bootstrap entries. This gate applies to all inbound and outbound P2P connections on that node, not only relay reservations; it is not a per-reservation Matrix authorization callback.
+- IPv4 TCP/QUIC and best-effort IPv6 TCP/QUIC listeners use `[network].listen_port` (default 4001). Set `[network].enable_ipv6 = false` to disable IPv6. On startup, the client attempts UPnP IGD port mappings for both IPv4 protocols when a compatible router is discoverable. Application-created mappings use a one-hour lease, are refreshed every 30 minutes, and are removed on clean shutdown. Existing router rules are left unchanged. UPnP is best-effort: disabled or unsupported routers, host firewalls, double NAT/CGNAT, and ISP filtering can still prevent inbound connections; relay and Matrix connectivity remain available as fallbacks.
 - Drag-and-drop file selection uses native window file-drop events. Iced does not expose those events on Wayland, so use **Browse…** on Wayland desktops.
 - The project has not had an independent security review. Automated NAT tests cover specific Docker-based policies and do not cover the full range of consumer routers, symmetric NAT, CGNAT, ISP filtering, or IPv6 firewall configurations.
 
