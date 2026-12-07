@@ -4182,6 +4182,17 @@ async fn run_node(
                                         match applied {
                                             Ok(Some(peer_id)) => {
                                                 active_room_peer_ids.insert(peer_id);
+                                                // Put the newly announced room member at the front of the
+                                                // inventory probe queue so its seeds are not delayed by a
+                                                // large room's existing reconciliation backlog.
+                                                if !swarm.is_connected(&peer_id)
+                                                    && !inventory_probe_peer_ids.contains(&peer_id)
+                                                    && !dialing_peer_ids.contains(&peer_id)
+                                                    && queued_seed_inventory_peer_ids.insert(peer_id)
+                                                {
+                                                    queued_seed_inventory_peers.retain(|queued| *queued != peer_id);
+                                                    queued_seed_inventory_peers.push_front(peer_id);
+                                                }
                                                 schedule_room_seed_inventory_refresh(
                                                     &mut swarm,
                                                     &active_room_peer_ids,
