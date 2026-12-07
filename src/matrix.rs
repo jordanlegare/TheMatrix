@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use matrix_sdk::{
-    Client, RoomMemberships,
+    Client, LoopCtrl, RoomMemberships,
     authentication::matrix::MatrixSession,
     config::SyncSettings,
     room::MessagesOptions,
@@ -25,7 +25,7 @@ use matrix_sdk::{
     },
     store::RoomLoadSettings,
 };
-use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
 use tracing::{error, info, warn};
 
 use crate::{
@@ -150,6 +150,8 @@ struct DhtAnnouncementTargets {
 #[derive(Clone)]
 pub struct MatrixController {
     client: Client,
+    sync_shutdown: watch::Sender<bool>,
+    sync_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     room_id: Arc<RwLock<Option<OwnedRoomId>>>,
     authorized_users: Arc<RwLock<HashMap<String, bool>>>,
     member_presence: Arc<RwLock<HashMap<String, MemberPresence>>>,
@@ -468,16 +470,36 @@ impl MatrixController {
         // SyncRoomMessageEvent handlers for that recovered event.
         let mut room_keys_stream = client.encryption().room_keys_received_stream().await;
 
+        // Use the SDK's callback-based sync loop so shutdown can stop only after
+        // the current response has been fully processed. Aborting `Client::sync`
+        // mid-response can interrupt crypto-store writes while the room is being left.
+        let (sync_shutdown, sync_shutdown_rx) = watch::channel(false);
         let sync_client = client.clone();
-        tokio::spawn(async move {
-            if let Err(sync_error) = sync_client.sync(SyncSettings::default()).await {
-                error!(error = %sync_error, "Matrix sync loop stopped");
+        let sync_task = tokio::spawn(async move {
+            let result = sync_client
+                .sync_with_callback(SyncSettings::default(), move |_| {
+                    let should_stop = *sync_shutdown_rx.borrow();
+                    async move {
+                        if should_stop {
+                            LoopCtrl::Break
+                        } else {
+                            LoopCtrl::Continue
+                        }
+                    }
+                })
+                .await;
+            match result {
+                Ok(()) => info!("Matrix sync loop stopped cleanly"),
+                Err(sync_error) => error!(error = %sync_error, "Matrix sync loop stopped"),
             }
         });
+        let sync_task = Arc::new(Mutex::new(Some(sync_task)));
 
         info!(user = ?client.user_id(), "Matrix session is connected");
         let controller = Self {
             client,
+            sync_shutdown,
+            sync_task,
             room_id,
             authorized_users,
             member_presence,
@@ -848,55 +870,100 @@ impl MatrixController {
         result.map(|_| ())
     }
 
+    async fn stop_sync_loop(&self) -> Result<()> {
+        // `Client::sync` never returns normally. The callback-based loop
+        // observes this flag after the current sync response has been completely
+        // processed, avoiding cancellation in the middle of a crypto-store write.
+        self.sync_shutdown.send_replace(true);
+        let task = self.sync_task.lock().await.take();
+        if let Some(task) = task {
+            tokio::time::timeout(std::time::Duration::from_secs(65), task)
+                .await
+                .context("timed out waiting for the Matrix sync loop to stop")?
+                .context("Matrix sync loop task panicked")?;
+        }
+        Ok(())
+    }
+
     pub async fn leave_room_with_notice(&self) -> Result<()> {
         let room_id = self.room_id
             .read()
             .map_err(|_| anyhow::anyhow!("room state lock poisoned"))?
             .clone();
-        let Some(room_id) = room_id else {
-            return Ok(());
+
+        let room = room_id
+            .as_ref()
+            .and_then(|room_id| self.client.get_room(room_id));
+
+        // Stop syncing at a response boundary before the leave request mutates
+        // membership and crypto state in the same SQLite store.
+        let sync_stop_error = self.stop_sync_loop().await.err();
+
+        let send_error = if let Some(room) = room.as_ref() {
+            let notice = format!(
+                "{} is shutting down and leaving this Matrix room.",
+                self.user_id()
+            );
+
+            // Always attempt membership leave even if sending the courtesy notice fails.
+            // A courtesy message must never prevent the actual membership leave.
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                room.enable_encryption()
+                    .await
+                    .context("could not enable room encryption for the shutdown notice")?;
+                room.send(RoomMessageEventContent::text_plain(notice))
+                    .await
+                    .context("could not send the Matrix room shutdown notice")?;
+                Ok::<(), anyhow::Error>(())
+            })
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out sending the Matrix room shutdown notice")))
+            .err()
+        } else {
+            None
         };
-        let room = self.client.get_room(&room_id)
-            .context("selected Matrix room is not available during shutdown")?;
-        let notice = format!(
-            "{} is shutting down and leaving this Matrix room.",
-            self.user_id()
-        );
 
-        // Always attempt membership leave even if sending the courtesy notice fails.
-        // A courtesy message must never prevent the actual membership leave.
-        let send_error = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            room.enable_encryption()
-                .await
-                .context("could not enable room encryption for the shutdown notice")?;
-            room.send(RoomMessageEventContent::text_plain(notice))
-                .await
-                .context("could not send the Matrix room shutdown notice")?;
-            Ok::<(), anyhow::Error>(())
-        })
-        .await
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out sending the Matrix room shutdown notice")))
-        .err();
-
-        let leave_error = match tokio::time::timeout(
-            std::time::Duration::from_secs(8),
-            room.leave(),
-        ).await {
-            Ok(result) => result.context("could not leave the selected Matrix room").err(),
-            Err(_) => Some(anyhow::anyhow!("timed out leaving the selected Matrix room")),
+        let leave_error = if let Some(room) = room {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(8),
+                room.leave(),
+            ).await {
+                Ok(result) => result.context("could not leave the selected Matrix room").err(),
+                Err(_) => Some(anyhow::anyhow!("timed out leaving the selected Matrix room")),
+            }
+        } else {
+            None
         };
 
         if let Ok(mut active_room) = self.room_id.write() {
             *active_room = None;
         }
 
-        match (send_error, leave_error) {
-            (None, None) => Ok(()),
-            (Some(send), None) => Err(send.context("left the Matrix room, but the shutdown notice failed")),
-            (None, Some(leave)) => Err(leave),
-            (Some(send), Some(leave)) => Err(anyhow::anyhow!(
-                "shutdown notice failed: {send:#}; room leave also failed: {leave:#}"
-            )),
+        // Wait for outstanding SDK store operations and release SQLite resources
+        // before the application runtime tears down background tasks.
+        let pause_error = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            self.client.pause(),
+        )
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out pausing the Matrix client stores")))
+        .context("could not pause the Matrix client stores")
+        .err();
+
+        let errors = [
+            sync_stop_error.map(|error| format!("Matrix sync shutdown: {error:#}")),
+            send_error.map(|error| format!("shutdown notice: {error:#}")),
+            leave_error.map(|error| format!("room leave: {error:#}")),
+            pause_error.map(|error| format!("Matrix store shutdown: {error:#}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!(errors.join("; ")))
         }
     }
 
