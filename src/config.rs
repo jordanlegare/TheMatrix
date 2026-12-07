@@ -7,7 +7,6 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use tracing::warn;
 
 static APP_CONFIG: OnceLock<AppConfig> = OnceLock::new();
 
