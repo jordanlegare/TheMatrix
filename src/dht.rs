@@ -3715,6 +3715,27 @@ async fn run_node(
                     }
                     Command::RoomPeerUpdate(update) => {
                         match update {
+                            discovery::RoomPeerUpdate::RefreshInventory { room_id, completed } => {
+                                if active_room_id.as_deref() == Some(room_id.as_str()) {
+                                    let peers = active_room_peer_ids.iter().copied()
+                                        .filter(|peer| swarm.is_connected(peer))
+                                        .collect::<Vec<_>>();
+                                    for peer in peers {
+                                        request_room_seed_inventory(
+                                            &mut swarm,
+                                            peer,
+                                            &mut pending_seed_inventory_requests,
+                                            &mut refreshing_seed_inventory_peers,
+                                        );
+                                    }
+                                    publish_room_seed_inventory(
+                                        &room_seed_inventory_tx,
+                                        &room_seed_inventory_by_peer,
+                                        &active_room_peer_ids,
+                                    );
+                                }
+                                let _ = completed.send(());
+                            }
                             discovery::RoomPeerUpdate::BeginSnapshot { room_id, completed } => {
                                 if active_room_id.as_deref() != Some(room_id.as_str()) {
                                     // Queued offers belong to the room whose history
