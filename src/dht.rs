@@ -109,6 +109,9 @@ const RECIPIENT_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 const SEED_INVENTORY_PROTOCOL: &str = "/thematrix/seed-inventory/1.0.0";
 const SEED_INVENTORY_PAGE_SIZE: usize = 64;
 const SEED_INVENTORY_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+// Inventory discovery walks the signed room peer directory in small batches,
+// without turning the room overlay into an all-to-all connection mesh.
+const MAX_CONCURRENT_ROOM_INVENTORY_PROBES: usize = 4;
 fn kademlia_memory_store(peer_id: libp2p::PeerId) -> MemoryStore {
     // libp2p's default MemoryStore silently caps local provider keys at 1,024.
     // TheMatrix already persists its provider catalogue and snapshots on disk;
@@ -2199,6 +2202,9 @@ async fn run_node(
     let mut room_seed_inventory_by_peer = HashMap::<libp2p::PeerId, HashMap<String, FileOffer>>::new();
     let mut pending_seed_inventory_requests = HashMap::<request_response::OutboundRequestId, (libp2p::PeerId, u32)>::new();
     let mut refreshing_seed_inventory_peers = HashSet::<libp2p::PeerId>::new();
+    let mut queued_seed_inventory_peers = VecDeque::<libp2p::PeerId>::new();
+    let mut queued_seed_inventory_peer_ids = HashSet::<libp2p::PeerId>::new();
+    let mut inventory_probe_peer_ids = HashSet::<libp2p::PeerId>::new();
     let mut pending_offer_queries: HashMap<kad::QueryId, (FileOffer, u8, bool)> = HashMap::new();
     let mut pending_discovery_queries: HashMap<
         kad::QueryId,
@@ -4638,6 +4644,7 @@ async fn run_node(
                         // Inbound-first peers with an admitted directory record are
                         // bootstrap candidates too, not just peers we dialed ourselves.
                         if peer_directory.records().any(|record| record.peer_id == peer_id.to_string())
+                            && !inventory_probe_peer_ids.contains(&peer_id)
                             && !bootstrap_ids.contains(&peer_id)
                         {
                             bootstrap_ids.push(peer_id);
@@ -7335,6 +7342,94 @@ fn request_room_seed_inventory(
         SeedInventoryRequest { cursor: 0 },
     );
     pending.insert(request_id, (peer_id, 0));
+}
+
+fn schedule_room_seed_inventory_refresh(
+    swarm: &mut libp2p::Swarm<Behaviour>,
+    active_room_peer_ids: &HashSet<libp2p::PeerId>,
+    bootstrap_addresses: &HashMap<libp2p::PeerId, Vec<Multiaddr>>,
+    pending: &mut HashMap<request_response::OutboundRequestId, (libp2p::PeerId, u32)>,
+    refreshing: &mut HashSet<libp2p::PeerId>,
+    queue: &mut VecDeque<libp2p::PeerId>,
+    queued: &mut HashSet<libp2p::PeerId>,
+    probing: &mut HashSet<libp2p::PeerId>,
+    dialing: &mut HashSet<libp2p::PeerId>,
+) {
+    for peer_id in active_room_peer_ids.iter().copied() {
+        if peer_id == *swarm.local_peer_id() {
+            continue;
+        }
+        if swarm.is_connected(&peer_id) {
+            request_room_seed_inventory(swarm, peer_id, pending, refreshing);
+        } else if !refreshing.contains(&peer_id)
+            && !probing.contains(&peer_id)
+            && !dialing.contains(&peer_id)
+            && queued.insert(peer_id)
+        {
+            queue.push_back(peer_id);
+        }
+    }
+    drive_room_seed_inventory_queue(
+        swarm,
+        active_room_peer_ids,
+        bootstrap_addresses,
+        queue,
+        queued,
+        probing,
+        dialing,
+    );
+}
+
+fn drive_room_seed_inventory_queue(
+    swarm: &mut libp2p::Swarm<Behaviour>,
+    active_room_peer_ids: &HashSet<libp2p::PeerId>,
+    bootstrap_addresses: &HashMap<libp2p::PeerId, Vec<Multiaddr>>,
+    queue: &mut VecDeque<libp2p::PeerId>,
+    queued: &mut HashSet<libp2p::PeerId>,
+    probing: &mut HashSet<libp2p::PeerId>,
+    dialing: &mut HashSet<libp2p::PeerId>,
+) {
+    while probing.len() < MAX_CONCURRENT_ROOM_INVENTORY_PROBES {
+        let Some(peer_id) = queue.pop_front() else {
+            break;
+        };
+        queued.remove(&peer_id);
+        if !active_room_peer_ids.contains(&peer_id)
+            || swarm.is_connected(&peer_id)
+            || dialing.contains(&peer_id)
+            || probing.contains(&peer_id)
+        {
+            continue;
+        }
+        let Some(addresses) = bootstrap_addresses.get(&peer_id) else {
+            continue;
+        };
+        let mut started = false;
+        for address in addresses {
+            let dial_address = if address.iter().any(
+                |protocol| matches!(protocol, Protocol::P2p(existing) if *existing == peer_id)
+            ) {
+                address.clone()
+            } else {
+                address.clone().with(Protocol::P2p(peer_id))
+            };
+            match swarm.dial(dial_address.clone()) {
+                Ok(_) => {
+                    probing.insert(peer_id);
+                    dialing.insert(peer_id);
+                    tracing::debug!(%peer_id, %dial_address, "dialing room peer for bounded seed inventory refresh");
+                    started = true;
+                    break;
+                }
+                Err(error) => {
+                    tracing::debug!(%peer_id, %dial_address, %error, "seed inventory probe dial failed; trying another room address");
+                }
+            }
+        }
+        if !started {
+            tracing::debug!(%peer_id, "no usable signed address for room seed inventory probe");
+        }
+    }
 }
 
 fn publish_room_seed_inventory(
