@@ -39,8 +39,10 @@ const DHT_RELAY_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_RELAY/1 ";
 const DHT_CANDIDATE_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_CANDIDATE/1 ";
 const P2P_FALLBACK_REQUEST_PREFIX: &str = "THEMATRIX_P2P_FALLBACK/1 REQUEST ";
 const P2P_FALLBACK_COMPLETE_PREFIX: &str = "THEMATRIX_P2P_FALLBACK/1 COMPLETE ";
-const MAX_ROOM_HISTORY_REPLAY_PAGES: usize = 25;
 const ROOM_HISTORY_REPLAY_PAGE_SIZE: u32 = 100;
+// Keep the UI's recent-offer inventory bounded while continuing to scan older
+// pages for every currently joined member's latest signed peer state.
+const MAX_REPLAYED_ROOM_OFFERS: usize = 2_500;
 
 #[derive(Debug, Clone)]
 pub enum RoomTimelineContent {
@@ -1044,7 +1046,8 @@ impl MatrixController {
                             room.room_id().to_string(),
                         )).await;
                     } else if self_user_id.as_deref() != Some(user_id.as_str())
-                        && let Some(mut offer) = transfer::parse_p2p_offer(body)
+                        && replayed_offers.len() < MAX_REPLAYED_ROOM_OFFERS
+                    && let Some(mut offer) = transfer::parse_p2p_offer(body)
                     {
                         offer.origin_room_id = Some(room.room_id().to_string());
                         let _ = room_updates.send(RoomUpdate::PeerOffer {
@@ -1125,7 +1128,7 @@ impl MatrixController {
         let mut replayed_fallback_requests = Vec::new();
         let mut replayed_fallback_completions = Vec::new();
 
-        for _ in 0..MAX_ROOM_HISTORY_REPLAY_PAGES {
+        loop {
             let mut options = MessagesOptions::backward();
             options.limit = ROOM_HISTORY_REPLAY_PAGE_SIZE.into();
             options.from = cursor.clone();
