@@ -2538,17 +2538,17 @@ async fn run_node(
                 );
             }
             _ = seed_inventory_timer.tick() => {
-                let peers = active_room_peer_ids.iter().copied()
-                    .filter(|peer| swarm.is_connected(peer))
-                    .collect::<Vec<_>>();
-                for peer in peers {
-                    request_room_seed_inventory(
-                        &mut swarm,
-                        peer,
-                        &mut pending_seed_inventory_requests,
-                        &mut refreshing_seed_inventory_peers,
-                    );
-                }
+                schedule_room_seed_inventory_refresh(
+                    &mut swarm,
+                    &active_room_peer_ids,
+                    &bootstrap_addresses,
+                    &mut pending_seed_inventory_requests,
+                    &mut refreshing_seed_inventory_peers,
+                    &mut queued_seed_inventory_peers,
+                    &mut queued_seed_inventory_peer_ids,
+                    &mut inventory_probe_peer_ids,
+                    &mut dialing_peer_ids,
+                );
             }
             _ = identify_push_timer.tick() => {
                 // Keep only the bounded idle working set warm. Active transfer
@@ -3275,17 +3275,17 @@ async fn run_node(
                         let _ = completed.send(Ok(cancelled));
                     }
                     Command::RefreshRoomSeedInventory => {
-                        let peers = active_room_peer_ids.iter().copied()
-                            .filter(|peer| swarm.is_connected(peer))
-                            .collect::<Vec<_>>();
-                        for peer in peers {
-                            request_room_seed_inventory(
-                                &mut swarm,
-                                peer,
-                                &mut pending_seed_inventory_requests,
-                                &mut refreshing_seed_inventory_peers,
-                            );
-                        }
+                        schedule_room_seed_inventory_refresh(
+                            &mut swarm,
+                            &active_room_peer_ids,
+                            &bootstrap_addresses,
+                            &mut pending_seed_inventory_requests,
+                            &mut refreshing_seed_inventory_peers,
+                            &mut queued_seed_inventory_peers,
+                            &mut queued_seed_inventory_peer_ids,
+                            &mut inventory_probe_peer_ids,
+                            &mut dialing_peer_ids,
+                        );
                     }
                     Command::DiscoverProviders { offer } => {
                         provider_peers_tx.send_modify(|snapshot| {
@@ -3723,17 +3723,17 @@ async fn run_node(
                         match update {
                             discovery::RoomPeerUpdate::RefreshInventory { room_id, completed } => {
                                 if active_room_id.as_deref() == Some(room_id.as_str()) {
-                                    let peers = active_room_peer_ids.iter().copied()
-                                        .filter(|peer| swarm.is_connected(peer))
-                                        .collect::<Vec<_>>();
-                                    for peer in peers {
-                                        request_room_seed_inventory(
-                                            &mut swarm,
-                                            peer,
-                                            &mut pending_seed_inventory_requests,
-                                            &mut refreshing_seed_inventory_peers,
-                                        );
-                                    }
+                                    schedule_room_seed_inventory_refresh(
+                            &mut swarm,
+                            &active_room_peer_ids,
+                            &bootstrap_addresses,
+                            &mut pending_seed_inventory_requests,
+                            &mut refreshing_seed_inventory_peers,
+                            &mut queued_seed_inventory_peers,
+                            &mut queued_seed_inventory_peer_ids,
+                            &mut inventory_probe_peer_ids,
+                            &mut dialing_peer_ids,
+                        );
                                     publish_room_seed_inventory(
                                         &room_seed_inventory_tx,
                                         &room_seed_inventory_by_peer,
@@ -4061,17 +4061,17 @@ async fn run_node(
                                     &room_seed_inventory_by_peer,
                                     &active_room_peer_ids,
                                 );
-                                let connected_room_peers = active_room_peer_ids.iter().copied()
-                                    .filter(|peer| swarm.is_connected(peer))
-                                    .collect::<Vec<_>>();
-                                for peer in connected_room_peers {
-                                    request_room_seed_inventory(
-                                        &mut swarm,
-                                        peer,
-                                        &mut pending_seed_inventory_requests,
-                                        &mut refreshing_seed_inventory_peers,
-                                    );
-                                }
+                                schedule_room_seed_inventory_refresh(
+                            &mut swarm,
+                            &active_room_peer_ids,
+                            &bootstrap_addresses,
+                            &mut pending_seed_inventory_requests,
+                            &mut refreshing_seed_inventory_peers,
+                            &mut queued_seed_inventory_peers,
+                            &mut queued_seed_inventory_peer_ids,
+                            &mut inventory_probe_peer_ids,
+                            &mut dialing_peer_ids,
+                        );
                                 if let Err(error) = peer_directory.save().await {
                                     warn!(%error, "could not persist the active Matrix room peer snapshot");
                                 }
@@ -4163,14 +4163,17 @@ async fn run_node(
                                         match applied {
                                             Ok(Some(peer_id)) => {
                                                 active_room_peer_ids.insert(peer_id);
-                                                if swarm.is_connected(&peer_id) {
-                                                    request_room_seed_inventory(
-                                                        &mut swarm,
-                                                        peer_id,
-                                                        &mut pending_seed_inventory_requests,
-                                                        &mut refreshing_seed_inventory_peers,
-                                                    );
-                                                }
+                                                schedule_room_seed_inventory_refresh(
+                            &mut swarm,
+                            &active_room_peer_ids,
+                            &bootstrap_addresses,
+                            &mut pending_seed_inventory_requests,
+                            &mut refreshing_seed_inventory_peers,
+                            &mut queued_seed_inventory_peers,
+                            &mut queued_seed_inventory_peer_ids,
+                            &mut inventory_probe_peer_ids,
+                            &mut dialing_peer_ids,
+                        );
                                                 if let Err(error) = peer_directory.save().await {
                                                     warn!(%error, "could not persist a live Matrix peer announcement");
                                                 }
