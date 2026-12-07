@@ -6,12 +6,12 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 static APP_CONFIG: OnceLock<AppConfig> = OnceLock::new();
 
 /// Complete, immutable runtime configuration loaded before the UI starts.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AppConfig {
     pub logging: LoggingConfig,
