@@ -71,18 +71,9 @@ const P2P_PING_TIMEOUT: Duration = Duration::from_secs(20);
 const P2P_IDENTIFY_PUSH_INTERVAL: Duration = Duration::from_secs(4);
 const MAX_REPORTED_PING_FAILURES: u8 = 2;
 
-/// Resolve the configured TCP/UDP listener port once at startup.
+/// Resolve the listener port from the immutable startup configuration.
 pub fn configured_listen_port() -> u16 {
-    match std::env::var("THEMATRIX_LISTEN_PORT") {
-        Ok(value) => match value.parse::<u16>() {
-            Ok(port) if port != 0 => port,
-            _ => {
-                warn!(value, "invalid THEMATRIX_LISTEN_PORT; using the default");
-                DEFAULT_LISTEN_PORT
-            }
-        },
-        Err(_) => DEFAULT_LISTEN_PORT,
-    }
+    crate::config::current().network.listen_port
 }
 const FALLBACK_AFTER: Duration = Duration::from_secs(5 * 60);
 const LOOKUP_RETRY_DELAY: Duration = Duration::from_secs(15);
@@ -126,36 +117,16 @@ fn kademlia_memory_store(peer_id: libp2p::PeerId) -> MemoryStore {
 
 fn default_file_protocol_version() -> u8 { 2 }
 
-fn configured_limit(name: &str, default: usize, maximum: usize) -> usize {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| (1..=maximum).contains(value))
-        .unwrap_or(default)
-}
-
 fn room_peer_connection_limit() -> usize {
-    configured_limit(
-        "THEMATRIX_MAX_IDLE_ROOM_PEER_CONNECTIONS",
-        DEFAULT_ROOM_PEER_CONNECTIONS,
-        MAX_CONFIGURED_ROOM_PEERS,
-    )
+    crate::config::current().network.max_idle_room_peer_connections
 }
 
 fn active_p2p_download_limit() -> usize {
-    configured_limit(
-        "THEMATRIX_MAX_ACTIVE_P2P_DOWNLOADS",
-        MAX_ACTIVE_P2P_DOWNLOADS,
-        MAX_CONFIGURED_ACTIVE_DOWNLOADS,
-    )
+    crate::config::current().network.max_active_p2p_downloads
 }
 
 fn queued_p2p_download_limit() -> usize {
-    configured_limit(
-        "THEMATRIX_MAX_QUEUED_P2P_DOWNLOADS",
-        MAX_QUEUED_P2P_DOWNLOADS,
-        MAX_CONFIGURED_QUEUED_DOWNLOADS,
-    )
+    crate::config::current().network.max_queued_p2p_downloads
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -649,11 +620,6 @@ async fn start_worker(
     if listen_port == 0 {
         bail!("DHT listen port must be between 1 and 65535");
     }
-    // Keep the environment variable as an advanced opt-in for headless deployments.
-    let relay_server_enabled = relay_server_enabled
-        || std::env::var("THEMATRIX_RELAY_SERVER")
-            .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-            .unwrap_or(false);
     tokio::fs::create_dir_all(&data_dir).await
         .context("could not create P2P application data directory")?;
     restrict_data_directory_permissions(&data_dir)?;
@@ -1852,41 +1818,23 @@ impl BootstrapRouting<'_> {
 /// applies to all libp2p connections because Relay v2 has no per-reservation
 /// Matrix-membership callback.
 fn relay_room_admission_required(relay_server_enabled: bool) -> bool {
-    let require_members = std::env::var("THEMATRIX_RELAY_REQUIRE_ROOM_MEMBERS")
-        .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-        .unwrap_or(relay_server_enabled);
-    if require_members && !relay_server_enabled {
-        warn!("THEMATRIX_RELAY_REQUIRE_ROOM_MEMBERS is set but relay serving is disabled; connection admission gate remains off");
-    }
-    relay_server_enabled && require_members
+    relay_server_enabled && crate::config::current().relay.require_room_members
 }
 
 /// Relay service is opt-in because Circuit Relay v2 does not enforce Matrix
 /// room membership. Operators can tune capacity and the per-circuit byte budget
 /// without changing the relay-client behavior used by ordinary peers.
 fn relay_server_config(relay_server_enabled: bool) -> relay::Config {
-    fn env_value<T: std::str::FromStr>(name: &str, default: T) -> T {
-        match std::env::var(name) {
-            Ok(value) => match value.parse::<T>() {
-                Ok(parsed) => parsed,
-                Err(_) => {
-                    warn!(variable = name, "invalid relay setting; using default");
-                    default
-                }
-            },
-            Err(_) => default,
-        }
-    }
-
+    let settings = &crate::config::current().relay;
     let enabled = relay_server_enabled;
-    let max_reservations = env_value("THEMATRIX_RELAY_MAX_RESERVATIONS", 32_usize);
-    let max_reservations_per_peer = env_value("THEMATRIX_RELAY_MAX_RESERVATIONS_PER_PEER", 1_usize);
-    let max_circuits = env_value("THEMATRIX_RELAY_MAX_CIRCUITS", 8_usize);
-    let max_circuits_per_peer = env_value("THEMATRIX_RELAY_MAX_CIRCUITS_PER_PEER", 2_usize);
-    let max_circuit_seconds = env_value("THEMATRIX_RELAY_MAX_CIRCUIT_SECONDS", 3600_u64);
-    let max_circuit_bytes = env_value("THEMATRIX_RELAY_MAX_CIRCUIT_BYTES", 64_u64 * 1024 * 1024 * 1024);
-    let reservations_per_minute = env_value("THEMATRIX_RELAY_RESERVATIONS_PER_MINUTE", 4_u32).max(1);
-    let circuits_per_minute = env_value("THEMATRIX_RELAY_CIRCUITS_PER_MINUTE", 12_u32).max(1);
+    let max_reservations = settings.max_reservations;
+    let max_reservations_per_peer = settings.max_reservations_per_peer;
+    let max_circuits = settings.max_circuits;
+    let max_circuits_per_peer = settings.max_circuits_per_peer;
+    let max_circuit_seconds = settings.max_circuit_seconds;
+    let max_circuit_bytes = settings.max_circuit_bytes;
+    let reservations_per_minute = settings.reservations_per_minute;
+    let circuits_per_minute = settings.circuits_per_minute;
 
     info!(
         enabled,
@@ -2114,9 +2062,7 @@ async fn run_node(
             .context("could not bind a required IPv4 DHT listener")?;
     }
 
-    let enable_ipv6 = std::env::var("THEMATRIX_ENABLE_IPV6")
-        .map(|value| !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
-        .unwrap_or(true);
+    let enable_ipv6 = crate::config::current().network.enable_ipv6;
     if enable_ipv6 {
         for address in [
             format!("/ip6/::/tcp/{listen_port}"),
