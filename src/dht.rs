@@ -36,7 +36,6 @@ use crate::{
     transfer::{self, EncryptedChunk, FileOffer},
 };
 
-pub const DEFAULT_LISTEN_PORT: u16 = 4001;
 const MAX_QUEUED_P2P_DOWNLOADS: usize = 256;
 const MAX_CANCELLED_DOWNLOAD_IDS: usize = 2_500;
 const MAX_PENDING_MATRIX_FALLBACKS: usize = 1_000;
