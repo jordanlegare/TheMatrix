@@ -7120,6 +7120,55 @@ async fn save_completed_transfer_ids(path: &Path, ids: &CompletedTransferJournal
     Ok(())
 }
 
+fn request_room_seed_inventory(
+    swarm: &mut libp2p::Swarm<Behaviour>,
+    peer_id: libp2p::PeerId,
+    pending: &mut HashMap<request_response::OutboundRequestId, (libp2p::PeerId, u32)>,
+    refreshing: &mut HashSet<libp2p::PeerId>,
+) {
+    if !swarm.is_connected(&peer_id) || !refreshing.insert(peer_id) {
+        return;
+    }
+    let request_id = swarm.behaviour_mut().seed_inventory.send_request(
+        &peer_id,
+        SeedInventoryRequest { cursor: 0 },
+    );
+    pending.insert(request_id, (peer_id, 0));
+}
+
+fn publish_room_seed_inventory(
+    output: &watch::Sender<Vec<RoomSeededFile>>,
+    by_peer: &HashMap<libp2p::PeerId, HashMap<String, FileOffer>>,
+    active_room_peer_ids: &HashSet<libp2p::PeerId>,
+) {
+    let mut inventory = HashMap::<(String, String, u8), RoomSeededFile>::new();
+    for (peer_id, offers) in by_peer {
+        if !active_room_peer_ids.contains(peer_id) {
+            continue;
+        }
+        for offer in offers.values() {
+            let key = (
+                offer.transfer_id.clone(),
+                offer.sha256.clone(),
+                offer.protocol_version,
+            );
+            let entry = inventory.entry(key).or_insert_with(|| RoomSeededFile {
+                offer: offer.clone(),
+                provider_peer_ids: Vec::new(),
+            });
+            entry.provider_peer_ids.push(peer_id.to_string());
+        }
+    }
+    let mut files = inventory.into_values().collect::<Vec<_>>();
+    for file in &mut files {
+        file.provider_peer_ids.sort();
+        file.provider_peer_ids.dedup();
+    }
+    files.sort_by(|left, right| left.offer.filename.cmp(&right.offer.filename)
+        .then_with(|| left.offer.transfer_id.cmp(&right.offer.transfer_id)));
+    let _ = output.send(files);
+}
+
 fn provider_key(digest: &str, protocol_version: u8) -> kad::RecordKey {
     let key = format!("thematrix:file:v{protocol_version}:{digest}");
     kad::RecordKey::new(&key)
