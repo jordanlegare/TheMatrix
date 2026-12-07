@@ -66,10 +66,11 @@ P2P download concurrency is intentionally conservative by default and can be rai
 
 | Variable | Default | Accepted range | Purpose |
 | --- | ---: | ---: | --- |
+| `THEMATRIX_MAX_IDLE_ROOM_PEER_CONNECTIONS` | 32 | 1–4,096 | Idle room-peer connections and relay reservations retained per client |
 | `THEMATRIX_MAX_ACTIVE_P2P_DOWNLOADS` | 4 | 1–4,096 | Maximum active or starting P2P downloads per client |
 | `THEMATRIX_MAX_QUEUED_P2P_DOWNLOADS` | 256 | 1–1,000,000 | Maximum waiting P2P downloads per client |
 
-For example, a machine with sufficient CPU, memory, disk I/O, and network capacity can set `THEMATRIX_MAX_ACTIVE_P2P_DOWNLOADS=16` and `THEMATRIX_MAX_QUEUED_P2P_DOWNLOADS=4096` before launching TheMatrix. Increasing these values does not increase the capacity of the Matrix homeserver, the local network, or remote seeders; benchmark the target deployment before raising them substantially.
+For example, a machine with sufficient CPU, memory, disk I/O, and network capacity can set `THEMATRIX_MAX_IDLE_ROOM_PEER_CONNECTIONS=64`, `THEMATRIX_MAX_ACTIVE_P2P_DOWNLOADS=16`, and `THEMATRIX_MAX_QUEUED_P2P_DOWNLOADS=4096` before launching TheMatrix. Increasing these values does not increase the capacity of the Matrix homeserver, the local network, or remote seeders; benchmark the target deployment before raising them substantially.
 
 There is no literal unlimited capacity. Matrix homeserver policy and resources, peer bandwidth, operating-system socket limits, memory, disk throughput, and the local CPU remain finite. The scalable design target is to avoid arbitrary room-member ceilings and all-to-all P2P connections, while keeping per-client work bounded and configurable.
 
