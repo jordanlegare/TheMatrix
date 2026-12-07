@@ -2474,6 +2474,14 @@ async fn run_node(
                         info!(%peer_id, "Matrix peer announcement lease expired; revoking peer route");
                         expired_peer_ids.push(peer_id);
                         active_room_peer_ids.remove(&peer_id);
+                        room_seed_inventory_by_peer.remove(&peer_id);
+                        refreshing_seed_inventory_peers.remove(&peer_id);
+                        pending_seed_inventory_requests.retain(|_, (peer, _)| *peer != peer_id);
+                        publish_room_seed_inventory(
+                            &room_seed_inventory_tx,
+                            &room_seed_inventory_by_peer,
+                            &active_room_peer_ids,
+                        );
                         active_room_peer_owners.remove(&peer_id);
                         active_room_announcements.remove(&peer_id);
                         connected_peer_ids.remove(&peer_id.to_string());
@@ -2521,6 +2529,19 @@ async fn run_node(
                     &mut pending_providers,
                     &mut pending_provider_queries,
                 );
+            }
+            _ = seed_inventory_timer.tick() => {
+                let peers = active_room_peer_ids.iter().copied()
+                    .filter(|peer| swarm.is_connected(peer))
+                    .collect::<Vec<_>>();
+                for peer in peers {
+                    request_room_seed_inventory(
+                        &mut swarm,
+                        peer,
+                        &mut pending_seed_inventory_requests,
+                        &mut refreshing_seed_inventory_peers,
+                    );
+                }
             }
             _ = identify_push_timer.tick() => {
                 // Keep only the bounded idle working set warm. Active transfer
@@ -3245,6 +3266,19 @@ async fn run_node(
                         }
                         let _ = completed.send(Ok(cancelled));
                     }
+                    Command::RefreshRoomSeedInventory => {
+                        let peers = active_room_peer_ids.iter().copied()
+                            .filter(|peer| swarm.is_connected(peer))
+                            .collect::<Vec<_>>();
+                        for peer in peers {
+                            request_room_seed_inventory(
+                                &mut swarm,
+                                peer,
+                                &mut pending_seed_inventory_requests,
+                                &mut refreshing_seed_inventory_peers,
+                            );
+                        }
+                    }
                     Command::DiscoverProviders { offer } => {
                         provider_peers_tx.send_modify(|snapshot| {
                             snapshot.remove(&offer.transfer_id);
@@ -3740,6 +3774,10 @@ async fn run_node(
                                     // branch of peer_is_allowed_in_active_overlay.
                                     active_room_id = None;
                                     active_room_peer_ids.clear();
+                                    room_seed_inventory_by_peer.clear();
+                                    refreshing_seed_inventory_peers.clear();
+                                    pending_seed_inventory_requests.clear();
+                                    let _ = room_seed_inventory_tx.send(Vec::new());
                                     active_room_peer_owners.clear();
                                     active_room_announcements.clear();
                                     for state in downloads.values_mut() {
@@ -3892,6 +3930,7 @@ async fn run_node(
                                     }
                                 }
 
+                                let room_changed = active_room_id.as_deref() != Some(room_id.as_str());
                                 active_room_id = Some(room_id.clone());
                                 active_room_peer_ids.clear();
                                 active_room_peer_owners = next_peer_owners;
@@ -3979,6 +4018,31 @@ async fn run_node(
                                 }
                                 connected_to_bootstrap =
                                     bootstrap_ids.iter().any(|known| swarm.is_connected(known));
+                                if room_changed {
+                                    room_seed_inventory_by_peer.clear();
+                                    refreshing_seed_inventory_peers.clear();
+                                    pending_seed_inventory_requests.clear();
+                                } else {
+                                    room_seed_inventory_by_peer.retain(|peer, _| active_room_peer_ids.contains(peer));
+                                    refreshing_seed_inventory_peers.retain(|peer| active_room_peer_ids.contains(peer));
+                                    pending_seed_inventory_requests.retain(|_, (peer, _)| active_room_peer_ids.contains(peer));
+                                }
+                                publish_room_seed_inventory(
+                                    &room_seed_inventory_tx,
+                                    &room_seed_inventory_by_peer,
+                                    &active_room_peer_ids,
+                                );
+                                let connected_room_peers = active_room_peer_ids.iter().copied()
+                                    .filter(|peer| swarm.is_connected(peer))
+                                    .collect::<Vec<_>>();
+                                for peer in connected_room_peers {
+                                    request_room_seed_inventory(
+                                        &mut swarm,
+                                        peer,
+                                        &mut pending_seed_inventory_requests,
+                                        &mut refreshing_seed_inventory_peers,
+                                    );
+                                }
                                 if let Err(error) = peer_directory.save().await {
                                     warn!(%error, "could not persist the active Matrix room peer snapshot");
                                 }
@@ -4070,6 +4134,14 @@ async fn run_node(
                                         match applied {
                                             Ok(Some(peer_id)) => {
                                                 active_room_peer_ids.insert(peer_id);
+                                                if swarm.is_connected(&peer_id) {
+                                                    request_room_seed_inventory(
+                                                        &mut swarm,
+                                                        peer_id,
+                                                        &mut pending_seed_inventory_requests,
+                                                        &mut refreshing_seed_inventory_peers,
+                                                    );
+                                                }
                                                 if let Err(error) = peer_directory.save().await {
                                                     warn!(%error, "could not persist a live Matrix peer announcement");
                                                 }
@@ -4100,6 +4172,14 @@ async fn run_node(
                                             "received signed Matrix peer withdrawal"
                                         );
                                         active_room_peer_ids.remove(&peer_id);
+                                        room_seed_inventory_by_peer.remove(&peer_id);
+                                        refreshing_seed_inventory_peers.remove(&peer_id);
+                                        pending_seed_inventory_requests.retain(|_, (peer, _)| *peer != peer_id);
+                                        publish_room_seed_inventory(
+                                            &room_seed_inventory_tx,
+                                            &room_seed_inventory_by_peer,
+                                            &active_room_peer_ids,
+                                        );
                                         active_room_peer_owners.remove(&peer_id);
                                         active_room_announcements.remove(&peer_id);
                                         let removed = BootstrapRouting {
@@ -4586,6 +4666,14 @@ async fn run_node(
                         peer_directory.mark_connected(&peer_id.to_string(), Some(established_in.as_millis() as u64));
                         if let Err(error) = peer_directory.save().await { warn!(%error, "could not persist peer health"); }
                         let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
+                        if active_room_peer_ids.contains(&peer_id) {
+                            request_room_seed_inventory(
+                                &mut swarm,
+                                peer_id,
+                                &mut pending_seed_inventory_requests,
+                                &mut refreshing_seed_inventory_peers,
+                            );
+                        }
                         if bootstrap_ids.contains(&peer_id) {
                             connected_to_bootstrap = true;
                             if !server_mode {
