@@ -116,6 +116,11 @@ pub enum RoomPeerUpdate {
         announcement: VerifiedAnnouncement,
         completed: tokio::sync::oneshot::Sender<()>,
     },
+    /// Re-query live seed inventories after a selected-room membership transition.
+    RefreshInventory {
+        room_id: String,
+        completed: tokio::sync::oneshot::Sender<()>,
+    },
 }
 
 impl VerifiedAnnouncement {
