@@ -3056,9 +3056,8 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
 }
 
 
-/// A dedicated catalogue of files offered by members authorized in the
-/// currently selected Matrix room. Matrix supplies the room-scoped manifest
-/// and authorization; provider lookup and file bytes remain on libp2p.
+/// A live catalogue of files actually registered as Kademlia providers
+/// by authorized peers connected to the currently selected Matrix room.
 fn swarm_view(state: &App) -> Element<'_, Message> {
     let query = state.swarm_search.trim().to_lowercase();
     let inventory = state.dht.as_ref()
