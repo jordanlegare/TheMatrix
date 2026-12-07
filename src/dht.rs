@@ -105,6 +105,16 @@ const FILE_TRANSFER_PROTOCOL_V2: &str = "/thematrix/file-transfer/2";
 const FILE_TRANSFER_PROTOCOL_V3: &str = "/thematrix/file-transfer/3";
 const RECIPIENT_PROGRESS_PROTOCOL: &str = "/thematrix/transfer-progress/1.0.0";
 const RECIPIENT_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
+fn kademlia_memory_store(peer_id: libp2p::PeerId) -> MemoryStore {
+    // libp2p's default MemoryStore silently caps local provider keys at 1,024.
+    // TheMatrix already persists its provider catalogue and snapshots on disk;
+    // keep every locally seeded content key advertisable instead of imposing
+    // a second, unrelated in-memory ceiling.
+    let mut config = kad::store::MemoryStoreConfig::default();
+    config.max_provided_keys = usize::MAX;
+    MemoryStore::with_config(peer_id, config)
+}
+
 fn default_file_protocol_version() -> u8 { 2 }
 
 fn configured_download_limit(name: &str, default: usize, maximum: usize) -> usize {
@@ -1979,7 +1989,7 @@ async fn run_node(
             let relay_config = relay_server_config(relay_server_enabled);
 
             Behaviour {
-                kademlia: kad::Behaviour::new(peer_id, MemoryStore::new(peer_id)),
+                kademlia: kad::Behaviour::new(peer_id, kademlia_memory_store(peer_id)),
                 ping: ping::Behaviour::new(ping::Config::new().with_interval(P2P_PING_INTERVAL).with_timeout(P2P_PING_TIMEOUT)),
                 recipient_progress: request_response::json::Behaviour::<RecipientProgressRequest, RecipientProgressResponse>::new(
                     [(
