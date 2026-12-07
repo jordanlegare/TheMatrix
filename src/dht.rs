@@ -37,7 +37,6 @@ use crate::{
 };
 
 pub const DEFAULT_LISTEN_PORT: u16 = 4001;
-const MAX_ACTIVE_P2P_DOWNLOADS: usize = 4;
 const MAX_QUEUED_P2P_DOWNLOADS: usize = 256;
 const MAX_CANCELLED_DOWNLOAD_IDS: usize = 2_500;
 const MAX_PENDING_MATRIX_FALLBACKS: usize = 1_000;
@@ -56,10 +55,6 @@ const MAX_FALLBACK_ACKNOWLEDGEMENTS: usize = 10_000;
 const MAX_PROVIDER_DISCOVERY_QUERIES: usize = 32;
 // Keep a sparse, bounded set of idle room connections instead of building an
 // all-to-all mesh. File providers are dialed on demand by request-response.
-const DEFAULT_ROOM_PEER_CONNECTIONS: usize = 32;
-const MAX_CONFIGURED_ACTIVE_DOWNLOADS: usize = 4_096;
-const MAX_CONFIGURED_ROOM_PEERS: usize = 4_096;
-const MAX_CONFIGURED_QUEUED_DOWNLOADS: usize = 1_000_000;
 const MAX_RECONNECT_PEERS_PER_TICK: usize = 32;
 // Keep a bounded room/bootstrap working set warm; excess idle provider
 // connections expire after the ten-minute swarm idle timeout.
