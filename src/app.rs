@@ -3100,13 +3100,6 @@ fn swarm_view(state: &App) -> Element<'_, Message> {
                 .on_press(Message::RequestDownload(offer.transfer_id.clone()))
                 .into()
         };
-        let search: Element<'_, Message> = if downloaded || active {
-            space().width(Length::Fixed(0.0)).into()
-        } else {
-            button("Refresh seeders")
-                .on_press(Message::SearchProviders(offer.transfer_id.clone()))
-                .into()
-        };
         list.push(
             container(
                 row![
@@ -3121,7 +3114,7 @@ fn swarm_view(state: &App) -> Element<'_, Message> {
                     ]
                     .spacing(5)
                     .width(Length::Fill),
-                    column![search, action].spacing(6),
+                    action,
                 ]
                 .spacing(12)
                 .align_y(iced::Alignment::Center)
