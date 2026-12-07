@@ -207,6 +207,18 @@ pub fn retry_delay(failures:u32)->Duration{let e=failures.saturating_sub(1).min(
  assert!(d.set_trust(&peers[1],TrustLevel::Blocked));
  assert_eq!(d.retry_candidates(unix_time(),10).len(),2);
 }
+#[test]fn reconnect_batch_excludes_connected_peers_before_applying_limit(){
+  let mut directory=PeerDirectory{path:PathBuf::from("unused"),records:HashMap::new()};
+  let peers=(0..3).map(|_|libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string()).collect::<Vec<_>>();
+  for peer in &peers {
+   let address=format!("/ip4/127.0.0.1/tcp/4001/p2p/{peer}");
+   assert!(directory.remember(&address,600));
+  }
+  let excluded=HashSet::from([peers[0].clone(),peers[1].clone()]);
+  let expected=format!("/ip4/127.0.0.1/tcp/4001/p2p/{}",peers[2]);
+  assert_eq!(directory.retry_candidates_excluding(unix_time(),1,&excluded),vec![expected]);
+}
+
 #[tokio::test]async fn peer_cache_persists_records_and_block_decisions(){
  let dir=std::env::temp_dir().join(format!("thematrix-peer-cache-{}",uuid::Uuid::new_v4()));
  let id=libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string();
