@@ -4739,6 +4739,19 @@ async fn run_node(
                     }
                     libp2p::swarm::SwarmEvent::OutgoingConnectionError { peer_id: Some(peer_id), error, .. } => {
                         dialing_peer_ids.remove(&peer_id);
+                        if inventory_probe_peer_ids.remove(&peer_id) {
+                            refreshing_seed_inventory_peers.remove(&peer_id);
+                            pending_seed_inventory_requests.retain(|_, (peer, _)| *peer != peer_id);
+                        }
+                        drive_room_seed_inventory_queue(
+                            &mut swarm,
+                            &active_room_peer_ids,
+                            &bootstrap_addresses,
+                            &mut queued_seed_inventory_peers,
+                            &mut queued_seed_inventory_peer_ids,
+                            &mut inventory_probe_peer_ids,
+                            &mut dialing_peer_ids,
+                        );
                         if !swarm.is_connected(&peer_id) {
                             peer_directory.mark_failed(&peer_id.to_string());
                         }
@@ -4783,6 +4796,19 @@ async fn run_node(
                         let still_connected = peer_has_remaining_connections(num_established);
                         ping_failures_by_connection.remove(&(peer_id, connection_id));
                         if !still_connected {
+                            if inventory_probe_peer_ids.remove(&peer_id) {
+                                refreshing_seed_inventory_peers.remove(&peer_id);
+                                pending_seed_inventory_requests.retain(|_, (peer, _)| *peer != peer_id);
+                                drive_room_seed_inventory_queue(
+                            &mut swarm,
+                            &active_room_peer_ids,
+                            &bootstrap_addresses,
+                            &mut queued_seed_inventory_peers,
+                            &mut queued_seed_inventory_peer_ids,
+                            &mut inventory_probe_peer_ids,
+                            &mut dialing_peer_ids,
+                        );
+                            }
                             // Fail active downloads over immediately when the last
                             // connection to a provider disappears. Do not wait for
                             // request-response timeouts: release its in-flight chunks
@@ -5577,9 +5603,41 @@ async fn run_node(
                                             pending_seed_inventory_requests.insert(next_id, (peer, next_cursor));
                                         } else {
                                             refreshing_seed_inventory_peers.remove(&peer);
+                                            if inventory_probe_peer_ids.remove(&peer) {
+                                                let used_by_download = downloads.values()
+                                                    .any(|download| download.providers.contains(&peer));
+                                                if used_by_download {
+                                                    if !bootstrap_ids.contains(&peer) {
+                                                        bootstrap_ids.push(peer);
+                                                    }
+                                                } else {
+                                                    let _ = swarm.disconnect_peer_id(peer);
+                                                }
+                                            }
+                                            drive_room_seed_inventory_queue(
+                            &mut swarm,
+                            &active_room_peer_ids,
+                            &bootstrap_addresses,
+                            &mut queued_seed_inventory_peers,
+                            &mut queued_seed_inventory_peer_ids,
+                            &mut inventory_probe_peer_ids,
+                            &mut dialing_peer_ids,
+                        );
                                         }
                                     } else {
                                         refreshing_seed_inventory_peers.remove(&peer);
+                                        if inventory_probe_peer_ids.remove(&peer) {
+                                            let _ = swarm.disconnect_peer_id(peer);
+                                        }
+                                        drive_room_seed_inventory_queue(
+                            &mut swarm,
+                            &active_room_peer_ids,
+                            &bootstrap_addresses,
+                            &mut queued_seed_inventory_peers,
+                            &mut queued_seed_inventory_peer_ids,
+                            &mut inventory_probe_peer_ids,
+                            &mut dialing_peer_ids,
+                        );
                                     }
                                 }
                             }
@@ -5588,13 +5646,26 @@ async fn run_node(
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(request_response::Event::OutboundFailure { peer, request_id, error, .. })) => {
                         pending_seed_inventory_requests.remove(&request_id);
                         refreshing_seed_inventory_peers.remove(&peer);
+                        let was_probe = inventory_probe_peer_ids.remove(&peer);
                         room_seed_inventory_by_peer.remove(&peer);
+                        if was_probe {
+                            let _ = swarm.disconnect_peer_id(peer);
+                        }
                         publish_room_seed_inventory(
                             &room_seed_inventory_tx,
                             &room_seed_inventory_by_peer,
                             &active_room_peer_ids,
                         );
                         tracing::debug!(%peer, %error, "room seed inventory request failed");
+                        drive_room_seed_inventory_queue(
+                            &mut swarm,
+                            &active_room_peer_ids,
+                            &bootstrap_addresses,
+                            &mut queued_seed_inventory_peers,
+                            &mut queued_seed_inventory_peer_ids,
+                            &mut inventory_probe_peer_ids,
+                            &mut dialing_peer_ids,
+                        );
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(_)) => {}
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::FileTransfer(request_response::Event::Message { peer, message, .. })) => {
