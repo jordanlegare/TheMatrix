@@ -5458,6 +5458,88 @@ async fn run_node(
                         }
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::RecipientProgress(_)) => {}
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(request_response::Event::Message { peer, message, .. })) => {
+                        match message {
+                            request_response::Message::Request { request, channel, .. } => {
+                                let response = if matrix.is_some()
+                                    && active_room_peer_ids.contains(&peer)
+                                    && !peer_directory.is_blocked(&peer.to_string())
+                                {
+                                    let mut offers = provided_files.values()
+                                        .map(|shared| shared.offer.clone())
+                                        .collect::<Vec<_>>();
+                                    offers.sort_by(|left, right| left.filename.cmp(&right.filename)
+                                        .then_with(|| left.transfer_id.cmp(&right.transfer_id)));
+                                    let start = request.cursor as usize;
+                                    let end = start.saturating_add(SEED_INVENTORY_PAGE_SIZE).min(offers.len());
+                                    let page = if start < offers.len() {
+                                        offers[start..end].to_vec()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    SeedInventoryResponse {
+                                        offers: page,
+                                        next_cursor: (end < offers.len()).then_some(end as u32),
+                                        error: None,
+                                    }
+                                } else {
+                                    SeedInventoryResponse {
+                                        offers: Vec::new(),
+                                        next_cursor: None,
+                                        error: Some("peer is not authorized in the active Matrix room".to_owned()),
+                                    }
+                                };
+                                let _ = swarm.behaviour_mut().seed_inventory.send_response(channel, response);
+                            }
+                            request_response::Message::Response { request_id, response } => {
+                                if let Some((expected_peer, cursor)) = pending_seed_inventory_requests.remove(&request_id) {
+                                    if expected_peer == peer
+                                        && active_room_peer_ids.contains(&peer)
+                                        && response.error.is_none()
+                                    {
+                                        let entries = room_seed_inventory_by_peer.entry(peer).or_default();
+                                        if cursor == 0 {
+                                            entries.clear();
+                                        }
+                                        for mut offer in response.offers {
+                                            if transfer::validate_file_offer(&offer).is_ok() {
+                                                offer.origin_room_id = active_room_id.clone();
+                                                entries.insert(offer.transfer_id.clone(), offer);
+                                            }
+                                        }
+                                        publish_room_seed_inventory(
+                                            &room_seed_inventory_tx,
+                                            &room_seed_inventory_by_peer,
+                                            &active_room_peer_ids,
+                                        );
+                                        if let Some(next_cursor) = response.next_cursor {
+                                            let next_id = swarm.behaviour_mut().seed_inventory.send_request(
+                                                &peer,
+                                                SeedInventoryRequest { cursor: next_cursor },
+                                            );
+                                            pending_seed_inventory_requests.insert(next_id, (peer, next_cursor));
+                                        } else {
+                                            refreshing_seed_inventory_peers.remove(&peer);
+                                        }
+                                    } else {
+                                        refreshing_seed_inventory_peers.remove(&peer);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(request_response::Event::OutboundFailure { peer, request_id, error, .. })) => {
+                        pending_seed_inventory_requests.remove(&request_id);
+                        refreshing_seed_inventory_peers.remove(&peer);
+                        room_seed_inventory_by_peer.remove(&peer);
+                        publish_room_seed_inventory(
+                            &room_seed_inventory_tx,
+                            &room_seed_inventory_by_peer,
+                            &active_room_peer_ids,
+                        );
+                        tracing::debug!(%peer, %error, "room seed inventory request failed");
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(_)) => {}
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::FileTransfer(request_response::Event::Message { peer, message, .. })) => {
                         match message {
                             request_response::Message::Request { request, channel, .. } => {
