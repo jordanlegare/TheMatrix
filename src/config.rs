@@ -11,7 +11,7 @@ use serde::Deserialize;
 static APP_CONFIG: OnceLock<AppConfig> = OnceLock::new();
 
 /// Complete, immutable runtime configuration loaded before the UI starts.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AppConfig {
     pub logging: LoggingConfig,
@@ -19,15 +19,6 @@ pub struct AppConfig {
     pub relay: RelayConfig,
 }
 
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            logging: LoggingConfig::default(),
-            network: NetworkConfig::default(),
-            relay: RelayConfig::default(),
-        }
-    }
-}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
