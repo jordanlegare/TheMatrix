@@ -127,7 +127,7 @@ fn configured_limit(name: &str, default: usize, maximum: usize) -> usize {
 }
 
 fn room_peer_connection_limit() -> usize {
-    configured_download_limit(
+    configured_limit(
         "THEMATRIX_MAX_IDLE_ROOM_PEER_CONNECTIONS",
         DEFAULT_ROOM_PEER_CONNECTIONS,
         MAX_CONFIGURED_ROOM_PEERS,
@@ -135,7 +135,7 @@ fn room_peer_connection_limit() -> usize {
 }
 
 fn active_p2p_download_limit() -> usize {
-    configured_download_limit(
+    configured_limit(
         "THEMATRIX_MAX_ACTIVE_P2P_DOWNLOADS",
         MAX_ACTIVE_P2P_DOWNLOADS,
         MAX_CONFIGURED_ACTIVE_DOWNLOADS,
@@ -143,7 +143,7 @@ fn active_p2p_download_limit() -> usize {
 }
 
 fn queued_p2p_download_limit() -> usize {
-    configured_download_limit(
+    configured_limit(
         "THEMATRIX_MAX_QUEUED_P2P_DOWNLOADS",
         MAX_QUEUED_P2P_DOWNLOADS,
         MAX_CONFIGURED_QUEUED_DOWNLOADS,
