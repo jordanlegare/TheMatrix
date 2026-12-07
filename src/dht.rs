@@ -1714,7 +1714,7 @@ impl BootstrapRouting<'_> {
                 }
             }
             if !self.relay_reservations.contains(&peer_id)
-                && self.relay_reservations.len() < MAX_ROOM_PEER_CONNECTIONS
+                && self.relay_reservations.len() < room_peer_connection_limit()
             {
                 match self.swarm.listen_on(relay_address.with(Protocol::P2pCircuit)) {
                     Ok(listener_id) => {
@@ -1741,7 +1741,7 @@ impl BootstrapRouting<'_> {
         let dialing_room_peers = self.dialing_peer_ids.iter()
             .filter(|known| self.peer_directory.is_room_trusted(&known.to_string()))
             .count();
-        if connected_room_peers + dialing_room_peers < MAX_ROOM_PEER_CONNECTIONS
+        if connected_room_peers + dialing_room_peers < room_peer_connection_limit()
             && !self.swarm.is_connected(&peer_id)
             && !self.dialing_peer_ids.contains(&peer_id)
         {
@@ -2352,7 +2352,7 @@ async fn run_node(
                         }
                     }
                 }
-                let relay_slots = MAX_ROOM_PEER_CONNECTIONS.saturating_sub(relay_reservations.len());
+                let relay_slots = room_peer_connection_limit().saturating_sub(relay_reservations.len());
                 let retry_peers: Vec<(libp2p::PeerId, Multiaddr)> = relay_addresses
                     .iter()
                     .filter(|(peer_id, _)| !relay_reservations.contains(*peer_id))
@@ -2469,7 +2469,7 @@ async fn run_node(
                         peer_directory.is_room_trusted(&peer.to_string())
                             || peer_directory.is_trusted(&peer.to_string())
                     })
-                    .take(MAX_ROOM_PEER_CONNECTIONS)
+                    .take(room_peer_connection_limit())
                     .copied()
                     .collect::<Vec<_>>();
                 if !connected.is_empty() {
@@ -2511,7 +2511,7 @@ async fn run_node(
                     }
                     let is_room_peer = peer_directory.is_room_trusted(&peer_id.to_string());
                     if is_room_peer
-                        && connected_room_peers + dialing_room_peers >= MAX_ROOM_PEER_CONNECTIONS
+                        && connected_room_peers + dialing_room_peers >= room_peer_connection_limit()
                     {
                         continue;
                     }
