@@ -106,6 +106,12 @@ const FILE_TRANSFER_PROTOCOL_V2: &str = "/thematrix/file-transfer/2";
 const FILE_TRANSFER_PROTOCOL_V3: &str = "/thematrix/file-transfer/3";
 const RECIPIENT_PROGRESS_PROTOCOL: &str = "/thematrix/transfer-progress/1.0.0";
 const RECIPIENT_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
+const SEED_INVENTORY_PROTOCOL: &str = "/thematrix/seed-inventory/1.0.0";
+const SEED_INVENTORY_PAGE_SIZE: usize = 64;
+const SEED_INVENTORY_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+// Inventory discovery walks the signed room peer directory in small batches,
+// without turning the room overlay into an all-to-all connection mesh.
+const MAX_CONCURRENT_ROOM_INVENTORY_PROBES: usize = 4;
 fn kademlia_memory_store(peer_id: libp2p::PeerId) -> MemoryStore {
     // libp2p's default MemoryStore silently caps local provider keys at 1,024.
     // TheMatrix already persists its provider catalogue and snapshots on disk;
@@ -186,6 +192,25 @@ struct RecipientProgressResponse {
     accepted: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SeedInventoryRequest {
+    cursor: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SeedInventoryResponse {
+    offers: Vec<FileOffer>,
+    next_cursor: Option<u32>,
+    error: Option<String>,
+}
+
+/// A file currently registered in another authorized room peer's live seed set.
+#[derive(Debug, Clone)]
+pub struct RoomSeededFile {
+    pub offer: FileOffer,
+    pub provider_peer_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteRecipientProgress {
     pub transfer_id: String,
@@ -204,6 +229,7 @@ struct Behaviour {
     ping: ping::Behaviour,
     file_transfer: request_response::json::Behaviour<FileRequest, FileResponse>,
     recipient_progress: request_response::json::Behaviour<RecipientProgressRequest, RecipientProgressResponse>,
+    seed_inventory: request_response::json::Behaviour<SeedInventoryRequest, SeedInventoryResponse>,
     autonat: autonat::Behaviour,
     dcutr: dcutr::Behaviour,
     identify: identify::Behaviour,
@@ -218,6 +244,7 @@ enum BehaviourEvent {
     Ping(ping::Event),
     FileTransfer(request_response::Event<FileRequest, FileResponse>),
     RecipientProgress(request_response::Event<RecipientProgressRequest, RecipientProgressResponse>),
+    SeedInventory(request_response::Event<SeedInventoryRequest, SeedInventoryResponse>),
     Autonat(autonat::Event),
     Dcutr(dcutr::Event),
     Identify(Box<identify::Event>),
@@ -242,6 +269,12 @@ impl From<ping::Event> for BehaviourEvent {
 impl From<request_response::Event<RecipientProgressRequest, RecipientProgressResponse>> for BehaviourEvent {
     fn from(event: request_response::Event<RecipientProgressRequest, RecipientProgressResponse>) -> Self {
         Self::RecipientProgress(event)
+    }
+}
+
+impl From<request_response::Event<SeedInventoryRequest, SeedInventoryResponse>> for BehaviourEvent {
+    fn from(event: request_response::Event<SeedInventoryRequest, SeedInventoryResponse>) -> Self {
+        Self::SeedInventory(event)
     }
 }
 
@@ -304,6 +337,7 @@ pub struct DhtHandle {
     remote_recipient_updates: broadcast::Sender<RemoteRecipientProgress>,
     seeded_files: watch::Receiver<HashMap<String, SeededFile>>,
     provider_peers: watch::Receiver<HashMap<String, Vec<String>>>,
+    room_seed_inventory: watch::Receiver<Vec<RoomSeededFile>>,
 }
 
 /// Non-sensitive metadata for one encrypted provider snapshot currently being seeded.
@@ -368,6 +402,7 @@ enum Command {
     StopSeeding { transfer_id: String, completed: oneshot::Sender<Result<bool>> },
     CompletedDownloadSeedingFinished { transfer_id: String, success: bool },
     DiscoverProviders { offer: FileOffer },
+    RefreshRoomSeedInventory,
     DownloadOffer { offer: FileOffer, attempt: u8, manual: bool },
     CancelDownload { transfer_id: String, completed: oneshot::Sender<Result<bool>> },
     AddBootstrap(String),
@@ -448,6 +483,17 @@ impl DhtHandle {
     /// Provider records do not guarantee that every peer is currently reachable.
     pub fn provider_peers(&self) -> HashMap<String, Vec<String>> {
         self.provider_peers.borrow().clone()
+    }
+
+    /// Current live seed inventory reported directly by authorized room peers over libp2p.
+    pub fn room_seed_inventory(&self) -> Vec<RoomSeededFile> {
+        self.room_seed_inventory.borrow().clone()
+    }
+
+    /// Ask currently connected peers in the active Matrix room to refresh their live seed catalogue.
+    pub async fn refresh_room_seed_inventory(&self) -> Result<()> {
+        self.commands.send(Command::RefreshRoomSeedInventory).await
+            .context("DHT worker is not running while refreshing the room seed inventory")
     }
 
     pub fn is_connected_to_network(&self) -> bool {
@@ -624,6 +670,7 @@ async fn start_worker(
     let (peer_health_tx, peer_health_rx) = watch::channel(HashMap::<String, PeerHealth>::new());
     let (seeded_files_tx, seeded_files_rx) = watch::channel(HashMap::<String, SeededFile>::new());
     let (provider_peers_tx, provider_peers_rx) = watch::channel(HashMap::<String, Vec<String>>::new());
+    let (room_seed_inventory_tx, room_seed_inventory_rx) = watch::channel(Vec::<RoomSeededFile>::new());
     let (download_updates, _) = broadcast::channel::<String>(128);
     let transfer_updates = transfer::TransferUpdateHub::new(128);
     let (remote_recipient_updates, _) = broadcast::channel::<RemoteRecipientProgress>(256);
@@ -663,6 +710,7 @@ async fn start_worker(
                 peer_health_tx,
                 seeded_files_tx,
                 provider_peers_tx: provider_peers_tx.clone(),
+                room_seed_inventory_tx: room_seed_inventory_tx.clone(),
                 download_updates: worker_updates.clone(),
                 transfer_updates: worker_transfer_updates.clone(),
                 remote_recipient_updates: worker_remote_recipient_updates.clone(),
@@ -704,6 +752,7 @@ async fn start_worker(
         remote_recipient_updates,
         seeded_files: seeded_files_rx,
         provider_peers: provider_peers_rx,
+        room_seed_inventory: room_seed_inventory_rx,
     })
 }
 
@@ -1539,6 +1588,7 @@ struct WorkerChannels {
     peer_health_tx: watch::Sender<HashMap<String, PeerHealth>>,
     seeded_files_tx: watch::Sender<HashMap<String, SeededFile>>,
     provider_peers_tx: watch::Sender<HashMap<String, Vec<String>>>,
+    room_seed_inventory_tx: watch::Sender<Vec<RoomSeededFile>>,
     download_updates: broadcast::Sender<String>,
     transfer_updates: transfer::TransferUpdateHub,
     remote_recipient_updates: broadcast::Sender<RemoteRecipientProgress>,
@@ -1892,6 +1942,7 @@ async fn run_node(
         peer_health_tx,
         seeded_files_tx,
         provider_peers_tx,
+        room_seed_inventory_tx,
         download_updates,
         transfer_updates,
         remote_recipient_updates,
@@ -2005,6 +2056,13 @@ async fn run_node(
                 recipient_progress: request_response::json::Behaviour::<RecipientProgressRequest, RecipientProgressResponse>::new(
                     [(
                         StreamProtocol::new(RECIPIENT_PROGRESS_PROTOCOL),
+                        request_response::ProtocolSupport::Full,
+                    )],
+                    request_response::Config::default(),
+                ),
+                seed_inventory: request_response::json::Behaviour::<SeedInventoryRequest, SeedInventoryResponse>::new(
+                    [(
+                        StreamProtocol::new(SEED_INVENTORY_PROTOCOL),
                         request_response::ProtocolSupport::Full,
                     )],
                     request_response::Config::default(),
@@ -2131,6 +2189,7 @@ async fn run_node(
     pending_providers.sort_unstable();
     pending_providers.dedup();
     let mut pending_provider_queries: HashMap<kad::QueryId, (String, u8)> = HashMap::new();
+    let mut published_providers = HashSet::<(String, u8)>::new();
     let mut provider_retry_timer = tokio::time::interval(Duration::from_secs(30));
     provider_retry_timer.tick().await;
     let mut provided_files: HashMap<String, SharedFile> = restored_providers
@@ -2140,6 +2199,13 @@ async fn run_node(
             SharedFile { offer, path },
         ))
         .collect();
+    let mut room_seed_inventory_by_peer = HashMap::<libp2p::PeerId, HashMap<String, FileOffer>>::new();
+    let mut pending_seed_inventory_requests = HashMap::<request_response::OutboundRequestId, (libp2p::PeerId, u32)>::new();
+    let mut refreshing_seed_inventory_peers = HashSet::<libp2p::PeerId>::new();
+    let mut queued_seed_inventory_peers = VecDeque::<libp2p::PeerId>::new();
+    let mut queued_seed_inventory_peer_ids = HashSet::<libp2p::PeerId>::new();
+    let mut inventory_probe_peer_ids = HashSet::<libp2p::PeerId>::new();
+    let mut completed_inventory_probe_peer_ids = HashSet::<libp2p::PeerId>::new();
     let mut pending_offer_queries: HashMap<kad::QueryId, (FileOffer, u8, bool)> = HashMap::new();
     let mut pending_discovery_queries: HashMap<
         kad::QueryId,
@@ -2290,6 +2356,8 @@ async fn run_node(
     relay_reservation_timer.tick().await;
     let mut identify_push_timer = tokio::time::interval(P2P_IDENTIFY_PUSH_INTERVAL);
     identify_push_timer.tick().await;
+    let mut seed_inventory_timer = tokio::time::interval(SEED_INVENTORY_REFRESH_INTERVAL);
+    seed_inventory_timer.tick().await;
     // Periodic reconciliation is a safety net for state changes caused by
     // commands (room replacement, block/unblock, shutdown) as well as swarm
     // events. The Swarm's established-peer iterator is the source of truth.
@@ -2414,6 +2482,20 @@ async fn run_node(
                         info!(%peer_id, "Matrix peer announcement lease expired; revoking peer route");
                         expired_peer_ids.push(peer_id);
                         active_room_peer_ids.remove(&peer_id);
+                        room_seed_inventory_by_peer.remove(&peer_id);
+                        refreshing_seed_inventory_peers.remove(&peer_id);
+                        queued_seed_inventory_peers.retain(|peer| *peer != peer_id);
+                        queued_seed_inventory_peer_ids.remove(&peer_id);
+                        if inventory_probe_peer_ids.remove(&peer_id) {
+                            completed_inventory_probe_peer_ids.insert(peer_id);
+                            let _ = swarm.disconnect_peer_id(peer_id);
+                        }
+                        pending_seed_inventory_requests.retain(|_, (peer, _)| *peer != peer_id);
+                        publish_room_seed_inventory(
+                            &room_seed_inventory_tx,
+                            &room_seed_inventory_by_peer,
+                            &active_room_peer_ids,
+                        );
                         active_room_peer_owners.remove(&peer_id);
                         active_room_announcements.remove(&peer_id);
                         connected_peer_ids.remove(&peer_id.to_string());
@@ -2460,6 +2542,21 @@ async fn run_node(
                     &mut swarm,
                     &mut pending_providers,
                     &mut pending_provider_queries,
+                );
+            }
+            _ = seed_inventory_timer.tick() => {
+                schedule_room_seed_inventory_refresh(
+                    &mut swarm,
+                    &active_room_peer_ids,
+                    &bootstrap_addresses,
+                    &mut pending_seed_inventory_requests,
+                    &mut refreshing_seed_inventory_peers,
+                    &mut RoomSeedInventoryProbeQueue {
+                        queue: &mut queued_seed_inventory_peers,
+                        queued: &mut queued_seed_inventory_peer_ids,
+                        probing: &mut inventory_probe_peer_ids,
+                        dialing: &mut dialing_peer_ids,
+                    },
                 );
             }
             _ = identify_push_timer.tick() => {
@@ -2677,6 +2774,7 @@ async fn run_node(
                                 swarm.behaviour_mut().kademlia.stop_providing(
                                     &provider_key(&provider.0, provider.1),
                                 );
+                                published_providers.remove(&provider);
                             }
 
                             let _ = seeded_files_tx.send(
@@ -3185,6 +3283,21 @@ async fn run_node(
                         }
                         let _ = completed.send(Ok(cancelled));
                     }
+                    Command::RefreshRoomSeedInventory => {
+                        schedule_room_seed_inventory_refresh(
+                            &mut swarm,
+                            &active_room_peer_ids,
+                            &bootstrap_addresses,
+                            &mut pending_seed_inventory_requests,
+                            &mut refreshing_seed_inventory_peers,
+                            &mut RoomSeedInventoryProbeQueue {
+                                queue: &mut queued_seed_inventory_peers,
+                                queued: &mut queued_seed_inventory_peer_ids,
+                                probing: &mut inventory_probe_peer_ids,
+                                dialing: &mut dialing_peer_ids,
+                            },
+                        );
+                    }
                     Command::DiscoverProviders { offer } => {
                         provider_peers_tx.send_modify(|snapshot| {
                             snapshot.remove(&offer.transfer_id);
@@ -3619,6 +3732,29 @@ async fn run_node(
                     }
                     Command::RoomPeerUpdate(update) => {
                         match update {
+                            discovery::RoomPeerUpdate::RefreshInventory { room_id, completed } => {
+                                if active_room_id.as_deref() == Some(room_id.as_str()) {
+                                    schedule_room_seed_inventory_refresh(
+                                        &mut swarm,
+                                        &active_room_peer_ids,
+                                        &bootstrap_addresses,
+                                        &mut pending_seed_inventory_requests,
+                                        &mut refreshing_seed_inventory_peers,
+                                        &mut RoomSeedInventoryProbeQueue {
+                                            queue: &mut queued_seed_inventory_peers,
+                                            queued: &mut queued_seed_inventory_peer_ids,
+                                            probing: &mut inventory_probe_peer_ids,
+                                            dialing: &mut dialing_peer_ids,
+                                        },
+                                    );
+                                    publish_room_seed_inventory(
+                                        &room_seed_inventory_tx,
+                                        &room_seed_inventory_by_peer,
+                                        &active_room_peer_ids,
+                                    );
+                                }
+                                let _ = completed.send(());
+                            }
                             discovery::RoomPeerUpdate::BeginSnapshot { room_id, completed } => {
                                 if active_room_id.as_deref() != Some(room_id.as_str()) {
                                     // Queued offers belong to the room whose history
@@ -3680,6 +3816,16 @@ async fn run_node(
                                     // branch of peer_is_allowed_in_active_overlay.
                                     active_room_id = None;
                                     active_room_peer_ids.clear();
+                                    room_seed_inventory_by_peer.clear();
+                                    refreshing_seed_inventory_peers.clear();
+                                    queued_seed_inventory_peers.clear();
+                                    queued_seed_inventory_peer_ids.clear();
+                                    for peer in inventory_probe_peer_ids.drain() {
+                                        completed_inventory_probe_peer_ids.insert(peer);
+                                        let _ = swarm.disconnect_peer_id(peer);
+                                    }
+                                    pending_seed_inventory_requests.clear();
+                                    let _ = room_seed_inventory_tx.send(Vec::new());
                                     active_room_peer_owners.clear();
                                     active_room_announcements.clear();
                                     for state in downloads.values_mut() {
@@ -3832,6 +3978,7 @@ async fn run_node(
                                     }
                                 }
 
+                                let room_changed = active_room_id.as_deref() != Some(room_id.as_str());
                                 active_room_id = Some(room_id.clone());
                                 active_room_peer_ids.clear();
                                 active_room_peer_owners = next_peer_owners;
@@ -3919,6 +4066,39 @@ async fn run_node(
                                 }
                                 connected_to_bootstrap =
                                     bootstrap_ids.iter().any(|known| swarm.is_connected(known));
+                                if room_changed {
+                                    room_seed_inventory_by_peer.clear();
+                                    refreshing_seed_inventory_peers.clear();
+                                    queued_seed_inventory_peers.clear();
+                                    queued_seed_inventory_peer_ids.clear();
+                                    for peer in inventory_probe_peer_ids.drain() {
+                                        completed_inventory_probe_peer_ids.insert(peer);
+                                        let _ = swarm.disconnect_peer_id(peer);
+                                    }
+                                    pending_seed_inventory_requests.clear();
+                                } else {
+                                    room_seed_inventory_by_peer.retain(|peer, _| active_room_peer_ids.contains(peer));
+                                    refreshing_seed_inventory_peers.retain(|peer| active_room_peer_ids.contains(peer));
+                                    pending_seed_inventory_requests.retain(|_, (peer, _)| active_room_peer_ids.contains(peer));
+                                }
+                                publish_room_seed_inventory(
+                                    &room_seed_inventory_tx,
+                                    &room_seed_inventory_by_peer,
+                                    &active_room_peer_ids,
+                                );
+                                schedule_room_seed_inventory_refresh(
+                                    &mut swarm,
+                                    &active_room_peer_ids,
+                                    &bootstrap_addresses,
+                                    &mut pending_seed_inventory_requests,
+                                    &mut refreshing_seed_inventory_peers,
+                                    &mut RoomSeedInventoryProbeQueue {
+                                        queue: &mut queued_seed_inventory_peers,
+                                        queued: &mut queued_seed_inventory_peer_ids,
+                                        probing: &mut inventory_probe_peer_ids,
+                                        dialing: &mut dialing_peer_ids,
+                                    },
+                                );
                                 if let Err(error) = peer_directory.save().await {
                                     warn!(%error, "could not persist the active Matrix room peer snapshot");
                                 }
@@ -4010,6 +4190,30 @@ async fn run_node(
                                         match applied {
                                             Ok(Some(peer_id)) => {
                                                 active_room_peer_ids.insert(peer_id);
+                                                // Put the newly announced room member at the front of the
+                                                // inventory probe queue so its seeds are not delayed by a
+                                                // large room's existing reconciliation backlog.
+                                                if !swarm.is_connected(&peer_id)
+                                                    && !inventory_probe_peer_ids.contains(&peer_id)
+                                                    && !dialing_peer_ids.contains(&peer_id)
+                                                    && queued_seed_inventory_peer_ids.insert(peer_id)
+                                                {
+                                                    queued_seed_inventory_peers.retain(|queued| *queued != peer_id);
+                                                    queued_seed_inventory_peers.push_front(peer_id);
+                                                }
+                                                schedule_room_seed_inventory_refresh(
+                                                    &mut swarm,
+                                                    &active_room_peer_ids,
+                                                    &bootstrap_addresses,
+                                                    &mut pending_seed_inventory_requests,
+                                                    &mut refreshing_seed_inventory_peers,
+                                                    &mut RoomSeedInventoryProbeQueue {
+                                                        queue: &mut queued_seed_inventory_peers,
+                                                        queued: &mut queued_seed_inventory_peer_ids,
+                                                        probing: &mut inventory_probe_peer_ids,
+                                                        dialing: &mut dialing_peer_ids,
+                                                    },
+                                                );
                                                 if let Err(error) = peer_directory.save().await {
                                                     warn!(%error, "could not persist a live Matrix peer announcement");
                                                 }
@@ -4040,6 +4244,20 @@ async fn run_node(
                                             "received signed Matrix peer withdrawal"
                                         );
                                         active_room_peer_ids.remove(&peer_id);
+                                        room_seed_inventory_by_peer.remove(&peer_id);
+                                        refreshing_seed_inventory_peers.remove(&peer_id);
+                                        queued_seed_inventory_peers.retain(|peer| *peer != peer_id);
+                                        queued_seed_inventory_peer_ids.remove(&peer_id);
+                                        if inventory_probe_peer_ids.remove(&peer_id) {
+                                            completed_inventory_probe_peer_ids.insert(peer_id);
+                                            let _ = swarm.disconnect_peer_id(peer_id);
+                                        }
+                                        pending_seed_inventory_requests.retain(|_, (peer, _)| *peer != peer_id);
+                                        publish_room_seed_inventory(
+                                            &room_seed_inventory_tx,
+                                            &room_seed_inventory_by_peer,
+                                            &active_room_peer_ids,
+                                        );
                                         active_room_peer_owners.remove(&peer_id);
                                         active_room_announcements.remove(&peer_id);
                                         let removed = BootstrapRouting {
@@ -4475,6 +4693,7 @@ async fn run_node(
                         // Inbound-first peers with an admitted directory record are
                         // bootstrap candidates too, not just peers we dialed ourselves.
                         if peer_directory.records().any(|record| record.peer_id == peer_id.to_string())
+                            && !inventory_probe_peer_ids.contains(&peer_id)
                             && !bootstrap_ids.contains(&peer_id)
                         {
                             bootstrap_ids.push(peer_id);
@@ -4526,6 +4745,14 @@ async fn run_node(
                         peer_directory.mark_connected(&peer_id.to_string(), Some(established_in.as_millis() as u64));
                         if let Err(error) = peer_directory.save().await { warn!(%error, "could not persist peer health"); }
                         let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
+                        if active_room_peer_ids.contains(&peer_id) {
+                            request_room_seed_inventory(
+                                &mut swarm,
+                                peer_id,
+                                &mut pending_seed_inventory_requests,
+                                &mut refreshing_seed_inventory_peers,
+                            );
+                        }
                         if bootstrap_ids.contains(&peer_id) {
                             connected_to_bootstrap = true;
                             if !server_mode {
@@ -4542,6 +4769,27 @@ async fn run_node(
                     }
                     libp2p::swarm::SwarmEvent::OutgoingConnectionError { peer_id: Some(peer_id), error, .. } => {
                         dialing_peer_ids.remove(&peer_id);
+                        if inventory_probe_peer_ids.remove(&peer_id) {
+                            refreshing_seed_inventory_peers.remove(&peer_id);
+                            pending_seed_inventory_requests.retain(|_, (peer, _)| *peer != peer_id);
+                            room_seed_inventory_by_peer.remove(&peer_id);
+                            publish_room_seed_inventory(
+                                &room_seed_inventory_tx,
+                                &room_seed_inventory_by_peer,
+                                &active_room_peer_ids,
+                            );
+                        }
+                        drive_room_seed_inventory_queue(
+                            &mut swarm,
+                            &active_room_peer_ids,
+                            &bootstrap_addresses,
+                            &mut RoomSeedInventoryProbeQueue {
+                                queue: &mut queued_seed_inventory_peers,
+                                queued: &mut queued_seed_inventory_peer_ids,
+                                probing: &mut inventory_probe_peer_ids,
+                                dialing: &mut dialing_peer_ids,
+                            },
+                        );
                         if !swarm.is_connected(&peer_id) {
                             peer_directory.mark_failed(&peer_id.to_string());
                         }
@@ -4586,6 +4834,29 @@ async fn run_node(
                         let still_connected = peer_has_remaining_connections(num_established);
                         ping_failures_by_connection.remove(&(peer_id, connection_id));
                         if !still_connected {
+                            if inventory_probe_peer_ids.remove(&peer_id) {
+                                refreshing_seed_inventory_peers.remove(&peer_id);
+                                pending_seed_inventory_requests.retain(|_, (peer, _)| *peer != peer_id);
+                                if !completed_inventory_probe_peer_ids.contains(&peer_id) {
+                                    room_seed_inventory_by_peer.remove(&peer_id);
+                                    publish_room_seed_inventory(
+                                        &room_seed_inventory_tx,
+                                        &room_seed_inventory_by_peer,
+                                        &active_room_peer_ids,
+                                    );
+                                }
+                                drive_room_seed_inventory_queue(
+                                    &mut swarm,
+                                    &active_room_peer_ids,
+                                    &bootstrap_addresses,
+                                    &mut RoomSeedInventoryProbeQueue {
+                                        queue: &mut queued_seed_inventory_peers,
+                                        queued: &mut queued_seed_inventory_peer_ids,
+                                        probing: &mut inventory_probe_peer_ids,
+                                        dialing: &mut dialing_peer_ids,
+                                    },
+                                );
+                            }
                             // Fail active downloads over immediately when the last
                             // connection to a provider disappears. Do not wait for
                             // request-response timeouts: release its in-flight chunks
@@ -4610,8 +4881,10 @@ async fn run_node(
                             // Keep the candidate for the retry loop; dialing state is
                             // cleared only by ConnectionEstablished/OutgoingConnectionError.
                             connected_peer_ids.remove(&peer_id.to_string());
-                            peer_directory.mark_failed(&peer_id.to_string());
-                            if let Err(error) = peer_directory.save().await { warn!(%error, "could not persist peer failure"); }
+                            if !completed_inventory_probe_peer_ids.remove(&peer_id) {
+                                peer_directory.mark_failed(&peer_id.to_string());
+                                if let Err(error) = peer_directory.save().await { warn!(%error, "could not persist peer failure"); }
+                            }
                             let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
                             connected_to_bootstrap = bootstrap_ids.iter().any(|known| swarm.is_connected(known));
                             if connected_to_bootstrap {
@@ -4949,6 +5222,7 @@ async fn run_node(
                         ..
                     })) => {
                         if let Some((digest, protocol_version)) = pending_provider_queries.remove(&id) {
+                            published_providers.insert((digest.clone(), protocol_version));
                             info!(%digest, protocol_version, "Kademlia provider announcement completed");
                             if server_mode && (nat_is_public || active_relay_address.is_some()) {
                                 publish_pending_providers(
@@ -5310,6 +5584,151 @@ async fn run_node(
                         }
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::RecipientProgress(_)) => {}
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(request_response::Event::Message { peer, message, .. })) => {
+                        match message {
+                            request_response::Message::Request { request, channel, .. } => {
+                                let response = if matrix.is_some()
+                                    && active_room_id.is_some()
+                                    && active_room_peer_ids.contains(&peer)
+                                    && !peer_directory.is_blocked(&peer.to_string())
+                                {
+                                    let mut offers = provided_files.values()
+                                        .filter(|shared| published_providers.contains(&(
+                                            shared.offer.sha256.clone(),
+                                            shared.offer.protocol_version,
+                                        )))
+                                        .map(|shared| shared.offer.clone())
+                                        .collect::<Vec<_>>();
+                                    offers.sort_by(|left, right| left.filename.cmp(&right.filename)
+                                        .then_with(|| left.transfer_id.cmp(&right.transfer_id)));
+                                    let start = request.cursor as usize;
+                                    let end = start.saturating_add(SEED_INVENTORY_PAGE_SIZE).min(offers.len());
+                                    let page = if start < offers.len() {
+                                        offers[start..end].to_vec()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    SeedInventoryResponse {
+                                        offers: page,
+                                        next_cursor: (end < offers.len()).then_some(end as u32),
+                                        error: None,
+                                    }
+                                } else {
+                                    SeedInventoryResponse {
+                                        offers: Vec::new(),
+                                        next_cursor: None,
+                                        error: Some("peer is not authorized in the active Matrix room".to_owned()),
+                                    }
+                                };
+                                let _ = swarm.behaviour_mut().seed_inventory.send_response(channel, response);
+                            }
+                            request_response::Message::Response { request_id, response } => {
+                                if let Some((expected_peer, cursor)) = pending_seed_inventory_requests.remove(&request_id) {
+                                    if expected_peer == peer
+                                        && active_room_peer_ids.contains(&peer)
+                                        && response.error.is_none()
+                                    {
+                                        let entries = room_seed_inventory_by_peer.entry(peer).or_default();
+                                        if cursor == 0 {
+                                            entries.clear();
+                                        }
+                                        for offer in response.offers {
+                                            if transfer::validate_file_offer(&offer).is_ok() {
+                                                entries.insert(offer.transfer_id.clone(), offer);
+                                            }
+                                        }
+                                        publish_room_seed_inventory(
+                                            &room_seed_inventory_tx,
+                                            &room_seed_inventory_by_peer,
+                                            &active_room_peer_ids,
+                                        );
+                                        if let Some(next_cursor) = response.next_cursor {
+                                            let next_id = swarm.behaviour_mut().seed_inventory.send_request(
+                                                &peer,
+                                                SeedInventoryRequest { cursor: next_cursor },
+                                            );
+                                            pending_seed_inventory_requests.insert(next_id, (peer, next_cursor));
+                                        } else {
+                                            refreshing_seed_inventory_peers.remove(&peer);
+                                            if inventory_probe_peer_ids.remove(&peer) {
+                                                let used_by_download = downloads.values()
+                                                    .any(|download| download.providers.contains(&peer));
+                                                if used_by_download {
+                                                    if !bootstrap_ids.contains(&peer) {
+                                                        bootstrap_ids.push(peer);
+                                                    }
+                                                } else {
+                                                    completed_inventory_probe_peer_ids.insert(peer);
+                                                    let _ = swarm.disconnect_peer_id(peer);
+                                                }
+                                            }
+                                            drive_room_seed_inventory_queue(
+                                                &mut swarm,
+                                                &active_room_peer_ids,
+                                                &bootstrap_addresses,
+                                                &mut RoomSeedInventoryProbeQueue {
+                                                    queue: &mut queued_seed_inventory_peers,
+                                                    queued: &mut queued_seed_inventory_peer_ids,
+                                                    probing: &mut inventory_probe_peer_ids,
+                                                    dialing: &mut dialing_peer_ids,
+                                                },
+                                            );
+                                        }
+                                    } else {
+                                        refreshing_seed_inventory_peers.remove(&peer);
+                                        room_seed_inventory_by_peer.remove(&peer);
+                                        publish_room_seed_inventory(
+                                            &room_seed_inventory_tx,
+                                            &room_seed_inventory_by_peer,
+                                            &active_room_peer_ids,
+                                        );
+                                        if inventory_probe_peer_ids.remove(&peer) {
+                                            completed_inventory_probe_peer_ids.insert(peer);
+                                            let _ = swarm.disconnect_peer_id(peer);
+                                        }
+                                        drive_room_seed_inventory_queue(
+                                            &mut swarm,
+                                            &active_room_peer_ids,
+                                            &bootstrap_addresses,
+                                            &mut RoomSeedInventoryProbeQueue {
+                                                queue: &mut queued_seed_inventory_peers,
+                                                queued: &mut queued_seed_inventory_peer_ids,
+                                                probing: &mut inventory_probe_peer_ids,
+                                                dialing: &mut dialing_peer_ids,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(request_response::Event::OutboundFailure { peer, request_id, error, .. })) => {
+                        pending_seed_inventory_requests.remove(&request_id);
+                        refreshing_seed_inventory_peers.remove(&peer);
+                        let was_probe = inventory_probe_peer_ids.remove(&peer);
+                        room_seed_inventory_by_peer.remove(&peer);
+                        if was_probe {
+                            let _ = swarm.disconnect_peer_id(peer);
+                        }
+                        publish_room_seed_inventory(
+                            &room_seed_inventory_tx,
+                            &room_seed_inventory_by_peer,
+                            &active_room_peer_ids,
+                        );
+                        tracing::debug!(%peer, %error, "room seed inventory request failed");
+                        drive_room_seed_inventory_queue(
+                            &mut swarm,
+                            &active_room_peer_ids,
+                            &bootstrap_addresses,
+                            &mut RoomSeedInventoryProbeQueue {
+                                queue: &mut queued_seed_inventory_peers,
+                                queued: &mut queued_seed_inventory_peer_ids,
+                                probing: &mut inventory_probe_peer_ids,
+                                dialing: &mut dialing_peer_ids,
+                            },
+                        );
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(_)) => {}
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::FileTransfer(request_response::Event::Message { peer, message, .. })) => {
                         match message {
                             request_response::Message::Request { request, channel, .. } => {
@@ -7060,6 +7479,141 @@ async fn save_completed_transfer_ids(path: &Path, ids: &CompletedTransferJournal
     Ok(())
 }
 
+fn request_room_seed_inventory(
+    swarm: &mut libp2p::Swarm<Behaviour>,
+    peer_id: libp2p::PeerId,
+    pending: &mut HashMap<request_response::OutboundRequestId, (libp2p::PeerId, u32)>,
+    refreshing: &mut HashSet<libp2p::PeerId>,
+) {
+    if !swarm.is_connected(&peer_id) || !refreshing.insert(peer_id) {
+        return;
+    }
+    let request_id = swarm.behaviour_mut().seed_inventory.send_request(
+        &peer_id,
+        SeedInventoryRequest { cursor: 0 },
+    );
+    pending.insert(request_id, (peer_id, 0));
+}
+
+struct RoomSeedInventoryProbeQueue<'a> {
+    queue: &'a mut VecDeque<libp2p::PeerId>,
+    queued: &'a mut HashSet<libp2p::PeerId>,
+    probing: &'a mut HashSet<libp2p::PeerId>,
+    dialing: &'a mut HashSet<libp2p::PeerId>,
+}
+
+fn schedule_room_seed_inventory_refresh(
+    swarm: &mut libp2p::Swarm<Behaviour>,
+    active_room_peer_ids: &HashSet<libp2p::PeerId>,
+    bootstrap_addresses: &HashMap<libp2p::PeerId, Vec<Multiaddr>>,
+    pending: &mut HashMap<request_response::OutboundRequestId, (libp2p::PeerId, u32)>,
+    refreshing: &mut HashSet<libp2p::PeerId>,
+    probe_queue: &mut RoomSeedInventoryProbeQueue<'_>,
+) {
+    for peer_id in active_room_peer_ids.iter().copied() {
+        if peer_id == *swarm.local_peer_id() {
+            continue;
+        }
+        if swarm.is_connected(&peer_id) {
+            request_room_seed_inventory(swarm, peer_id, pending, refreshing);
+        } else if !refreshing.contains(&peer_id)
+            && !probe_queue.probing.contains(&peer_id)
+            && !probe_queue.dialing.contains(&peer_id)
+            && probe_queue.queued.insert(peer_id)
+        {
+            probe_queue.queue.push_back(peer_id);
+        }
+    }
+    drive_room_seed_inventory_queue(
+        swarm,
+        active_room_peer_ids,
+        bootstrap_addresses,
+        probe_queue,
+    );
+}
+
+fn drive_room_seed_inventory_queue(
+    swarm: &mut libp2p::Swarm<Behaviour>,
+    active_room_peer_ids: &HashSet<libp2p::PeerId>,
+    bootstrap_addresses: &HashMap<libp2p::PeerId, Vec<Multiaddr>>,
+    probe_queue: &mut RoomSeedInventoryProbeQueue<'_>,
+) {
+    while probe_queue.probing.len() < MAX_CONCURRENT_ROOM_INVENTORY_PROBES {
+        let Some(peer_id) = probe_queue.queue.pop_front() else {
+            break;
+        };
+        probe_queue.queued.remove(&peer_id);
+        if !active_room_peer_ids.contains(&peer_id)
+            || swarm.is_connected(&peer_id)
+            || probe_queue.dialing.contains(&peer_id)
+            || probe_queue.probing.contains(&peer_id)
+        {
+            continue;
+        }
+        let Some(addresses) = bootstrap_addresses.get(&peer_id) else {
+            continue;
+        };
+        let mut started = false;
+        for address in addresses {
+            let dial_address = if address.iter().any(
+                |protocol| matches!(protocol, Protocol::P2p(existing) if existing == peer_id)
+            ) {
+                address.clone()
+            } else {
+                address.clone().with(Protocol::P2p(peer_id))
+            };
+            match swarm.dial(dial_address.clone()) {
+                Ok(_) => {
+                    probe_queue.probing.insert(peer_id);
+                    probe_queue.dialing.insert(peer_id);
+                    tracing::debug!(%peer_id, %dial_address, "dialing room peer for bounded seed inventory refresh");
+                    started = true;
+                    break;
+                }
+                Err(error) => {
+                    tracing::debug!(%peer_id, %dial_address, %error, "seed inventory probe dial failed; trying another room address");
+                }
+            }
+        }
+        if !started {
+            tracing::debug!(%peer_id, "no usable signed address for room seed inventory probe");
+        }
+    }
+}
+
+fn publish_room_seed_inventory(
+    output: &watch::Sender<Vec<RoomSeededFile>>,
+    by_peer: &HashMap<libp2p::PeerId, HashMap<String, FileOffer>>,
+    active_room_peer_ids: &HashSet<libp2p::PeerId>,
+) {
+    let mut inventory = HashMap::<(String, String, u8), RoomSeededFile>::new();
+    for (peer_id, offers) in by_peer {
+        if !active_room_peer_ids.contains(peer_id) {
+            continue;
+        }
+        for offer in offers.values() {
+            let key = (
+                offer.transfer_id.clone(),
+                offer.sha256.clone(),
+                offer.protocol_version,
+            );
+            let entry = inventory.entry(key).or_insert_with(|| RoomSeededFile {
+                offer: offer.clone(),
+                provider_peer_ids: Vec::new(),
+            });
+            entry.provider_peer_ids.push(peer_id.to_string());
+        }
+    }
+    let mut files = inventory.into_values().collect::<Vec<_>>();
+    for file in &mut files {
+        file.provider_peer_ids.sort();
+        file.provider_peer_ids.dedup();
+    }
+    files.sort_by(|left, right| left.offer.filename.cmp(&right.offer.filename)
+        .then_with(|| left.offer.transfer_id.cmp(&right.offer.transfer_id)));
+    let _ = output.send(files);
+}
+
 fn provider_key(digest: &str, protocol_version: u8) -> kad::RecordKey {
     let key = format!("thematrix:file:v{protocol_version}:{digest}");
     kad::RecordKey::new(&key)
@@ -7099,6 +7653,31 @@ mod tests {
         assert_ne!(selected.0, unreserved);
         assert_eq!(selected.1, addresses[&selected.0]);
         assert_eq!(select_relay_failover(&HashSet::new(), &addresses), None);
+    }
+
+    #[test]
+    fn room_seed_inventory_merges_seeders_and_excludes_non_members() {
+        let first_peer = libp2p::PeerId::random();
+        let second_peer = libp2p::PeerId::random();
+        let outside_peer = libp2p::PeerId::random();
+        let offer = seed_offer("room-shared-seed", &"a".repeat(64));
+        let outside_offer = seed_offer("outside-room-seed", &"b".repeat(64));
+        let by_peer = HashMap::from([
+            (first_peer, HashMap::from([(offer.transfer_id.clone(), offer.clone())])),
+            (second_peer, HashMap::from([(offer.transfer_id.clone(), offer.clone())])),
+            (outside_peer, HashMap::from([(outside_offer.transfer_id.clone(), outside_offer)])),
+        ]);
+        let active_room_peer_ids = HashSet::from([first_peer, second_peer]);
+        let (output, snapshot) = watch::channel(Vec::new());
+
+        publish_room_seed_inventory(&output, &by_peer, &active_room_peer_ids);
+
+        let files = snapshot.borrow().clone();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].offer.transfer_id, offer.transfer_id);
+        let mut expected_providers = vec![first_peer.to_string(), second_peer.to_string()];
+        expected_providers.sort();
+        assert_eq!(files[0].provider_peer_ids, expected_providers);
     }
 
     fn seed_offer(transfer_id: &str, digest: &str) -> FileOffer {

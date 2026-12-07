@@ -347,6 +347,7 @@ impl MatrixController {
                         withdrawals.clone(),
                     ).await;
                     publish_room_peer_withdrawals(&updates, &withdrawals);
+                    publish_room_inventory_refresh(&dht_targets, room_id.as_str()).await;
 
                     match collect_room_members(&room, &allowed, &presences, &directory).await {
                         Ok(members) => {
@@ -1553,6 +1554,25 @@ fn publish_room_peer_withdrawals(
             online: false,
             capabilities: Vec::new(),
         });
+    }
+}
+
+async fn publish_room_inventory_refresh(
+    targets: &Arc<RwLock<Option<DhtAnnouncementTargets>>>,
+    room_id: &str,
+) {
+    let sender = targets.read().ok().and_then(|targets| {
+        targets.as_ref().map(|targets| targets.peers.clone())
+    });
+    let Some(sender) = sender else {
+        return;
+    };
+    let (completed, applied) = oneshot::channel();
+    if sender.send(discovery::RoomPeerUpdate::RefreshInventory {
+        room_id: room_id.to_owned(),
+        completed,
+    }).await.is_ok() {
+        let _ = applied.await;
     }
 }
 
