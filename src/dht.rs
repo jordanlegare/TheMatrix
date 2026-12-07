@@ -2483,6 +2483,11 @@ async fn run_node(
                         active_room_peer_ids.remove(&peer_id);
                         room_seed_inventory_by_peer.remove(&peer_id);
                         refreshing_seed_inventory_peers.remove(&peer_id);
+                        queued_seed_inventory_peers.retain(|peer| *peer != peer_id);
+                        queued_seed_inventory_peer_ids.remove(&peer_id);
+                        if inventory_probe_peer_ids.remove(&peer_id) {
+                            let _ = swarm.disconnect_peer_id(peer_id);
+                        }
                         pending_seed_inventory_requests.retain(|_, (peer, _)| *peer != peer_id);
                         publish_room_seed_inventory(
                             &room_seed_inventory_tx,
@@ -3805,6 +3810,9 @@ async fn run_node(
                                     active_room_peer_ids.clear();
                                     room_seed_inventory_by_peer.clear();
                                     refreshing_seed_inventory_peers.clear();
+                                    queued_seed_inventory_peers.clear();
+                                    queued_seed_inventory_peer_ids.clear();
+                                    inventory_probe_peer_ids.clear();
                                     pending_seed_inventory_requests.clear();
                                     let _ = room_seed_inventory_tx.send(Vec::new());
                                     active_room_peer_owners.clear();
@@ -4050,6 +4058,9 @@ async fn run_node(
                                 if room_changed {
                                     room_seed_inventory_by_peer.clear();
                                     refreshing_seed_inventory_peers.clear();
+                                    queued_seed_inventory_peers.clear();
+                                    queued_seed_inventory_peer_ids.clear();
+                                    inventory_probe_peer_ids.clear();
                                     pending_seed_inventory_requests.clear();
                                 } else {
                                     room_seed_inventory_by_peer.retain(|peer, _| active_room_peer_ids.contains(peer));
@@ -4206,6 +4217,11 @@ async fn run_node(
                                         active_room_peer_ids.remove(&peer_id);
                                         room_seed_inventory_by_peer.remove(&peer_id);
                                         refreshing_seed_inventory_peers.remove(&peer_id);
+                                        queued_seed_inventory_peers.retain(|peer| *peer != peer_id);
+                                        queued_seed_inventory_peer_ids.remove(&peer_id);
+                                        if inventory_probe_peer_ids.remove(&peer_id) {
+                                            let _ = swarm.disconnect_peer_id(peer_id);
+                                        }
                                         pending_seed_inventory_requests.retain(|_, (peer, _)| *peer != peer_id);
                                         publish_room_seed_inventory(
                                             &room_seed_inventory_tx,
