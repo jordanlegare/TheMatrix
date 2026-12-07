@@ -1047,8 +1047,7 @@ impl MatrixController {
                             room.room_id().to_string(),
                         )).await;
                     } else if self_user_id.as_deref() != Some(user_id.as_str())
-                        && replayed_offers.len() < MAX_REPLAYED_ROOM_OFFERS
-                    && let Some(mut offer) = transfer::parse_p2p_offer(body)
+                        && let Some(mut offer) = transfer::parse_p2p_offer(body)
                     {
                         offer.origin_room_id = Some(room.room_id().to_string());
                         let _ = room_updates.send(RoomUpdate::PeerOffer {
@@ -1195,6 +1194,7 @@ impl MatrixController {
                 {
                     replayed_fallback_completions.push((transfer_id, user_id, room_id.to_string()));
                 } else if own_user.as_deref() != Some(user_id.as_str())
+                    && replayed_offers.len() < MAX_REPLAYED_ROOM_OFFERS
                     && let Some(mut offer) = transfer::parse_p2p_offer(body)
                     && seen_transfers.insert(offer.transfer_id.clone())
                 {
