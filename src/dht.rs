@@ -5486,14 +5486,18 @@ async fn run_node(
                         match message {
                             request_response::Message::Request { request, channel, .. } => {
                                 let response = if matrix.is_some()
+                                    && active_room_id.is_some()
                                     && active_room_peer_ids.contains(&peer)
                                     && !peer_directory.is_blocked(&peer.to_string())
                                 {
                                     let mut offers = provided_files.values()
-                                        .filter(|shared| published_providers.contains(&(
-                                            shared.offer.sha256.clone(),
-                                            shared.offer.protocol_version,
-                                        )))
+                                        .filter(|shared| {
+                                            shared.offer.origin_room_id.as_deref() == active_room_id.as_deref()
+                                                && published_providers.contains(&(
+                                                    shared.offer.sha256.clone(),
+                                                    shared.offer.protocol_version,
+                                                ))
+                                        })
                                         .map(|shared| shared.offer.clone())
                                         .collect::<Vec<_>>();
                                     offers.sort_by(|left, right| left.filename.cmp(&right.filename)
