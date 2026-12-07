@@ -5554,13 +5554,10 @@ async fn run_node(
                                     && !peer_directory.is_blocked(&peer.to_string())
                                 {
                                     let mut offers = provided_files.values()
-                                        .filter(|shared| {
-                                            shared.offer.origin_room_id.as_deref() == active_room_id.as_deref()
-                                                && published_providers.contains(&(
-                                                    shared.offer.sha256.clone(),
-                                                    shared.offer.protocol_version,
-                                                ))
-                                        })
+                                        .filter(|shared| published_providers.contains(&(
+                                            shared.offer.sha256.clone(),
+                                            shared.offer.protocol_version,
+                                        )))
                                         .map(|shared| shared.offer.clone())
                                         .collect::<Vec<_>>();
                                     offers.sort_by(|left, right| left.filename.cmp(&right.filename)
@@ -5596,7 +5593,7 @@ async fn run_node(
                                         if cursor == 0 {
                                             entries.clear();
                                         }
-                                        for mut offer in response.offers {
+                                        for offer in response.offers {
                                             if transfer::validate_file_offer(&offer).is_ok() {
                                                 entries.insert(offer.transfer_id.clone(), offer);
                                             }
@@ -7510,7 +7507,7 @@ fn drive_room_seed_inventory_queue(
         let mut started = false;
         for address in addresses {
             let dial_address = if address.iter().any(
-                |protocol| matches!(protocol, Protocol::P2p(existing) if *existing == peer_id)
+                |protocol| matches!(protocol, Protocol::P2p(existing) if existing == peer_id)
             ) {
                 address.clone()
             } else {
