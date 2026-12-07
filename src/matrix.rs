@@ -941,14 +941,18 @@ impl MatrixController {
 
         // Wait for outstanding SDK store operations and release SQLite resources
         // before the application runtime tears down background tasks.
-        let pause_error = tokio::time::timeout(
+        let pause_error = match tokio::time::timeout(
             std::time::Duration::from_secs(8),
             self.client.pause(),
-        )
-        .await
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out pausing the Matrix client stores")))
-        .context("could not pause the Matrix client stores")
-        .err();
+        ).await {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(anyhow::anyhow!(
+                "could not pause the Matrix client stores: {error}"
+            )),
+            Err(_) => Some(anyhow::anyhow!(
+                "timed out pausing the Matrix client stores"
+            )),
+        };
 
         let errors = [
             sync_stop_error.map(|error| format!("Matrix sync shutdown: {error:#}")),
