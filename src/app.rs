@@ -750,7 +750,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             return Task::perform(
                 async move {
                     crate::dht::start_offline(
-                        crate::config::current().network.listen_port,
+                        crate::dht::configured_listen_port(),
                         data_dir,
                         relay_server_enabled,
                     )
