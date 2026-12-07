@@ -39,8 +39,11 @@ const DHT_RELAY_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_RELAY/1 ";
 const DHT_CANDIDATE_ANNOUNCEMENT_PREFIX: &str = "THEMATRIX_DHT_CANDIDATE/1 ";
 const P2P_FALLBACK_REQUEST_PREFIX: &str = "THEMATRIX_P2P_FALLBACK/1 REQUEST ";
 const P2P_FALLBACK_COMPLETE_PREFIX: &str = "THEMATRIX_P2P_FALLBACK/1 COMPLETE ";
-const MAX_ROOM_HISTORY_REPLAY_PAGES: usize = 25;
 const ROOM_HISTORY_REPLAY_PAGE_SIZE: u32 = 100;
+// Keep the UI's recent-offer inventory bounded while continuing to scan older
+// pages for every currently joined member's latest signed peer state.
+const MAX_REPLAYED_ROOM_OFFERS: usize = 2_500;
+const MAX_REPLAYED_FALLBACK_EVENTS: usize = 1_000;
 
 #[derive(Debug, Clone)]
 pub enum RoomTimelineContent {
@@ -1125,7 +1128,7 @@ impl MatrixController {
         let mut replayed_fallback_requests = Vec::new();
         let mut replayed_fallback_completions = Vec::new();
 
-        for _ in 0..MAX_ROOM_HISTORY_REPLAY_PAGES {
+        loop {
             let mut options = MessagesOptions::backward();
             options.limit = ROOM_HISTORY_REPLAY_PAGE_SIZE.into();
             options.from = cursor.clone();
@@ -1157,6 +1160,13 @@ impl MatrixController {
                     discovery::verify_announcement_details(body, &user_id)
                 {
                     verified_peer_state_count += 1;
+                    // Expired signed states cannot be admitted, and every older
+                    // announcement for the same Peer ID has an earlier expiry.
+                    // Dropping expired tombstones keeps replay memory proportional
+                    // to the current room peer set rather than years of history.
+                    if !announcement.lease_is_active() {
+                        continue;
+                    }
                     if !seen_peers.insert(announcement.peer_id.clone()) {
                         continue;
                     }
@@ -1167,22 +1177,24 @@ impl MatrixController {
                         .entry(user_id.clone())
                         .or_default()
                         .insert(announcement.peer_id.clone(), announcement.issued_at);
-                    let online = announcement.kind == discovery::AnnouncementKind::Announce
-                        && announcement.lease_is_active();
+                    let online = announcement.kind == discovery::AnnouncementKind::Announce;
                     if online {
                         peer_ids_by_user.entry(user_id.clone())
                             .or_default().insert(announcement.peer_id.clone());
                         announcements.push(announcement.clone());
                     }
                 } else if own_user.as_deref() != Some(user_id.as_str())
+                    && replayed_fallback_requests.len() < MAX_REPLAYED_FALLBACK_EVENTS
                     && let Some(transfer_id) = parse_p2p_fallback_request(body)
                 {
                     replayed_fallback_requests.push((transfer_id, user_id, room_id.to_string()));
                 } else if own_user.as_deref() != Some(user_id.as_str())
+                    && replayed_fallback_completions.len() < MAX_REPLAYED_FALLBACK_EVENTS
                     && let Some(transfer_id) = parse_p2p_fallback_completion(body)
                 {
                     replayed_fallback_completions.push((transfer_id, user_id, room_id.to_string()));
                 } else if own_user.as_deref() != Some(user_id.as_str())
+                    && replayed_offers.len() < MAX_REPLAYED_ROOM_OFFERS
                     && let Some(mut offer) = transfer::parse_p2p_offer(body)
                     && seen_transfers.insert(offer.transfer_id.clone())
                 {

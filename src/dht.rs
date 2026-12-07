@@ -54,9 +54,16 @@ const FALLBACK_SEND_COOLDOWN: Duration = Duration::from_secs(30);
 const FALLBACK_ACK_RETRY_DELAY: Duration = Duration::from_secs(10);
 const MAX_FALLBACK_ACKNOWLEDGEMENTS: usize = 10_000;
 const MAX_PROVIDER_DISCOVERY_QUERIES: usize = 32;
-// Keep admitted room peers and explicit local bootstraps available between transfers.
-// Membership, lease, room-switch, and block revocation paths close them immediately.
-const P2P_IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+// Keep a sparse, bounded set of idle room connections instead of building an
+// all-to-all mesh. File providers are dialed on demand by request-response.
+const DEFAULT_ROOM_PEER_CONNECTIONS: usize = 32;
+const MAX_CONFIGURED_ACTIVE_DOWNLOADS: usize = 4_096;
+const MAX_CONFIGURED_ROOM_PEERS: usize = 4_096;
+const MAX_CONFIGURED_QUEUED_DOWNLOADS: usize = 1_000_000;
+const MAX_RECONNECT_PEERS_PER_TICK: usize = 32;
+// Keep a bounded room/bootstrap working set warm; excess idle provider
+// connections expire after the ten-minute swarm idle timeout.
+const P2P_IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const P2P_PING_INTERVAL: Duration = Duration::from_secs(15);
 const P2P_PING_TIMEOUT: Duration = Duration::from_secs(20);
 // Older builds use libp2p's default 10-second idle timeout. Identify Push opens
@@ -99,8 +106,51 @@ const FILE_TRANSFER_PROTOCOL_V2: &str = "/thematrix/file-transfer/2";
 const FILE_TRANSFER_PROTOCOL_V3: &str = "/thematrix/file-transfer/3";
 const RECIPIENT_PROGRESS_PROTOCOL: &str = "/thematrix/transfer-progress/1.0.0";
 const RECIPIENT_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
-const MAX_AUTHORIZED_RECIPIENTS_PER_TRANSFER: usize = 256;
+fn kademlia_memory_store(peer_id: libp2p::PeerId) -> MemoryStore {
+    // libp2p's default MemoryStore silently caps local provider keys at 1,024.
+    // TheMatrix already persists its provider catalogue and snapshots on disk;
+    // keep every locally seeded content key advertisable instead of imposing
+    // a second, unrelated in-memory ceiling.
+    let config = kad::store::MemoryStoreConfig {
+        max_provided_keys: usize::MAX,
+        ..Default::default()
+    };
+    MemoryStore::with_config(peer_id, config)
+}
+
 fn default_file_protocol_version() -> u8 { 2 }
+
+fn configured_limit(name: &str, default: usize, maximum: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| (1..=maximum).contains(value))
+        .unwrap_or(default)
+}
+
+fn room_peer_connection_limit() -> usize {
+    configured_limit(
+        "THEMATRIX_MAX_IDLE_ROOM_PEER_CONNECTIONS",
+        DEFAULT_ROOM_PEER_CONNECTIONS,
+        MAX_CONFIGURED_ROOM_PEERS,
+    )
+}
+
+fn active_p2p_download_limit() -> usize {
+    configured_limit(
+        "THEMATRIX_MAX_ACTIVE_P2P_DOWNLOADS",
+        MAX_ACTIVE_P2P_DOWNLOADS,
+        MAX_CONFIGURED_ACTIVE_DOWNLOADS,
+    )
+}
+
+fn queued_p2p_download_limit() -> usize {
+    configured_limit(
+        "THEMATRIX_MAX_QUEUED_P2P_DOWNLOADS",
+        MAX_QUEUED_P2P_DOWNLOADS,
+        MAX_CONFIGURED_QUEUED_DOWNLOADS,
+    )
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct FileRequest {
@@ -984,7 +1034,7 @@ fn queue_download_offer(
         *queued_manual |= manual;
         return true;
     }
-    if queue.len() >= MAX_QUEUED_P2P_DOWNLOADS {
+    if queue.len() >= queued_p2p_download_limit() {
         return false;
     }
     queue.push_back((offer, attempt, manual));
@@ -1558,7 +1608,9 @@ impl BootstrapRouting<'_> {
                     *self.active_relay_address = None;
                 }
             }
-            if !self.relay_reservations.contains(&peer_id) {
+            if !self.relay_reservations.contains(&peer_id)
+                && self.relay_reservations.len() < room_peer_connection_limit()
+            {
                 match self.swarm.listen_on(relay_address.with(Protocol::P2pCircuit)) {
                     Ok(listener_id) => {
                         self.relay_reservations.insert(peer_id);
@@ -1663,7 +1715,9 @@ impl BootstrapRouting<'_> {
                     *self.active_relay_address = None;
                 }
             }
-            if !self.relay_reservations.contains(&peer_id) {
+            if !self.relay_reservations.contains(&peer_id)
+                && self.relay_reservations.len() < room_peer_connection_limit()
+            {
                 match self.swarm.listen_on(relay_address.with(Protocol::P2pCircuit)) {
                     Ok(listener_id) => {
                         self.relay_reservations.insert(peer_id);
@@ -1683,7 +1737,16 @@ impl BootstrapRouting<'_> {
             }
         }
 
-        if !self.swarm.is_connected(&peer_id) && !self.dialing_peer_ids.contains(&peer_id) {
+        let connected_room_peers = self.swarm.connected_peers()
+            .filter(|known| self.peer_directory.is_room_trusted(&known.to_string()))
+            .count();
+        let dialing_room_peers = self.dialing_peer_ids.iter()
+            .filter(|known| self.peer_directory.is_room_trusted(&known.to_string()))
+            .count();
+        if connected_room_peers + dialing_room_peers < room_peer_connection_limit()
+            && !self.swarm.is_connected(&peer_id)
+            && !self.dialing_peer_ids.contains(&peer_id)
+        {
             for (address, _) in &parsed {
                 match self.swarm.dial(address.parse::<Multiaddr>()
                     .context("invalid signed Matrix bootstrap address")?)
@@ -1937,7 +2000,7 @@ async fn run_node(
             let relay_config = relay_server_config(relay_server_enabled);
 
             Behaviour {
-                kademlia: kad::Behaviour::new(peer_id, MemoryStore::new(peer_id)),
+                kademlia: kad::Behaviour::new(peer_id, kademlia_memory_store(peer_id)),
                 ping: ping::Behaviour::new(ping::Config::new().with_interval(P2P_PING_INTERVAL).with_timeout(P2P_PING_TIMEOUT)),
                 recipient_progress: request_response::json::Behaviour::<RecipientProgressRequest, RecipientProgressResponse>::new(
                     [(
@@ -2244,7 +2307,7 @@ async fn run_node(
                     &pending_offer_queries,
                     &pending_room_offers,
                 );
-                let available = MAX_ACTIVE_P2P_DOWNLOADS.saturating_sub(active);
+                let available = active_p2p_download_limit().saturating_sub(active);
                 for _ in 0..available {
                     let Some((offer, attempt, manual)) = queued_download_offers.pop_front() else {
                         break;
@@ -2291,9 +2354,11 @@ async fn run_node(
                         }
                     }
                 }
+                let relay_slots = room_peer_connection_limit().saturating_sub(relay_reservations.len());
                 let retry_peers: Vec<(libp2p::PeerId, Multiaddr)> = relay_addresses
                     .iter()
                     .filter(|(peer_id, _)| !relay_reservations.contains(*peer_id))
+                    .take(relay_slots)
                     .map(|(peer_id, address)| (*peer_id, address.clone()))
                     .collect();
                 for (peer_id, relay_address) in retry_peers {
@@ -2398,16 +2463,41 @@ async fn run_node(
                 );
             }
             _ = identify_push_timer.tick() => {
-                let connected = swarm.connected_peers().copied().collect::<Vec<_>>();
+                // Keep only the bounded idle working set warm. Active transfer
+                // peers stay connected while requests are in flight; once idle,
+                // excess provider connections are allowed to expire.
+                let connected = swarm.connected_peers()
+                    .filter(|peer| {
+                        peer_directory.is_room_trusted(&peer.to_string())
+                            || peer_directory.is_trusted(&peer.to_string())
+                    })
+                    .take(room_peer_connection_limit())
+                    .copied()
+                    .collect::<Vec<_>>();
                 if !connected.is_empty() {
                     let peer_count = connected.len();
                     swarm.behaviour_mut().identify.push(connected);
                     tracing::debug!(peer_count, interval_seconds = P2P_IDENTIFY_PUSH_INTERVAL.as_secs(),
-                        "sent Identify Push to retain idle P2P connections");
+                        "sent Identify Push to retain the bounded idle peer working set");
                 }
             }
             _ = reconnect_timer.tick() => {
-                for address in peer_directory.retry_candidates(unix_time()) {
+                let connected_room_peers = swarm.connected_peers()
+                    .filter(|peer| peer_directory.is_room_trusted(&peer.to_string()))
+                    .count();
+                let mut dialing_room_peers = dialing_peer_ids.iter()
+                    .filter(|peer| peer_directory.is_room_trusted(&peer.to_string()))
+                    .count();
+                let reconnect_exclusions = swarm.connected_peers()
+                    .map(ToString::to_string)
+                    .chain(dialing_peer_ids.iter().map(ToString::to_string))
+                    .collect::<HashSet<_>>();
+                let mut retry_state_changed = false;
+                for address in peer_directory.retry_candidates_excluding(
+                    unix_time(),
+                    MAX_RECONNECT_PEERS_PER_TICK,
+                    &reconnect_exclusions,
+                ) {
                     let Ok((_, peer_id)) = split_peer_address(&address) else { continue; };
                     if peer_id == *swarm.local_peer_id()
                         || swarm.is_connected(&peer_id)
@@ -2421,21 +2511,34 @@ async fn run_node(
                     {
                         continue;
                     }
+                    let is_room_peer = peer_directory.is_room_trusted(&peer_id.to_string());
+                    if is_room_peer
+                        && connected_room_peers + dialing_room_peers >= room_peer_connection_limit()
+                    {
+                        continue;
+                    }
                     tracing::debug!(%peer_id, %address, "retrying admitted disconnected peer from its saved address");
                     match address.parse::<Multiaddr>().map_err(anyhow::Error::from).and_then(|addr| swarm.dial(addr).map_err(anyhow::Error::from)) {
                         Ok(_) => {
                             if !bootstrap_ids.contains(&peer_id) { bootstrap_ids.push(peer_id); }
                             dialing_peer_ids.insert(peer_id);
+                            if is_room_peer { dialing_room_peers += 1; }
                             peer_directory.mark_dialing(&peer_id.to_string(), unix_time());
+                            retry_state_changed = true;
                             info!(%peer_id, %address, "automatic P2P reconnection dial started");
                         }
                         Err(error) => {
                             peer_directory.mark_failed(&peer_id.to_string());
+                            retry_state_changed = true;
                             warn!(%error, %peer_id, %address, "automatic P2P reconnection dial failed");
                         }
                     }
                 }
-                if let Err(error) = peer_directory.save().await { warn!(%error, "could not save peer retry state"); }
+                if retry_state_changed
+                    && let Err(error) = peer_directory.save().await
+                {
+                    warn!(%error, "could not save peer retry state");
+                }
             }
             _ = announcement_timer.tick(), if matrix.is_some() && (!current_announcement_addresses.is_empty() || announced_any_address) => {
                 match publish_peer_announcement_if_online(
@@ -3325,7 +3428,7 @@ async fn run_node(
                             continue;
                         }
                         if active_download_slots_used(&downloads, &pending_offer_queries, &pending_room_offers)
-                            >= MAX_ACTIVE_P2P_DOWNLOADS
+                            >= active_p2p_download_limit()
                         {
                             if queue_download_offer(
                                 &mut queued_download_offers,
@@ -3348,7 +3451,7 @@ async fn run_node(
                                     "Download queue: {} is waiting for an active slot ({}/{} queued).",
                                     offer.filename,
                                     queued_download_offers.len(),
-                                    MAX_QUEUED_P2P_DOWNLOADS,
+                                    queued_p2p_download_limit(),
                                 ));
                             } else {
                                 let _ = transfer_updates.send(transfer::TransferProgress {
@@ -3363,7 +3466,8 @@ async fn run_node(
                                     sha256: None,
                                 });
                                 let _ = download_updates.send(format!(
-                                    "Download queue is full ({MAX_QUEUED_P2P_DOWNLOADS} waiting); retry {} when capacity is available.",
+                                    "Download queue is full ({} waiting); retry {} when capacity is available.",
+                                    queued_p2p_download_limit(),
                                     offer.filename
                                 ));
                             }
@@ -5213,9 +5317,7 @@ async fn run_node(
                                 let response = serve_file_request(&provided_files, peer, request).await;
                                 if response.error.is_none() {
                                     let recipients = authorized_recipients.entry(transfer_id).or_default();
-                                    if recipients.len() < MAX_AUTHORIZED_RECIPIENTS_PER_TRANSFER {
-                                        recipients.insert(peer);
-                                    }
+                                    recipients.insert(peer);
                                 }
                                 let _ = swarm.behaviour_mut().file_transfer.send_response(channel, response);
                             }

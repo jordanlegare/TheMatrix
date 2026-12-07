@@ -4,7 +4,6 @@ use serde::{Deserialize,Serialize};
 use tokio::fs;
 use tracing::warn;
 const VERSION:u8=1;
-const MAX_PEERS:usize=2000;
 const MAX_ADDRESSES:usize=16;
 const MAX_ADDRESS_LEN:usize=512;
 const MAX_BACKOFF:u64=300;
@@ -38,7 +37,7 @@ impl PeerDirectory {
      Err(error)=>{warn!(%error,"ignoring corrupt peer directory cache");return Ok(out);}
     };
     if cache.version!=VERSION{warn!(version=cache.version,"unsupported peer cache version");return Ok(out);}
-    let now=unix_time();for mut r in cache.records.into_iter().take(MAX_PEERS){
+    let now=unix_time();for mut r in cache.records.into_iter(){
      // Older caches used Trusted for operator-added bootstrap routes
      // before the explicit_bootstrap field existed. Preserve that durable
      // operator decision when migrating the record to the new schema.
@@ -63,10 +62,6 @@ impl PeerDirectory {
   if address.len()>MAX_ADDRESS_LEN{return false;}
   let Some(id)=peer_id_from_address(address) else{return false;};
   if self.is_blocked(&id){return false;}
-  // Do not evict a record without also removing its live Kademlia routes.
-  // The DHT worker owns that coordinated cleanup, so a full directory rejects
-  // new peers until normal lease expiry frees a slot.
-  if !self.records.contains_key(&id) && self.records.len()>=MAX_PEERS {return false;}
   let now=unix_time();
   let r=self.records.entry(id.clone()).or_insert_with(||PeerRecord{peer_id:id,addresses:vec![],first_seen:now,last_seen:now,expires_at:now.saturating_add(ttl),trust:TrustLevel::Unknown,explicit_bootstrap:false,last_connected:None,last_latency_ms:None,consecutive_failures:0,retry_after:None});
   r.last_seen=now;r.expires_at=now.saturating_add(ttl);if !r.addresses.iter().any(|a|a==address){if r.addresses.len()==MAX_ADDRESSES{r.addresses.remove(0);}r.addresses.push(address.to_owned());}true
@@ -75,8 +70,6 @@ impl PeerDirectory {
   if id.parse::<libp2p::PeerId>().is_err()||addresses.len()>MAX_ADDRESSES
    ||addresses.iter().any(|address|!valid_peer_address(address,id)){return false;}
   if self.is_blocked(id){return false;}
-  // Keep routing-table cleanup and peer-record eviction in the DHT worker.
-  if !self.records.contains_key(id)&&self.records.len()>=MAX_PEERS{return false;}
   let now=unix_time();
   let record=self.records.entry(id.to_owned()).or_insert_with(||PeerRecord{
    peer_id:id.to_owned(),addresses:Vec::new(),first_seen:now,last_seen:now,
@@ -121,8 +114,6 @@ impl PeerDirectory {
  }
  pub fn remember_block(&mut self,id:&str)->bool{
   if id.parse::<libp2p::PeerId>().is_err(){return false;}
-  // Block policy must never evict another peer's lease/trust record.
-  if !self.records.contains_key(id) && self.records.len()>=MAX_PEERS {return false;}
   let now=unix_time();
   let r=self.records.entry(id.to_owned()).or_insert_with(||PeerRecord{peer_id:id.to_owned(),addresses:vec![],first_seen:now,last_seen:now,expires_at:now,trust:TrustLevel::Blocked,explicit_bootstrap:false,last_connected:None,last_latency_ms:None,consecutive_failures:0,retry_after:None});
   // Preserve an existing room lease (and addresses) while blocked. The block
@@ -155,7 +146,30 @@ impl PeerDirectory {
  pub fn mark_dialing(&mut self,id:&str,now:u64){if let Some(r)=self.records.get_mut(id){r.retry_after=Some(now.saturating_add(30));}}
  pub fn mark_connected(&mut self,id:&str,latency:Option<u64>){if let Some(r)=self.records.get_mut(id){r.connection_succeeded(unix_time(),latency);}}
  pub fn mark_failed(&mut self,id:&str){if let Some(r)=self.records.get_mut(id){r.connection_failed(unix_time());}}
- pub fn retry_candidates(&self,now:u64)->Vec<String>{self.records.values().filter(|r|(r.trust==TrustLevel::Trusted||!r.is_expired(now))&&r.retry_ready(now)).flat_map(|r|r.addresses.iter().cloned()).collect()}
+ /// Return retry addresses for at most `peer_limit` peers so a large room
+  /// cannot monopolize the DHT event loop with one unbounded reconnect burst.
+  pub fn retry_candidates(&self,now:u64,peer_limit:usize)->Vec<String>{
+   self.retry_candidates_excluding(now,peer_limit,&HashSet::new())
+  }
+  /// Select only peers that are not already connected or being dialed. Applying
+  /// exclusions before the batch limit prevents connected peers from starving
+  /// later entries in a large room directory.
+  pub fn retry_candidates_excluding(
+   &self,now:u64,peer_limit:usize,excluded:&HashSet<String>,
+  )->Vec<String>{
+   if peer_limit==0{return Vec::new();}
+   let mut candidates=Vec::new();
+   let mut selected=0usize;
+   for record in self.records.values(){
+    if excluded.contains(&record.peer_id)
+     || !(record.trust==TrustLevel::Trusted||!record.is_expired(now))
+     || !record.retry_ready(now) || record.addresses.is_empty(){continue;}
+    candidates.extend(record.addresses.iter().cloned());
+    selected+=1;
+    if selected>=peer_limit{break;}
+   }
+   candidates
+  }
  pub fn expire(&mut self,now:u64)->usize{let n=self.records.len();self.records.retain(|_,r|matches!(r.trust,TrustLevel::Blocked|TrustLevel::Trusted)||!r.is_expired(now));n-self.records.len()}
  pub async fn save(&self)->Result<()>{
   if let Some(parent)=self.path.parent(){fs::create_dir_all(parent).await.context("create peer cache directory")?;}
@@ -183,16 +197,28 @@ pub fn retry_delay(failures:u32)->Duration{let e=failures.saturating_sub(1).min(
  let address=format!("/ip4/127.0.0.1/tcp/4001/p2p/{key}");
  assert!(d.remember(&address,600));assert!(d.set_trust(&key,TrustLevel::Blocked));
  assert!(!d.remember(&address,600));assert!(d.is_blocked(&key));
- assert!(d.retry_candidates(unix_time()).is_empty());assert_eq!(d.expire(unix_time()),0);
+ assert!(d.retry_candidates(unix_time(),10).is_empty());assert_eq!(d.expire(unix_time()),0);
 }
 #[test]fn three_peer_topology_retains_multiple_bootstrap_candidates(){
  let mut d=PeerDirectory{path:PathBuf::from("unused"),records:HashMap::new()};
  let peers=(0..3).map(|_|libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string()).collect::<Vec<_>>();
  for id in &peers {let address=format!("/ip4/127.0.0.1/tcp/4001/p2p/{id}");assert!(d.remember(&address,600));}
- assert_eq!(d.retry_candidates(unix_time()).len(),3);
+ assert_eq!(d.retry_candidates(unix_time(),10).len(),3);
  assert!(d.set_trust(&peers[1],TrustLevel::Blocked));
- assert_eq!(d.retry_candidates(unix_time()).len(),2);
+ assert_eq!(d.retry_candidates(unix_time(),10).len(),2);
 }
+#[test]fn reconnect_batch_excludes_connected_peers_before_applying_limit(){
+  let mut directory=PeerDirectory{path:PathBuf::from("unused"),records:HashMap::new()};
+  let peers=(0..3).map(|_|libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string()).collect::<Vec<_>>();
+  for peer in &peers {
+   let address=format!("/ip4/127.0.0.1/tcp/4001/p2p/{peer}");
+   assert!(directory.remember(&address,600));
+  }
+  let excluded=HashSet::from([peers[0].clone(),peers[1].clone()]);
+  let expected=format!("/ip4/127.0.0.1/tcp/4001/p2p/{}",peers[2]);
+  assert_eq!(directory.retry_candidates_excluding(unix_time(),1,&excluded),vec![expected]);
+}
+
 #[tokio::test]async fn peer_cache_persists_records_and_block_decisions(){
  let dir=std::env::temp_dir().join(format!("thematrix-peer-cache-{}",uuid::Uuid::new_v4()));
  let id=libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string();
@@ -204,28 +230,16 @@ pub fn retry_delay(failures:u32)->Duration{let e=failures.saturating_sub(1).min(
  assert!(loaded.is_blocked(&id));assert_eq!(loaded.records().count(),1);
  let _=fs::remove_dir_all(dir).await;
 }
-#[tokio::test]async fn full_peer_directory_rejects_new_records_without_evicting_existing_routes(){
- let mut directory=PeerDirectory{path:PathBuf::from("unused"),records:HashMap::new()};
- for _ in 0..MAX_PEERS {
-  let id=libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string();
-  let now=unix_time();
-  directory.records.insert(id.clone(),PeerRecord{
-   peer_id:id.clone(),
-   addresses:vec![format!("/ip4/203.0.113.1/tcp/4001/p2p/{id}")],
-   first_seen:now,last_seen:now,expires_at:u64::MAX,
-   trust:TrustLevel::Trusted,explicit_bootstrap:true,last_connected:None,
-   last_latency_ms:None,consecutive_failures:0,retry_after:None,
-  });
+#[test]fn peer_directory_accepts_more_than_two_thousand_room_peers(){
+  let mut directory=PeerDirectory{path:PathBuf::from("unused"),records:HashMap::new()};
+  for _ in 0..2_500 {
+   let id=libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string();
+   let address=format!("/ip4/203.0.113.1/tcp/4001/p2p/{id}");
+   assert!(directory.remember(&address,600));
+  }
+  assert_eq!(directory.records().count(),2_500);
+  assert_eq!(directory.retry_candidates(unix_time(),32).len(),32);
  }
- let original_ids=directory.records.keys().cloned().collect::<HashSet<_>>();
- let new_id=libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string();
- let new_address=format!("/ip4/203.0.113.2/tcp/4001/p2p/{new_id}");
- assert!(!directory.remember(&new_address,600));
- assert!(!directory.replace_addresses(&new_id,std::slice::from_ref(&new_address),600));
- assert!(!directory.remember_block(&new_id));
- assert_eq!(directory.records.len(),MAX_PEERS);
- assert!(original_ids.iter().all(|id|directory.records.contains_key(id)));
-}
 
 #[test]fn trusted_peer_remains_a_retry_candidate_after_connection_failure(){
  let mut d=PeerDirectory{path:PathBuf::from("unused"),records:HashMap::new()};
@@ -235,8 +249,8 @@ pub fn retry_delay(failures:u32)->Duration{let e=failures.saturating_sub(1).min(
  assert!(d.set_trust(&key,TrustLevel::Trusted));
  d.mark_failed(&key);
  let retry_at=d.records().find(|record|record.peer_id==key).unwrap().retry_after.unwrap();
- assert!(d.retry_candidates(retry_at.saturating_sub(1)).is_empty());
- assert_eq!(d.retry_candidates(retry_at+1),vec![address]);
+ assert!(d.retry_candidates(retry_at.saturating_sub(1),10).is_empty());
+ assert_eq!(d.retry_candidates(retry_at+1,10),vec![address]);
 }
 
 #[test]fn remembers_valid_peer_multiaddresses(){
@@ -297,7 +311,7 @@ pub fn retry_delay(failures:u32)->Duration{let e=failures.saturating_sub(1).min(
  let record=loaded.records().find(|record|record.peer_id==key).expect("migrated record");
  assert_eq!(record.trust,TrustLevel::Trusted);
  assert!(record.explicit_bootstrap);
- assert_eq!(loaded.retry_candidates(unix_time()),vec![address]);
+ assert_eq!(loaded.retry_candidates(unix_time(),10),vec![address]);
  let _=fs::remove_dir_all(dir).await;
 }
 
@@ -311,7 +325,7 @@ pub fn retry_delay(failures:u32)->Duration{let e=failures.saturating_sub(1).min(
  assert_eq!(d.records().find(|record|record.peer_id==key).unwrap().expires_at,record_expiry);
  assert!(d.set_trust(&key,TrustLevel::Unknown));
  assert_eq!(d.records().find(|record|record.peer_id==key).unwrap().expires_at,record_expiry);
- assert!(!d.retry_candidates(record_expiry+1).contains(&address));
+ assert!(!d.retry_candidates(record_expiry+1,10).contains(&address));
  assert_eq!(d.expire(record_expiry+1),1);
 }
 
@@ -327,7 +341,7 @@ pub fn retry_delay(failures:u32)->Duration{let e=failures.saturating_sub(1).min(
  assert!(!d.is_explicit_bootstrap(&key));
  assert!(d.untrusted_peer_ids().contains(&key));
  assert_eq!(d.expired_untrusted_peer_ids(now+601),vec![key.clone()]);
- assert!(!d.retry_candidates(now+601).contains(&address));
+ assert!(!d.retry_candidates(now+601,10).contains(&address));
  assert_eq!(d.expire(now+601),1);
 }
 
@@ -341,7 +355,7 @@ pub fn retry_delay(failures:u32)->Duration{let e=failures.saturating_sub(1).min(
  let record=d.records().find(|record|record.peer_id==key).expect("room peer record remains");
  assert!(record.addresses.is_empty());
  assert_eq!(record.trust,TrustLevel::RoomTrusted);
- assert!(!d.retry_candidates(unix_time()).contains(&address));
+ assert!(!d.retry_candidates(unix_time(),10).contains(&address));
  assert!(d.untrusted_peer_ids().contains(&key));
 }
 
@@ -371,10 +385,10 @@ pub fn retry_delay(failures:u32)->Duration{let e=failures.saturating_sub(1).min(
  assert!(d.is_explicit_bootstrap(&key));
  assert!(d.remember_block(&key));
  assert!(d.is_blocked(&key));
- assert_eq!(d.retry_candidates(unix_time()).len(),0);
+ assert_eq!(d.retry_candidates(unix_time(),10).len(),0);
  assert!(d.records().find(|record|record.peer_id==key).unwrap().addresses.contains(&address));
  assert!(d.set_trust(&key,TrustLevel::Trusted));
  assert!(d.is_explicit_bootstrap(&key));
- assert_eq!(d.retry_candidates(unix_time()),vec![address]);
+ assert_eq!(d.retry_candidates(unix_time(),10),vec![address]);
 }
 }

@@ -12,7 +12,6 @@ use tracing::warn;
 use crate::transfer::FileOffer;
 
 const CATALOG_VERSION: u8 = 1;
-const MAX_PROVIDER_CATALOG_ENTRIES: usize = 10_000;
 const HASH_BUFFER_SIZE: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,7 +50,7 @@ impl ProviderCatalog {
         match tokio::fs::read(&catalog.catalog_path).await {
             Ok(bytes) => match serde_json::from_slice::<ProviderCatalogFile>(&bytes) {
                 Ok(saved) if saved.version == CATALOG_VERSION => {
-                    for entry in saved.entries.into_iter().take(MAX_PROVIDER_CATALOG_ENTRIES) {
+                    for entry in saved.entries.into_iter() {
                         if valid_cache_filename(&entry.cache_file)
                             && entry.ciphertext_sha256.len() == 64
                             && entry.ciphertext_sha256.bytes().all(|b| b.is_ascii_hexdigit())
@@ -111,14 +110,6 @@ impl ProviderCatalog {
     }
 
     pub async fn register(&mut self, offer: FileOffer, snapshot: &Path) -> Result<()> {
-        if !self.entries.contains_key(&offer.transfer_id)
-            && self.entries.len() >= MAX_PROVIDER_CATALOG_ENTRIES
-        {
-            bail!(
-                "provider catalog reached its {}-share limit; existing encrypted snapshots were left unchanged",
-                MAX_PROVIDER_CATALOG_ENTRIES
-            );
-        }
         crate::transfer::validate_file_offer(&offer)
             .context("refusing to persist an invalid provider manifest")?;
         let parent = snapshot.parent().context("provider snapshot has no parent directory")?;
@@ -307,33 +298,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn provider_catalog_rejects_new_entries_at_capacity_without_evicting_existing_shares() {
-        let dir = std::env::temp_dir().join(format!("thematrix-provider-cap-{}", uuid::Uuid::new_v4()));
+    async fn provider_catalog_round_trips_more_than_ten_thousand_seeds() {
+        let dir = std::env::temp_dir().join(format!("thematrix-provider-many-{}", uuid::Uuid::new_v4()));
         let shared = dir.join("shared-files");
         tokio::fs::create_dir_all(&shared).await.expect("create snapshot directory");
         let base_offer = offer(b"encrypted snapshot");
         let mut catalog = ProviderCatalog {
             catalog_path: dir.join("provider-catalog.json"),
-            shared_dir: shared.clone(),
+            shared_dir: shared,
             entries: HashMap::new(),
         };
-        for index in 0..MAX_PROVIDER_CATALOG_ENTRIES {
+        for index in 0..10_001 {
             let mut entry_offer = base_offer.clone();
-            entry_offer.transfer_id = format!("existing-{index}");
+            entry_offer.transfer_id = format!("seed-{index}");
             catalog.entries.insert(entry_offer.transfer_id.clone(), ProviderEntry {
                 offer: entry_offer,
-                cache_file: format!("existing-{index}.enc"),
+                cache_file: format!("seed-{index}.enc"),
                 ciphertext_sha256: "0".repeat(64),
             });
         }
 
-        let snapshot = shared.join("new-transfer.enc");
-        let result = catalog.register(base_offer, &snapshot).await;
-        assert!(result.is_err());
-        assert_eq!(catalog.entries.len(), MAX_PROVIDER_CATALOG_ENTRIES);
-        assert!(catalog.entries.contains_key("existing-0"));
-        assert!(catalog.entries.contains_key("existing-9999"));
-        assert!(!tokio::fs::try_exists(snapshot).await.expect("check snapshot"));
+        catalog.save().await.expect("save large provider catalog");
+        let loaded = ProviderCatalog::load(&dir).await.expect("load large provider catalog");
+        assert_eq!(loaded.entries.len(), 10_001);
+        assert!(loaded.entries.contains_key("seed-0"));
+        assert!(loaded.entries.contains_key("seed-10000"));
 
         tokio::fs::remove_dir_all(dir).await.expect("remove test directory");
     }
