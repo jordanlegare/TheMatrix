@@ -27,6 +27,7 @@ Use the Iced desktop application for a graphical workspace, or start the Ratatui
 - Download manually, retry failed transfers, cancel active P2P downloads, and resume verified P2P chunks after a restart.
 - Automatically seed successfully verified P2P downloads so other authorized peers can obtain them.
 - Inspect connections, add a trusted bootstrap address, block or unblock a peer, and export diagnostic information.
+- Start P2P without Matrix using the persistent identity, cached peers, and encrypted provider snapshots; offline startup enables a bounded Circuit Relay v2 server by default for previously authorized peers.
 - Run the same core workflows in a terminal without a graphical desktop.
 
 ## Getting started
@@ -145,7 +146,8 @@ The main settings are:
 | `network` | `max_idle_room_peer_connections` | `32` | Idle room-peer connections retained per device |
 | `network` | `max_active_p2p_downloads` | `4` | Active or starting P2P downloads per device |
 | `network` | `max_queued_p2p_downloads` | `256` | Waiting P2P downloads per device |
-| `relay` | `server_enabled` | `false` | Whether this device offers Circuit Relay v2 service |
+| `relay` | `server_enabled` | `false` | Whether this device offers Circuit Relay v2 service in Matrix-connected sessions |
+| `relay` | `offline_server_enabled` | `true` | Whether offline P2P starts a local Circuit Relay v2 server automatically |
 | `relay` | `require_room_members` | `true` | Whether relay-node connections require current-room or explicit local bootstrap authorization |
 | `relay` | `max_reservations` | `32` | Total relay reservations |
 | `relay` | `max_reservations_per_peer` | `1` | Reservations held by one peer |
@@ -156,7 +158,7 @@ The main settings are:
 | `relay` | `reservations_per_minute` | `4` | Reservation requests per peer per minute |
 | `relay` | `circuits_per_minute` | `12` | Circuit requests per peer per minute |
 
-The complete generated file is the reference for accepted values and limits. Increasing concurrency or relay limits consumes more sockets, CPU, memory, disk I/O, or bandwidth; raise them only after testing the device and network you intend to use. Relay serving is off by default. Relay-client behavior remains available when this device is not operating as a relay server.
+The complete generated file is the reference for accepted values and limits. Increasing concurrency or relay limits consumes more sockets, CPU, memory, disk I/O, or bandwidth; raise them only after testing the device and network you intend to use. Matrix-connected relay serving is off by default, while offline P2P starts a bounded relay server by default. With `require_room_members = true`, offline relay admission is limited to explicitly trusted bootstrap peers and peers with a still-valid signed room announcement cached from the last Matrix session. Membership changes cannot be observed while Matrix is offline; the signed announcement lease bounds that cached trust. Relay-client behavior is available regardless of whether this device serves as a relay.
 
 ## Local files and backups
 
