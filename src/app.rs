@@ -1261,8 +1261,8 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             state.matrix = None;
             state.room_events = None;
             state.matrix_transfer_updates = None;
-            state.room_members.clear();
-            state.peer_offers.clear();
+            // Keep the last room roster, timeline and offers visible as a
+            // read-only offline snapshot until Matrix reconnects and reconciles.
             state.set_status(match result {
                 Ok(()) => "Offline P2P is active. The existing swarm, connections, cached room authorization, relay reservations, and seeds were retained.".to_owned(),
                 Err(error) => format!("Offline P2P is active and the existing swarm was retained, but Matrix cleanup reported: {error}"),
