@@ -5902,7 +5902,6 @@ async fn run_node(
                                     info!(%peer_id, learned_addresses,
                                         "learned remote listen addresses for Kademlia routing");
                                 }
-                            }
                                 // A direct address alone does not make a peer a
                                 // Circuit Relay v2 server. Confirm the HOP protocol
                                 // through Identify before enrolling it as an upstream
