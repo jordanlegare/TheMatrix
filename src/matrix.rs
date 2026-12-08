@@ -1989,6 +1989,7 @@ mod tests {
             capabilities: vec!["kad".to_owned(), "file-transfer".to_owned()],
             issued_at: 1,
             expires_at: 901,
+            relay_load: None,
         }
     }
 
