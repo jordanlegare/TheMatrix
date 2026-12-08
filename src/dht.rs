@@ -378,24 +378,14 @@ impl RelayLoadTracker {
         }
     }
 
-    fn snapshot(&self, enabled: bool, serving: bool) -> Option<discovery::RelayLoad> {
+    fn snapshot(&self, enabled: bool) -> Option<discovery::RelayLoad> {
         if !enabled {
             return None;
         }
         const MAX_REPORTED_CAPACITY: usize = 1_000_000;
         let config = &crate::config::current().relay;
-        // Do not advertise spare capacity until libp2p has actually promoted
-        // this process to relay-server mode.
-        let max_reservations = if serving {
-            config.max_reservations.min(MAX_REPORTED_CAPACITY) as u32
-        } else {
-            0
-        };
-        let max_circuits = if serving {
-            config.max_circuits.min(MAX_REPORTED_CAPACITY) as u32
-        } else {
-            0
-        };
+        let max_reservations = config.max_reservations.min(MAX_REPORTED_CAPACITY) as u32;
+        let max_circuits = config.max_circuits.min(MAX_REPORTED_CAPACITY) as u32;
         let active_circuits = self.circuits.values().copied()
             .fold(0_u32, u32::saturating_add);
         Some(discovery::RelayLoad {
@@ -2658,7 +2648,7 @@ async fn run_node(
      "announce",
      current_announcement_addresses.clone(),
      relay_server_enabled,
-     relay_load_tracker.snapshot(relay_server_enabled, server_mode),
+     relay_load_tracker.snapshot(relay_server_enabled),
  ).await {
             warn!(%error, "could not publish the candidate peer address");
         } else {
@@ -2770,7 +2760,7 @@ async fn run_node(
                                             relay_load_by_peer: &relay_load_by_peer,
                                             relay_throughput_by_peer: &relay_throughput_by_peer,
                                             now: unix_time(),
-                                            relay_load: relay_load_tracker.snapshot(relay_server_enabled, server_mode),
+                                            relay_load: relay_load_tracker.snapshot(relay_server_enabled),
                         local_peer_id: *swarm.local_peer_id(),
                         max_announced_relays: relay_announcement_limit(),
                         nat_is_public,
@@ -3045,7 +3035,7 @@ async fn run_node(
      "announce",
      current_announcement_addresses.clone(),
      relay_server_enabled,
-     relay_load_tracker.snapshot(relay_server_enabled, server_mode),
+     relay_load_tracker.snapshot(relay_server_enabled),
  ).await {
                     Ok(()) => {
                         announced_any_address = true;
@@ -5108,7 +5098,7 @@ async fn run_node(
                                     "announce",
                                     addresses.clone(),
                                     relay_server_enabled,
-                                    relay_load_tracker.snapshot(relay_server_enabled, server_mode),
+                                    relay_load_tracker.snapshot(relay_server_enabled),
                                 ).await?;
                                 announced_any_address = true;
                                 candidate_address_announced = !nat_is_public && active_relay_address.is_none();
@@ -5220,7 +5210,7 @@ async fn run_node(
                                 "announce",
                                 current_announcement_addresses.clone(),
                                 relay_server_enabled,
-                                relay_load_tracker.snapshot(relay_server_enabled, server_mode),
+                                relay_load_tracker.snapshot(relay_server_enabled),
                             ).await
                         }.await;
                         if let Err(error) = &result {
@@ -5592,7 +5582,7 @@ async fn run_node(
      "announce",
      current_announcement_addresses.clone(),
      relay_server_enabled,
-     relay_load_tracker.snapshot(relay_server_enabled, server_mode),
+     relay_load_tracker.snapshot(relay_server_enabled),
  ).await {
                                     Ok(()) => {
                                         public_address_announced = true;
@@ -5622,7 +5612,7 @@ async fn run_node(
                                             relay_load_by_peer: &relay_load_by_peer,
                                             relay_throughput_by_peer: &relay_throughput_by_peer,
                                             now: unix_time(),
-                                            relay_load: relay_load_tracker.snapshot(relay_server_enabled, server_mode),
+                                            relay_load: relay_load_tracker.snapshot(relay_server_enabled),
                                             local_peer_id: *swarm.local_peer_id(),
                                             max_announced_relays: relay_announcement_limit(),
                                             nat_is_public: false,
@@ -5692,7 +5682,7 @@ async fn run_node(
                                             relay_load_by_peer: &relay_load_by_peer,
                                             relay_throughput_by_peer: &relay_throughput_by_peer,
                                             now: unix_time(),
-                                            relay_load: relay_load_tracker.snapshot(relay_server_enabled, server_mode),
+                                            relay_load: relay_load_tracker.snapshot(relay_server_enabled),
                                     local_peer_id: *swarm.local_peer_id(),
                                     max_announced_relays: relay_announcement_limit(),
                                     nat_is_public,
@@ -5735,7 +5725,7 @@ async fn run_node(
                                             relay_load_by_peer: &relay_load_by_peer,
                                             relay_throughput_by_peer: &relay_throughput_by_peer,
                                             now: unix_time(),
-                                            relay_load: relay_load_tracker.snapshot(relay_server_enabled, server_mode),
+                                            relay_load: relay_load_tracker.snapshot(relay_server_enabled),
                                     local_peer_id: *swarm.local_peer_id(),
                                     max_announced_relays: relay_announcement_limit(),
                                     nat_is_public,
@@ -5768,7 +5758,7 @@ async fn run_node(
                                             relay_load_by_peer: &relay_load_by_peer,
                                             relay_throughput_by_peer: &relay_throughput_by_peer,
                                             now: unix_time(),
-                                            relay_load: relay_load_tracker.snapshot(relay_server_enabled, server_mode),
+                                            relay_load: relay_load_tracker.snapshot(relay_server_enabled),
                                     local_peer_id: *swarm.local_peer_id(),
                                     max_announced_relays: relay_announcement_limit(),
                                     nat_is_public,
