@@ -2102,6 +2102,90 @@ mod tests {
         assert_eq!(updates[0].transfer_id, "second");
     }
 
+    #[tokio::test]
+    async fn long_swarm_inventory_can_be_scrolled_and_a_deep_seed_selected() {
+        use ratatui::{buffer::Buffer, widgets::StatefulWidget};
+
+        let mut app = TuiApp {
+            screen: Screen::Chat,
+            tab: Tab::Swarm,
+            ..TuiApp::default()
+        };
+        app.seed_inventory = (0..160)
+            .map(|index| RoomSeededFile {
+                offer: FileOffer {
+                    protocol_version: 3,
+                    transfer_id: format!("seed-{index:03}"),
+                    origin_room_id: Some("!seed-room:example.org".to_owned()),
+                    filename: format!("seed-{index:03}.bin"),
+                    total_bytes: 1,
+                    encrypted_bytes: 17,
+                    total_chunks: 1,
+                    sha256: format!("{index:064x}"),
+                    key_b64: String::new(),
+                    nonce_b64: String::new(),
+                    capability_b64: String::new(),
+                },
+                provider_peer_ids: vec!["room-peer".to_owned()],
+            })
+            .collect();
+
+        let target_index = 123;
+        let target_transfer_id = app.seed_inventory[target_index].offer.transfer_id.clone();
+        let menu_seed_start = 4;
+        let target_menu_index = menu_seed_start + target_index;
+        for _ in 0..target_menu_index {
+            app.move_menu(1);
+        }
+        assert_eq!(app.menu_index, target_menu_index);
+
+        // Render into a short terminal viewport. Ratatui must advance the
+        // ListState offset to keep a deep selection visible; the TUI stores
+        // that offset and restores it on the next frame.
+        let items = app.menu_items();
+        let rows = items.iter()
+            .map(|item| ListItem::new(item.label.clone()))
+            .collect::<Vec<_>>();
+        let area = Rect::new(0, 0, 36, 8);
+        let mut state = ListState::default()
+            .with_selected(Some(app.menu_index))
+            .with_offset(app.menu_scroll_offset);
+        let mut buffer = Buffer::empty(area);
+        StatefulWidget::render(
+            List::new(rows.clone()).block(Block::default().borders(Borders::ALL)),
+            area,
+            &mut buffer,
+            &mut state,
+        );
+        app.menu_scroll_offset = state.offset();
+        assert!(app.menu_scroll_offset > 0);
+
+        let mut restored_state = ListState::default()
+            .with_selected(Some(app.menu_index))
+            .with_offset(app.menu_scroll_offset);
+        let mut restored_buffer = Buffer::empty(area);
+        StatefulWidget::render(
+            List::new(rows).block(Block::default().borders(Borders::ALL)),
+            area,
+            &mut restored_buffer,
+            &mut restored_state,
+        );
+        assert_eq!(restored_state.offset(), app.menu_scroll_offset);
+
+        for _ in 0..12 {
+            app.move_menu(-1);
+        }
+        for _ in 0..12 {
+            app.move_menu(1);
+        }
+        assert_eq!(app.menu_index, target_menu_index);
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .expect("enter the highlighted swarm seed");
+        assert_eq!(app.selected_seed, target_transfer_id);
+    }
+
     #[test]
     fn transfer_ids_are_shortened_only_for_display() {
         assert_eq!(short_id("1234567890"), "12345678");
