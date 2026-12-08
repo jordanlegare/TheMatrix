@@ -97,7 +97,7 @@ Because libp2p Relay v2 has no Matrix-specific per-reservation authorization cal
 
 ## Distributed relay topology
 
-Relay serving and relay use are separate roles. A peer advertises the signed `relay` capability only when its local Circuit Relay v2 server is enabled. Matrix-attached clients use that capability to identify eligible upstream relays; ordinary peers are not repeatedly probed for reservations when they have not opted into relay serving. Explicitly added bootstrap peers remain trusted for ordinary P2P admission, but are not automatically enrolled as upstream relays unless they also publish the signed relay capability in the selected room.
+Relay serving and relay use are separate roles. A peer advertises the signed `relay` capability only when its local Circuit Relay v2 server is enabled. Matrix-attached clients use that capability to identify eligible upstream relays; ordinary room peers are not repeatedly probed for reservations when they have not opted into relay serving. Explicitly added bootstrap peers can still be enrolled through the operator-managed manual direct-address path.
 
 Each client can hold up to four upstream reservations by default (`relay.max_client_reservations`) and publishes up to three accepted relay routes in its signed Matrix discovery announcement (`relay.max_announced_relays`). Both settings accept 0..=16; the advertised-route limit cannot exceed the reservation limit. Setting either to zero disables that part of the topology. Reservations are made to distinct authorized room peers. A peer that accepts a reservation becomes one of the routes other members can use to reach this client.
 
