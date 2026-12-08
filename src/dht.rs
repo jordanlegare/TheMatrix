@@ -10923,6 +10923,40 @@ mod tests {
     }
 
     #[test]
+    fn prearmed_relay_reservations_and_circuits_follow_the_runtime_mode_gate() {
+        use libp2p::relay::RateLimiter as _;
+
+        let enabled = Arc::new(AtomicBool::new(false));
+        let mut config = relay_server_config(true, enabled.clone());
+        let peer = libp2p::PeerId::random();
+        let address = "/ip4/127.0.0.1/tcp/4001".parse::<Multiaddr>().unwrap();
+        let now = Instant::now();
+
+        assert!(
+            !config.reservation_rate_limiters.last_mut().unwrap()
+                .try_next(peer, &address, now),
+            "pre-armed relay capacity must reject reservation requests while the mode gate is off"
+        );
+        assert!(
+            !config.circuit_src_rate_limiters.last_mut().unwrap()
+                .try_next(peer, &address, now),
+            "pre-armed relay capacity must reject circuit requests while the mode gate is off"
+        );
+
+        enabled.store(true, Ordering::Release);
+        assert!(
+            config.reservation_rate_limiters.last_mut().unwrap()
+                .try_next(peer, &address, Instant::now()),
+            "the same live behaviour should accept reservations after offline mode enables it"
+        );
+        assert!(
+            config.circuit_src_rate_limiters.last_mut().unwrap()
+                .try_next(peer, &address, Instant::now()),
+            "the same live behaviour should accept circuits after offline mode enables it"
+        );
+    }
+
+    #[test]
     fn identify_relay_capability_requires_the_circuit_relay_hop_protocol() {
         assert!(identify_protocols_support_relay(&[
             relay::HOP_PROTOCOL_NAME,
