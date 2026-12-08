@@ -1172,6 +1172,7 @@ impl TuiApp {
     async fn poll_updates(&mut self) -> Result<()> {
         let mut updates = Vec::new();
         let mut lagged = false;
+        let mut room_inventory_changed = false;
         if let Some(receiver) = self.room_updates.as_mut() {
             loop {
                 match receiver.try_recv() {
@@ -1196,6 +1197,7 @@ impl TuiApp {
                         self.room_peers.entry(peer.user_id).or_default().insert(peer.peer_id.clone());
                         self.capabilities.insert(peer.peer_id, peer.capabilities);
                     }
+                    room_inventory_changed = true;
                 }
                 RoomUpdate::Members(members) => self.room_members = members,
                 RoomUpdate::MemberPresence { user_id, presence } => {
@@ -1204,6 +1206,7 @@ impl TuiApp {
                     }
                 }
                 RoomUpdate::PeerAnnouncement { user_id, peer_id, online, capabilities } => {
+                    room_inventory_changed = true;
                     if online {
                         self.capabilities.insert(peer_id.clone(), capabilities);
                         self.room_peers.entry(user_id).or_default().insert(peer_id);
@@ -1236,6 +1239,23 @@ impl TuiApp {
             self.room_members = snapshot.members;
             self.room_offers = snapshot.offers;
             for entry in snapshot.timeline { self.append_timeline(entry); }
+            room_inventory_changed = true;
+        }
+
+        // The DHT worker responds to signed peer announcements itself. When the
+        // Swarm page is open, also request an inventory reconciliation here so
+        // newly joined peers and withdrawals update the visible list immediately.
+        if room_inventory_changed
+            && self.screen == Screen::Chat
+            && self.tab == Tab::Swarm
+            && !self.dht_offline
+            && let Some(dht) = self.dht.clone()
+        {
+            if let Err(error) = dht.refresh_room_seed_inventory().await {
+                self.set_status(format!("Room peer list changed, but live seed refresh failed: {error:#}"));
+            } else {
+                self.last_inventory_refresh = Instant::now();
+            }
         }
 
         // Matrix packets and P2P chunks publish through separate transfer hubs.
@@ -1692,7 +1712,8 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
                     short_id(&seeded.offer.transfer_id)
                 )));
                 for peer in seeded.provider_peer_ids.iter().take(8) {
-                    lines.push(Line::from(format!("   {peer}")));
+                    let owner = room_peer_owner_label(app, peer);
+                    lines.push(Line::from(format!("   {owner} · {peer}")));
                 }
             }
             if app.seed_inventory.is_empty() {
@@ -1872,6 +1893,18 @@ fn presence_label(presence: MemberPresence) -> &'static str {
         MemberPresence::Offline => "offline",
         MemberPresence::Unknown => "unknown",
     }
+}
+
+fn room_peer_owner_label(app: &TuiApp, peer_id: &str) -> String {
+    let Some(user_id) = app.room_peers.iter()
+        .find_map(|(user_id, peers)| peers.contains(peer_id).then_some(user_id))
+    else {
+        return "Room peer".to_owned();
+    };
+    app.room_members.iter()
+        .find(|member| &member.user_id == user_id)
+        .map(|member| format!("{} · {}", member.display_name, user_id))
+        .unwrap_or_else(|| user_id.clone())
 }
 
 fn peer_status(app: &TuiApp, peer_id: &str) -> String {
