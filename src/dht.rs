@@ -956,6 +956,7 @@ async fn start_worker(
     let worker_remote_recipient_updates = remote_recipient_updates.clone();
     let worker_command_sender = tx.clone();
     let worker_matrix = matrix.clone();
+    let worker_relay_server_enabled_state = relay_server_enabled_state.clone();
     let handle_downloads_dir = downloads_dir.clone();
     tokio::spawn(async move {
         let result = run_node(
@@ -966,7 +967,7 @@ async fn start_worker(
             offline_auto_download,
             rx,
             WorkerChannels {
-                relay_server_enabled: relay_server_enabled_state.clone(),
+                relay_server_enabled: worker_relay_server_enabled_state,
                 command_sender: worker_command_sender,
                 bootstrap_address_tx: bootstrap_tx,
                 network_available_tx: network_tx,
@@ -2373,11 +2374,19 @@ fn relay_server_config(
     // pre-armed HOP/STOP handlers from accepting reservations or circuits until
     // relay serving is actually enabled for the current mode.
     let reservation_gate = relay_server_runtime_enabled.clone();
-    config.reservation_rate_limiters.push(Box::new(move |_, _, _| {
+    config.reservation_rate_limiters.push(Box::new(move |
+        _peer_id: libp2p::PeerId,
+        _remote_addr: &Multiaddr,
+        _now: Instant,
+    | {
         reservation_gate.load(Ordering::Acquire)
     }));
     let circuit_gate = relay_server_runtime_enabled;
-    config.circuit_src_rate_limiters.push(Box::new(move |_, _, _| {
+    config.circuit_src_rate_limiters.push(Box::new(move |
+        _peer_id: libp2p::PeerId,
+        _remote_addr: &Multiaddr,
+        _now: Instant,
+    | {
         circuit_gate.load(Ordering::Acquire)
     }));
     config
@@ -10793,14 +10802,14 @@ mod tests {
                         entry.offer.transfer_id == offer.transfer_id
                             && entry.provider_peer_ids.contains(&provider_id.to_string())
                     }) {
-                        break;
+                        break Ok::<(), anyhow::Error>(());
                     }
                     if let Some(error) = receiver_errors.borrow().clone() {
-                        bail!("receiver DHT worker stopped: {error}");
+                        break Err(anyhow::anyhow!("receiver DHT worker stopped: {error}"));
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-            }).await.context("offline peer did not receive the live seed inventory")?;
+            }).await.context("offline peer did not receive the live seed inventory")??;
 
             // Stay connected past the reconnect timer interval. The inventory
             // request must not be treated as a temporary probe that disconnects
@@ -11067,8 +11076,6 @@ mod tests {
 
     #[test]
     fn prearmed_relay_reservations_and_circuits_follow_the_runtime_mode_gate() {
-        use libp2p::relay::RateLimiter as _;
-
         let enabled = Arc::new(AtomicBool::new(false));
         let mut config = relay_server_config(true, enabled.clone());
         let peer = libp2p::PeerId::random();
