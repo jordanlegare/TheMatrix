@@ -615,6 +615,53 @@ mod tests {
     }
 
     #[test]
+    fn relay_load_capability_preserves_the_original_v1_signed_payload_shape() {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct LegacyPayload {
+            protocol: String,
+            version: u8,
+            kind: String,
+            peer_id: String,
+            public_key: String,
+            matrix_user_id: String,
+            addresses: Vec<String>,
+            capabilities: Vec<String>,
+            issued_at: u64,
+            expires_at: u64,
+        }
+
+        let identity = Keypair::generate_ed25519();
+        let peer_id = identity.public().to_peer_id();
+        let address = format!("/ip4/203.0.113.42/tcp/4001/p2p/{peer_id}");
+        let load = RelayLoad {
+            max_reservations: 32,
+            active_reservations: 3,
+            max_circuits: 64,
+            active_circuits: 5,
+            sampled_at: super::unix_time().expect("current time"),
+        };
+        let message = create_announcement_with_relay_load(
+            &identity, "@relay:example.org", "announce", vec![address], true, Some(load),
+        ).expect("create signed announcement");
+        let envelope: SignedAnnouncement = serde_json::from_str(
+            message.strip_prefix(ANNOUNCEMENT_PREFIX).expect("prefix"),
+        ).expect("decode envelope");
+
+        // Model the pre-extension v1 payload struct: it has no relay_load field,
+        // but it retains the full capabilities vector exactly as signed.
+        let legacy: LegacyPayload = serde_json::from_value(
+            serde_json::to_value(&envelope.payload).expect("serialize v1 payload"),
+        ).expect("decode with legacy payload schema");
+        assert!(legacy.capabilities.iter().any(|value| value.starts_with("relay-load-v1:")));
+        let legacy_bytes = serde_json::to_vec(&legacy).expect("serialize legacy v1 payload");
+        let signature = STANDARD.decode(envelope.signature).expect("decode signature");
+        assert!(
+            identity.public().verify(&legacy_bytes, &signature),
+            "a pre-extension v1 verifier can reserialize and verify the signed payload",
+        );
+    }
+
+    #[test]
     fn invalid_or_legacy_relay_load_falls_back_without_rejecting_peer_discovery() {
         let identity = Keypair::generate_ed25519();
         let peer_id = identity.public().to_peer_id();
