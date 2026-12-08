@@ -20,7 +20,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap},
 };
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use crate::{
     dht::{DhtHandle, PeerHealthStatus, RemoteRecipientProgress, RoomSeededFile},
@@ -169,6 +169,9 @@ struct TuiApp {
     dht: Option<DhtHandle>,
     dht_offline: bool,
     room_updates: Option<broadcast::Receiver<RoomUpdate>>,
+    bootstrap_address_updates: Option<watch::Receiver<Option<String>>>,
+    download_updates: Option<broadcast::Receiver<String>>,
+    local_bootstrap_address: String,
     remote_recipient_updates: Option<broadcast::Receiver<RemoteRecipientProgress>>,
     remote_recipient_progress: Vec<RemoteRecipientProgress>,
     status: String,
@@ -220,6 +223,9 @@ impl Default for TuiApp {
             dht: None,
             dht_offline: false,
             room_updates: None,
+            bootstrap_address_updates: None,
+            download_updates: None,
+            local_bootstrap_address: String::new(),
             remote_recipient_updates: None,
             remote_recipient_progress: Vec::new(),
             status: "Sign in to Matrix, or start offline P2P networking.".to_owned(),
@@ -796,7 +802,9 @@ impl TuiApp {
             }
         }
         self.refresh_dht_snapshots();
-        self.set_status(if self.dht.is_some() {
+        self.set_status(if self.dht_offline {
+            format!("Encrypted room ready: {} · cached P2P is running but room authorization has not attached.", self.room_id)
+        } else if self.dht.is_some() {
             format!("Encrypted room ready: {} · P2P discovery is active.", self.room_id)
         } else {
             format!("Encrypted room ready: {} · Matrix chat is active; P2P is unavailable.", self.room_id)
@@ -805,6 +813,8 @@ impl TuiApp {
     }
 
     fn install_dht(&mut self, handle: DhtHandle) {
+        self.bootstrap_address_updates = Some(handle.subscribe_bootstrap_address());
+        self.download_updates = Some(handle.subscribe_download_updates());
         self.remote_recipient_updates = Some(handle.subscribe_remote_recipient_progress());
         self.dht = Some(handle);
         self.dht_error_reported = false;
@@ -1035,6 +1045,9 @@ impl TuiApp {
         self.peer_health = dht.peer_health();
         self.provider_peers = dht.provider_peers();
         self.seed_inventory = dht.room_seed_inventory();
+        if let Some(address) = self.bootstrap_address_updates.as_ref().and_then(|receiver| receiver.borrow().clone()) {
+            self.local_bootstrap_address = address;
+        }
     }
 
     async fn poll_updates(&mut self) -> Result<()> {
@@ -1120,6 +1133,26 @@ impl TuiApp {
                 self.upsert_transfer(progress);
             }
         }
+        if let Some(address) = self.bootstrap_address_updates.as_ref().and_then(|receiver| receiver.borrow().clone()) {
+            if self.local_bootstrap_address != address {
+                self.local_bootstrap_address = address.clone();
+                self.set_status(format!("Local bootstrap address updated: {address}"));
+            }
+        } else if !self.local_bootstrap_address.is_empty() {
+            self.local_bootstrap_address.clear();
+            self.set_status("Local bootstrap address is no longer advertised.");
+        }
+        let mut network_updates = Vec::new();
+        if let Some(receiver) = self.download_updates.as_mut() {
+            loop {
+                match receiver.try_recv() {
+                    Ok(update) => network_updates.push(update),
+                    Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => break,
+                }
+            }
+        }
+        for update in network_updates { self.set_status(update); }
         let mut recipient_updates = Vec::new();
         if let Some(receiver) = self.remote_recipient_updates.as_mut() {
             loop {
@@ -1523,7 +1556,9 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
                 Line::from(format!("Local Peer ID: {}", app.dht.as_ref().map(DhtHandle::local_peer_id).unwrap_or("not started"))),
                 Line::from(format!("Connected peers: {} · Room-announced peers: {}", app.connected_peers.len(), app.room_peers.values().map(HashSet::len).sum::<usize>())),
                 Line::from(format!("Blocked peers: {}", app.blocked_peers.len())),
-                Line::from(format!("Bootstrap address: {}", app.bootstrap_address)),
+                Line::from(format!("Local advertised bootstrap address: {}", if app.local_bootstrap_address.is_empty() { "(not available yet)" } else { &app.local_bootstrap_address })),
+                Line::from(format!("Bootstrap address to add: {}", app.bootstrap_address)),
+                Line::from(format!("Relay server: {}", app.dht.as_ref().map(DhtHandle::is_relay_server_enabled).map(|enabled| if enabled { "enabled" } else { "disabled" }).unwrap_or("not started"))),
                 Line::from(format!("Selected peer: {}", app.selected_peer)),
                 Line::from(""),
             ];
