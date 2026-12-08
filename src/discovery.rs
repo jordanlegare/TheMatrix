@@ -92,6 +92,7 @@ struct SignedAnnouncement {
 
 /// Build a signed announcement. The Matrix sender is included in the signed
 /// payload so a room member cannot simply replay another member's peer record.
+#[allow(dead_code)] // Retained for callers constructing announcements without load telemetry.
 pub fn create_announcement(
     identity: &Keypair,
     matrix_user_id: &str,
