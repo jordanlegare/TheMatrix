@@ -1842,10 +1842,15 @@ impl BootstrapRouting<'_> {
             self.swarm.behaviour_mut().kademlia.add_address(&peer_id, address.clone());
         }
 
+        // Only reserve through peers that explicitly advertise the signed
+        // relay capability. This avoids spending reservation slots on ordinary
+        // direct peers whose Circuit Relay server is disabled.
+        let offers_relay_service = announcement.capabilities.iter()
+            .any(|capability| capability == "relay");
         let direct_address = new_transport_addresses.iter().find(|address| {
             !address.iter().any(|protocol| protocol == Protocol::P2pCircuit)
         });
-        if let Some(direct_address) = direct_address {
+        if let Some(direct_address) = direct_address.filter(|_| offers_relay_service) {
             let relay_address = direct_address.clone().with(Protocol::P2p(peer_id));
             let changed = self.relay_addresses
                 .insert(peer_id, relay_address.clone())
