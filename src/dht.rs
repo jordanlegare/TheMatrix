@@ -3510,13 +3510,12 @@ async fn run_node(
                             &provider_peer_ids,
                             &active_room_peer_ids,
                             &blocked_peer_ids,
-                        ).and_then(|authorized_providers| {
+                        ).map(|authorized_providers| {
                             offer.origin_room_id = Some(room_id.clone());
                             room_seed_providers_by_transfer.insert(
                                 offer.transfer_id.clone(),
                                 (room_id, authorized_providers),
                             );
-                            Ok(())
                         });
                         let result = match result {
                             Ok(()) => command_sender.send(Command::DownloadOffer {
