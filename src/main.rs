@@ -1,5 +1,6 @@
 #![recursion_limit = "512"]
 
+#[cfg(feature = "desktop")]
 mod app;
 mod config;
 mod crypto;
@@ -11,13 +12,16 @@ pub mod peer_manager;
 mod provider_store;
 mod resume_store;
 mod transfer;
+#[cfg(feature = "tui")]
+mod tui;
 
+use anyhow::Context;
 use tracing_subscriber::EnvFilter;
 
 #[cfg(feature = "process-test")]
 const PROCESS_TEST_EVENT_PREFIX: &str = "THEMATRIX_PRODUCTION_P2P_EVENT ";
 
-fn main() -> iced::Result {
+fn main() -> anyhow::Result<()> {
     #[cfg(feature = "process-test")]
     if std::env::args().any(|argument| argument == "--p2p-runtime-test-worker") {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -30,6 +34,18 @@ fn main() -> iced::Result {
             std::process::exit(1);
         }
         return Ok(());
+    }
+
+    let mut launch_tui = false;
+    for argument in std::env::args().skip(1) {
+        match argument.as_str() {
+            "--tui" => launch_tui = true,
+            "--help" | "-h" => {
+                println!("TheMatrix {}\n\nUsage: thematrix [--tui]\n\n  (no switch)  Launch the Iced desktop application\n  --tui        Launch the Ratatui terminal chat interface\n", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            unknown => anyhow::bail!("unknown argument {unknown:?}; use --help for usage"),
+        }
     }
 
     // Load the documented executable-adjacent file before constructing any
@@ -50,11 +66,34 @@ fn main() -> iced::Result {
         .with_env_filter(log_filter)
         .try_init();
 
-    iced::daemon(app::App::new, app::update, app::view)
-        .subscription(app::subscription)
-        .title(app::title)
-        .theme(app::theme)
-        .run()
+    if launch_tui {
+        #[cfg(feature = "tui")]
+        {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("create Tokio runtime for terminal interface")?;
+            runtime.block_on(tui::run())?;
+            return Ok(());
+        }
+        #[cfg(not(feature = "tui"))]
+        anyhow::bail!("this build does not include the TUI; rebuild with --features tui");
+    }
+
+    #[cfg(feature = "desktop")]
+    {
+        iced::daemon(app::App::new, app::update, app::view)
+            .subscription(app::subscription)
+            .title(app::title)
+            .theme(app::theme)
+            .run()
+            .map_err(anyhow::Error::from)?;
+        Ok(())
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        anyhow::bail!("this build has no desktop frontend; pass --tui or rebuild with --features desktop")
+    }
 }
 
 #[cfg(feature = "process-test")]
