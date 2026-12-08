@@ -1062,7 +1062,11 @@ impl TuiApp {
         let dht = self.dht.clone().context("P2P worker is not running")?;
         let offer = self.selected_offer().context("select a room offer in the Transfers menu first")?;
         dht.download_offer(offer.clone()).await.context("request manual P2P download")?;
-        self.set_status(format!("Queued manual P2P download: {}", offer.filename));
+        self.set_status(format!(
+            "Queued manual P2P download: {} · saving verified file under {}",
+            offer.filename,
+            dht.downloads_dir().display()
+        ));
         Ok(())
     }
 
@@ -1112,7 +1116,11 @@ impl TuiApp {
             .context("select a live seed in the Swarm menu first")?;
         let offer = seeded.offer.clone();
         dht.download_offer(offer.clone()).await.context("download live swarm seed via P2P")?;
-        self.set_status(format!("Queued manual P2P download: {}", offer.filename));
+        self.set_status(format!(
+            "Queued manual P2P download: {} · saving verified file under {}",
+            offer.filename,
+            dht.downloads_dir().display()
+        ));
         Ok(())
     }
 
@@ -1680,8 +1688,17 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
             }
             lines.push(Line::from(""));
             if let Some(dht) = app.dht.as_ref() {
+                lines.push(Line::from(format!("Downloads folder: {}", dht.downloads_dir().display())));
                 for seeded in dht.seeded_files().iter().take(100) {
-                    lines.push(Line::from(format!("Local seed: {} · {}", seeded.filename, format_bytes(seeded.total_bytes))));
+                    let local_copy = seeded.download_path.as_ref()
+                        .map(|path| format!("saved at {}", path.display()))
+                        .unwrap_or_else(|| "plaintext copy not found in Downloads".to_owned());
+                    lines.push(Line::from(format!(
+                        "Local seed: {} · {} · {}",
+                        seeded.filename,
+                        format_bytes(seeded.total_bytes),
+                        local_copy
+                    )));
                 }
             }
             for item in app.transfer_queue.iter().rev().take(100) {
@@ -1722,6 +1739,10 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
                 Line::from(format!("Live seeded files: {} / {} matching", app.seed_inventory.len(), visible.len())),
                 Line::from(format!("Filter: {}", app.swarm_search)),
                 Line::from(format!("Selected seed: {}", short_id(&app.selected_seed))),
+                Line::from(format!(
+                    "Local Downloads folder: {}",
+                    app.dht.as_ref().map(|dht| dht.downloads_dir().display().to_string()).unwrap_or_else(|| "(P2P worker not running)".to_owned())
+                )),
                 Line::from(""),
             ];
             for seeded in visible {

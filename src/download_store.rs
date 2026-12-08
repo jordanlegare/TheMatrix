@@ -4,6 +4,28 @@ use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// Resolve the one user-visible download location used by both frontends.
+/// Prefer the OS/XDG Downloads location; when it is unavailable, fall back to
+/// ~/Downloads before using the application-data directory as a last resort.
+pub fn default_downloads_dir(data_dir: &Path) -> PathBuf {
+    resolve_downloads_dir(
+        dirs::download_dir(),
+        dirs::home_dir(),
+        data_dir,
+    )
+}
+
+fn resolve_downloads_dir(
+    download_dir: Option<PathBuf>,
+    home_dir: Option<PathBuf>,
+    data_dir: &Path,
+) -> PathBuf {
+    download_dir
+        .or_else(|| home_dir.map(|home| home.join("Downloads")))
+        .unwrap_or_else(|| data_dir.join("Downloads"))
+        .join("TheMatrix")
+}
+
 /// Install a fully verified temporary file without ever replacing an existing
 /// download. Prefer a same-filesystem hard link (atomic and no-clobber); fall
 /// back to create_new plus a streamed copy on filesystems that do not support it.
@@ -75,6 +97,25 @@ async fn hash_file(path: &Path) -> Result<String> {
         hasher.update(&buffer[..count]);
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+/// Verify one exact installed path before the DHT is allowed to advertise it as
+/// the plaintext copy associated with a completed download.
+pub async fn verify_installed_file(path: &Path, total_bytes: u64, digest: &str) -> Result<()> {
+    let metadata = tokio::fs::metadata(path).await
+        .with_context(|| format!("could not inspect installed download {}", path.display()))?;
+    if !metadata.is_file() || metadata.len() != total_bytes {
+        bail!(
+            "installed download {} is not a regular file of the expected {} bytes",
+            path.display(),
+            total_bytes
+        );
+    }
+    let actual = hash_file(path).await?;
+    if !actual.eq_ignore_ascii_case(digest) {
+        bail!("installed download {} does not match its expected SHA-256", path.display());
+    }
+    Ok(())
 }
 
 /// Return an already-installed download only when its no-clobber filename,
@@ -224,6 +265,33 @@ pub async fn install_verified_file(
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn downloads_fallback_prefers_home_downloads_over_hidden_app_data() {
+        let data_dir = Path::new("/home/example/.local/share/thematrix");
+        assert_eq!(
+            resolve_downloads_dir(None, Some(PathBuf::from("/home/example")), data_dir),
+            PathBuf::from("/home/example/Downloads/TheMatrix")
+        );
+    }
+
+    #[tokio::test]
+    async fn exact_seeded_download_path_must_exist_and_match_the_manifest() {
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-download-verify-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.expect("create directory");
+        let path = directory.join("saved.bin");
+        let bytes = b"saved plaintext";
+        let digest = hex::encode(Sha256::digest(bytes));
+
+        assert!(verify_installed_file(&path, bytes.len() as u64, &digest).await.is_err());
+        tokio::fs::write(&path, bytes).await.expect("write saved file");
+        verify_installed_file(&path, bytes.len() as u64, &digest)
+            .await.expect("verify exact installed file");
+        assert!(verify_installed_file(&path, bytes.len() as u64 + 1, &digest).await.is_err());
+
+        tokio::fs::remove_dir_all(directory).await.expect("remove directory");
+    }
 
     #[tokio::test]
     async fn existing_verified_download_is_detected_for_duplicate_transfers() {
