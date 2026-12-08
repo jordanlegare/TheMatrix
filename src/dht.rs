@@ -10794,7 +10794,7 @@ mod tests {
             ).await?;
             provider.advertise_file(offer.clone(), snapshot).await?;
 
-            let mut receiver_errors = receiver.subscribe_errors();
+            let receiver_errors = receiver.subscribe_errors();
             tokio::time::timeout(Duration::from_secs(15), async {
                 loop {
                     let inventory = receiver.room_seed_inventory();
