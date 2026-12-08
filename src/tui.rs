@@ -1237,7 +1237,7 @@ impl TuiApp {
             }
         }
         self.should_quit = true;
-        if failures.is_empty() { Ok(()) } else { bail!(failures.join("\n")) }
+        if failures.is_empty() { Ok(()) } else { bail!("{}", failures.join("\n")) }
     }
 }
 
@@ -1462,13 +1462,15 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
             }
             for item in app.transfer_queue.iter().rev().take(100) {
                 let direction = if item.direction == TransferDirection::Incoming { "↓" } else { "↑" };
+                let provider_count = self_provider_count(app, &item.transfer_id)
+                    .or(item.provider_count);
                 lines.push(Line::from(format!(
                     "{direction} {} · {:?} · {} / {} · providers {}",
                     item.filename,
                     item.phase,
                     format_bytes(item.completed_bytes.min(item.total_bytes)),
                     format_bytes(item.total_bytes),
-                    item.provider_count.map(|count| count.to_string()).unwrap_or_else(|| "?".to_owned())
+                    provider_count.map(|count| count.to_string()).unwrap_or_else(|| "?".to_owned())
                 )));
             }
             lines.push(Line::from(""));
@@ -1544,6 +1546,7 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
                 Line::from(format!("Automatic downloads: {}", if app.auto_download { "enabled" } else { "disabled" })),
                 Line::from(format!("Relay server mode for next worker start: {}", if app.relay_mode { "enabled" } else { "disabled" })),
                 Line::from(format!("P2P worker active: {}", app.dht.is_some())),
+                Line::from(format!("P2P mode: {}", if app.dht_offline { "offline cached overlay" } else if app.dht.is_some() { "Matrix-authorized room overlay" } else { "not running" })),
                 Line::from(format!("Config file: {}", crate::config::config_path().map(|path| path.display().to_string()).unwrap_or_else(|_| "unavailable".to_owned()))),
                 Line::from(""),
                 Line::from("Configuration values are loaded from config.toml at startup."),
@@ -1553,6 +1556,10 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
                 .block(Block::default().borders(Borders::ALL).title("Application settings")), area);
         }
     }
+}
+
+fn self_provider_count(app: &TuiApp, transfer_id: &str) -> Option<usize> {
+    app.provider_peers.get(transfer_id).map(Vec::len)
 }
 
 fn confirmation_text(confirmation: Confirmation) -> &'static str {
