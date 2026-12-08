@@ -10783,6 +10783,7 @@ mod tests {
             ).await?;
             provider.advertise_file(offer.clone(), snapshot).await?;
 
+            let mut receiver_errors = receiver.subscribe_errors();
             tokio::time::timeout(Duration::from_secs(15), async {
                 loop {
                     let inventory = receiver.room_seed_inventory();
@@ -10792,7 +10793,7 @@ mod tests {
                     }) {
                         break;
                     }
-                    if let Some(error) = receiver.subscribe_errors().borrow().clone() {
+                    if let Some(error) = receiver_errors.borrow().clone() {
                         bail!("receiver DHT worker stopped: {error}");
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
