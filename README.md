@@ -2,6 +2,14 @@
 
 **Version 0.9.0-pre-prod — Pre-production**
 
+[![Rust CI](https://github.com/jordanlegare/TheMatrix/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jordanlegare/TheMatrix/actions/workflows/ci.yml)
+![Version](https://img.shields.io/badge/version-0.9.0--pre--prod-orange?style=flat-square)
+[![License](https://img.shields.io/github/license/jordanlegare/TheMatrix?style=flat-square)](LICENSE)
+[![Top language](https://img.shields.io/github/languages/top/jordanlegare/TheMatrix?style=flat-square)](https://github.com/jordanlegare/TheMatrix)
+[![Last commit](https://img.shields.io/github/last-commit/jordanlegare/TheMatrix/main?style=flat-square)](https://github.com/jordanlegare/TheMatrix/commits/main)
+[![Stars](https://img.shields.io/github/stars/jordanlegare/TheMatrix?style=flat-square)](https://github.com/jordanlegare/TheMatrix/stargazers)
+[![Contributors](https://img.shields.io/github/contributors/jordanlegare/TheMatrix?style=flat-square)](https://github.com/jordanlegare/TheMatrix/graphs/contributors)
+
 This version is currently distributed as source code; the repository does not have a published binary release. Build it using the steps below.
 
 TheMatrix is a file-sharing application built around **end-to-end encrypted Matrix rooms** and **peer-to-peer (P2P) file transfers**. Matrix provides the account, encrypted room, chat, and membership context. When peers can connect, libp2p transfers encrypted file chunks directly between their devices.
