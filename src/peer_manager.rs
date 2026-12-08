@@ -500,6 +500,23 @@ pub fn retry_delay(failures:u32)->Duration{let e=failures.saturating_sub(1).min(
  assert_eq!(d.retry_candidates(unix_time(),10),vec![address]);
 }
 }
+#[test]fn cached_relay_capability_is_taken_from_the_signed_room_record_and_blocks_win(){
+ let mut directory=PeerDirectory{path:PathBuf::from("unused"),records:HashMap::new(),active_room_id:None};
+ let key=libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string();
+ let address=format!("/ip4/203.0.113.11/tcp/4001/p2p/{key}");
+ let room="!relay-capability:example.org";
+ let now=unix_time();
+ assert!(directory.remember(&address,600));
+ assert!(directory.mark_room_trusted(&key));
+ assert!(directory.set_room_authorization(
+  &key,room,"@relay:example.org",now,now.saturating_add(600),&["kad".into(),"relay".into()],
+ ));
+ assert!(directory.supports_capability(&key,"relay"));
+ assert!(!directory.supports_capability(&key,"file-transfer"));
+ assert!(directory.remember_block(&key));
+ assert!(!directory.supports_capability(&key,"relay"));
+}
+
 #[test]fn cached_room_authorization_is_room_scoped_and_expires_at_the_signed_lease(){
  let mut directory=PeerDirectory{path:PathBuf::from("unused"),records:HashMap::new(),active_room_id:None};
  let key=libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string();
