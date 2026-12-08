@@ -1927,6 +1927,7 @@ async fn run_node(
                 transfer_id: offer.transfer_id.clone(),
                 filename: offer.filename.clone(),
                 total_bytes: offer.total_bytes,
+                download_path: None,
             },
         )).collect(),
     );
@@ -2169,6 +2170,17 @@ async fn run_node(
             SharedFile { offer, path, download_path },
         );
     }
+    let _ = seeded_files_tx.send(
+        provided_files.iter().map(|(transfer_id, shared)| (
+            transfer_id.clone(),
+            SeededFile {
+                transfer_id: transfer_id.clone(),
+                filename: shared.offer.filename.clone(),
+                total_bytes: shared.offer.total_bytes,
+                download_path: shared.download_path.clone(),
+            },
+        )).collect(),
+    );
     let mut room_seed_inventory_by_peer = HashMap::<libp2p::PeerId, HashMap<String, FileOffer>>::new();
     let mut pending_seed_inventory_requests = HashMap::<request_response::OutboundRequestId, (libp2p::PeerId, u32)>::new();
     let mut refreshing_seed_inventory_peers = HashSet::<libp2p::PeerId>::new();
@@ -3402,7 +3414,7 @@ async fn run_node(
                         provider_peers_tx.send_modify(|snapshot| {
                             snapshot.remove(&offer.transfer_id);
                         });
-                        if !provided_files.contains_key(&offer.transfer_id) {
+                        {
                             match crate::download_store::find_verified_existing_file(
                                 &downloads_dir,
                                 &offer.filename,
@@ -3482,9 +3494,6 @@ async fn run_node(
                                     continue;
                                 }
                             }
-                        } else {
-                            // Already serving this exact transfer locally.
-                            continue;
                         }
                         if should_defer_to_matrix_fallback(
                             &offer.transfer_id,
@@ -6555,7 +6564,7 @@ fn recipient_progress_is_bound_to_the_shared_manifest() {
         nonce_b64: "nonce".to_owned(),
         capability_b64: "capability".to_owned(),
     };
-    let shared = SharedFile { offer, path: PathBuf::from("unused") };
+    let shared = SharedFile { offer, path: PathBuf::from("unused"), download_path: None };
     let valid = RecipientProgressRequest {
         transfer_id: "transfer-1".to_owned(),
         filename: "payload.bin".to_owned(),
@@ -8786,7 +8795,7 @@ mod tests {
         assert_eq!(restored.len(), 1);
         let files = restored.into_iter()
             .map(|(offer, path)| {
-                (offer.transfer_id.clone(), SharedFile { offer, path })
+                (offer.transfer_id.clone(), SharedFile { offer, path, download_path: None })
             })
             .collect::<HashMap<_, _>>();
         let response = serve_file_request(
@@ -8870,11 +8879,11 @@ mod tests {
 
         let files_b = HashMap::from([(
             transfer_id.clone(),
-            SharedFile { offer: offer.clone(), path: snapshot_b },
+            SharedFile { offer: offer.clone(), path: snapshot_b, download_path: None },
         )]);
         let files_c = HashMap::from([(
             transfer_id.clone(),
-            SharedFile { offer: offer.clone(), path: snapshot_c },
+            SharedFile { offer: offer.clone(), path: snapshot_c, download_path: None },
         )]);
 
         let request_b = FileRequest {
