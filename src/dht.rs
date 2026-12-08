@@ -10625,6 +10625,30 @@ mod tests {
         listener.local_addr().expect("read ephemeral port").port()
     }
 
+    async fn cache_expired_room_peer(
+        data_dir: &Path,
+        peer_id: &str,
+        address: &str,
+        room_id: &str,
+    ) -> Result<()> {
+        let mut directory = PeerDirectory::load(data_dir).await?;
+        let now = unix_time();
+        let issued_at = now.saturating_sub(1_800);
+        let expires_at = now.saturating_sub(900);
+        anyhow::ensure!(directory.remember(address, discovery::ANNOUNCEMENT_TTL_SECS));
+        anyhow::ensure!(directory.mark_room_trusted(peer_id));
+        anyhow::ensure!(directory.set_room_authorization(
+            peer_id,
+            room_id,
+            "@cached-peer:example.org",
+            issued_at,
+            expires_at,
+            &["kad".to_owned(), "file-transfer".to_owned()],
+        ));
+        anyhow::ensure!(directory.set_active_room_id(Some(room_id)));
+        directory.save().await
+    }
+
     async fn wait_for_test_listener(port: u16) -> Result<()> {
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
@@ -10683,6 +10707,122 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }).await.context("verified download did not enter the automatic seed catalogue")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn offline_cached_membership_keeps_peer_links_and_live_seed_inventory_after_lease_expiry() -> Result<()> {
+        let root = std::env::temp_dir()
+            .join(format!("thematrix-offline-room-inventory-{}", uuid::Uuid::new_v4()));
+        let provider_data = root.join("provider-data");
+        let receiver_data = root.join("receiver-data");
+        let provider_downloads = root.join("provider-downloads");
+        let receiver_downloads = root.join("receiver-downloads");
+        for directory in [&provider_data, &receiver_data, &provider_downloads, &receiver_downloads] {
+            tokio::fs::create_dir_all(directory).await?;
+        }
+
+        let provider_port = available_test_port();
+        let mut receiver_port = available_test_port();
+        while receiver_port == provider_port {
+            receiver_port = available_test_port();
+        }
+        let provider_id = load_or_create_identity(&provider_data).await?.public().to_peer_id();
+        let receiver_id = load_or_create_identity(&receiver_data).await?.public().to_peer_id();
+        let provider_address = format!("/ip4/127.0.0.1/tcp/{provider_port}/p2p/{provider_id}");
+        let receiver_address = format!("/ip4/127.0.0.1/tcp/{receiver_port}/p2p/{receiver_id}");
+        let room_id = "!cached-offline-room:example.org";
+
+        // Both peers have a previously verified identity for the same room, but
+        // the signed 15-minute announcement has already expired. Offline mode
+        // must keep this one cached room usable until Matrix can reconcile it.
+        cache_expired_room_peer(
+            &provider_data, &receiver_id.to_string(), &receiver_address, room_id,
+        ).await?;
+        cache_expired_room_peer(
+            &receiver_data, &provider_id.to_string(), &provider_address, room_id,
+        ).await?;
+
+        let provider = start_offline_test_worker(
+            provider_port, provider_data.clone(), provider_downloads,
+        ).await?;
+        let receiver = match start_offline_test_worker(
+            receiver_port, receiver_data.clone(), receiver_downloads,
+        ).await {
+            Ok(handle) => handle,
+            Err(error) => {
+                let _ = provider.shutdown().await;
+                return Err(error);
+            }
+        };
+
+        let test_result: Result<()> = async {
+            wait_for_test_listener(provider_port).await?;
+            wait_for_test_listener(receiver_port).await?;
+            wait_for_test_peer(&provider, &receiver_id.to_string()).await?;
+            wait_for_test_peer(&receiver, &provider_id.to_string()).await?;
+
+            let provider_directory = PeerDirectory::load(&provider_data).await?;
+            anyhow::ensure!(
+                !provider_directory.is_room_authorized(&receiver_id.to_string(), room_id, unix_time()),
+                "fixture must exercise an expired signed lease"
+            );
+            anyhow::ensure!(
+                provider_directory.is_cached_room_member(&receiver_id.to_string(), room_id),
+                "the previously verified selected-room member must remain authorized offline"
+            );
+
+            let plaintext = b"hello";
+            let digest = hex::encode(sha2::Sha256::digest(plaintext));
+            let mut offer = seed_offer("offline-live-room-seed", &digest);
+            offer.origin_room_id = Some(room_id.to_owned());
+            let source_path = provider_data.join("offline-seed-source.bin");
+            tokio::fs::write(&source_path, plaintext).await?;
+            let snapshot = transfer::create_downloaded_provider_snapshot(
+                &provider_data, &offer, &source_path,
+            ).await?;
+            provider.advertise_file(offer.clone(), snapshot).await?;
+
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    let inventory = receiver.room_seed_inventory();
+                    if inventory.iter().any(|entry| {
+                        entry.offer.transfer_id == offer.transfer_id
+                            && entry.provider_peer_ids.contains(&provider_id.to_string())
+                    }) {
+                        break;
+                    }
+                    if let Some(error) = receiver.subscribe_errors().borrow().clone() {
+                        bail!("receiver DHT worker stopped: {error}");
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }).await.context("offline peer did not receive the live seed inventory")?;
+
+            // Stay connected past the reconnect timer interval. The inventory
+            // request must not be treated as a temporary probe that disconnects
+            // the authorized peer immediately after returning its catalogue.
+            let until = Instant::now() + Duration::from_secs(7);
+            while Instant::now() < until {
+                anyhow::ensure!(
+                    provider.connected_peer_ids().contains(&receiver_id.to_string()),
+                    "provider lost its authorized offline room connection after inventory probing"
+                );
+                anyhow::ensure!(
+                    receiver.connected_peer_ids().contains(&provider_id.to_string()),
+                    "receiver lost its authorized offline room connection after inventory probing"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Ok(())
+        }.await;
+
+        let provider_shutdown = provider.shutdown().await;
+        let receiver_shutdown = receiver.shutdown().await;
+        tokio::fs::remove_dir_all(&root).await?;
+        test_result?;
+        provider_shutdown?;
+        receiver_shutdown?;
         Ok(())
     }
 
