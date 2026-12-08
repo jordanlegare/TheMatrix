@@ -2319,9 +2319,12 @@ fn relay_room_admission_required(relay_server_enabled: bool) -> bool {
 /// does not enforce Matrix room membership, so the caller installs the peer
 /// admission policy and this function keeps resource limits bounded. Relay-client
 /// behavior remains available whether or not local relay serving is enabled.
-fn relay_server_config(relay_server_enabled: bool) -> relay::Config {
+fn relay_server_config(
+    relay_capacity_enabled: bool,
+    relay_server_runtime_enabled: Arc<AtomicBool>,
+) -> relay::Config {
     let settings = &crate::config::current().relay;
-    let enabled = relay_server_enabled;
+    let enabled = relay_capacity_enabled;
     let max_reservations = settings.max_reservations;
     let max_reservations_per_peer = settings.max_reservations_per_peer;
     let max_circuits = settings.max_circuits;
@@ -2351,7 +2354,7 @@ fn relay_server_config(relay_server_enabled: bool) -> relay::Config {
         max_circuit_bytes,
         ..Default::default()
     };
-    if enabled {
+    let mut config = if enabled {
         config
             .reservation_rate_per_peer(
                 std::num::NonZeroU32::new(reservations_per_minute).expect("clamped to non-zero"),
@@ -2363,7 +2366,21 @@ fn relay_server_config(relay_server_enabled: bool) -> relay::Config {
             )
     } else {
         config
-    }
+    };
+
+    // The Relay behaviour is constructed once with its bounded capacity so an
+    // offline transition never rebuilds the Swarm. These runtime gates keep
+    // pre-armed HOP/STOP handlers from accepting reservations or circuits until
+    // relay serving is actually enabled for the current mode.
+    let reservation_gate = relay_server_runtime_enabled.clone();
+    config.reservation_rate_limiters.push(Box::new(move |_, _, _| {
+        reservation_gate.load(Ordering::Acquire)
+    }));
+    let circuit_gate = relay_server_runtime_enabled;
+    config.circuit_src_rate_limiters.push(Box::new(move |_, _, _| {
+        circuit_gate.load(Ordering::Acquire)
+    }));
+    config
 }
 
 async fn run_node(
@@ -2519,7 +2536,10 @@ async fn run_node(
             // the Swarm or dropping its established peer and relay connections.
             let relay_capacity_enabled = relay_server_enabled
                 || crate::config::current().relay.offline_server_enabled;
-            let relay_config = relay_server_config(relay_capacity_enabled);
+            let relay_config = relay_server_config(
+                relay_capacity_enabled,
+                relay_server_enabled_state.clone(),
+            );
 
             Behaviour {
                 kademlia: kad::Behaviour::new(peer_id, kademlia_memory_store(peer_id)),
