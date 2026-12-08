@@ -9583,6 +9583,7 @@ mod tests {
             capabilities: vec!["kad".to_owned()],
             issued_at: 1,
             expires_at: u64::MAX,
+            relay_load: None,
         };
         let mut owners = HashMap::new();
         let mut announcements = HashMap::new();
