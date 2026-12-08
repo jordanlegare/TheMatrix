@@ -923,7 +923,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             state.dht_offline = true;
             state.set_status("Starting cached P2P networking without Matrix…".to_owned());
             let data_dir = app_data_dir();
-            let relay_server_enabled = state.relay_mode;
+            let relay_server_enabled = crate::config::current().relay.offline_server_enabled;
             return Task::perform(
                 async move {
                     crate::dht::start_offline(
@@ -1202,11 +1202,16 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                             Message::DhtAttached,
                         );
                     }
+                    let offline_relay_enabled = state.dht.as_ref()
+                        .is_some_and(DhtHandle::is_relay_server_enabled);
                     state.set_status(if state.dht_offline {
-                        "Offline P2P is running from cached peers and provider snapshots. Select a Matrix room to attach live discovery and enable Matrix fallback."
+                        format!(
+                            "Offline P2P is running from cached peers and provider snapshots; automatic Circuit Relay is {}. Cached room authorization remains valid only until its signed lease expires. Select a Matrix room to refresh discovery and enable Matrix fallback.",
+                            if offline_relay_enabled { "enabled" } else { "disabled" }
+                        )
                     } else {
-                        "Kademlia discovery is running. Direct P2P is used when a peer is reachable; encrypted Matrix remains the fallback."
-                    }.to_owned());
+                        "Kademlia discovery is running. Direct P2P is used when a peer is reachable; encrypted Matrix remains the fallback.".to_owned()
+                    });
                     if state.downloads_window.is_some()
                         && let Some(dht) = state.dht.clone()
                     {
@@ -1786,15 +1791,17 @@ fn login_view(state: &App) -> Element<'_, Message> {
                 .on_input(Message::PasswordChanged)
                 .secure(true),
             checkbox(state.relay_mode)
-                .label("Enable Circuit Relay mode")
+                .label("Enable Circuit Relay mode for Matrix-connected P2P")
                 .on_toggle_maybe(
                     (state.dht.is_none() && !state.dht_starting)
                         .then_some(Message::RelayModeChanged as fn(bool) -> Message),
                 ),
-            text(if state.dht.is_some() || state.dht_starting {
-                "Relay mode is fixed while the P2P worker is running. Restart P2P to change it."
+            text(if state.dht_offline {
+                "Offline relay serving is controlled by relay.offline_server_enabled in config.toml (true by default). While Matrix is unavailable, the relay admits unexpired peers with a previously verified room announcement or an explicitly trusted bootstrap."
+            } else if state.dht.is_some() || state.dht_starting {
+                "Matrix-connected relay mode is fixed while the P2P worker is running. Restart P2P to change it."
             } else {
-                "When enabled, this device can relay peer connections for other room members. By default, relay access is restricted to peers discovered through this room."
+                "When enabled, this device can relay peer connections for members of the selected room. Offline P2P has a separate default-on setting in config.toml."
             }).size(12),
             button(if state.busy { "Connecting…" } else { "Sign in to Matrix" })
                 .on_press_maybe((!state.busy).then_some(Message::Connect)),
@@ -1802,7 +1809,7 @@ fn login_view(state: &App) -> Element<'_, Message> {
                 .size(13),
             button(if state.dht_starting { "Starting offline P2P…" } else if state.dht.is_some() { "Offline P2P is running" } else { "Start offline P2P" })
                 .on_press_maybe((!state.busy && !state.dht_starting && state.dht.is_none()).then_some(Message::StartOfflineP2p)),
-            text("Offline mode starts the saved P2P identity and cached peers without Matrix. Room discovery, chat, and Matrix fallback become available after sign-in.")
+            text("Offline mode restores the saved P2P identity, cached peers, and provider snapshots without Matrix. Circuit Relay serving is enabled by default for cached peers; the signed room-trust lease still expires, and Matrix reconnect refreshes membership and discovery.")
                 .size(12),
             button("Network")
                 .on_press_maybe(state.dht.is_some().then_some(Message::OpenNetwork)),
@@ -2435,7 +2442,11 @@ fn network_view(state: &App) -> Element<'_, Message> {
     let network_status = if state.dht.is_none() { "DHT worker not running" }
         else if network_connected { "At least one libp2p connection is active" }
         else { "DHT worker running · waiting for peers" };
-    let relay_selected = state.relay_mode;
+    let relay_selected = if state.dht_offline {
+        crate::config::current().relay.offline_server_enabled
+    } else {
+        state.relay_mode
+    };
     let relay_bytes = crate::config::current().relay.max_circuit_bytes;
     let active_relay_server = state.dht.as_ref().map(DhtHandle::is_relay_server_enabled);
     let relay_status = network_relay_status(

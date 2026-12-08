@@ -430,7 +430,7 @@ impl TuiApp {
                 item("Edit password".into(), Action::EditPassword),
                 item("Connect / restore session".into(), Action::Connect),
                 item("Start offline P2P".into(), Action::StartOfflineP2p),
-                item(format!("Relay server for next start: {}", if self.relay_mode { "ON" } else { "OFF" }), Action::ToggleRelayMode),
+                item(format!("Relay server for Matrix-connected sessions: {}", if self.relay_mode { "ON" } else { "OFF" }), Action::ToggleRelayMode),
                 item("Quit".into(), Action::Quit),
             ];
         }
@@ -440,7 +440,7 @@ impl TuiApp {
                 item("Edit room ID / alias".into(), Action::EditRoomId),
                 item("Join encrypted room".into(), Action::JoinRoom),
                 item("Start offline P2P".into(), Action::StartOfflineP2p),
-                item(format!("Relay server for next start: {}", if self.relay_mode { "ON" } else { "OFF" }), Action::ToggleRelayMode),
+                item(format!("Relay server for Matrix-connected sessions: {}", if self.relay_mode { "ON" } else { "OFF" }), Action::ToggleRelayMode),
                 item("Quit".into(), Action::Quit),
             ];
         }
@@ -495,7 +495,7 @@ impl TuiApp {
                     Action::ToggleAutoDownload,
                 ),
                 item(
-                    format!("Relay server for next P2P start: {}", if self.relay_mode { "ON" } else { "OFF" }),
+                    format!("Relay server for Matrix-connected P2P: {}", if self.relay_mode { "ON" } else { "OFF" }),
                     Action::ToggleRelayMode,
                 ),
                 item("Quit".into(), Action::Quit),
@@ -812,7 +812,7 @@ impl TuiApp {
             Action::ToggleRelayMode => {
                 self.relay_mode = !self.relay_mode;
                 self.set_status(format!(
-                    "Relay server mode is {} for the next P2P worker start.",
+                    "Matrix-connected relay server mode is {} for the next P2P worker start.",
                     if self.relay_mode { "enabled" } else { "disabled" }
                 ));
             }
@@ -858,14 +858,19 @@ impl TuiApp {
             return Ok(());
         }
         self.set_status("Starting cached offline P2P networking…");
+        let offline_relay_enabled = crate::config::current().relay.offline_server_enabled;
         let handle = crate::dht::start_offline(
             crate::dht::configured_listen_port(),
             app_data_dir(),
-            self.relay_mode,
+            offline_relay_enabled,
         ).await.context("start offline P2P worker")?;
         self.install_dht(handle);
         self.dht_offline = true;
-        self.set_status("Offline P2P is running. Sign in and select a Matrix room to attach room authorization.");
+        self.set_status(if offline_relay_enabled {
+            "Offline P2P is running with automatic Circuit Relay enabled. Cached room trust expires with its signed lease; sign in and select a room to refresh authorization."
+        } else {
+            "Offline P2P is running without Circuit Relay serving. Sign in and select a Matrix room to attach room authorization."
+        });
         Ok(())
     }
 
@@ -1617,7 +1622,8 @@ fn draw_login(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
         Line::from("Choose a field in the Startup menu to edit it."),
         Line::from("Connect restores an existing local Matrix session when available."),
         Line::from("Offline P2P can start before Matrix login and attach to a room later."),
-        Line::from(format!("Relay server mode for next start: {}", if app.relay_mode { "enabled" } else { "disabled" })),
+        Line::from(format!("Matrix-connected relay server mode: {}", if app.relay_mode { "enabled" } else { "disabled" })),
+        Line::from(format!("Offline relay server default: {}", if crate::config::current().relay.offline_server_enabled { "enabled" } else { "disabled" })),
     ];
     frame.render_widget(
         Paragraph::new(body).wrap(Wrap { trim: false })
@@ -1634,7 +1640,8 @@ fn draw_room_picker(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
         Line::from(format!("Room ID / alias: {}", app.room_id)),
         Line::from(""),
         Line::from("Your account's saved session is shared with the desktop client."),
-        Line::from(format!("Relay server mode for next start: {}", if app.relay_mode { "enabled" } else { "disabled" })),
+        Line::from(format!("Matrix-connected relay server mode: {}", if app.relay_mode { "enabled" } else { "disabled" })),
+        Line::from(format!("Offline relay server default: {}", if crate::config::current().relay.offline_server_enabled { "enabled" } else { "disabled" })),
     ];
     frame.render_widget(
         Paragraph::new(body).wrap(Wrap { trim: false })
@@ -1841,13 +1848,14 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
         Tab::Settings => {
             let lines = vec![
                 Line::from(format!("Automatic downloads: {}", if app.auto_download { "enabled" } else { "disabled" })),
-                Line::from(format!("Relay server mode for next worker start: {}", if app.relay_mode { "enabled" } else { "disabled" })),
+                Line::from(format!("Matrix-connected relay server mode for next worker start: {}", if app.relay_mode { "enabled" } else { "disabled" })),
+                Line::from(format!("Offline relay server default: {}", if crate::config::current().relay.offline_server_enabled { "enabled" } else { "disabled" })),
                 Line::from(format!("P2P worker active: {}", app.dht.is_some())),
                 Line::from(format!("P2P mode: {}", if app.dht_offline { "offline cached overlay" } else if app.dht.is_some() { "Matrix-authorized room overlay" } else { "not running" })),
                 Line::from(format!("Config file: {}", crate::config::config_path().map(|path| path.display().to_string()).unwrap_or_else(|_| "unavailable".to_owned()))),
                 Line::from(""),
                 Line::from("Configuration values are loaded from config.toml at startup."),
-                Line::from("Relay server selection here applies to the next P2P worker start."),
+                Line::from("Relay server selection here applies to Matrix-connected P2P starts. Offline startup uses relay.offline_server_enabled."),
             ];
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true })
                     .scroll((app.content_scroll, 0))
