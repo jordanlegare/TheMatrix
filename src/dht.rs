@@ -1895,17 +1895,31 @@ impl BootstrapRouting<'_> {
             && !self.swarm.is_connected(&peer_id)
             && !self.dialing_peer_ids.contains(&peer_id)
         {
-            for (address, _) in &parsed {
-                match self.swarm.dial(address.parse::<Multiaddr>()
-                    .context("invalid signed Matrix bootstrap address")?)
-                {
-                    Ok(_) => {
-                        self.peer_directory.mark_dialing(&peer_id.to_string(), now);
-                        if !self.bootstrap_ids.contains(&peer_id) { self.bootstrap_ids.push(peer_id); }
-                        self.dialing_peer_ids.insert(peer_id);
-                        break;
-                    }
-                    Err(error) => tracing::debug!(%error, %peer_id, "announced address dial failed; trying another signed address"),
+            // Give libp2p every signed address for this peer in one dial
+            // operation. In particular, the addresses after the first one
+            // are independent relay standbys; attempting only the first route
+            // here would make advertised redundancy ineffective on failure.
+            let dial_addresses = parsed.iter()
+                .map(|(_, address)| address.clone())
+                .collect::<Vec<_>>();
+            let dial_opts = libp2p::swarm::dial_opts::DialOpts::peer_id(peer_id)
+                .condition(libp2p::swarm::dial_opts::PeerCondition::Disconnected)
+                .addresses(dial_addresses)
+                .extend_addresses_through_behaviour()
+                .build();
+            match self.swarm.dial(dial_opts) {
+                Ok(_) => {
+                    self.peer_directory.mark_dialing(&peer_id.to_string(), now);
+                    if !self.bootstrap_ids.contains(&peer_id) { self.bootstrap_ids.push(peer_id); }
+                    self.dialing_peer_ids.insert(peer_id);
+                    info!(
+                        %peer_id,
+                        routes = parsed.len(),
+                        "started peer dial across all signed direct and relay standby routes"
+                    );
+                }
+                Err(error) => {
+                    tracing::debug!(%error, %peer_id, "could not start dial across signed peer routes");
                 }
             }
         }
@@ -2723,12 +2737,24 @@ async fn run_node(
                     .chain(dialing_peer_ids.iter().map(ToString::to_string))
                     .collect::<HashSet<_>>();
                 let mut retry_state_changed = false;
+                // retry_candidates_excluding returns every saved address for
+                // a bounded set of peers. Group by Peer ID so a reconnect is
+                // one multi-address attempt rather than a retry that repeatedly
+                // gets stuck on the same primary relay.
+                let mut retry_addresses_by_peer = HashMap::<libp2p::PeerId, Vec<Multiaddr>>::new();
                 for address in peer_directory.retry_candidates_excluding(
                     unix_time(),
                     MAX_RECONNECT_PEERS_PER_TICK,
                     &reconnect_exclusions,
                 ) {
-                    let Ok((_, peer_id)) = split_peer_address(&address) else { continue; };
+                    let Ok((transport, peer_id)) = split_peer_address(&address) else { continue; };
+                    let addresses = retry_addresses_by_peer.entry(peer_id).or_default();
+                    if !addresses.contains(&transport) {
+                        addresses.push(transport);
+                    }
+                }
+
+                for (peer_id, addresses) in retry_addresses_by_peer {
                     if peer_id == *swarm.local_peer_id()
                         || swarm.is_connected(&peer_id)
                         || dialing_peer_ids.contains(&peer_id)
@@ -2747,20 +2773,28 @@ async fn run_node(
                     {
                         continue;
                     }
-                    tracing::debug!(%peer_id, %address, "retrying admitted disconnected peer from its saved address");
-                    match address.parse::<Multiaddr>().map_err(anyhow::Error::from).and_then(|addr| swarm.dial(addr).map_err(anyhow::Error::from)) {
+                    let dial_opts = libp2p::swarm::dial_opts::DialOpts::peer_id(peer_id)
+                        .condition(libp2p::swarm::dial_opts::PeerCondition::Disconnected)
+                        .addresses(addresses.clone())
+                        .extend_addresses_through_behaviour()
+                        .build();
+                    match swarm.dial(dial_opts) {
                         Ok(_) => {
                             if !bootstrap_ids.contains(&peer_id) { bootstrap_ids.push(peer_id); }
                             dialing_peer_ids.insert(peer_id);
                             if is_room_peer { dialing_room_peers += 1; }
                             peer_directory.mark_dialing(&peer_id.to_string(), unix_time());
                             retry_state_changed = true;
-                            info!(%peer_id, %address, "automatic P2P reconnection dial started");
+                            info!(
+                                %peer_id,
+                                routes = addresses.len(),
+                                "automatic P2P reconnect dial started across saved direct and relay routes"
+                            );
                         }
                         Err(error) => {
                             peer_directory.mark_failed(&peer_id.to_string());
                             retry_state_changed = true;
-                            warn!(%error, %peer_id, %address, "automatic P2P reconnection dial failed");
+                            warn!(%error, %peer_id, routes = addresses.len(), "automatic P2P multi-address reconnect dial failed");
                         }
                     }
                 }
