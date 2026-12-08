@@ -5413,6 +5413,9 @@ async fn run_node(
                         // then pause the Matrix SDK out-of-band. Never block the
                         // Swarm event loop while waiting for sync/crypto shutdown.
                         let controller = matrix.take();
+                        if let Some(controller) = controller.as_ref() {
+                            controller.clear_dht_announcement_targets();
+                        }
                         relay_server_enabled |= crate::config::current().relay.offline_server_enabled;
                         relay_server_enabled_state.store(relay_server_enabled, Ordering::Release);
                         info!(
