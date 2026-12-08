@@ -4,43 +4,44 @@ TheMatrix can be launched with the existing desktop frontend or the optional Rat
 
 ## Launch modes
 
-- \`thematrix\` launches the Iced desktop application.
-- \`thematrix --tui\` launches the Ratatui terminal interface.
-- \`thematrix --help\` prints command-line usage.
+- `thematrix` launches the Iced desktop application.
+- `thematrix --tui` launches the Ratatui terminal interface.
+- `thematrix --help` prints command-line usage.
 
-Both modes load the same executable-adjacent \`config.toml\`, use the same local Matrix SDK session and crypto store, and share the same Matrix and libp2p controllers, download state, provider inventory, peer identity, and encrypted provider snapshots.
+Both modes load the same executable-adjacent `config.toml`, use the same local Matrix SDK session and crypto store, and share the same Matrix and libp2p controllers, download state, provider inventory, peer identity, and encrypted provider snapshots.
 
 ## Build
 
 Build both frontends (the default):
 
-\`\`\`sh
+```sh
 cargo build --release
-\`\`\`
+```
 
 Build a terminal-only binary without compiling or linking Iced, its renderer, or the desktop file-dialog dependency:
 
-\`\`\`sh
+```sh
 cargo build --release --no-default-features --features tui
-\`\`\`
+```
 
 Run the terminal-only binary with:
 
-\`\`\`sh
+```sh
 ./target/release/thematrix --tui
-\`\`\`
+```
 
-The normal default-feature build continues to launch Iced when no switch is supplied. \`--tui\` chooses Ratatui at process startup; it does not spawn a second process or use a reduced networking implementation.
+The normal default-feature build continues to launch Iced when no switch is supplied. `--tui` chooses Ratatui at process startup; it does not spawn a second process or use a reduced networking implementation.
 
 ## Navigation
 
 The terminal interface is organized as a chat workspace with contextual action menus:
 
-- \`Tab\` / \`Shift+Tab\` cycles Chat, Room, Transfers, Swarm, Network, Activity, and Settings.
-- \`Up\` / \`Down\` moves through the current menu.
-- \`Enter\` activates the selected item.
-- \`Esc\` cancels text entry or a confirmation; \`y\` confirms and \`n\` cancels.
-- \`Ctrl+C\` requests a clean shutdown.
+- `Tab` / `Shift+Tab` cycles Chat, Room, Transfers, Swarm, Network, Activity, and Settings.
+- `Up` / `Down` moves through the current menu.
+- `Page Up` / `Page Down` scrolls the current pane; `Home` returns to the top.
+- `Enter` activates the selected item.
+- `Esc` cancels text entry or a confirmation; `y` confirms and `n` cancels.
+- `Ctrl+C` requests a clean shutdown.
 
 The Chat view contains the recent encrypted room timeline, message composer, and room-member list. Text-entry actions accept paths and Matrix IDs directly, replacing desktop file pickers in a console environment.
 
@@ -50,7 +51,7 @@ The action menus expose Matrix login/session restoration, private encrypted room
 
 Downloads from the Swarm tab are manual. Its inventory is populated from peers' live libp2p seed registries in the selected Matrix room; room chat history alone does not cause a file to appear as a live seed.
 
-Relay mode is selected for the next P2P worker start. Other runtime configuration remains governed by \`config.toml\`.
+Relay mode is selected for the next P2P worker start. Other runtime configuration remains governed by `config.toml`.
 
 ## Terminal behavior
 

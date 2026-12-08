@@ -990,6 +990,9 @@ impl TuiApp {
     }
 
     async fn refresh_swarm(&mut self) -> Result<()> {
+        if self.dht_offline {
+            bail!("Sign in and attach the P2P worker to the selected Matrix room before refreshing its authorized live seed inventory");
+        }
         let dht = self.dht.clone().context("P2P worker is not running")?;
         dht.refresh_room_seed_inventory().await.context("refresh selected-room live seed inventory")?;
         self.last_inventory_refresh = Instant::now();
@@ -999,6 +1002,9 @@ impl TuiApp {
     }
 
     async fn download_seed(&mut self) -> Result<()> {
+        if self.dht_offline {
+            bail!("Attach P2P networking to the selected Matrix room before downloading room-authorized live seeds");
+        }
         let dht = self.dht.clone().context("P2P worker is not running")?;
         let seeded = self.seed_inventory.iter()
             .find(|entry| entry.offer.transfer_id == self.selected_seed)
@@ -1205,6 +1211,7 @@ impl TuiApp {
         }
         if self.screen == Screen::Chat
             && self.tab == Tab::Swarm
+            && !self.dht_offline
             && self.dht.is_some()
             && self.last_inventory_refresh.elapsed() >= Duration::from_secs(15)
         {
