@@ -69,9 +69,12 @@ pub struct RelayConfig {
     /// Enable this installation's Circuit Relay v2 server for Matrix-connected P2P.
     /// Relay-client behavior remains enabled for ordinary clients when this is false.
     pub server_enabled: bool,
-    /// Enable Circuit Relay v2 service during Matrix-independent offline P2P startup.
-    /// Offline admission remains restricted to unexpired signed room peers and
-    /// explicitly trusted local bootstrap peers when require_room_members is true.
+    /// Pre-arm Circuit Relay v2 capacity so a running Matrix P2P worker can
+    /// switch offline without rebuilding its Swarm or dropping peer connections.
+    /// Runtime admission remains disabled during Matrix sessions unless
+    /// server_enabled is true, and becomes active after the offline transition.
+    /// Offline membership uses the last verified selected-room cache beyond the
+    /// signed lease expiry; local blocks still take precedence.
     pub offline_server_enabled: bool,
     /// Require a verified selected-room peer or explicit local bootstrap trust before
     /// accepting connections to this relay. This gate applies to all libp2p connections
@@ -175,11 +178,15 @@ max_queued_p2p_downloads = 256
 # can still reserve and use another peer's relay.
 server_enabled = false
 
-# Enable Circuit Relay v2 serving when starting P2P without Matrix.
-# Defaults to true so cached peers can automatically use this node as a relay.
-# With require_room_members = true, only unexpired previously signed room peers
-# and explicitly trusted local bootstrap peers are admitted while offline.
-# Matrix membership changes cannot be observed until the account reconnects.
+# Pre-arm bounded Circuit Relay v2 capacity for a Matrix -> offline transition.
+# Defaults to true so an already running P2P worker can become an offline relay
+# without rebuilding the Swarm or dropping established direct/relay connections.
+# This does NOT enable relay serving during an attached Matrix session by itself;
+# server_enabled controls whether it serves in Matrix mode. After switching offline,
+# the runtime admission gate enables this pre-armed relay behaviour.
+# Offline authorization reuses the last verified selected-room membership even
+# after its signed lease expires. Local blocks always override the offline cache.
+# Matrix departures/withdrawals are reconciled the next time Matrix reconnects.
 offline_server_enabled = true
 
 # Require an authenticated room member or explicit locally-added bootstrap peer
