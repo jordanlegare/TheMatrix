@@ -91,6 +91,15 @@ impl PeerDirectory {
   record.capabilities=capabilities.iter().take(16).cloned().collect();
   true
  }
+ /// Whether the last Matrix-verified room announcement advertised a capability.
+ /// The value is historical while offline; live protocol support is still checked
+ /// through Identify before a cached peer is used as an upstream relay.
+ pub fn supports_capability(&self,id:&str,capability:&str)->bool{
+  self.records.get(id).is_some_and(|record|{
+   record.trust!=TrustLevel::Blocked
+    && record.capabilities.iter().any(|known|known==capability)
+  })
+ }
  pub fn is_room_authorized(&self,id:&str,room_id:&str,now:u64)->bool{
   if self.active_room_id.as_deref()!=Some(room_id){return false;}
   self.is_cached_room_member(id,room_id)
