@@ -23,7 +23,7 @@ use ratatui::{
 use tokio::sync::broadcast;
 
 use crate::{
-    dht::{DhtHandle, PeerHealthStatus, RoomSeededFile},
+    dht::{DhtHandle, PeerHealthStatus, RemoteRecipientProgress, RoomSeededFile},
     matrix::{
         InviteStatus, MatrixController, MemberPresence, RoomFileOffer, RoomMemberInfo,
         RoomTimelineContent, RoomTimelineEntry, RoomUpdate, parse_room_participant_list,
@@ -73,6 +73,9 @@ impl Tab {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemberSort { Name, Presence, Membership }
+
 #[derive(Debug, Clone)]
 enum Action {
     EditHomeserver,
@@ -86,6 +89,8 @@ enum Action {
     EditUserId,
     AuthorizeUser,
     InviteUser,
+    SearchRoomMembers,
+    CycleMemberSort,
     ExportParticipants,
     RestoreParticipants,
     Compose,
@@ -100,6 +105,7 @@ enum Action {
     CancelSelected,
     StopSeedingSelected,
     RefreshSwarm,
+    EditSwarmSearch,
     SelectSeed(String),
     DownloadSeed,
     EditBootstrapAddress,
@@ -130,6 +136,8 @@ enum InputPurpose {
     RosterExportPath,
     RosterImportPath,
     DiagnosticsPath,
+    MemberSearch,
+    SwarmSearch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +156,9 @@ struct TuiApp {
     password: String,
     room_id: String,
     user_id: String,
+    member_search: String,
+    member_sort: MemberSort,
+    swarm_search: String,
     file_path: String,
     bootstrap_address: String,
     chat_draft: String,
@@ -158,6 +169,8 @@ struct TuiApp {
     dht: Option<DhtHandle>,
     dht_offline: bool,
     room_updates: Option<broadcast::Receiver<RoomUpdate>>,
+    remote_recipient_updates: Option<broadcast::Receiver<RemoteRecipientProgress>>,
+    remote_recipient_progress: Vec<RemoteRecipientProgress>,
     status: String,
     activity: Vec<String>,
     room_members: Vec<RoomMemberInfo>,
@@ -194,6 +207,9 @@ impl Default for TuiApp {
             password: String::new(),
             room_id: String::new(),
             user_id: String::new(),
+            member_search: String::new(),
+            member_sort: MemberSort::Name,
+            swarm_search: String::new(),
             file_path: String::new(),
             bootstrap_address: String::new(),
             chat_draft: String::new(),
@@ -204,6 +220,8 @@ impl Default for TuiApp {
             dht: None,
             dht_offline: false,
             room_updates: None,
+            remote_recipient_updates: None,
+            remote_recipient_progress: Vec::new(),
             status: "Sign in to Matrix, or start offline P2P networking.".to_owned(),
             activity: vec!["TheMatrix terminal interface started.".to_owned()],
             room_members: Vec::new(),
@@ -269,7 +287,11 @@ pub async fn run() -> Result<()> {
                     None => bail!("terminal input stream closed unexpectedly"),
                 }
             }
-            _ = tick.tick() => app.poll_updates().await?,
+            _ = tick.tick() => {
+                if let Err(error) = app.poll_updates().await {
+                    app.set_status(format!("Refresh failed: {error:#}"));
+                }
+            },
         }
     }
 
@@ -293,6 +315,31 @@ impl TuiApp {
         self.input_value = initial.into();
     }
 
+    fn visible_members(&self) -> Vec<&RoomMemberInfo> {
+        let query = self.member_search.trim().to_lowercase();
+        let mut members = self.room_members.iter().filter(|member| {
+            query.is_empty()
+                || member.display_name.to_lowercase().contains(&query)
+                || member.user_id.to_lowercase().contains(&query)
+        }).collect::<Vec<_>>();
+        match self.member_sort {
+            MemberSort::Name => members.sort_by_key(|member| (member.display_name.to_lowercase(), member.user_id.clone())),
+            MemberSort::Presence => members.sort_by_key(|member| {
+                let rank = match member.presence {
+                    MemberPresence::Online => 0,
+                    MemberPresence::Unavailable => 1,
+                    MemberPresence::Offline => 2,
+                    MemberPresence::Unknown => 3,
+                };
+                (rank, member.display_name.to_lowercase())
+            }),
+            MemberSort::Membership => members.sort_by_key(|member| {
+                (if member.membership == "joined" { 0 } else { 1 }, member.display_name.to_lowercase())
+            }),
+        }
+        members
+    }
+
     fn menu_items(&self) -> Vec<MenuItem> {
         let item = |label: String, action| MenuItem { label, action };
         if self.screen == Screen::Login {
@@ -302,6 +349,7 @@ impl TuiApp {
                 item("Edit password".into(), Action::EditPassword),
                 item("Connect / restore session".into(), Action::Connect),
                 item("Start offline P2P".into(), Action::StartOfflineP2p),
+                item(format!("Relay server for next start: {}", if self.relay_mode { "ON" } else { "OFF" }), Action::ToggleRelayMode),
                 item("Quit".into(), Action::Quit),
             ];
         }
@@ -311,6 +359,7 @@ impl TuiApp {
                 item("Edit room ID / alias".into(), Action::EditRoomId),
                 item("Join encrypted room".into(), Action::JoinRoom),
                 item("Start offline P2P".into(), Action::StartOfflineP2p),
+                item(format!("Relay server for next start: {}", if self.relay_mode { "ON" } else { "OFF" }), Action::ToggleRelayMode),
                 item("Quit".into(), Action::Quit),
             ];
         }
@@ -323,6 +372,8 @@ impl TuiApp {
                 item("Edit Matrix user ID".into(), Action::EditUserId),
                 item("Authorize selected user".into(), Action::AuthorizeUser),
                 item("Invite selected user…".into(), Action::InviteUser),
+                item("Search room members".into(), Action::SearchRoomMembers),
+                item(format!("Member sort: {:?}", self.member_sort), Action::CycleMemberSort),
             ],
             Tab::Room => vec![
                 item("Create encrypted room".into(), Action::CreateRoom),
@@ -333,6 +384,8 @@ impl TuiApp {
                 item("Invite selected user…".into(), Action::InviteUser),
                 item("Save room participant roster…".into(), Action::ExportParticipants),
                 item("Restore invitations from roster…".into(), Action::RestoreParticipants),
+                item("Search room members".into(), Action::SearchRoomMembers),
+                item(format!("Member sort: {:?}", self.member_sort), Action::CycleMemberSort),
             ],
             Tab::Transfers => vec![
                 item("Find providers for selected offer".into(), Action::DiscoverSelected),
@@ -343,6 +396,8 @@ impl TuiApp {
             ],
             Tab::Swarm => vec![
                 item("Refresh live room seed inventory".into(), Action::RefreshSwarm),
+                item("Filter by filename / member / Peer ID".into(), Action::EditSwarmSearch),
+                item("Find providers for selected seed".into(), Action::DiscoverSelected),
                 item("Download selected live seed via P2P".into(), Action::DownloadSeed),
             ],
             Tab::Network => vec![
@@ -368,7 +423,7 @@ impl TuiApp {
 
         match self.tab {
             Tab::Chat | Tab::Room => {
-                for member in &self.room_members {
+                for member in self.visible_members() {
                     items.push(item(
                         format!("Select member: {}", member.display_name),
                         Action::SelectMember(member.user_id.clone()),
@@ -390,7 +445,14 @@ impl TuiApp {
                 }
             }
             Tab::Swarm => {
-                for seeded in &self.seed_inventory {
+                let query = self.swarm_search.trim().to_lowercase();
+                for seeded in self.seed_inventory.iter().filter(|seeded| {
+                    query.is_empty()
+                        || seeded.offer.filename.to_lowercase().contains(&query)
+                        || seeded.offer.transfer_id.to_lowercase().contains(&query)
+                        || seeded.provider_peer_ids.iter().any(|peer| peer.to_lowercase().contains(&query))
+                        || seeded.provider_peer_ids.iter().any(|peer| self.room_peers.iter().any(|(user, ids)| ids.contains(peer) && user.to_lowercase().contains(&query)))
+                }) {
                     items.push(item(
                         format!("Seed: {} ({} peer(s))", seeded.offer.filename, seeded.provider_peer_ids.len()),
                         Action::SelectSeed(seeded.offer.transfer_id.clone()),
@@ -417,7 +479,9 @@ impl TuiApp {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                     let confirmation = self.confirmation.take().expect("confirmation checked");
-                    self.confirm(confirmation).await?;
+                    if let Err(error) = self.confirm(confirmation).await {
+                        self.set_status(format!("Action failed: {error:#}"));
+                    }
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                     self.confirmation = None;
@@ -440,13 +504,18 @@ impl TuiApp {
                     self.input_purpose = None;
                     self.chat_draft.clear();
                     if !body.trim().is_empty() {
-                        self.send_chat(&body).await?;
+                        if let Err(error) = self.send_chat(&body).await {
+                            self.chat_draft = body;
+                            self.set_status(format!("Message failed: {error:#}"));
+                        }
                     }
                 }
                 KeyCode::Enter => {
                     let value = std::mem::take(&mut self.input_value);
                     self.input_purpose = None;
-                    self.finish_input(purpose, value).await?;
+                    if let Err(error) = self.finish_input(purpose, value).await {
+                        self.set_status(format!("Input failed: {error:#}"));
+                    }
                 }
                 KeyCode::Backspace => { self.input_value.pop(); }
                 KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -466,7 +535,9 @@ impl TuiApp {
             KeyCode::Enter => {
                 let items = self.menu_items();
                 if let Some(selected) = items.get(self.menu_index) {
-                    self.activate(selected.action.clone()).await?;
+                    if let Err(error) = self.activate(selected.action.clone()).await {
+                        self.set_status(format!("Action failed: {error:#}"));
+                    }
                 }
             }
             KeyCode::Esc => {
@@ -522,6 +593,8 @@ impl TuiApp {
                 std::fs::write(&value, report).with_context(|| format!("write diagnostics to {value}"))?;
                 self.set_status(format!("Diagnostics exported to {value}."));
             }
+            InputPurpose::MemberSearch => self.member_search = value.trim().to_owned(),
+            InputPurpose::SwarmSearch => self.swarm_search = value.trim().to_owned(),
         }
         if self.input_purpose.is_none() && matches!(purpose, InputPurpose::Password | InputPurpose::Username) {
             self.set_status("Login field updated.");
@@ -541,6 +614,15 @@ impl TuiApp {
             Action::JoinRoom => self.join_room().await?,
             Action::EditUserId => self.begin_input(InputPurpose::UserId, self.user_id.clone()),
             Action::AuthorizeUser => self.authorize_user().await?,
+            Action::SearchRoomMembers => self.begin_input(InputPurpose::MemberSearch, self.member_search.clone()),
+            Action::CycleMemberSort => {
+                self.member_sort = match self.member_sort {
+                    MemberSort::Name => MemberSort::Presence,
+                    MemberSort::Presence => MemberSort::Membership,
+                    MemberSort::Membership => MemberSort::Name,
+                };
+                self.set_status(format!("Room members sorted by {:?}.", self.member_sort));
+            }
             Action::InviteUser => {
                 if self.user_id.trim().is_empty() {
                     self.begin_input(InputPurpose::UserId, String::new());
@@ -582,6 +664,7 @@ impl TuiApp {
             Action::CancelSelected => self.cancel_selected().await?,
             Action::StopSeedingSelected => self.stop_seeding_selected().await?,
             Action::RefreshSwarm => self.refresh_swarm().await?,
+            Action::EditSwarmSearch => self.begin_input(InputPurpose::SwarmSearch, self.swarm_search.clone()),
             Action::SelectSeed(transfer_id) => {
                 self.selected_seed = transfer_id;
                 self.set_status("Live swarm seed selected.");
@@ -692,23 +775,37 @@ impl TuiApp {
         self.menu_index = 0;
 
         if let Some(handle) = self.dht.clone() {
-            controller.attach_dht(&handle).await.context("attach active Matrix room to offline P2P worker")?;
-            self.dht_offline = false;
+            if let Err(error) = controller.attach_dht(&handle).await {
+                self.set_status(format!("Room is ready, but the cached P2P worker could not attach: {error:#}"));
+            } else {
+                self.dht_offline = false;
+            }
         } else {
             self.set_status("Starting authenticated Kademlia networking…");
-            let handle = controller.start_dht(
+            match controller.start_dht(
                 crate::config::current().network.listen_port,
                 self.relay_mode,
-            ).await.context("start P2P networking for selected room")?;
-            self.install_dht(handle);
-            self.dht_offline = false;
+            ).await {
+                Ok(handle) => {
+                    self.install_dht(handle);
+                    self.dht_offline = false;
+                }
+                Err(error) => {
+                    self.set_status(format!("Matrix chat is ready, but P2P startup failed: {error:#}"));
+                }
+            }
         }
         self.refresh_dht_snapshots();
-        self.set_status(format!("Encrypted room ready: {} · P2P discovery is active.", self.room_id));
+        self.set_status(if self.dht.is_some() {
+            format!("Encrypted room ready: {} · P2P discovery is active.", self.room_id)
+        } else {
+            format!("Encrypted room ready: {} · Matrix chat is active; P2P is unavailable.", self.room_id)
+        });
         Ok(())
     }
 
     fn install_dht(&mut self, handle: DhtHandle) {
+        self.remote_recipient_updates = Some(handle.subscribe_remote_recipient_progress());
         self.dht = Some(handle);
         self.dht_error_reported = false;
     }
@@ -716,6 +813,7 @@ impl TuiApp {
     async fn send_chat(&mut self, body: &str) -> Result<()> {
         let controller = self.matrix.clone().context("connect to Matrix and select a room first")?;
         controller.send_chat_message(body).await.context("send encrypted Matrix message")?;
+        self.chat_draft.clear();
         self.set_status("Encrypted Matrix message sent.");
         Ok(())
     }
@@ -826,6 +924,9 @@ impl TuiApp {
         self.room_offers.iter()
             .find(|entry| entry.offer.transfer_id == self.selected_transfer)
             .map(|entry| entry.offer.clone())
+            .or_else(|| self.seed_inventory.iter()
+                .find(|entry| entry.offer.transfer_id == self.selected_seed || entry.offer.transfer_id == self.selected_transfer)
+                .map(|entry| entry.offer.clone()))
     }
 
     async fn discover_selected(&mut self) -> Result<()> {
@@ -985,7 +1086,10 @@ impl TuiApp {
                 RoomUpdate::InvitationJoined { room_id, selected: true } => {
                     self.room_id = room_id;
                     self.set_status("Automatically accepted a Matrix room invitation; refreshing the active room.");
-                    self.select_active_room().await?;
+                    if let Err(error) = self.select_active_room().await {
+                    self.set_status(format!("Room update could not be applied: {error:#}"));
+                }
+                return Ok(());
                     return Ok(());
                 }
                 RoomUpdate::InvitationJoined { room_id, selected: false } => {
@@ -1016,6 +1120,30 @@ impl TuiApp {
                 self.upsert_transfer(progress);
             }
         }
+        let mut recipient_updates = Vec::new();
+        if let Some(receiver) = self.remote_recipient_updates.as_mut() {
+            loop {
+                match receiver.try_recv() {
+                    Ok(update) => recipient_updates.push(update),
+                    Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => break,
+                }
+            }
+        }
+        for update in recipient_updates {
+            if let Some(existing) = self.remote_recipient_progress.iter_mut().find(|existing| {
+                existing.transfer_id == update.transfer_id && existing.recipient_peer_id == update.recipient_peer_id
+            }) {
+                *existing = update;
+            } else {
+                self.remote_recipient_progress.push(update);
+            }
+        }
+        if self.remote_recipient_progress.len() > 200 {
+            let excess = self.remote_recipient_progress.len() - 200;
+            self.remote_recipient_progress.drain(0..excess);
+        }
+
         if let Some(error) = self.dht.as_ref().and_then(|dht| {
             let mut receiver = dht.subscribe_errors();
             (*receiver.borrow_and_update()).clone()
@@ -1095,17 +1223,21 @@ impl TuiApp {
 
     async fn shutdown(&mut self) -> Result<()> {
         self.set_status("Shutting down P2P and leaving the selected Matrix room…");
+        let mut failures = Vec::new();
         if let Some(dht) = self.dht.take() {
-            tokio::time::timeout(Duration::from_secs(8), dht.shutdown())
-                .await
-                .context("P2P worker shutdown timed out")?
-                .context("P2P worker shutdown failed")?;
+            match tokio::time::timeout(Duration::from_secs(8), dht.shutdown()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => failures.push(format!("P2P shutdown: {error:#}")),
+                Err(_) => failures.push("P2P worker shutdown timed out".to_owned()),
+            }
         }
         if let Some(matrix) = self.matrix.take() {
-            matrix.leave_room_with_notice().await.context("leave encrypted Matrix room")?;
+            if let Err(error) = matrix.leave_room_with_notice().await {
+                failures.push(format!("Matrix room cleanup: {error:#}"));
+            }
         }
         self.should_quit = true;
-        Ok(())
+        if failures.is_empty() { Ok(()) } else { bail!(failures.join("\n")) }
     }
 }
 
@@ -1212,6 +1344,7 @@ fn draw_login(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
         Line::from("Choose a field in the Startup menu to edit it."),
         Line::from("Connect restores an existing local Matrix session when available."),
         Line::from("Offline P2P can start before Matrix login and attach to a room later."),
+        Line::from(format!("Relay server mode for next start: {}", if app.relay_mode { "enabled" } else { "disabled" })),
     ];
     frame.render_widget(
         Paragraph::new(body).wrap(Wrap { trim: false })
@@ -1228,6 +1361,7 @@ fn draw_room_picker(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
         Line::from(format!("Room ID / alias: {}", app.room_id)),
         Line::from(""),
         Line::from("Your account's saved session is shared with the desktop client."),
+        Line::from(format!("Relay server mode for next start: {}", if app.relay_mode { "enabled" } else { "disabled" })),
     ];
     frame.render_widget(
         Paragraph::new(body).wrap(Wrap { trim: false })
@@ -1274,12 +1408,16 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
                     .block(Block::default().borders(Borders::ALL).title("Encrypted message composer")),
                 chat_chunks[1],
             );
-            let members = app.room_members.iter().take(100).map(|member| {
+            let members = app.visible_members().into_iter().take(100).map(|member| {
                 let state = if member.membership == "joined" { "joined" } else { "invited" };
-                format!("{} · {} · {}", member.display_name, state, presence_label(member.presence))
+                let ids = app.room_peers.get(&member.user_id);
+                let p2p = ids.and_then(|ids| ids.iter().find(|peer| app.connected_peers.contains(*peer)))
+                    .map(|peer| peer_status(app, peer))
+                    .unwrap_or_else(|| if ids.is_some_and(|ids| !ids.is_empty()) { "P2P announced".to_owned() } else { "P2P unknown".to_owned() });
+                format!("{} · {} · {} · {}", member.display_name, state, presence_label(member.presence), p2p)
             }).collect::<Vec<_>>();
             frame.render_widget(
-                Paragraph::new(if members.is_empty() { "No room members.".to_owned() } else { members.join("\n") })
+                Paragraph::new(format!("Filter: {} · Sort: {:?}\n{}", app.member_search, app.member_sort, if members.is_empty() { "No matching room members.".to_owned() } else { members.join("\n") }))
                     .wrap(Wrap { trim: true })
                     .block(Block::default().borders(Borders::ALL).title(format!("Members · {}", app.room_members.len()))),
                 split[1],
@@ -1295,7 +1433,8 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
                 Line::from("Select a member from the action menu, then authorize or invite the selected Matrix user ID."),
                 Line::from(format!("Selected user: {}", app.selected_member)),
             ];
-            for member in app.room_members.iter().take(100) {
+            lines.push(Line::from(format!("Filter: {} · Sort: {:?}", app.member_search, app.member_sort)));
+            for member in app.visible_members().into_iter().take(100) {
                 lines.push(Line::from(format!(
                     "{} · {} · {} · trusted={}",
                     member.display_name, member.user_id, member.membership, member.trusted
@@ -1308,9 +1447,19 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
             let mut lines = vec![
                 Line::from(format!("Room-shared offers: {}", app.room_offers.len())),
                 Line::from(format!("Selected transfer: {}", short_id(&app.selected_transfer))),
+                Line::from(format!("Active recipient reports: {}", app.remote_recipient_progress.len())),
                 Line::from("Room offers are not a list of active seeds. Use provider lookup, or Browse Swarm for live libp2p seeds."),
                 Line::from(""),
             ];
+            for update in app.remote_recipient_progress.iter().rev().take(40) {
+                lines.push(Line::from(format!("Recipient {} · {} · {} / {} · {}", short_id(&update.recipient_peer_id), update.filename, format_bytes(update.completed_bytes), format_bytes(update.total_bytes), if update.complete { "COMPLETE" } else { "RECEIVING" })));
+            }
+            lines.push(Line::from(""));
+            if let Some(dht) = app.dht.as_ref() {
+                for seeded in dht.seeded_files().iter().take(100) {
+                    lines.push(Line::from(format!("Local seed: {} · {}", seeded.filename, format_bytes(seeded.total_bytes))));
+                }
+            }
             for item in app.transfer_queue.iter().rev().take(100) {
                 let direction = if item.direction == TransferDirection::Incoming { "↓" } else { "↑" };
                 lines.push(Line::from(format!(
@@ -1333,13 +1482,22 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
                 .block(Block::default().borders(Borders::ALL).title("Transfers and room offers")), area);
         }
         Tab::Swarm => {
+            let query = app.swarm_search.trim().to_lowercase();
+            let visible = app.seed_inventory.iter().filter(|item| {
+                query.is_empty()
+                    || item.offer.filename.to_lowercase().contains(&query)
+                    || item.offer.transfer_id.to_lowercase().contains(&query)
+                    || item.provider_peer_ids.iter().any(|peer| peer.to_lowercase().contains(&query))
+                    || item.provider_peer_ids.iter().any(|peer| app.room_peers.iter().any(|(user, ids)| ids.contains(peer) && user.to_lowercase().contains(&query)))
+            }).collect::<Vec<_>>();
             let mut lines = vec![
                 Line::from("Live seed inventory is requested over authenticated libp2p from peers authorized in the selected Matrix room."),
-                Line::from(format!("Live seeded files: {}", app.seed_inventory.len())),
+                Line::from(format!("Live seeded files: {} / {} matching", app.seed_inventory.len(), visible.len())),
+                Line::from(format!("Filter: {}", app.swarm_search)),
                 Line::from(format!("Selected seed: {}", short_id(&app.selected_seed))),
                 Line::from(""),
             ];
-            for seeded in &app.seed_inventory {
+            for seeded in visible {
                 lines.push(Line::from(format!(
                     "{} · {} · {} seeder(s) · {}",
                     seeded.offer.filename,
@@ -1418,6 +1576,8 @@ fn input_label(purpose: InputPurpose) -> &'static str {
         InputPurpose::RosterExportPath => "Roster output path:",
         InputPurpose::RosterImportPath => "Roster input path:",
         InputPurpose::DiagnosticsPath => "Diagnostics output path:",
+        InputPurpose::MemberSearch => "Filter room members:",
+        InputPurpose::SwarmSearch => "Filter live swarm inventory:",
     }
 }
 
