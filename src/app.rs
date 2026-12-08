@@ -2814,6 +2814,7 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
 
             let cancel_action: Element<'_, Message> = if item.direction == TransferDirection::Incoming
                 && p2p_offer_for_transfer(state, &item.transfer_id)
+                    .or_else(|| swarm_offer_for_transfer(state, &item.transfer_id))
                     .is_some_and(|offer| offer.protocol_version == 3)
             {
                 button("Cancel")
