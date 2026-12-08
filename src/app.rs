@@ -510,16 +510,15 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             if !already_open {
                 tasks.push(open_window(WindowKind::Swarm, None));
             }
-            // Request the current live seed inventory from peers in the active room.
-            if already_open {
-                if let Some(dht) = state.dht.clone() {
-                    tasks.push(Task::perform(
-                        async move { dht.refresh_room_seed_inventory().await.map_err(|error| format!("{error:#}")) },
-                        Message::RoomSeedInventoryRefreshFinished,
-                    ));
-                } else {
-                    state.set_status("P2P is offline. Live room seed inventory is unavailable until the P2P worker connects.".to_owned());
-                }
+            // Refresh on both first-open and subsequent visits. Offline DHT
+            // mode uses only the persisted, previously verified selected-room set.
+            if let Some(dht) = state.dht.clone() {
+                tasks.push(Task::perform(
+                    async move { dht.refresh_room_seed_inventory().await.map_err(|error| format!("{error:#}")) },
+                    Message::RoomSeedInventoryRefreshFinished,
+                ));
+            } else {
+                state.set_status("P2P is not running; start offline P2P to browse the last room's cached live seed inventory.".to_owned());
             }
             return Task::batch(tasks);
         }
@@ -1188,6 +1187,12 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                         state.set_status(format!("Kademlia bootstrap address available: {address}"));
                     }
                     state.dht_error_reported = false;
+                    if state.dht_offline
+                        && let Some(room_id) = handle.active_room_id()
+                    {
+                        state.room_id = room_id.clone();
+                        state.room_id_copy_field = room_id;
+                    }
                     state.dht = Some(handle);
                     if state.dht_offline
                         && state.matrix.as_ref().is_some_and(|controller| controller.active_room_id().is_some())
@@ -1206,7 +1211,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                         .is_some_and(DhtHandle::is_relay_server_enabled);
                     state.set_status(if state.dht_offline {
                         format!(
-                            "Offline P2P is running from cached peers and provider snapshots; automatic Circuit Relay is {}. Cached room authorization remains valid only until its signed lease expires. Select a Matrix room to refresh discovery and enable Matrix fallback.",
+                            "Offline P2P is running from cached peers and provider snapshots; automatic Circuit Relay is {}. The cached selected room remains usable offline; reconnect to Matrix to reconcile membership and refresh leases.",
                             if offline_relay_enabled { "enabled" } else { "disabled" }
                         )
                     } else {
@@ -1813,6 +1818,8 @@ fn login_view(state: &App) -> Element<'_, Message> {
                 .size(12),
             button("Network")
                 .on_press_maybe(state.dht.is_some().then_some(Message::OpenNetwork)),
+            button("Browse cached room seeds")
+                .on_press_maybe((state.dht.is_some() && !state.room_id.is_empty()).then_some(Message::OpenSwarm)),
             text(&state._status).size(12),
         ]
         .spacing(16)
@@ -3271,8 +3278,8 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
 }
 
 
-/// A live catalogue of files actually registered as Kademlia providers
-/// by authorized peers connected to the currently selected Matrix room.
+/// A live catalogue of files currently seeded over libp2p by peers authorized
+/// in the selected room, using cached verified membership while offline.
 fn swarm_view(state: &App) -> Element<'_, Message> {
     let query = state.swarm_search.trim().to_lowercase();
     let inventory = state.dht.as_ref()
@@ -3368,7 +3375,8 @@ fn swarm_view(state: &App) -> Element<'_, Message> {
             row![
                 column![
                     text("Room swarm downloads").size(25),
-                    text("Live files seeded by authorized peers over libp2p. The list refreshes as room peers join, leave, or change their active seeds. Nothing downloads until you select it.").size(11),
+                    text("Live files actually seeded over libp2p by peers with current signed authorization for this room. Offline mode uses the last selected room's cached leases; expired and blocked peers are excluded. Nothing downloads until you select it.").size(11),
+                    text(format!("Room: {}", state.room_id)).size(10),
                     row![
                         text(format!("{} live seeded files", offers.len())).size(10),
                         text(format!("{connected} P2P peers connected")).size(10),
