@@ -7630,9 +7630,13 @@ mod tests {
 
         // Once a seed is unregistered from the serving map it disappears from
         // the next inventory response.
-        let remaining = HashMap::from([
-            (first.transfer_id.clone(), provided_files[&first.transfer_id].clone()),
-        ]);
+        let remaining = HashMap::from([(
+            first.transfer_id.clone(),
+            SharedFile {
+                offer: first.clone(),
+                path: PathBuf::from("seed-a.snapshot"),
+            },
+        )]);
         let offers = live_seed_offers(&remaining);
         assert_eq!(offers.len(), 1);
         assert_eq!(offers[0].transfer_id, first.transfer_id);
