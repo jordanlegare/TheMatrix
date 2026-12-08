@@ -512,10 +512,29 @@ impl TuiApp {
                 }
             }
             Tab::Transfers => {
+                let room_offer_ids = self.room_offers.iter()
+                    .map(|entry| entry.offer.transfer_id.as_str())
+                    .collect::<HashSet<_>>();
                 for offer in self.room_offers.iter().rev() {
                     items.push(item(
                         format!("Offer: {} ({})", offer.offer.filename, short_id(&offer.offer.transfer_id)),
                         Action::SelectOffer(offer.offer.transfer_id.clone()),
+                    ));
+                }
+                // Live inventory is authoritative for what the current room
+                // participants are actually seeding. It remains downloadable
+                // even when the file was advertised in a different room session
+                // and therefore has no corresponding Matrix room-history offer.
+                for seeded in self.seed_inventory.iter().rev()
+                    .filter(|seeded| !room_offer_ids.contains(seeded.offer.transfer_id.as_str()))
+                {
+                    items.push(item(
+                        format!(
+                            "Live room seed: {} ({} seeder(s))",
+                            seeded.offer.filename,
+                            seeded.provider_peer_ids.len(),
+                        ),
+                        Action::SelectSeed(seeded.offer.transfer_id.clone()),
                     ));
                 }
                 for transfer in self.transfer_queue.iter().rev() {
@@ -770,8 +789,9 @@ impl TuiApp {
             Action::RefreshSwarm => self.refresh_swarm().await?,
             Action::EditSwarmSearch => self.begin_input(InputPurpose::SwarmSearch, self.swarm_search.clone()),
             Action::SelectSeed(transfer_id) => {
+                self.selected_transfer = transfer_id.clone();
                 self.selected_seed = transfer_id;
-                self.set_status("Live swarm seed selected.");
+                self.set_status("Live swarm seed selected for download.");
             }
             Action::DownloadSeed => self.download_seed().await?,
             Action::EditBootstrapAddress => self.begin_input(InputPurpose::BootstrapAddress, self.bootstrap_address.clone()),
@@ -1039,20 +1059,30 @@ impl TuiApp {
         Ok(())
     }
 
-    fn selected_offer(&self) -> Option<FileOffer> {
-        if self.tab == Tab::Swarm {
-            return self.seed_inventory.iter()
-                .find(|entry| entry.offer.transfer_id == self.selected_seed)
-                .map(|entry| entry.offer.clone());
+    fn selected_offer(&self) -> Option<(FileOffer, Vec<String>)> {
+        // Keep a live swarm seed selectable after switching back to Transfers.
+        // Its seeder identities are part of the offer's download route, not just
+        // labels shown in the Swarm inventory.
+        let selected_id = if self.tab == Tab::Swarm && !self.selected_seed.is_empty() {
+            self.selected_seed.as_str()
+        } else if !self.selected_transfer.is_empty() {
+            self.selected_transfer.as_str()
+        } else {
+            self.selected_seed.as_str()
+        };
+        if let Some(seeded) = self.seed_inventory.iter()
+            .find(|entry| entry.offer.transfer_id == selected_id)
+        {
+            return Some((seeded.offer.clone(), seeded.provider_peer_ids.clone()));
         }
         self.room_offers.iter()
-            .find(|entry| entry.offer.transfer_id == self.selected_transfer)
-            .map(|entry| entry.offer.clone())
+            .find(|entry| entry.offer.transfer_id == selected_id)
+            .map(|entry| (entry.offer.clone(), Vec::new()))
     }
 
     async fn discover_selected(&mut self) -> Result<()> {
         let dht = self.dht.clone().context("P2P worker is not running")?;
-        let offer = self.selected_offer().context("select a room offer in the Transfers menu first")?;
+        let (offer, _) = self.selected_offer().context("select a room offer or live swarm seed first")?;
         dht.discover_providers(offer.clone()).await.context("start Kademlia provider discovery")?;
         self.set_status(format!("Searching Kademlia providers for {}…", offer.filename));
         Ok(())
@@ -1060,8 +1090,17 @@ impl TuiApp {
 
     async fn download_selected(&mut self) -> Result<()> {
         let dht = self.dht.clone().context("P2P worker is not running")?;
-        let offer = self.selected_offer().context("select a room offer in the Transfers menu first")?;
-        dht.download_offer(offer.clone()).await.context("request manual P2P download")?;
+        let (offer, provider_peer_ids) = self.selected_offer()
+            .context("select a room offer or live swarm seed first")?;
+        if provider_peer_ids.is_empty() {
+            dht.download_offer(offer.clone()).await.context("request manual P2P download")?;
+        } else {
+            dht.download_offer_from_room_peers(
+                offer.clone(),
+                self.room_id.clone(),
+                provider_peer_ids,
+            ).await.context("request manual P2P download from live room seeders in the current room")?;
+        }
         self.set_status(format!(
             "Queued manual P2P download: {} · saving verified file under {}",
             offer.filename,
@@ -1115,7 +1154,11 @@ impl TuiApp {
             .find(|entry| entry.offer.transfer_id == self.selected_seed)
             .context("select a live seed in the Swarm menu first")?;
         let offer = seeded.offer.clone();
-        dht.download_offer(offer.clone()).await.context("download live swarm seed via P2P")?;
+        dht.download_offer_from_room_peers(
+            offer.clone(),
+            self.room_id.clone(),
+            seeded.provider_peer_ids.clone(),
+        ).await.context("download live swarm seed via its authorized peers in the current room")?;
         self.set_status(format!(
             "Queued manual P2P download: {} · saving verified file under {}",
             offer.filename,
@@ -2205,6 +2248,18 @@ mod tests {
             .await
             .expect("enter the highlighted swarm seed");
         assert_eq!(app.selected_seed, target_transfer_id);
+        assert_eq!(app.selected_transfer, target_transfer_id);
+        app.tab = Tab::Transfers;
+        let (selected_offer, providers) = app.selected_offer()
+            .expect("live swarm offer remains selectable from the Transfers actions");
+        assert_eq!(selected_offer.transfer_id, target_transfer_id);
+        assert_eq!(providers, vec!["room-peer".to_owned()]);
+        assert!(!app.room_offers.iter().any(|entry| entry.offer.transfer_id == target_transfer_id));
+        let transfer_menu = app.menu_items();
+        assert!(transfer_menu.iter().any(|item| {
+            item.label.contains("Live room seed: seed-123.bin")
+                && matches!(&item.action, Action::SelectSeed(id) if id == &target_transfer_id)
+        }));
     }
 
     #[test]
