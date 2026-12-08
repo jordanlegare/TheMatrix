@@ -1,6 +1,6 @@
 [package]
 name = "thematrix"
-version = "0.9.0-pre-prod"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.96"
 description = "An encrypted Matrix and libp2p file distribution client"
