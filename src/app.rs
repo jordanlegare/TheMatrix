@@ -581,12 +581,17 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             let room_seed_providers = swarm_seed
                 .map(|seed| seed.provider_peer_ids)
                 .unwrap_or_default();
+            let room_id = state.room_id.clone();
             return Task::perform(
                 async move {
                     let result = if room_seed_providers.is_empty() {
                         dht.download_offer(offer).await
                     } else {
-                        dht.download_offer_from_room_peers(offer, room_seed_providers).await
+                        dht.download_offer_from_room_peers(
+                            offer,
+                            room_id,
+                            room_seed_providers,
+                        ).await
                     };
                     result.map_err(|error| format!("{error:#}"))
                 },
@@ -2722,7 +2727,16 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
         .filter(|item| item.phase == TransferPhase::Complete).count();
     let failed_count = state.transfer_queue.iter()
         .filter(|item| matches!(item.phase, TransferPhase::Failed | TransferPhase::Cancelled)).count();
-    let offers = p2p_offers(state);
+    let mut offers = p2p_offers(state);
+    if let Some(dht) = state.dht.as_ref() {
+        for seeded in dht.room_seed_inventory() {
+            if !offers.iter().any(|offer| offer.transfer_id == seeded.offer.transfer_id) {
+                offers.push(seeded.offer);
+            }
+        }
+    }
+    offers.sort_by(|left, right| left.filename.cmp(&right.filename)
+        .then_with(|| left.transfer_id.cmp(&right.transfer_id)));
     let seeded_files = state.dht.as_ref()
         .map(DhtHandle::seeded_files)
         .unwrap_or_default();
@@ -2856,16 +2870,20 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
     };
 
     let offer_rows = offers.iter().fold(column![], |list, offer| {
+        let room_seed = swarm_seed_for_transfer(state, &offer.transfer_id);
         let sender = state.peer_offers.iter()
             .find(|item| item.offer.transfer_id == offer.transfer_id)
             .map(|item| item.sender.clone())
-            .unwrap_or_else(|| "Room peer".to_owned());
+            .unwrap_or_else(|| "Current room seed inventory".to_owned());
         let progress = state.transfer_queue.iter()
             .find(|item| item.transfer_id == offer.transfer_id);
         let mut provider_ids = state.provider_peers_by_transfer
             .get(&offer.transfer_id)
             .cloned()
             .unwrap_or_default();
+        if let Some(seed) = room_seed.as_ref() {
+            provider_ids.extend(seed.provider_peer_ids.iter().cloned());
+        }
         provider_ids.retain(|peer_id| !state.blocked_peer_ids.contains(peer_id));
         provider_ids.sort();
         provider_ids.dedup();
