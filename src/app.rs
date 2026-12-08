@@ -31,7 +31,6 @@ enum Modal {
     None,
     ConfirmInvite,
     ConfirmShare,
-    ConfirmRestoreInvites,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,7 +100,6 @@ pub enum Message {
     ExportRoomParticipants,
     RoomParticipantsExported(Result<(String, Vec<String>), String>),
     ImportRoomParticipants,
-    ConfirmRestoreInvites,
     RestoreInvitesFinished(Result<(InviteBatchResult, Option<String>), String>),
     ToggleFilePopup,
     ToggleInvitePopup,
@@ -162,7 +160,6 @@ pub struct App {
     peer_capabilities_by_id: HashMap<String, Vec<String>>,
     chat_draft: String,
     room_members: Vec<RoomMemberInfo>,
-    pending_invite_user_ids: Vec<String>,
     member_search: String,
     member_sort: MemberSort,
     peer_ids_by_user: HashMap<String, HashSet<String>>,
@@ -229,7 +226,6 @@ impl Default for App {
             peer_capabilities_by_id: HashMap::new(),
             chat_draft: String::new(),
             room_members: Vec::new(),
-            pending_invite_user_ids: Vec::new(),
             member_search: String::new(),
             member_sort: MemberSort::Name,
             peer_ids_by_user: HashMap::new(),
@@ -755,7 +751,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::ImportRoomParticipants => {
-            let Some(controller) = state.matrix.as_ref() else {
+            let Some(controller) = state.matrix.clone() else {
                 state.set_status("Connect to Matrix and select a room first.".to_owned());
                 return Task::none();
             };
@@ -763,77 +759,64 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 .add_filter("Text files", &["txt"])
                 .pick_file()
             {
-                match std::fs::read_to_string(&path) {
-                    Ok(contents) => match parse_room_participant_list(&contents) {
-                        Ok(user_ids) => {
-                            let own_user_id = controller.user_id();
-                            state.pending_invite_user_ids = user_ids
-                                .into_iter()
-                                .filter(|user_id| user_id != &own_user_id)
-                                .collect();
-                            if state.pending_invite_user_ids.is_empty() {
-                                state.set_status(
-                                    "The participant file contains no other Matrix accounts to invite; the signed-in account is excluded.".to_owned()
-                                );
-                            } else {
-                                state.modal = Modal::ConfirmRestoreInvites;
-                                state.set_status(format!(
-                                    "Loaded {} Matrix account IDs from {}. Review and confirm the invitations.",
-                                    state.pending_invite_user_ids.len(),
-                                    path.display()
-                                ));
-                            }
-                        }
-                        Err(error) => return show_alert(
-                            state,
-                            "Participant list is invalid",
-                            &format!("{error:#}")
-                        ),
-                    },
+                let contents = match std::fs::read_to_string(&path) {
+                    Ok(contents) => contents,
                     Err(error) => return show_alert(
                         state,
                         "Could not read participant list",
                         &error.to_string()
                     ),
+                };
+                let user_ids = match parse_room_participant_list(&contents) {
+                    Ok(user_ids) => user_ids,
+                    Err(error) => return show_alert(
+                        state,
+                        "Participant list is invalid",
+                        &format!("{error:#}")
+                    ),
+                };
+                let own_user_id = controller.user_id();
+                let user_ids = user_ids.into_iter()
+                    .filter(|user_id| user_id != &own_user_id)
+                    .collect::<Vec<_>>();
+                if user_ids.is_empty() {
+                    state.set_status(
+                        "The participant file contains no other Matrix accounts to invite; the signed-in account is excluded.".to_owned()
+                    );
+                    return Task::none();
                 }
-            }
-        }
-        Message::ConfirmRestoreInvites => {
-            state.modal = Modal::None;
-            let Some(controller) = state.matrix.clone() else {
-                state.pending_invite_user_ids.clear();
-                state.set_status("Connect to Matrix and select a room first.".to_owned());
-                return Task::none();
-            };
-            let user_ids = std::mem::take(&mut state.pending_invite_user_ids);
-            if user_ids.is_empty() {
-                state.set_status("There are no Matrix accounts to invite.".to_owned());
-                return Task::none();
-            }
-            let dht = state.dht.clone();
-            state.busy = true;
-            state.set_status(format!("Restoring {} Matrix room invitations…", user_ids.len()));
-            return Task::perform(
-                async move {
-                    let summary = controller.invite_users(&user_ids).await
-                        .map_err(|error| format!("{error:#}"))?;
-                    let announcement_warning = if summary.invited
-                        + summary.already_invited
-                        + summary.already_joined > 0
-                    {
-                        if let Some(dht) = dht {
-                            dht.announce_peer().await.err()
-                                .map(|error| format!("Peer discovery refresh failed: {error:#}"))
+
+                // Choosing a roster file is the user's explicit restore action:
+                // begin inviting immediately without an additional confirmation dialog.
+                let dht = state.dht.clone();
+                state.busy = true;
+                state.set_status(format!(
+                    "Restoring {} Matrix room invitations from {}…",
+                    user_ids.len(),
+                    path.display()
+                ));
+                return Task::perform(
+                    async move {
+                        let summary = controller.invite_users(&user_ids).await
+                            .map_err(|error| format!("{error:#}"))?;
+                        let announcement_warning = if summary.invited
+                            + summary.already_invited
+                            + summary.already_joined > 0
+                        {
+                            if let Some(dht) = dht {
+                                dht.announce_peer().await.err()
+                                    .map(|error| format!("Peer discovery refresh failed: {error:#}"))
+                            } else {
+                                None
+                            }
                         } else {
                             None
-                        }
-                    } else {
-                        None
-                    };
-                    Ok((summary, announcement_warning))
-                },
-                Message::RestoreInvitesFinished,
-            );
+                        };
+                        Ok((summary, announcement_warning))
+                    },
+                    Message::RestoreInvitesFinished,
+                );
+            }
         }
         Message::RestoreInvitesFinished(result) => {
             state.busy = false;
@@ -1654,10 +1637,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 }
             }
         }
-        Message::CloseModal => {
-            state.modal = Modal::None;
-            state.pending_invite_user_ids.clear();
-        },
+        Message::CloseModal => state.modal = Modal::None,
         // Window-management messages are consumed by the outer update function.
         Message::Ui(_, _)
         | Message::WindowOpened { .. }
@@ -2233,36 +2213,6 @@ fn chat_view(state: &App) -> Element<'_, Message> {
             .spacing(10)
             .into(),
         ),
-        Modal::ConfirmRestoreInvites => {
-            let preview = state.pending_invite_user_ids.iter()
-                .take(5)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("\n");
-            let more = state.pending_invite_user_ids.len().saturating_sub(5);
-            Some(
-                column![
-                    text("Restore Matrix room participants").size(21),
-                    text(format!(
-                        "Invite {} accounts from the selected participant file into room {}? Accounts already joined or invited will not receive a duplicate invitation. The signed-in account is excluded.",
-                        state.pending_invite_user_ids.len(),
-                        state.room_id
-                    )),
-                    text(if more > 0 {
-                        format!("{preview}\n…and {more} more account IDs.")
-                    } else {
-                        preview
-                    }),
-                    row![
-                        button("Invite participants").on_press(Message::ConfirmRestoreInvites),
-                        button("Cancel").on_press(Message::CloseModal),
-                    ]
-                    .spacing(10),
-                ]
-                .spacing(10)
-                .into(),
-            )
-        }
         Modal::ConfirmShare => Some(
             column![
                 text("Confirm file transfer").size(21),
