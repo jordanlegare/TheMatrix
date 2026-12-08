@@ -50,7 +50,7 @@ The Chat view contains the recent encrypted room timeline, message composer, and
 
 The action menus expose Matrix login/session restoration, private encrypted room creation and joining, encrypted chat, sender authorization and invitations, file sharing, auto-download preferences, room participant roster import/export, transfer progress and cancellation, failed-download retry, stopping a seed, live room-scoped swarm inventory and manual P2P downloads, peer health and block controls, bootstrap multiaddresses, relay-server selection, and diagnostics export.
 
-Downloads from the Swarm tab are manual. Its inventory is populated from peers' live libp2p seed registries in the selected Matrix room; room chat history alone does not cause a file to appear as a live seed.
+Downloads from the Swarm tab are manual. Its inventory is populated from peers' live libp2p seed registries in the selected Matrix room; room chat history alone does not cause a file to appear as a live seed. The Transfers tab reports progress from both the Matrix packet receiver and the libp2p worker. Enabling automatic downloads replays the selected room's existing file offers so files shared before the setting was enabled are also queued; new offers continue to be queued as they arrive.
 
 Relay mode is selected for the next P2P worker start. Other runtime configuration remains governed by `config.toml`.
 
