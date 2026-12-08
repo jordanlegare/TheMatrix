@@ -137,7 +137,11 @@ pub fn create_announcement_with_relay_load(
         capabilities,
         issued_at: now,
         expires_at: now.saturating_add(ANNOUNCEMENT_TTL_SECS),
-        relay_load: if relay_server_enabled { relay_load } else { None },
+        relay_load: if relay_server_enabled && kind == "announce" {
+            relay_load
+        } else {
+            None
+        },
     };
     let bytes = serde_json::to_vec(&payload).context("could not serialize peer announcement")?;
     let signature = identity.sign(&bytes).context("could not sign peer announcement")?;
@@ -307,7 +311,8 @@ pub fn verify_announcement_details(
     capabilities.sort();
     capabilities.dedup();
     let relay_load = payload.relay_load.filter(|load| {
-        capabilities.iter().any(|capability| capability == "relay")
+        kind == AnnouncementKind::Announce
+            && capabilities.iter().any(|capability| capability == "relay")
             && load.is_well_formed(now)
     });
     Some(VerifiedAnnouncement {
