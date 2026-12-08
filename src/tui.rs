@@ -28,7 +28,7 @@ use crate::{
         InviteStatus, MatrixController, MemberPresence, RoomFileOffer, RoomMemberInfo,
         RoomTimelineContent, RoomTimelineEntry, RoomUpdate, parse_room_participant_list,
     },
-    transfer::{FileOffer, TransferDirection, TransferPhase, TransferProgress},
+    transfer::{FileOffer, TransferDirection, TransferProgress},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1287,7 +1287,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &TuiApp) {
         .split(area);
 
     if app.screen == Screen::Chat {
-        let titles = Tab::ALL.iter().map(|tab| Line::from(*tab.title())).collect::<Vec<_>>();
+        let titles = Tab::ALL.iter().map(|tab| Line::from(tab.title())).collect::<Vec<_>>();
         let selected = Tab::ALL.iter().position(|tab| *tab == app.tab).unwrap_or(0);
         frame.render_widget(
             Tabs::new(titles)
