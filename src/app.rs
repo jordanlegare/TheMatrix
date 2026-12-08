@@ -830,7 +830,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                         summary.failed.len()
                     );
                     if let Some(warning) = announcement_warning {
-                        report.push_str("\n");
+                        report.push('\n');
                         report.push_str(&warning);
                     }
                     if !summary.failed.is_empty() {
