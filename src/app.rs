@@ -19,8 +19,9 @@ const MAX_EVENT_LOG_ENTRIES: usize = 2_000;
 use crate::{
     dht::{DhtHandle, PeerHealth, PeerHealthStatus, RemoteRecipientProgress},
     matrix::{
-        InviteStatus, MatrixController, MemberPresence, RoomFileOffer, RoomMemberInfo,
-        RoomPeerInfo, RoomSnapshot, RoomTimelineContent, RoomTimelineEntry, RoomUpdate,
+        InviteBatchResult, InviteStatus, MatrixController, MemberPresence, RoomFileOffer,
+        RoomMemberInfo, RoomPeerInfo, RoomSnapshot, RoomTimelineContent, RoomTimelineEntry,
+        RoomUpdate, parse_room_participant_list,
     },
     transfer::{FileOffer, TransferDirection, TransferPhase, TransferProgress},
 };
@@ -30,6 +31,7 @@ enum Modal {
     None,
     ConfirmInvite,
     ConfirmShare,
+    ConfirmRestoreInvites,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +98,11 @@ pub enum Message {
     AddBootstrapAddress,
     BootstrapAddressAdded(Result<String, String>),
     ExportDiagnostics,
+    ExportRoomParticipants,
+    RoomParticipantsExported(Result<(String, Vec<String>), String>),
+    ImportRoomParticipants,
+    ConfirmRestoreInvites,
+    RestoreInvitesFinished(Result<(InviteBatchResult, Option<String>), String>),
     ToggleFilePopup,
     ToggleInvitePopup,
     CloseComposerPopup,
@@ -155,6 +162,7 @@ pub struct App {
     peer_capabilities_by_id: HashMap<String, Vec<String>>,
     chat_draft: String,
     room_members: Vec<RoomMemberInfo>,
+    pending_invite_user_ids: Vec<String>,
     member_search: String,
     member_sort: MemberSort,
     peer_ids_by_user: HashMap<String, HashSet<String>>,
@@ -221,6 +229,7 @@ impl Default for App {
             peer_capabilities_by_id: HashMap::new(),
             chat_draft: String::new(),
             room_members: Vec::new(),
+            pending_invite_user_ids: Vec::new(),
             member_search: String::new(),
             member_sort: MemberSort::Name,
             peer_ids_by_user: HashMap::new(),
@@ -697,6 +706,176 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                     Ok(()) => state.set_status(format!("Diagnostics exported to {}.", path.display())),
                     Err(error) => return show_alert(state, "Diagnostics export failed", &error.to_string()),
                 }
+            }
+        }
+        Message::ExportRoomParticipants => {
+            let Some(controller) = state.matrix.clone() else {
+                state.set_status("Connect to Matrix and select a room first.".to_owned());
+                return Task::none();
+            };
+            state.busy = true;
+            state.set_status("Refreshing the selected Matrix room membership…".to_owned());
+            return Task::perform(
+                async move {
+                    controller.export_room_participants().await
+                        .map_err(|error| format!("{error:#}"))
+                },
+                Message::RoomParticipantsExported,
+            );
+        }
+        Message::RoomParticipantsExported(result) => {
+            state.busy = false;
+            match result {
+                Ok((room_id, user_ids)) => {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_file_name("thematrix-room-participants.txt")
+                        .add_filter("Text files", &["txt"])
+                        .save_file()
+                    {
+                        let contents = room_participant_file_contents(&room_id, &user_ids);
+                        match std::fs::write(&path, contents) {
+                            Ok(()) => state.set_status(format!(
+                                "Saved {} Matrix room accounts to {}.",
+                                user_ids.len(),
+                                path.display()
+                            )),
+                            Err(error) => return show_alert(
+                                state,
+                                "Participant list export failed",
+                                &error.to_string()
+                            ),
+                        }
+                    }
+                }
+                Err(error) => return show_alert(
+                    state,
+                    "Could not read the selected room participants",
+                    &error
+                ),
+            }
+        }
+        Message::ImportRoomParticipants => {
+            let Some(controller) = state.matrix.as_ref() else {
+                state.set_status("Connect to Matrix and select a room first.".to_owned());
+                return Task::none();
+            };
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Text files", &["txt"])
+                .pick_file()
+            {
+                match std::fs::read_to_string(&path) {
+                    Ok(contents) => match parse_room_participant_list(&contents) {
+                        Ok(user_ids) => {
+                            let own_user_id = controller.user_id();
+                            state.pending_invite_user_ids = user_ids
+                                .into_iter()
+                                .filter(|user_id| user_id != &own_user_id)
+                                .collect();
+                            if state.pending_invite_user_ids.is_empty() {
+                                state.set_status(
+                                    "The participant file contains no other Matrix accounts to invite; the signed-in account is excluded.".to_owned()
+                                );
+                            } else {
+                                state.modal = Modal::ConfirmRestoreInvites;
+                                state.set_status(format!(
+                                    "Loaded {} Matrix account IDs from {}. Review and confirm the invitations.",
+                                    state.pending_invite_user_ids.len(),
+                                    path.display()
+                                ));
+                            }
+                        }
+                        Err(error) => return show_alert(
+                            state,
+                            "Participant list is invalid",
+                            &format!("{error:#}")
+                        ),
+                    },
+                    Err(error) => return show_alert(
+                        state,
+                        "Could not read participant list",
+                        &error.to_string()
+                    ),
+                }
+            }
+        }
+        Message::ConfirmRestoreInvites => {
+            state.modal = Modal::None;
+            let Some(controller) = state.matrix.clone() else {
+                state.pending_invite_user_ids.clear();
+                state.set_status("Connect to Matrix and select a room first.".to_owned());
+                return Task::none();
+            };
+            let user_ids = std::mem::take(&mut state.pending_invite_user_ids);
+            if user_ids.is_empty() {
+                state.set_status("There are no Matrix accounts to invite.".to_owned());
+                return Task::none();
+            }
+            let dht = state.dht.clone();
+            state.busy = true;
+            state.set_status(format!("Restoring {} Matrix room invitations…", user_ids.len()));
+            return Task::perform(
+                async move {
+                    let summary = controller.invite_users(&user_ids).await
+                        .map_err(|error| format!("{error:#}"))?;
+                    let announcement_warning = if summary.invited
+                        + summary.already_invited
+                        + summary.already_joined > 0
+                    {
+                        if let Some(dht) = dht {
+                            dht.announce_peer().await.err()
+                                .map(|error| format!("Peer discovery refresh failed: {error:#}"))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    Ok((summary, announcement_warning))
+                },
+                Message::RestoreInvitesFinished,
+            );
+        }
+        Message::RestoreInvitesFinished(result) => {
+            state.busy = false;
+            match result {
+                Ok((summary, announcement_warning)) => {
+                    let mut report = format!(
+                        "Participant restore finished: {} invited, {} already invited, {} already joined, {} failed.",
+                        summary.invited,
+                        summary.already_invited,
+                        summary.already_joined,
+                        summary.failed.len()
+                    );
+                    if let Some(warning) = announcement_warning {
+                        report.push_str("\n");
+                        report.push_str(&warning);
+                    }
+                    if !summary.failed.is_empty() {
+                        report.push_str("\n\nFailed accounts:");
+                        for (user_id, error) in summary.failed.iter().take(20) {
+                            report.push_str(&format!("\n{user_id}: {error}"));
+                        }
+                        if summary.failed.len() > 20 {
+                            report.push_str(&format!(
+                                "\n…and {} additional failures.",
+                                summary.failed.len() - 20
+                            ));
+                        }
+                        let alert = show_alert(
+                            state,
+                            "Some room invitations could not be restored",
+                            &report
+                        );
+                        return Task::batch(vec![load_room_snapshot(state), alert]);
+                    }
+                    state.set_status(report);
+                    return load_room_snapshot(state);
+                }
+                Err(error) => return show_alert(
+                    state,
+                    "Could not restore Matrix room invitations",
+                    &error
+                ),
             }
         }
         Message::OpenLog => {
@@ -1475,7 +1654,10 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 }
             }
         }
-        Message::CloseModal => state.modal = Modal::None,
+        Message::CloseModal => {
+            state.modal = Modal::None;
+            state.pending_invite_user_ids.clear();
+        },
         // Window-management messages are consumed by the outer update function.
         Message::Ui(_, _)
         | Message::WindowOpened { .. }
@@ -1862,6 +2044,17 @@ fn chat_view(state: &App) -> Element<'_, Message> {
                 .on_press(Message::MemberSortChanged(MemberSort::Membership)),
         ]
         .spacing(4),
+        row![
+            button("Save participants…")
+                .on_press_maybe((state.matrix.is_some() && !state.busy)
+                    .then_some(Message::ExportRoomParticipants))
+                .width(Length::Fill),
+            button("Restore from file…")
+                .on_press_maybe((state.matrix.is_some() && !state.busy)
+                    .then_some(Message::ImportRoomParticipants))
+                .width(Length::Fill),
+        ]
+        .spacing(4),
         scrollable(members).height(Length::Fill),
     ]
     .spacing(8)
@@ -2040,6 +2233,36 @@ fn chat_view(state: &App) -> Element<'_, Message> {
             .spacing(10)
             .into(),
         ),
+        Modal::ConfirmRestoreInvites => {
+            let preview = state.pending_invite_user_ids.iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n");
+            let more = state.pending_invite_user_ids.len().saturating_sub(5);
+            Some(
+                column![
+                    text("Restore Matrix room participants").size(21),
+                    text(format!(
+                        "Invite {} accounts from the selected participant file into room {}? Accounts already joined or invited will not receive a duplicate invitation. The signed-in account is excluded.",
+                        state.pending_invite_user_ids.len(),
+                        state.room_id
+                    )),
+                    text(if more > 0 {
+                        format!("{preview}\n…and {more} more account IDs.")
+                    } else {
+                        preview
+                    }),
+                    row![
+                        button("Invite participants").on_press(Message::ConfirmRestoreInvites),
+                        button("Cancel").on_press(Message::CloseModal),
+                    ]
+                    .spacing(10),
+                ]
+                .spacing(10)
+                .into(),
+            )
+        }
         Modal::ConfirmShare => Some(
             column![
                 text("Confirm file transfer").size(21),
@@ -3261,6 +3484,17 @@ fn app_data_dir() -> PathBuf {
         .join("thematrix")
 }
 
+fn room_participant_file_contents(room_id: &str, user_ids: &[String]) -> String {
+    let mut contents = format!(
+        "# TheMatrix room participants v1\n# Source room: {room_id}\n# One Matrix user ID per line; blank lines and lines beginning with # are ignored.\n\n"
+    );
+    for user_id in user_ids {
+        contents.push_str(user_id);
+        contents.push('\n');
+    }
+    contents
+}
+
 
 #[cfg(test)]
 mod downloads_tests {
@@ -3280,6 +3514,17 @@ mod downloads_tests {
             nonce_b64: String::new(),
             capability_b64: String::new(),
         }
+    }
+
+    #[test]
+    fn participant_export_is_a_commentable_plain_text_matrix_id_list() {
+        let contents = room_participant_file_contents(
+            "!source:example.org",
+            &["@alice:example.org".to_owned(), "@bob:example.org".to_owned()],
+        );
+        assert!(contents.starts_with("# TheMatrix room participants v1\n"));
+        assert!(contents.contains("# Source room: !source:example.org\n"));
+        assert!(contents.contains("@alice:example.org\n@bob:example.org\n"));
     }
 
     #[test]
