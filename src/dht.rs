@@ -6931,6 +6931,14 @@ impl CompletedTransferJournal {
         }
         true
     }
+
+    fn remove(&mut self, transfer_id: &str) -> bool {
+        let removed = self.ids.remove(transfer_id);
+        if removed {
+            self.insertion_order.retain(|id| id != transfer_id);
+        }
+        removed
+    }
 }
 
 async fn load_completed_transfer_ids(path: &Path) -> Result<CompletedTransferJournal> {
@@ -8283,6 +8291,26 @@ mod tests {
         assert!(!journal.contains("transfer-1"));
         assert!(journal.contains(&format!("transfer-{MAX_COMPLETED_TRANSFER_IDS}")));
         assert!(journal.contains(&format!("transfer-{}", MAX_COMPLETED_TRANSFER_IDS + 1)));
+    }
+
+    #[test]
+    fn removing_completed_transfer_keeps_journal_indexes_in_sync() {
+        let mut journal = CompletedTransferJournal::default();
+        journal.insert("first".to_owned());
+        journal.insert("second".to_owned());
+        journal.insert("third".to_owned());
+
+        assert!(journal.remove("second"));
+        assert!(!journal.remove("missing"));
+        assert!(!journal.contains("second"));
+        assert_eq!(
+            journal.insertion_order,
+            VecDeque::from(["first".to_owned(), "third".to_owned()])
+        );
+        assert_eq!(
+            journal.ids,
+            HashSet::from(["first".to_owned(), "third".to_owned()])
+        );
     }
 
     #[test]
