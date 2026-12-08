@@ -253,9 +253,7 @@ impl MatrixController {
         let (room_updates, _) = broadcast::channel(256);
         let transfer_updates = transfer::TransferUpdateHub::new(256);
 
-        let downloads_dir = dirs::download_dir()
-            .unwrap_or_else(|| data_dir.join("Downloads").to_path_buf())
-            .join("TheMatrix");
+        let downloads_dir = crate::download_store::default_downloads_dir(&data_dir);
         let auto_download_path = data_dir.join("auto-download.json");
         let auto_download_enabled = tokio::fs::read_to_string(&auto_download_path)
             .await
