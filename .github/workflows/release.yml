@@ -92,6 +92,7 @@ jobs:
           install -m 0644 README.md LICENSE "dist/$package/"
           cp docs/terminal-ui.md docs/matrix-peer-discovery.md docs/network-resilience.md "dist/$package/docs/"
           tar -C dist -czf "dist/$package.tar.gz" "$package"
+          rm -rf "dist/$package"
       - name: Package Windows archive
         if: runner.os == 'Windows'
         shell: pwsh
@@ -106,6 +107,7 @@ jobs:
           Copy-Item "README.md","LICENSE" $packageDir
           Copy-Item "docs/terminal-ui.md","docs/matrix-peer-discovery.md","docs/network-resilience.md" (Join-Path $packageDir "docs")
           Compress-Archive -Path $packageDir -DestinationPath "dist/$package.zip" -CompressionLevel Optimal
+          Remove-Item -Recurse -Force $packageDir
       - name: Upload platform package
         uses: actions/upload-artifact@v4
         with:
