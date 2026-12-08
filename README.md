@@ -12,7 +12,7 @@
 
 When the versioned change is merged to `main`, the release workflow builds native x86-64 Linux and Windows packages and publishes them on the [GitHub Releases page](https://github.com/jordanlegare/TheMatrix/releases). Each release includes a `SHA256SUMS.txt` file for archive verification. Until the v1.0.0 release is published, build from source using the steps below.
 
-TheMatrix is a file-sharing application built around **end-to-end encrypted Matrix rooms** and **peer-to-peer (P2P) file transfers**. Matrix provides the account, encrypted room, chat, and membership context. When peers can connect, libp2p transfers encrypted file chunks directly between their devices.
+TheMatrix is a file-sharing application built around **end-to-end encrypted Matrix rooms** and **peer-to-peer (P2P) file transfers**. Matrix provides the account, encrypted room, chat, and membership context. libp2p carries encrypted file chunks between peers over direct connections when possible and Circuit Relay routes when direct connectivity is unavailable.
 
 Use the Iced desktop application for a graphical workspace, or start the Ratatui terminal interface with `--tui`. Both modes use the same account session, selected room, peer identity, transfer engine, and local configuration.
 
