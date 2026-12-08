@@ -5439,38 +5439,54 @@ async fn run_node(
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::RelayClient(
                         relay::client::Event::ReservationReqAccepted { relay_peer_id, .. },
                     )) => {
-                        relay_reservations.insert(relay_peer_id);
-                        accepted_relay_reservations.insert(relay_peer_id);
-                        info!(%relay_peer_id, "Circuit Relay v2 reservation accepted");
+                        if !relay_addresses.contains_key(&relay_peer_id) {
+                            // A room withdrawal or signed capability change may
+                            // race an already queued reservation event. Do not
+                            // resurrect a relay route whose admission was revoked.
+                            clear_relay_reservations_for_peer(
+                                &mut swarm,
+                                &mut relay_reservation_listeners,
+                                &mut relay_reservations,
+                                &mut accepted_relay_reservations,
+                                &mut active_relay_peer,
+                                &mut active_relay_address,
+                                relay_peer_id,
+                            );
+                            warn!(%relay_peer_id, "ignored stale Circuit Relay v2 reservation acceptance after relay eligibility was revoked");
+                        } else {
+                            relay_reservations.insert(relay_peer_id);
+                            accepted_relay_reservations.insert(relay_peer_id);
+                            info!(%relay_peer_id, "Circuit Relay v2 reservation accepted");
 
-                        if let Err(error) = refresh_relay_topology(
-                            &accepted_relay_reservations,
-                            &relay_addresses,
-                            &peer_health_by_id,
-                            *swarm.local_peer_id(),
-                            relay_announcement_limit(),
-                            nat_is_public,
-                            matrix.as_ref(),
-                            &identity,
-                            relay_server_enabled,
-                            &mut current_announcement_addresses,
-                            &mut active_relay_peer,
-                            &mut active_relay_address,
-                            &bootstrap_address_tx,
-                            &mut announced_any_address,
-                        ).await {
-                            warn!(%error, %relay_peer_id, "could not publish accepted distributed relay routes");
-                        }
+                            if let Err(error) = refresh_relay_topology(
+                                &accepted_relay_reservations,
+                                &relay_addresses,
+                                &peer_health_by_id,
+                                *swarm.local_peer_id(),
+                                relay_announcement_limit(),
+                                nat_is_public,
+                                matrix.as_ref(),
+                                &identity,
+                                relay_server_enabled,
+                                &mut current_announcement_addresses,
+                                &mut active_relay_peer,
+                                &mut active_relay_address,
+                                &bootstrap_address_tx,
+                                &mut announced_any_address,
+                            ).await {
+                                warn!(%error, %relay_peer_id, "could not publish accepted distributed relay routes");
+                            }
 
-                        if !server_mode {
-                            promote_to_server(&mut swarm);
-                            server_mode = true;
+                            if !server_mode {
+                                promote_to_server(&mut swarm);
+                                server_mode = true;
+                            }
+                            publish_pending_providers(
+                                &mut swarm,
+                                &mut pending_providers,
+                                &mut pending_provider_queries,
+                            );
                         }
-                        publish_pending_providers(
-                            &mut swarm,
-                            &mut pending_providers,
-                            &mut pending_provider_queries,
-                        );
                     }
                     libp2p::swarm::SwarmEvent::ExpiredListenAddr { listener_id, address } => {
                         if let Some(relay_peer_id) = relay_reservation_listeners.remove(&listener_id) {
