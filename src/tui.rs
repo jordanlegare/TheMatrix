@@ -1941,7 +1941,8 @@ mod tests {
         let all = complete_filesystem_path(&format!("{}/", root.display()));
         assert!(all.iter().any(|candidate| candidate.ends_with("visible.txt")));
         assert!(!all.iter().any(|candidate| candidate.ends_with(".hidden")));
-        let hidden = complete_filesystem_path(&format!("/{}/.h", root.display().trim_start_matches('/')));
+        let root_display = root.display().to_string();
+        let hidden = complete_filesystem_path(&format!("/{}/.h", root_display.trim_start_matches('/')));
         assert!(hidden.iter().any(|candidate| candidate.ends_with(".hidden")));
         std::fs::remove_dir_all(root).unwrap();
     }
