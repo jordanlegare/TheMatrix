@@ -69,6 +69,10 @@ pub struct RelayConfig {
     /// Enable this installation's Circuit Relay v2 server at startup.
     /// Relay-client behavior remains enabled for ordinary clients when this is false.
     pub server_enabled: bool,
+    /// Enable Circuit Relay v2 service during Matrix-independent offline P2P startup.
+    /// Offline admission remains restricted to unexpired signed room peers and
+    /// explicitly trusted local bootstrap peers when require_room_members is true.
+    pub offline_server_enabled: bool,
     /// Require a verified selected-room peer or explicit local bootstrap trust before
     /// accepting connections to this relay. This gate applies to all libp2p connections
     /// on the node, not only relay reservations. Matrix-attached nodes always apply
@@ -102,6 +106,7 @@ impl Default for RelayConfig {
     fn default() -> Self {
         Self {
             server_enabled: false,
+            offline_server_enabled: true,
             require_room_members: true,
             max_reservations: 32,
             max_reservations_per_peer: 1,
@@ -164,10 +169,18 @@ max_active_p2p_downloads = 4
 max_queued_p2p_downloads = 256
 
 [relay]
-# Enable this device as a Circuit Relay v2 server. Disabled by default.
+# Enable this device as a Circuit Relay v2 server for Matrix-connected P2P sessions.
+# Disabled by default; offline startup has its own default-on setting below.
 # Relay-client behavior remains available while this is false, so this device
 # can still reserve and use another peer's relay.
 server_enabled = false
+
+# Enable Circuit Relay v2 serving when starting P2P without Matrix.
+# Defaults to true so cached peers can automatically use this node as a relay.
+# With require_room_members = true, only unexpired previously signed room peers
+# and explicitly trusted local bootstrap peers are admitted while offline.
+# Matrix membership changes cannot be observed until the account reconnects.
+offline_server_enabled = true
 
 # Require an authenticated room member or explicit locally-added bootstrap peer
 # before accepting connections when operating as a relay. Keep true unless you
@@ -339,6 +352,7 @@ mod tests {
         assert_eq!(config.network.max_active_p2p_downloads, 4);
         assert_eq!(config.network.max_queued_p2p_downloads, 256);
         assert!(!config.relay.server_enabled);
+        assert!(config.relay.offline_server_enabled);
         assert_eq!(config.relay.max_reservations, 32);
         assert_eq!(config.relay.max_circuit_bytes, 64 * 1024 * 1024 * 1024);
         assert_eq!(config.relay.max_client_reservations, 4);
@@ -353,6 +367,7 @@ mod tests {
         assert_eq!(config.network.listen_port, 4500);
         assert_eq!(config.network.max_idle_room_peer_connections, 32);
         assert_eq!(config.relay.max_circuits, 8);
+        assert!(config.relay.offline_server_enabled);
         assert_eq!(config.relay.max_client_reservations, 4);
         assert_eq!(config.relay.max_announced_relays, 3);
     }
