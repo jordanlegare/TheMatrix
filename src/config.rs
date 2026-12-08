@@ -76,10 +76,10 @@ pub struct RelayConfig {
     /// Offline membership uses the last verified selected-room cache beyond the
     /// signed lease expiry; local blocks still take precedence.
     pub offline_server_enabled: bool,
-    /// Require a verified selected-room peer or explicit local bootstrap trust before
-    /// accepting connections to this relay. This gate applies to all libp2p connections
-    /// on the node, not only relay reservations. Matrix-attached nodes always apply
-    /// their selected-room allow-list independently.
+    /// Require cached selected-room trust or explicit local bootstrap trust when
+    /// restoring the offline relay's initial allow-list. This is not an open-relay
+    /// switch: core overlay authorization and local block decisions remain enforced
+    /// in both modes. Matrix-attached nodes always reconcile their current room.
     pub require_room_members: bool,
     /// Maximum simultaneous reservations on this relay. Zero disables reservations.
     pub max_reservations: usize,
@@ -189,12 +189,10 @@ server_enabled = false
 # Matrix departures/withdrawals are reconciled the next time Matrix reconnects.
 offline_server_enabled = true
 
-# Require an authenticated room member or explicit locally-added bootstrap peer
-# before accepting connections when operating as a relay. Keep true unless you
-# intentionally want a less restrictive relay admission policy.
-# This gate applies to all libp2p connections on this relay node, not only
-# reservation requests. Matrix-attached nodes separately enforce their active
-# room's signed peer allow-list regardless of this setting.
+# Require cached selected-room trust or explicit local bootstrap trust when
+# restoring the offline relay's initial admission set. This is not an open-relay
+# switch: overlay authorization and local block decisions remain enforced in
+# both modes. Matrix-attached nodes always reconcile their current room.
 require_room_members = true
 
 # Maximum simultaneous reservations on this relay node. Zero disables relay
