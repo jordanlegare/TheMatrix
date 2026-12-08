@@ -5533,15 +5533,10 @@ async fn run_node(
                                     && active_room_peer_ids.contains(&peer)
                                     && !peer_directory.is_blocked(&peer.to_string())
                                 {
-                                    let mut offers = provided_files.values()
-                                        .filter(|shared| published_providers.contains(&(
-                                            shared.offer.sha256.clone(),
-                                            shared.offer.protocol_version,
-                                        )))
-                                        .map(|shared| shared.offer.clone())
-                                        .collect::<Vec<_>>();
-                                    offers.sort_by(|left, right| left.filename.cmp(&right.filename)
-                                        .then_with(|| left.transfer_id.cmp(&right.transfer_id)));
+                                    // Report currently served snapshots only after their
+                                    // Kademlia provider publication has completed. Downloads
+                                    // from this inventory use the same provider-routing path.
+                                    let offers = live_seed_offers(&provided_files, &published_providers);
                                     let start = request.cursor as usize;
                                     let end = start.saturating_add(SEED_INVENTORY_PAGE_SIZE).min(offers.len());
                                     let page = if start < offers.len() {
@@ -7522,6 +7517,25 @@ fn drive_room_seed_inventory_queue(
     }
 }
 
+/// Return snapshots registered for local serving whose Kademlia provider
+/// publication has completed, so every inventory entry can be resolved by the
+/// existing download provider-discovery path.
+fn live_seed_offers(
+    provided_files: &HashMap<String, SharedFile>,
+    published_providers: &HashSet<(String, u8)>,
+) -> Vec<FileOffer> {
+    let mut offers = provided_files.values()
+        .filter(|shared| published_providers.contains(&(
+            shared.offer.sha256.clone(),
+            shared.offer.protocol_version,
+        )))
+        .map(|shared| shared.offer.clone())
+        .collect::<Vec<_>>();
+    offers.sort_by(|left, right| left.filename.cmp(&right.filename)
+        .then_with(|| left.transfer_id.cmp(&right.transfer_id)));
+    offers
+}
+
 fn publish_room_seed_inventory(
     output: &watch::Sender<Vec<RoomSeededFile>>,
     by_peer: &HashMap<libp2p::PeerId, HashMap<String, FileOffer>>,
@@ -7597,6 +7611,51 @@ mod tests {
     }
 
     #[test]
+    fn live_seed_inventory_lists_registered_files_after_kademlia_publication() {
+        let first = seed_offer("live-unpublished-a", &"a".repeat(64));
+        let second = seed_offer("live-unpublished-b", &"b".repeat(64));
+        let provided_files = HashMap::from([
+            (first.transfer_id.clone(), SharedFile {
+                offer: first.clone(),
+                path: PathBuf::from("seed-a.snapshot"),
+            }),
+            (second.transfer_id.clone(), SharedFile {
+                offer: second.clone(),
+                path: PathBuf::from("seed-b.snapshot"),
+            }),
+        ]);
+
+        // Only seeds whose provider keys have completed Kademlia publication
+        // are exposed as downloadable entries in the room inventory.
+        let mut published = HashSet::from([(
+            first.sha256.clone(),
+            first.protocol_version,
+        )]);
+        let offers = live_seed_offers(&provided_files, &published);
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].transfer_id, first.transfer_id);
+
+        published.insert((second.sha256.clone(), second.protocol_version));
+        let offers = live_seed_offers(&provided_files, &published);
+        assert_eq!(offers.len(), 2);
+        assert_eq!(offers[0].transfer_id, first.transfer_id);
+        assert_eq!(offers[1].transfer_id, second.transfer_id);
+
+        // Once a seed is unregistered from the serving map it disappears from
+        // the next inventory response.
+        let remaining = HashMap::from([(
+            first.transfer_id.clone(),
+            SharedFile {
+                offer: first.clone(),
+                path: PathBuf::from("seed-a.snapshot"),
+            },
+        )]);
+        let offers = live_seed_offers(&remaining, &published);
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].transfer_id, first.transfer_id);
+    }
+
+    #[test]
     fn room_seed_inventory_merges_seeders_and_excludes_non_members() {
         let first_peer = libp2p::PeerId::random();
         let second_peer = libp2p::PeerId::random();
@@ -7619,6 +7678,18 @@ mod tests {
         let mut expected_providers = vec![first_peer.to_string(), second_peer.to_string()];
         expected_providers.sort();
         assert_eq!(files[0].provider_peer_ids, expected_providers);
+
+        // A room withdrawal removes that peer from the aggregate immediately,
+        // while retaining the same file if another active room peer still seeds it.
+        let remaining_room_peers = HashSet::from([second_peer]);
+        publish_room_seed_inventory(&output, &by_peer, &remaining_room_peers);
+        let files = snapshot.borrow().clone();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].provider_peer_ids, vec![second_peer.to_string()]);
+
+        // Once every provider leaves the selected room, its live seed disappears.
+        publish_room_seed_inventory(&output, &by_peer, &HashSet::new());
+        assert!(snapshot.borrow().is_empty());
     }
 
     fn seed_offer(transfer_id: &str, digest: &str) -> FileOffer {

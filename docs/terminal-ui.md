@@ -37,9 +37,9 @@ The normal default-feature build continues to launch Iced when no switch is supp
 The terminal interface is organized as a chat workspace with contextual action menus:
 
 - `Tab` / `Shift+Tab` cycles Chat, Room, Transfers, Swarm, Network, Activity, and Settings.
-- `Up` / `Down` moves through the current menu.
-- `Page Up` / `Page Down` scrolls the current pane; `Home` returns to the top.
-- `Enter` activates the selected item.
+- `Up` / `Down` moves through the current menu. The selected row remains visible as long menus scroll, including Swarm inventories with hundreds of files.
+- `Page Up` / `Page Down` scrolls the current content pane; `Home` returns to the top.
+- `Enter` activates the selected item. In the Swarm menu, move to a `Seed:` entry and press Enter to select it; then move to `Download selected live seed via P2P` and press Enter to start the manual download.
 - In file/path prompts, `Tab` completes matching paths, shows ambiguous matches, and cycles through them; `Shift+Tab` cycles backwards. Directory matches include a trailing `/`, so another `Tab` completes inside that directory. `~/`, relative paths, absolute paths, spaces, and hidden-file prefixes are supported.
 - `Esc` cancels text entry or a confirmation; `y` confirms and `n` cancels.
 - `Ctrl+C` requests a clean shutdown.
@@ -50,7 +50,9 @@ The Chat view contains the recent encrypted room timeline, message composer, and
 
 The action menus expose Matrix login/session restoration, private encrypted room creation and joining, encrypted chat, sender authorization and invitations, file sharing, auto-download preferences, room participant roster import/export, transfer progress and cancellation, failed-download retry, stopping a seed, live room-scoped swarm inventory and manual P2P downloads, peer health and block controls, bootstrap multiaddresses, relay-server selection, and diagnostics export.
 
-Downloads from the Swarm tab are manual. Its inventory is populated from peers' live libp2p seed registries in the selected Matrix room; room chat history alone does not cause a file to appear as a live seed.
+Downloads from the Swarm tab are manual. Its inventory is populated by authenticated libp2p seed-inventory requests to peers currently authorized in the selected Matrix room. A peer reports only encrypted snapshots registered with its local file-serving worker whose Kademlia provider publication has completed, keeping listed entries aligned with the existing download lookup path. Matrix chat history alone does not cause a file to appear as a live seed. A file disappears when its provider stops seeding or leaves the selected room. The visible list is reconciled immediately when room peer announcements or withdrawals arrive, and refreshed every 15 seconds while the Swarm tab is open. Each listed seed shows the corresponding room account and libp2p Peer ID, and selecting it queues a manual P2P download.
+
+The Transfers tab reports progress from both the Matrix packet receiver and the libp2p worker. Enabling automatic downloads replays the selected room's existing file offers so files shared before the setting was enabled are also queued; new offers continue to be queued as they arrive.
 
 Relay mode is selected for the next P2P worker start. Other runtime configuration remains governed by `config.toml`.
 

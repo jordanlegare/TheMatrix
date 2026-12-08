@@ -158,6 +158,7 @@ struct TuiApp {
     screen: Screen,
     tab: Tab,
     menu_index: usize,
+    menu_scroll_offset: usize,
     content_scroll: u16,
     homeserver: String,
     username: String,
@@ -178,6 +179,8 @@ struct TuiApp {
     dht: Option<DhtHandle>,
     dht_offline: bool,
     room_updates: Option<broadcast::Receiver<RoomUpdate>>,
+    matrix_transfer_updates: Option<broadcast::Receiver<TransferProgress>>,
+    dht_transfer_updates: Option<broadcast::Receiver<TransferProgress>>,
     bootstrap_address_updates: Option<watch::Receiver<Option<String>>>,
     download_updates: Option<broadcast::Receiver<String>>,
     local_bootstrap_address: String,
@@ -214,6 +217,7 @@ impl Default for TuiApp {
             screen: Screen::Login,
             tab: Tab::Chat,
             menu_index: 0,
+            menu_scroll_offset: 0,
             content_scroll: 0,
             homeserver: "https://matrix.org".to_owned(),
             username: String::new(),
@@ -234,6 +238,8 @@ impl Default for TuiApp {
             dht: None,
             dht_offline: false,
             room_updates: None,
+            matrix_transfer_updates: None,
+            dht_transfer_updates: None,
             bootstrap_address_updates: None,
             download_updates: None,
             local_bootstrap_address: String::new(),
@@ -291,7 +297,7 @@ pub async fn run() -> Result<()> {
     let mut app = TuiApp::default();
 
     while !app.should_quit {
-        terminal.draw(|frame| draw(frame, &app)).context("draw terminal interface")?;
+        terminal.draw(|frame| draw(frame, &mut app)).context("draw terminal interface")?;
         tokio::select! {
             event = events.next() => {
                 match event {
@@ -619,6 +625,11 @@ impl TuiApp {
             KeyCode::Home => self.content_scroll = 0,
             KeyCode::Enter => {
                 let items = self.menu_items();
+                self.menu_index = if items.is_empty() {
+                    0
+                } else {
+                    self.menu_index.min(items.len() - 1)
+                };
                 if let Some(selected) = items.get(self.menu_index)
                     && let Err(error) = self.activate(selected.action.clone()).await
                 {
@@ -647,6 +658,7 @@ impl TuiApp {
         let next = (current + delta).rem_euclid(len) as usize;
         self.tab = Tab::ALL[next];
         self.menu_index = 0;
+        self.menu_scroll_offset = 0;
         self.content_scroll = 0;
         if self.tab == Tab::Swarm {
             self.last_inventory_refresh = Instant::now() - Duration::from_secs(30);
@@ -682,7 +694,11 @@ impl TuiApp {
                 self.set_status(format!("Diagnostics exported to {}.", path.display()));
             }
             InputPurpose::MemberSearch => self.member_search = value.trim().to_owned(),
-            InputPurpose::SwarmSearch => self.swarm_search = value.trim().to_owned(),
+            InputPurpose::SwarmSearch => {
+                self.swarm_search = value.trim().to_owned();
+                self.menu_index = 0;
+                self.menu_scroll_offset = 0;
+            },
         }
         if self.input_purpose.is_none() && matches!(purpose, InputPurpose::Password | InputPurpose::Username) {
             self.set_status("Login field updated.");
@@ -805,6 +821,10 @@ impl TuiApp {
         self.password.clear();
         self.auto_download = controller.auto_download_enabled();
         self.room_updates = Some(controller.subscribe_room_updates());
+        self.matrix_transfer_updates = Some(controller.subscribe_transfer_updates());
+        for (_, progress) in controller.transfer_status_snapshot() {
+            self.upsert_transfer(progress);
+        }
         self.set_status(format!("Connected as {}. Create or join an encrypted room.", controller.user_id()));
         self.matrix = Some(controller);
         self.screen = Screen::RoomPicker;
@@ -899,6 +919,10 @@ impl TuiApp {
         self.bootstrap_address_updates = Some(handle.subscribe_bootstrap_address());
         self.download_updates = Some(handle.subscribe_download_updates());
         self.remote_recipient_updates = Some(handle.subscribe_remote_recipient_progress());
+        self.dht_transfer_updates = Some(handle.subscribe_transfer_updates());
+        for (_, progress) in handle.transfer_status_snapshot() {
+            self.upsert_transfer(progress);
+        }
         self.dht = Some(handle);
         self.dht_error_reported = false;
     }
@@ -1126,7 +1150,21 @@ impl TuiApp {
         let enabled = !self.auto_download;
         controller.set_auto_download(enabled).await.context("save automatic-download preference")?;
         self.auto_download = enabled;
-        self.set_status(format!("Automatic downloads {}.", if enabled { "enabled" } else { "disabled" }));
+
+        if enabled {
+            // Replaying the selected room after enabling auto-download routes
+            // existing offers into the DHT worker as well as future offers.
+            let snapshot = controller.room_snapshot().await
+                .context("replay existing room file offers for automatic downloads")?;
+            self.room_members = snapshot.members;
+            self.room_offers = snapshot.offers;
+            for entry in snapshot.timeline {
+                self.append_timeline(entry);
+            }
+            self.set_status("Automatic downloads enabled; existing room offers were queued for provider discovery.");
+        } else {
+            self.set_status("Automatic downloads disabled. Incoming Matrix file packets will be ignored.");
+        }
         Ok(())
     }
 
@@ -1146,6 +1184,7 @@ impl TuiApp {
     async fn poll_updates(&mut self) -> Result<()> {
         let mut updates = Vec::new();
         let mut lagged = false;
+        let mut room_inventory_changed = false;
         if let Some(receiver) = self.room_updates.as_mut() {
             loop {
                 match receiver.try_recv() {
@@ -1170,6 +1209,7 @@ impl TuiApp {
                         self.room_peers.entry(peer.user_id).or_default().insert(peer.peer_id.clone());
                         self.capabilities.insert(peer.peer_id, peer.capabilities);
                     }
+                    room_inventory_changed = true;
                 }
                 RoomUpdate::Members(members) => self.room_members = members,
                 RoomUpdate::MemberPresence { user_id, presence } => {
@@ -1178,6 +1218,7 @@ impl TuiApp {
                     }
                 }
                 RoomUpdate::PeerAnnouncement { user_id, peer_id, online, capabilities } => {
+                    room_inventory_changed = true;
                     if online {
                         self.capabilities.insert(peer_id.clone(), capabilities);
                         self.room_peers.entry(user_id).or_default().insert(peer_id);
@@ -1210,19 +1251,55 @@ impl TuiApp {
             self.room_members = snapshot.members;
             self.room_offers = snapshot.offers;
             for entry in snapshot.timeline { self.append_timeline(entry); }
+            room_inventory_changed = true;
         }
 
-        self.refresh_dht_snapshots();
-        if let Some(matrix) = self.matrix.as_ref() {
+        // The DHT worker responds to signed peer announcements itself. When the
+        // Swarm page is open, also request an inventory reconciliation here so
+        // newly joined peers and withdrawals update the visible list immediately.
+        if room_inventory_changed
+            && self.screen == Screen::Chat
+            && self.tab == Tab::Swarm
+            && !self.dht_offline
+            && let Some(dht) = self.dht.clone()
+        {
+            if let Err(error) = dht.refresh_room_seed_inventory().await {
+                self.set_status(format!("Room peer list changed, but live seed refresh failed: {error:#}"));
+            } else {
+                self.last_inventory_refresh = Instant::now();
+            }
+        }
+
+        // Matrix packets and P2P chunks publish through separate transfer hubs.
+        // Subscribe to both so the terminal UI can report automatic Matrix
+        // fallback downloads and user-requested libp2p downloads in real time.
+        let (matrix_progress, matrix_lagged) =
+            drain_transfer_updates(&mut self.matrix_transfer_updates);
+        for progress in matrix_progress {
+            self.upsert_transfer(progress);
+        }
+        if matrix_lagged
+            && let Some(matrix) = self.matrix.clone()
+        {
             for (_, progress) in matrix.transfer_status_snapshot() {
                 self.upsert_transfer(progress);
             }
         }
-        if let Some(dht) = self.dht.as_ref() {
+
+        let (dht_progress, dht_lagged) =
+            drain_transfer_updates(&mut self.dht_transfer_updates);
+        for progress in dht_progress {
+            self.upsert_transfer(progress);
+        }
+        if dht_lagged
+            && let Some(dht) = self.dht.clone()
+        {
             for (_, progress) in dht.transfer_status_snapshot() {
                 self.upsert_transfer(progress);
             }
         }
+
+        self.refresh_dht_snapshots();
         if let Some(address) = self.bootstrap_address_updates.as_ref().and_then(|receiver| receiver.borrow().clone()) {
             if self.local_bootstrap_address != address {
                 self.local_bootstrap_address = address.clone();
@@ -1365,7 +1442,7 @@ impl TuiApp {
     }
 }
 
-fn draw(frame: &mut ratatui::Frame<'_>, app: &TuiApp) {
+fn draw(frame: &mut ratatui::Frame<'_>, app: &mut TuiApp) {
     let area = frame.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -1396,9 +1473,17 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &TuiApp) {
         .split(chunks[1]);
 
     let items = app.menu_items();
+    app.menu_index = if items.is_empty() {
+        0
+    } else {
+        app.menu_index.min(items.len() - 1)
+    };
     let menu_rows = items.iter().map(|item| ListItem::new(item.label.clone())).collect::<Vec<_>>();
-    let mut menu_state = ListState::default();
-    if !items.is_empty() { menu_state.select(Some(app.menu_index.min(items.len() - 1))); }
+    // Preserve ListState's viewport offset between frames. Ratatui adjusts it
+    // while rendering whenever the selected row leaves the visible pane.
+    let mut menu_state = ListState::default()
+        .with_selected((!items.is_empty()).then_some(app.menu_index))
+        .with_offset(app.menu_scroll_offset);
     let menu_title = match app.screen {
         Screen::Login => "Startup",
         Screen::RoomPicker => "Encrypted room",
@@ -1412,6 +1497,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &TuiApp) {
         body[0],
         &mut menu_state,
     );
+    app.menu_scroll_offset = menu_state.offset();
 
     match app.screen {
         Screen::Login => draw_login(frame, body[1], app),
@@ -1647,7 +1733,8 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
                     short_id(&seeded.offer.transfer_id)
                 )));
                 for peer in seeded.provider_peer_ids.iter().take(8) {
-                    lines.push(Line::from(format!("   {peer}")));
+                    let owner = room_peer_owner_label(app, peer);
+                    lines.push(Line::from(format!("   {owner} · {peer}")));
                 }
             }
             if app.seed_inventory.is_empty() {
@@ -1829,6 +1916,18 @@ fn presence_label(presence: MemberPresence) -> &'static str {
     }
 }
 
+fn room_peer_owner_label(app: &TuiApp, peer_id: &str) -> String {
+    let Some(user_id) = app.room_peers.iter()
+        .find_map(|(user_id, peers)| peers.contains(peer_id).then_some(user_id))
+    else {
+        return "Room peer".to_owned();
+    };
+    app.room_members.iter()
+        .find(|member| &member.user_id == user_id)
+        .map(|member| format!("{} · {}", member.display_name, user_id))
+        .unwrap_or_else(|| user_id.clone())
+}
+
 fn peer_status(app: &TuiApp, peer_id: &str) -> String {
     if app.blocked_peers.contains(peer_id) { return "BLOCKED".to_owned(); }
     if !app.connected_peers.contains(peer_id) { return "ANNOUNCED / NOT CONNECTED".to_owned(); }
@@ -1882,6 +1981,27 @@ fn app_data_dir() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("thematrix")
+}
+
+fn drain_transfer_updates(
+    receiver: &mut Option<broadcast::Receiver<TransferProgress>>,
+) -> (Vec<TransferProgress>, bool) {
+    let Some(receiver) = receiver.as_mut() else {
+        return (Vec::new(), false);
+    };
+    let mut updates = Vec::new();
+    let mut lagged = false;
+    loop {
+        match receiver.try_recv() {
+            Ok(update) => updates.push(update),
+            Err(broadcast::error::TryRecvError::Lagged(_)) => lagged = true,
+            Err(
+                broadcast::error::TryRecvError::Empty
+                | broadcast::error::TryRecvError::Closed,
+            ) => break,
+        }
+    }
+    (updates, lagged)
 }
 
 #[cfg(test)]
@@ -1955,6 +2075,115 @@ mod tests {
         assert_eq!(next_completion_index(Some(1), 2, false), 0);
         assert_eq!(next_completion_index(Some(0), 2, true), 1);
         assert_eq!(next_completion_index(Some(1), 2, true), 0);
+    }
+
+    #[test]
+    fn transfer_update_stream_reports_lag_and_keeps_newest_updates() {
+        let (sender, receiver) = broadcast::channel(1);
+        let progress = |transfer_id: &str, phase| TransferProgress {
+            transfer_id: transfer_id.to_owned(),
+            origin_room_id: None,
+            filename: format!("{transfer_id}.bin"),
+            direction: TransferDirection::Incoming,
+            phase,
+            completed_bytes: 0,
+            total_bytes: 1,
+            provider_count: None,
+            sha256: None,
+        };
+        sender.send(progress("first", crate::transfer::TransferPhase::Preparing)).unwrap();
+        sender.send(progress("second", crate::transfer::TransferPhase::Transferring)).unwrap();
+
+        let mut receiver = Some(receiver);
+        let (updates, lagged) = drain_transfer_updates(&mut receiver);
+
+        assert!(lagged);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].transfer_id, "second");
+    }
+
+    #[tokio::test]
+    async fn long_swarm_inventory_can_be_scrolled_and_a_deep_seed_selected() {
+        use ratatui::{buffer::Buffer, widgets::StatefulWidget};
+
+        let mut app = TuiApp {
+            screen: Screen::Chat,
+            tab: Tab::Swarm,
+            ..TuiApp::default()
+        };
+        app.seed_inventory = (0..160)
+            .map(|index| RoomSeededFile {
+                offer: FileOffer {
+                    protocol_version: 3,
+                    transfer_id: format!("seed-{index:03}"),
+                    origin_room_id: Some("!seed-room:example.org".to_owned()),
+                    filename: format!("seed-{index:03}.bin"),
+                    total_bytes: 1,
+                    encrypted_bytes: 17,
+                    total_chunks: 1,
+                    sha256: format!("{index:064x}"),
+                    key_b64: String::new(),
+                    nonce_b64: String::new(),
+                    capability_b64: String::new(),
+                },
+                provider_peer_ids: vec!["room-peer".to_owned()],
+            })
+            .collect();
+
+        let target_index = 123;
+        let target_transfer_id = app.seed_inventory[target_index].offer.transfer_id.clone();
+        let menu_seed_start = 4;
+        let target_menu_index = menu_seed_start + target_index;
+        for _ in 0..target_menu_index {
+            app.move_menu(1);
+        }
+        assert_eq!(app.menu_index, target_menu_index);
+
+        // Render into a short terminal viewport. Ratatui must advance the
+        // ListState offset to keep a deep selection visible; the TUI stores
+        // that offset and restores it on the next frame.
+        let items = app.menu_items();
+        let rows = items.iter()
+            .map(|item| ListItem::new(item.label.clone()))
+            .collect::<Vec<_>>();
+        let area = Rect::new(0, 0, 36, 8);
+        let mut state = ListState::default()
+            .with_selected(Some(app.menu_index))
+            .with_offset(app.menu_scroll_offset);
+        let mut buffer = Buffer::empty(area);
+        StatefulWidget::render(
+            List::new(rows.clone()).block(Block::default().borders(Borders::ALL)),
+            area,
+            &mut buffer,
+            &mut state,
+        );
+        app.menu_scroll_offset = state.offset();
+        assert!(app.menu_scroll_offset > 0);
+
+        let mut restored_state = ListState::default()
+            .with_selected(Some(app.menu_index))
+            .with_offset(app.menu_scroll_offset);
+        let mut restored_buffer = Buffer::empty(area);
+        StatefulWidget::render(
+            List::new(rows).block(Block::default().borders(Borders::ALL)),
+            area,
+            &mut restored_buffer,
+            &mut restored_state,
+        );
+        assert_eq!(restored_state.offset(), app.menu_scroll_offset);
+
+        for _ in 0..12 {
+            app.move_menu(-1);
+        }
+        for _ in 0..12 {
+            app.move_menu(1);
+        }
+        assert_eq!(app.menu_index, target_menu_index);
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .expect("enter the highlighted swarm seed");
+        assert_eq!(app.selected_seed, target_transfer_id);
     }
 
     #[test]
