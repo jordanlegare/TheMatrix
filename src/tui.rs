@@ -301,7 +301,7 @@ pub async fn run() -> Result<()> {
         }
     }
 
-    terminal.show_cursor().ok();
+    let _ = terminal.show_cursor();
     Ok(())
 }
 
@@ -836,6 +836,7 @@ impl TuiApp {
             return Ok(());
         }
         controller.authorize_user(&self.user_id).await.context("authorize Matrix sender")?;
+        self.room_members = controller.room_snapshot().await.context("refresh room after sender authorization")?.members;
         self.set_status(format!("Authorized {} in the local sender allow-list.", self.user_id));
         Ok(())
     }
@@ -1188,10 +1189,13 @@ impl TuiApp {
                 self.peer_connections.clear();
                 self.peer_health.clear();
                 self.provider_peers.clear();
+                self.seed_inventory.clear();
+                self.remote_recipient_updates = None;
                 self.set_status(format!("P2P worker stopped: {error}"));
             }
         }
         if self.screen == Screen::Chat
+            && self.tab == Tab::Swarm
             && self.dht.is_some()
             && self.last_inventory_refresh.elapsed() >= Duration::from_secs(15)
         {
