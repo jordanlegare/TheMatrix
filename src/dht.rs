@@ -356,6 +356,32 @@ pub struct SeededFile {
 /// Rank relay candidates from current libp2p ping measurements. A healthy
 /// path with a recent RTT is preferred; unsupported/unmeasured paths remain
 /// usable as fallbacks and degraded paths are retained as a last resort.
+fn clear_relay_reservations_for_peer(
+    swarm: &mut libp2p::Swarm<Behaviour>,
+    relay_reservation_listeners: &mut HashMap<libp2p::core::transport::ListenerId, libp2p::PeerId>,
+    relay_reservations: &mut HashSet<libp2p::PeerId>,
+    accepted_relay_reservations: &mut HashSet<libp2p::PeerId>,
+    active_relay_peer: &mut Option<libp2p::PeerId>,
+    active_relay_address: &mut Option<Multiaddr>,
+    peer_id: libp2p::PeerId,
+) {
+    let listeners = relay_reservation_listeners.iter()
+        .filter_map(|(listener_id, known_peer)| {
+            (*known_peer == peer_id).then_some(listener_id.clone())
+        })
+        .collect::<Vec<_>>();
+    for listener_id in listeners {
+        relay_reservation_listeners.remove(&listener_id);
+        let _ = swarm.remove_listener(listener_id);
+    }
+    relay_reservations.remove(&peer_id);
+    accepted_relay_reservations.remove(&peer_id);
+    if *active_relay_peer == Some(peer_id) {
+        *active_relay_peer = None;
+        *active_relay_address = None;
+    }
+}
+
 fn relay_candidate_score(
     peer_id: &libp2p::PeerId,
     peer_health: &HashMap<String, PeerHealth>,
@@ -1744,12 +1770,15 @@ impl BootstrapRouting<'_> {
                 .insert(peer_id, relay_address.clone())
                 .is_some_and(|previous| previous != relay_address);
             if changed {
-                self.relay_reservations.remove(&peer_id);
-                self.accepted_relay_reservations.remove(&peer_id);
-                if *self.active_relay_peer == Some(peer_id) {
-                    *self.active_relay_peer = None;
-                    *self.active_relay_address = None;
-                }
+                clear_relay_reservations_for_peer(
+                    self.swarm,
+                    self.relay_reservation_listeners,
+                    self.relay_reservations,
+                    self.accepted_relay_reservations,
+                    self.active_relay_peer,
+                    self.active_relay_address,
+                    peer_id,
+                );
             }
             if !self.relay_reservations.contains(&peer_id)
                 && self.relay_reservations.len() < relay_client_reservation_limit()
@@ -1856,12 +1885,15 @@ impl BootstrapRouting<'_> {
                 .insert(peer_id, relay_address.clone())
                 .is_some_and(|previous| previous != relay_address);
             if changed {
-                self.relay_reservations.remove(&peer_id);
-                self.accepted_relay_reservations.remove(&peer_id);
-                if *self.active_relay_peer == Some(peer_id) {
-                    *self.active_relay_peer = None;
-                    *self.active_relay_address = None;
-                }
+                clear_relay_reservations_for_peer(
+                    self.swarm,
+                    self.relay_reservation_listeners,
+                    self.relay_reservations,
+                    self.accepted_relay_reservations,
+                    self.active_relay_peer,
+                    self.active_relay_address,
+                    peer_id,
+                );
             }
             if !self.relay_reservations.contains(&peer_id)
                 && self.relay_reservations.len() < relay_client_reservation_limit()
@@ -1877,12 +1909,15 @@ impl BootstrapRouting<'_> {
             }
         } else {
             self.relay_addresses.remove(&peer_id);
-            self.relay_reservations.remove(&peer_id);
-            self.accepted_relay_reservations.remove(&peer_id);
-            if *self.active_relay_peer == Some(peer_id) {
-                *self.active_relay_peer = None;
-                *self.active_relay_address = None;
-            }
+            clear_relay_reservations_for_peer(
+                self.swarm,
+                self.relay_reservation_listeners,
+                self.relay_reservations,
+                self.accepted_relay_reservations,
+                self.active_relay_peer,
+                self.active_relay_address,
+                peer_id,
+            );
         }
 
         let connected_room_peers = self.swarm.connected_peers()
@@ -1937,12 +1972,15 @@ impl BootstrapRouting<'_> {
         self.bootstrap_ids.retain(|known| *known != peer_id);
         self.dialing_peer_ids.remove(&peer_id);
         self.relay_addresses.remove(&peer_id);
-        self.relay_reservations.remove(&peer_id);
-        self.accepted_relay_reservations.remove(&peer_id);
-        if *self.active_relay_peer == Some(peer_id) {
-            *self.active_relay_peer = None;
-            *self.active_relay_address = None;
-        }
+        clear_relay_reservations_for_peer(
+            self.swarm,
+            self.relay_reservation_listeners,
+            self.relay_reservations,
+            self.accepted_relay_reservations,
+            self.active_relay_peer,
+            self.active_relay_address,
+            peer_id,
+        );
         if let Some(addresses) = self.bootstrap_addresses.remove(&peer_id) {
             for address in addresses {
                 self.swarm.behaviour_mut().kademlia.remove_address(&peer_id, &address);
