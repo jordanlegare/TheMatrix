@@ -88,6 +88,12 @@ pub struct RelayConfig {
     pub max_circuit_bytes: u64,
     /// Maximum new reservations per remote Peer ID in each 60-second window (minimum 1).
     pub reservations_per_minute: u32,
+    /// Maximum upstream Circuit Relay v2 reservations maintained by this client.
+    /// Zero disables relay-client reservations; maximum 16.
+    pub max_client_reservations: usize,
+    /// Maximum accepted upstream relays included in this peer's signed Matrix
+    /// discovery announcement. These are ordered primary-first; maximum 16.
+    pub max_announced_relays: usize,
     /// Maximum new circuits sourced per remote Peer ID in each 60-second window (minimum 1).
     pub circuits_per_minute: u32,
 }
@@ -104,6 +110,8 @@ impl Default for RelayConfig {
             max_circuit_seconds: 3600,
             max_circuit_bytes: 64 * 1024 * 1024 * 1024,
             reservations_per_minute: 4,
+            max_client_reservations: 4,
+            max_announced_relays: 3,
             circuits_per_minute: 12,
         }
     }
@@ -197,6 +205,18 @@ max_circuit_bytes = 68719476736
 # window. Minimum 1; default 4 reservations per minute.
 reservations_per_minute = 4
 
+# Maximum upstream Circuit Relay v2 reservations maintained by this client.
+# Each reservation is held through a different authorized room peer. Higher
+# values improve failover and route diversity but consume remote relay capacity.
+# Valid range: 0..=16; default 4. Zero disables upstream relay reservations.
+max_client_reservations = 4
+
+# Maximum accepted upstream relays published in this peer's signed Matrix
+# discovery announcement. Routes are ordered best-first and include the primary
+# plus standbys. Valid range: 0..=16 and no greater than max_client_reservations.
+# Default 3. Zero keeps reservations local and does not advertise relay routes.
+max_announced_relays = 3
+
 # Per-remote-Peer-ID circuit sourcing rate in a rolling 60-second policy
 # window. Minimum 1; default 12 circuits per minute.
 circuits_per_minute = 12
@@ -261,6 +281,15 @@ impl AppConfig {
         if self.relay.circuits_per_minute == 0 {
             bail!("relay.circuits_per_minute must be at least 1");
         }
+        if self.relay.max_client_reservations > 16 {
+            bail!("relay.max_client_reservations must be between 0 and 16");
+        }
+        if self.relay.max_announced_relays > 16 {
+            bail!("relay.max_announced_relays must be between 0 and 16");
+        }
+        if self.relay.max_announced_relays > self.relay.max_client_reservations {
+            bail!("relay.max_announced_relays cannot exceed relay.max_client_reservations");
+        }
         if self.logging.filter.trim().is_empty() {
             bail!("logging.filter must not be empty");
         }
@@ -312,6 +341,8 @@ mod tests {
         assert!(!config.relay.server_enabled);
         assert_eq!(config.relay.max_reservations, 32);
         assert_eq!(config.relay.max_circuit_bytes, 64 * 1024 * 1024 * 1024);
+        assert_eq!(config.relay.max_client_reservations, 4);
+        assert_eq!(config.relay.max_announced_relays, 3);
         config.validate().expect("default config is valid");
     }
 
@@ -322,6 +353,8 @@ mod tests {
         assert_eq!(config.network.listen_port, 4500);
         assert_eq!(config.network.max_idle_room_peer_connections, 32);
         assert_eq!(config.relay.max_circuits, 8);
+        assert_eq!(config.relay.max_client_reservations, 4);
+        assert_eq!(config.relay.max_announced_relays, 3);
     }
 
     #[test]
@@ -329,5 +362,14 @@ mod tests {
         let mut config = AppConfig::default();
         config.network.max_active_p2p_downloads = 0;
         assert!(config.validate().is_err());
+
+        let mut invalid_topology = AppConfig::default();
+        invalid_topology.relay.max_announced_relays = 5;
+        assert!(invalid_topology.validate().is_err());
+
+        let mut disabled_client = AppConfig::default();
+        disabled_client.relay.max_client_reservations = 0;
+        disabled_client.relay.max_announced_relays = 0;
+        assert!(disabled_client.validate().is_ok());
     }
 }
