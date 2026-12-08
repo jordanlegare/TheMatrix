@@ -39,6 +39,9 @@ Matrix room membership and the local authorized-user allow-list remain the admis
 
 - Matrix history is replayed on room startup to seed peers that announced while this client was offline.
 - Live Matrix events add or withdraw peer addresses from the DHT worker.
+- Relay servers advertise the signed `relay` capability. Clients reserve through several authorized relay-capable room peers and publish an ordered primary/standby route list in the same signed announcement.
+- Relay route ordering is based on live libp2p ping health and RTT; accepted standbys are promoted and re-announced when the active reservation expires or closes.
 - Every discovered peer can seed another peer; no permanently operated public bootstrap server is required.
 - Kademlia, AutoNAT, DCUtR, Circuit Relay v2, and libp2p file transfer continue to run over libp2p connections.
+- Direct TCP/QUIC paths remain preferred; Circuit Relay routes provide fallback connectivity and DCUtR may upgrade a relayed path to direct.
 - Existing established P2P connections can continue during a Matrix outage. Matrix is needed again for fresh room-based discovery and announcement refreshes.

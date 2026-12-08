@@ -84,6 +84,18 @@ max_circuit_bytes = 68719476736
 # window. Minimum 1; default 4 reservations per minute.
 reservations_per_minute = 4
 
+# Maximum upstream Circuit Relay v2 reservations maintained by this client.
+# Each reservation is held through a different authorized room peer. Higher
+# values improve failover and route diversity but consume remote relay capacity.
+# Valid range: 0..=16; default 4. Zero disables upstream relay reservations.
+max_client_reservations = 4
+
+# Maximum accepted upstream relays published in this peer's signed Matrix
+# discovery announcement. Routes are ordered best-first and include the primary
+# plus standbys. Valid range: 0..=16 and no greater than max_client_reservations.
+# Default 3. Zero keeps reservations local and does not advertise relay routes.
+max_announced_relays = 3
+
 # Per-remote-Peer-ID circuit sourcing rate in a rolling 60-second policy
 # window. Minimum 1; default 12 circuits per minute.
 circuits_per_minute = 12

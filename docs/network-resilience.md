@@ -95,6 +95,18 @@ The same `[relay]` table controls reservations, circuits, duration, byte budgets
 
 Because libp2p Relay v2 has no Matrix-specific per-reservation authorization callback, `require_room_members` uses an allow-list connection behaviour and therefore restricts all P2P connections to the relay node, not just relay reservations. The allow-list is based on authenticated, authorized peers from the selected Matrix room and explicit locally added bootstrap peers. Signed withdrawals and local blocks remove peers. The setting is a coarse node-level admission policy, not a separate authorization check for each reservation.
 
+## Distributed relay topology
+
+Relay serving and relay use are separate roles. A peer advertises the signed `relay` capability only when its local Circuit Relay v2 server is enabled. Matrix-attached clients use that capability to identify eligible upstream relays; ordinary room peers are not repeatedly probed for reservations when they have not opted into relay serving. Explicitly added bootstrap peers can still be enrolled through the operator-managed manual direct-address path.
+
+Each client can hold up to four upstream reservations by default (`relay.max_client_reservations`) and publishes up to three accepted relay routes in its signed Matrix discovery announcement (`relay.max_announced_relays`). Both settings accept 0..=16; the advertised-route limit cannot exceed the reservation limit. Setting either to zero disables that part of the topology. Reservations are made to distinct authorized room peers. A peer that accepts a reservation becomes one of the routes other members can use to reach this client.
+
+The route list is ordered primary-first and contains full Circuit Relay v2 multiaddresses in the form `/p2p/<relay-peer-id>/p2p-circuit/p2p/<destination-peer-id>`. The list is carried inside the existing signed discovery envelope, so no new Matrix event format or protocol-version change is required. Its addresses are covered by the peer signature and remain subject to the existing room-membership, sender-binding, lease-expiry, block, and multiaddress validation rules.
+
+Route selection uses live libp2p ping health and measured round-trip time. Healthy relays with lower RTT rank first; peers that do not implement ping remain eligible as standbys, and degraded relays are retained only when the route set has room. Peer ID provides a stable final tie-breaker. The worker refreshes this ordering periodically and immediately reconciles after a reservation is accepted, expires, closes, or AutoNAT changes the local reachability classification. Loss of the primary therefore promotes an already-reserved standby and republishes the new ordered route set without requiring a restart.
+
+Direct addresses remain preferred: peers attempt ordinary TCP/QUIC connectivity first, and DCUtR can upgrade an established relay circuit to a direct path. Relay routes are transport fallbacks, not file replicas. The selected routes are based on reachability health and latency, not a global bandwidth/load telemetry protocol; per-relay admission and circuit limits remain enforced locally by each relay server.
+
 ## Process-level transport integration tests
 
 The `tests/p2p_process.rs` integration suite starts its helper peers as separate child OS processes. Each process creates its own Tokio runtime, libp2p identity, TCP/QUIC listeners, relay client, AutoNAT, Identify, and DCUtR behaviours. The parent test coordinates peers through line-delimited JSON on their standard input/output; no shared in-memory Swarm instances are used.
