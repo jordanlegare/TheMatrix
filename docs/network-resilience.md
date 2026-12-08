@@ -19,7 +19,11 @@ The DHT worker restores unexpired addresses when it starts. While the worker rem
 
 A signed announcement from a sender who is currently joined in the selected room and authorized on this installation is recorded locally as **room-trusted**. This is the automatic trust applied to invitees after they join and publish a valid peer announcement. It allows automatic dialing without a manual bootstrap entry, but is not a permanent local bootstrap override: it remains bounded by the signed room lease and current membership. Room switches, membership withdrawals, and lease expiry revoke room-scoped routes; a local block always overrides room trust. Only a manually added bootstrap peer is trusted independently of room membership.
 
-**Offline startup:** the sign-in window now offers **Start offline P2P**. It starts the persistent libp2p identity, restores the cached peer directory and provider snapshots, and reconnects to cached peers without Matrix credentials or a selected room. The Network window can be used to add a copied bootstrap multiaddress. Offline startup cannot discover new room members, receive new Matrix file offers, or use Matrix fallback. After signing in and selecting a room, the running swarm attaches the room event handlers, replays authorized discovery history, and publishes its current address without requiring a P2P restart. Matrix remains the rendezvous/control plane; offline mode is a cache-recovery path, not a replacement public bootstrap service.
+**Offline startup:** the sign-in window offers **Start offline P2P**. It starts the persistent libp2p identity, restores the cached peer directory and provider snapshots, and reconnects to cached peers without Matrix credentials or a selected room. Offline startup enables a bounded Circuit Relay v2 server by default (`relay.offline_server_enabled = true`), allowing peers that already know this node's address to reserve it as a relay even while Matrix is unavailable. The Network window can be used to add a copied bootstrap multiaddress.
+
+When `relay.require_room_members = true`, offline relay admission is limited to manually trusted bootstrap peers and room peers whose last signed Matrix discovery announcement is still within its validity lease. Unknown peers and expired room-trust records are not admitted. A local block always wins. Since Matrix membership changes cannot be observed offline, a user removed from the room may retain access until that signed lease expires; reconnecting to Matrix refreshes the current membership and revokes stale routes. This deliberately bounded cache policy avoids turning offline relay mode into an unauthenticated public relay.
+
+Offline startup cannot discover new room members, receive new Matrix file offers, or use Matrix fallback. After signing in and selecting a room, the running swarm attaches the room event handlers, replays authorized discovery history, and publishes its current address without requiring a P2P restart. If the worker was started as an offline relay, it keeps serving as a relay after attachment and its signed announcement advertises that capability. Matrix remains the rendezvous/control plane; offline mode is a cache-recovery path, not a replacement public bootstrap service.
 
 ## Reconnection and multi-peer bootstrap
 
@@ -83,15 +87,16 @@ Matrix v2 remains capped at 512 MiB. The receiver does not request Matrix fallba
 
 ## Relay service resource policy
 
-Relay-client behavior is always available. Acting as a Circuit Relay v2 server is disabled by default. To enable relay serving, edit the executable-adjacent `config.toml`:
+Relay-client behavior is always available. Circuit Relay v2 server behavior is independently configured for Matrix-connected and offline startup. Matrix-connected relay serving is disabled by default; offline P2P relay serving is enabled by default. To adjust either mode, edit the executable-adjacent `config.toml`:
 
 ```toml
 [relay]
 server_enabled = true
+offline_server_enabled = true
 require_room_members = true
 ```
 
-The same `[relay]` table controls reservations, circuits, duration, byte budgets, and per-peer request rates. Its generated comments document each field and default. Current defaults are 32 reservations total, one reservation per peer, eight simultaneous circuits total, two circuits per peer, a one-hour maximum circuit duration, a 64 GiB per-circuit byte budget, four reservation requests per peer per minute, and twelve circuit requests per peer per minute. A zero reservation/circuit count disables that capacity; a zero `max_circuit_bytes` disables the per-circuit byte counter. The application validates the configuration at startup.
+The `server_enabled` setting controls Matrix-connected P2P sessions; `offline_server_enabled` controls a worker first started without Matrix. An offline relay remains a relay if Matrix is attached later. The same `[relay]` table controls reservations, circuits, duration, byte budgets, and per-peer request rates. Its generated comments document each field and default. Current defaults are 32 reservations total, one reservation per peer, eight simultaneous circuits total, two circuits per peer, a one-hour maximum circuit duration, a 64 GiB per-circuit byte budget, four reservation requests per peer per minute, and twelve circuit requests per peer per minute. A zero reservation/circuit count disables that capacity; a zero `max_circuit_bytes` disables the per-circuit byte counter. The application validates the configuration at startup.
 
 Because libp2p Relay v2 has no Matrix-specific per-reservation authorization callback, `require_room_members` uses an allow-list connection behaviour and therefore restricts all P2P connections to the relay node, not just relay reservations. The allow-list is based on authenticated, authorized peers from the selected Matrix room and explicit locally added bootstrap peers. Signed withdrawals and local blocks remove peers. The setting is a coarse node-level admission policy, not a separate authorization check for each reservation.
 
