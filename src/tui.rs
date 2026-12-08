@@ -672,12 +672,14 @@ impl TuiApp {
             InputPurpose::FilePath => self.file_path = value.trim().to_owned(),
             InputPurpose::BootstrapAddress => self.bootstrap_address = value.trim().to_owned(),
             InputPurpose::ChatDraft => self.chat_draft = value,
-            InputPurpose::RosterExportPath => self.export_roster(PathBuf::from(value)).await?,
-            InputPurpose::RosterImportPath => self.restore_roster(PathBuf::from(value)).await?,
+            InputPurpose::RosterExportPath => self.export_roster(expand_user_path(PathBuf::from(value))).await?,
+            InputPurpose::RosterImportPath => self.restore_roster(expand_user_path(PathBuf::from(value))).await?,
             InputPurpose::DiagnosticsPath => {
                 let report = self.diagnostics_report();
-                std::fs::write(&value, report).with_context(|| format!("write diagnostics to {value}"))?;
-                self.set_status(format!("Diagnostics exported to {value}."));
+                let path = expand_user_path(PathBuf::from(&value));
+                std::fs::write(&path, report)
+                    .with_context(|| format!("write diagnostics to {}", path.display()))?;
+                self.set_status(format!("Diagnostics exported to {}.", path.display()));
             }
             InputPurpose::MemberSearch => self.member_search = value.trim().to_owned(),
             InputPurpose::SwarmSearch => self.swarm_search = value.trim().to_owned(),
@@ -957,8 +959,9 @@ impl TuiApp {
             return Ok(());
         }
         self.set_status(format!("Encrypting and sharing {}…", self.file_path));
+        let path = expand_user_path(PathBuf::from(&self.file_path));
         let digest = controller.share_file(
-            &PathBuf::from(&self.file_path),
+            &path,
             self.dht.as_ref(),
         ).await.context("share encrypted file")?;
         self.set_status(format!("File offered through automatic P2P / Matrix routing · SHA-256 {digest}"));
@@ -1744,6 +1747,19 @@ fn next_completion_index(active_index: Option<usize>, candidate_count: usize, re
     }
 }
 
+fn expand_user_path(path: PathBuf) -> PathBuf {
+    let value = path.to_string_lossy().into_owned();
+    if value == "~" {
+        return dirs::home_dir().unwrap_or(path);
+    }
+    if let Some(relative) = value.strip_prefix("~/") {
+        return dirs::home_dir()
+            .map(|home| home.join(relative))
+            .unwrap_or(path);
+    }
+    path
+}
+
 fn is_path_input(purpose: InputPurpose) -> bool {
     matches!(
         purpose,
@@ -1905,6 +1921,15 @@ mod tests {
         assert!(candidates.contains(&format!("{}/alpha folder/", root.display())));
         assert!(candidates.contains(&format!("{}/alpha file.txt", root.display())));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tilde_expansion_only_applies_to_the_home_path_prefix() {
+        if let Some(home) = dirs::home_dir() {
+            assert_eq!(expand_user_path(PathBuf::from("~/Downloads/file.txt")), home.join("Downloads/file.txt"));
+            assert_eq!(expand_user_path(PathBuf::from("~/")), home);
+        }
+        assert_eq!(expand_user_path(PathBuf::from("./~/file.txt")), PathBuf::from("./~/file.txt"));
     }
 
     #[test]
