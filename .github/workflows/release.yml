@@ -1,0 +1,168 @@
+name: Build and publish release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - ".github/workflows/release.yml"
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: thematrix-release
+  cancel-in-progress: false
+
+jobs:
+  release-metadata:
+    name: Read package version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        name: Read version from Cargo.toml
+        shell: bash
+        run: |
+          version="$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -n 1)"
+          if [[ -z "$version" ]]; then
+            echo "Could not read package version from Cargo.toml" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          if [[ "$version" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: release-metadata
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+          - os: windows-latest
+            platform: windows-x86_64
+    env:
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux desktop build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes \
+            pkg-config \
+            libasound2-dev \
+            libdbus-1-dev \
+            libgtk-3-dev \
+            libwayland-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev
+      - name: Build desktop and terminal application
+        run: cargo build --release
+      - name: Package Linux archive
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          VERSION: ${{ needs.release-metadata.outputs.version }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          package="thematrix-$VERSION-$PLATFORM"
+          mkdir -p "dist/$package/docs"
+          install -m 0755 target/release/thematrix "dist/$package/thematrix"
+          install -m 0644 README.md LICENSE "dist/$package/"
+          cp docs/terminal-ui.md docs/matrix-peer-discovery.md docs/network-resilience.md "dist/$package/docs/"
+          tar -C dist -czf "dist/$package.tar.gz" "$package"
+          rm -rf "dist/$package"
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.release-metadata.outputs.version }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          $package = "thematrix-$env:VERSION-$env:PLATFORM"
+          $packageDir = Join-Path "dist" $package
+          New-Item -ItemType Directory -Force -Path (Join-Path $packageDir "docs") | Out-Null
+          Copy-Item "target/release/thematrix.exe" (Join-Path $packageDir "thematrix.exe")
+          Copy-Item "README.md","LICENSE" $packageDir
+          Copy-Item "docs/terminal-ui.md","docs/matrix-peer-discovery.md","docs/network-resilience.md" (Join-Path $packageDir "docs")
+          Compress-Archive -Path $packageDir -DestinationPath "dist/$package.zip" -CompressionLevel Optimal
+          Remove-Item -Recurse -Force $packageDir
+      - name: Upload platform package
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    if: github.event_name != 'pull_request'
+    needs: [release-metadata, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Linux and Windows packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          cd dist
+          sha256sum thematrix-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.release-metadata.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: TheMatrix ${{ needs.release-metadata.outputs.version }} — Pre-production
+          prerelease: ${{ needs.release-metadata.outputs.prerelease }}
+          draft: false
+          make_latest: false
+          overwrite_files: true
+          generate_release_notes: true
+          body: |
+            **TheMatrix ${{ needs.release-metadata.outputs.version }} — Pre-production**
+
+            Download the package for your operating system:
+
+            - **Linux x86-64:** thematrix-${{ needs.release-metadata.outputs.version }}-linux-x86_64.tar.gz
+            - **Windows x86-64:** thematrix-${{ needs.release-metadata.outputs.version }}-windows-x86_64.zip
+
+            SHA256SUMS.txt contains checksums for verifying the downloaded archives.
+
+            This is a pre-production build. Review the README for setup instructions, security limitations, and known network constraints. Keep independent backups of important files.
+          files: |
+            dist/thematrix-*
+            dist/SHA256SUMS.txt
+          fail_on_unmatched_files: true

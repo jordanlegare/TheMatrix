@@ -83,21 +83,17 @@ Matrix v2 remains capped at 512 MiB. The receiver does not request Matrix fallba
 
 ## Relay service resource policy
 
-Relay-client behavior is always available. Acting as a Circuit Relay v2 server is disabled by default. Set `THEMATRIX_RELAY_SERVER=true` to enable relay serving. Set `THEMATRIX_RELAY_REQUIRE_ROOM_MEMBERS=true` to require a peer to have been admitted by an authenticated, authorized Matrix room announcement or explicit local bootstrap action before its P2P connection is accepted. Because libp2p Relay v2 has no Matrix-specific per-reservation authorization callback, this uses an allow-list connection behaviour and therefore restricts all P2P connections to the node, not just relay circuits. Cached, unexpired room peers are restored into the allow-list at startup; signed withdrawals and local blocks remove peers.
+Relay-client behavior is always available. Acting as a Circuit Relay v2 server is disabled by default. To enable relay serving, edit the executable-adjacent `config.toml`:
 
-Default relay-server settings are 32 reservations total, one reservation per peer, eight concurrent circuits total, two circuits per peer, a one-hour maximum circuit duration, and a 64 GiB per-circuit byte budget. Reservation creation is rate-limited to four per peer per minute and circuit-source requests to twelve per peer per minute by default. The following environment variables configure those limits:
+```toml
+[relay]
+server_enabled = true
+require_room_members = true
+```
 
-- `THEMATRIX_RELAY_MAX_RESERVATIONS`
-- `THEMATRIX_RELAY_MAX_RESERVATIONS_PER_PEER`
-- `THEMATRIX_RELAY_MAX_CIRCUITS`
-- `THEMATRIX_RELAY_MAX_CIRCUITS_PER_PEER`
-- `THEMATRIX_RELAY_MAX_CIRCUIT_SECONDS`
-- `THEMATRIX_RELAY_MAX_CIRCUIT_BYTES` (zero disables the byte counter)
-- `THEMATRIX_RELAY_RESERVATIONS_PER_MINUTE` (default 4)
-- `THEMATRIX_RELAY_CIRCUITS_PER_MINUTE` (default 12)
-- `THEMATRIX_RELAY_REQUIRE_ROOM_MEMBERS` (default false; requires `THEMATRIX_RELAY_SERVER=true`)
+The same `[relay]` table controls reservations, circuits, duration, byte budgets, and per-peer request rates. Its generated comments document each field and default. Current defaults are 32 reservations total, one reservation per peer, eight simultaneous circuits total, two circuits per peer, a one-hour maximum circuit duration, a 64 GiB per-circuit byte budget, four reservation requests per peer per minute, and twelve circuit requests per peer per minute. A zero reservation/circuit count disables that capacity; a zero `max_circuit_bytes` disables the per-circuit byte counter. The application validates the configuration at startup.
 
-The byte budget applies per circuit, not to aggregate interface traffic. Per-peer rate and capacity limits are resource controls. The optional room-member connection allow-list is the authorization boundary; it is intentionally coarse-grained and gates every P2P connection on that relay node.
+Because libp2p Relay v2 has no Matrix-specific per-reservation authorization callback, `require_room_members` uses an allow-list connection behaviour and therefore restricts all P2P connections to the relay node, not just relay reservations. The allow-list is based on authenticated, authorized peers from the selected Matrix room and explicit locally added bootstrap peers. Signed withdrawals and local blocks remove peers. The setting is a coarse node-level admission policy, not a separate authorization check for each reservation.
 
 ## Process-level transport integration tests
 
