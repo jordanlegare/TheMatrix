@@ -485,6 +485,7 @@ impl TuiApp {
                 item("Edit bootstrap multiaddress".into(), Action::EditBootstrapAddress),
                 item("Add bootstrap peer".into(), Action::AddBootstrapAddress),
                 item("Block / unblock selected peer".into(), Action::TogglePeerBlock),
+                item("Switch to offline P2P (keep this swarm)".into(), Action::StartOfflineP2p),
             ],
             Tab::Activity => vec![
                 item("Export diagnostics report…".into(), Action::ExportDiagnostics),
@@ -498,9 +499,27 @@ impl TuiApp {
                     format!("Relay server for Matrix-connected P2P: {}", if self.relay_mode { "ON" } else { "OFF" }),
                     Action::ToggleRelayMode,
                 ),
+                item(
+                    if self.dht_offline { "Offline P2P mode is active".to_owned() } else { "Switch to offline P2P (keep this swarm)".to_owned() },
+                    Action::StartOfflineP2p,
+                ),
                 item("Quit".into(), Action::Quit),
             ],
         };
+
+        // Put the Matrix disconnect/offline transition in the active room's own
+        // action menu, where it is available without navigating to Network or
+        // Settings. It detaches Matrix but keeps the existing P2P worker alive.
+        if matches!(self.tab, Tab::Chat | Tab::Room) && self.dht.is_some() {
+            items.push(item(
+                if self.dht_offline {
+                    "Offline P2P active".to_owned()
+                } else {
+                    "Disconnect Matrix · keep P2P running".to_owned()
+                },
+                Action::StartOfflineP2p,
+            ));
+        }
 
         match self.tab {
             Tab::Chat | Tab::Room => {
@@ -853,12 +872,43 @@ impl TuiApp {
     }
 
     async fn start_offline_p2p(&mut self) -> Result<()> {
-        if self.dht.is_some() {
-            self.set_status("P2P networking is already running.");
+        let offline_relay_enabled = crate::config::current().relay.offline_server_enabled;
+        if let Some(handle) = self.dht.clone() {
+            if self.dht_offline {
+                self.set_status("Offline P2P is already active; cached peers, relay routes, and seeds remain available.");
+                return Ok(());
+            }
+
+            self.set_status("Pausing Matrix synchronization while retaining the existing P2P swarm…");
+            let result = handle.detach_matrix().await;
+            // DetachMatrix always switches the worker to cached-room policy;
+            // an error only reports Matrix SDK cleanup trouble.
+            self.matrix = None;
+            self.room_updates = None;
+            self.matrix_transfer_updates = None;
+            self.dht_offline = true;
+            self.refresh_dht_snapshots();
+            if !self.room_id.is_empty() {
+                self.screen = Screen::Chat;
+                self.tab = Tab::Swarm;
+                self.last_inventory_refresh = Instant::now() - Duration::from_secs(30);
+                if let Err(error) = self.refresh_swarm().await {
+                    self.set_status(format!("Offline P2P is active, but seed inventory refresh failed: {error:#}"));
+                }
+            }
+            match result {
+                Ok(()) => self.set_status(format!(
+                    "Offline P2P is active; kept the existing {} connection(s), cached room authorization, relay reservations, and local seeds.",
+                    handle.connected_peer_ids().len()
+                )),
+                Err(error) => self.set_status(format!(
+                    "Offline P2P is active and the swarm was retained, but Matrix cleanup reported: {error:#}"
+                )),
+            }
             return Ok(());
         }
+
         self.set_status("Starting cached offline P2P networking…");
-        let offline_relay_enabled = crate::config::current().relay.offline_server_enabled;
         let handle = crate::dht::start_offline(
             crate::dht::configured_listen_port(),
             app_data_dir(),
@@ -873,7 +923,7 @@ impl TuiApp {
             self.refresh_swarm().await?;
         }
         self.set_status(if offline_relay_enabled {
-            "Offline P2P is running with automatic Circuit Relay enabled. The last verified room membership stays usable offline; reconnect to Matrix to reconcile membership."
+            "Offline P2P is running with automatic Circuit Relay enabled. Cached room membership remains usable offline; reconnect to Matrix to reconcile membership."
         } else {
             "Offline P2P is running without Circuit Relay serving. The cached room inventory remains available over direct P2P connections."
         });

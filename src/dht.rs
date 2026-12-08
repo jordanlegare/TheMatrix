@@ -7,6 +7,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
     path::{Path, PathBuf},
     io::ErrorKind,
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -293,7 +294,7 @@ impl From<std::convert::Infallible> for BehaviourEvent {
 pub struct DhtHandle {
     commands: mpsc::Sender<Command>,
     local_peer_id: String,
-    relay_server_enabled: bool,
+    relay_server_enabled: Arc<AtomicBool>,
     errors: watch::Receiver<Option<String>>,
     bootstrap_address: watch::Receiver<Option<String>>,
     network_available: watch::Receiver<bool>,
@@ -535,6 +536,10 @@ fn relay_can_accept_reservation(
         .is_none_or(|load| load.can_accept_reservation(now))
 }
 
+fn identify_protocols_support_relay(protocols: &[StreamProtocol]) -> bool {
+    protocols.contains(&relay::HOP_PROTOCOL_NAME)
+}
+
 /// Select an ordered primary and standby set. Current health remains the first
 /// gate; fresh capacity pressure and locally observed path throughput then
 /// improve the choice. Missing/stale telemetry is neutral and never excludes
@@ -627,6 +632,9 @@ enum Command {
         matrix: MatrixController,
         completed: oneshot::Sender<Result<()>>,
     },
+    DetachMatrix {
+        completed: oneshot::Sender<Result<()>>,
+    },
     AnnouncePeer { completed: oneshot::Sender<Result<()>> },
     Shutdown { completed: oneshot::Sender<()> },
 }
@@ -641,7 +649,7 @@ impl DhtHandle {
     }
 
     pub fn is_relay_server_enabled(&self) -> bool {
-        self.relay_server_enabled
+        self.relay_server_enabled.load(Ordering::Acquire)
     }
 
     /// Stable libp2p identity for this worker.
@@ -741,6 +749,16 @@ impl DhtHandle {
         self.commands.send(Command::AttachMatrix { matrix, completed }).await
             .context("DHT worker is not running while attaching Matrix")?;
         result.await.context("DHT worker stopped before attaching Matrix")?
+    }
+
+    /// Stop Matrix sync and continue using this exact libp2p worker with the
+    /// cached selected-room authorization. Existing P2P connections and relay
+    /// reservations are deliberately left intact.
+    pub async fn detach_matrix(&self) -> Result<()> {
+        let (completed, result) = oneshot::channel();
+        self.commands.send(Command::DetachMatrix { completed }).await
+            .context("DHT worker is not running while detaching Matrix")?;
+        result.await.context("DHT worker stopped before detaching Matrix")?
     }
 
     /// Query Kademlia for remote peers advertising a P2P file.
@@ -894,6 +912,7 @@ async fn start_worker(
         .public().to_peer_id().to_string();
 
     let (tx, rx) = mpsc::channel::<Command>(64);
+    let relay_server_enabled_state = Arc::new(AtomicBool::new(relay_server_enabled));
     let (errors_tx, errors_rx) = watch::channel::<Option<String>>(None);
     let (bootstrap_tx, bootstrap_rx) = watch::channel::<Option<String>>(None);
     let (network_tx, network_rx) = watch::channel(false);
@@ -937,6 +956,7 @@ async fn start_worker(
     let worker_remote_recipient_updates = remote_recipient_updates.clone();
     let worker_command_sender = tx.clone();
     let worker_matrix = matrix.clone();
+    let worker_relay_server_enabled_state = relay_server_enabled_state.clone();
     let handle_downloads_dir = downloads_dir.clone();
     tokio::spawn(async move {
         let result = run_node(
@@ -947,7 +967,7 @@ async fn start_worker(
             offline_auto_download,
             rx,
             WorkerChannels {
-                relay_server_enabled,
+                relay_server_enabled: worker_relay_server_enabled_state,
                 command_sender: worker_command_sender,
                 bootstrap_address_tx: bootstrap_tx,
                 network_available_tx: network_tx,
@@ -988,7 +1008,7 @@ async fn start_worker(
     Ok(DhtHandle {
         commands: tx,
         local_peer_id,
-        relay_server_enabled,
+        relay_server_enabled: relay_server_enabled_state,
         errors: errors_rx,
         bootstrap_address: bootstrap_rx,
         network_available: network_rx,
@@ -1946,7 +1966,7 @@ async fn discover_upnp_port_mappings(
 }
 
 struct WorkerChannels {
-    relay_server_enabled: bool,
+    relay_server_enabled: Arc<AtomicBool>,
     command_sender: mpsc::Sender<Command>,
     bootstrap_address_tx: watch::Sender<Option<String>>,
     network_available_tx: watch::Sender<bool>,
@@ -1985,7 +2005,13 @@ struct BootstrapRouting<'a> {
 }
 
 impl BootstrapRouting<'_> {
-    fn add_address(&mut self, address: &str, ttl: u64, manually_trusted: bool) -> Result<bool> {
+    fn add_address(
+        &mut self,
+        address: &str,
+        ttl: u64,
+        manually_trusted: bool,
+        relay_eligible: bool,
+    ) -> Result<bool> {
         let (transport_address, peer_id) = split_peer_address(address)?;
         if peer_id == *self.swarm.local_peer_id()
             || self.peer_directory.is_blocked(&peer_id.to_string())
@@ -2015,7 +2041,7 @@ impl BootstrapRouting<'_> {
 
         // Keep a direct route as a potential relay server even when the same
         // peer also advertises one or more relay-circuit addresses.
-        if !is_relayed {
+        if !is_relayed && relay_eligible {
             let relay_address = transport_address.clone().with(Protocol::P2p(peer_id));
             let changed = self.relay_addresses
                 .insert(peer_id, relay_address.clone())
@@ -2046,7 +2072,19 @@ impl BootstrapRouting<'_> {
             }
         }
 
-        if !self.swarm.is_connected(&peer_id) && !self.dialing_peer_ids.contains(&peer_id) {
+        let is_room_peer = self.peer_directory.is_room_trusted(&peer_id.to_string());
+        let connected_room_peers = self.swarm.connected_peers()
+            .filter(|known| self.peer_directory.is_room_trusted(&known.to_string()))
+            .count();
+        let dialing_room_peers = self.dialing_peer_ids.iter()
+            .filter(|known| self.peer_directory.is_room_trusted(&known.to_string()))
+            .count();
+        let connection_slot_available = !is_room_peer
+            || connected_room_peers + dialing_room_peers < room_peer_connection_limit();
+        if !self.swarm.is_connected(&peer_id)
+            && !self.dialing_peer_ids.contains(&peer_id)
+            && connection_slot_available
+        {
             match self.swarm.dial(address.parse::<Multiaddr>()
                 .context("invalid announced bootstrap multiaddress")?)
             {
@@ -2282,9 +2320,12 @@ fn relay_room_admission_required(relay_server_enabled: bool) -> bool {
 /// does not enforce Matrix room membership, so the caller installs the peer
 /// admission policy and this function keeps resource limits bounded. Relay-client
 /// behavior remains available whether or not local relay serving is enabled.
-fn relay_server_config(relay_server_enabled: bool) -> relay::Config {
+fn relay_server_config(
+    relay_capacity_enabled: bool,
+    relay_server_runtime_enabled: Arc<AtomicBool>,
+) -> relay::Config {
     let settings = &crate::config::current().relay;
-    let enabled = relay_server_enabled;
+    let enabled = relay_capacity_enabled;
     let max_reservations = settings.max_reservations;
     let max_reservations_per_peer = settings.max_reservations_per_peer;
     let max_circuits = settings.max_circuits;
@@ -2314,7 +2355,7 @@ fn relay_server_config(relay_server_enabled: bool) -> relay::Config {
         max_circuit_bytes,
         ..Default::default()
     };
-    if enabled {
+    let mut config = if enabled {
         config
             .reservation_rate_per_peer(
                 std::num::NonZeroU32::new(reservations_per_minute).expect("clamped to non-zero"),
@@ -2326,7 +2367,29 @@ fn relay_server_config(relay_server_enabled: bool) -> relay::Config {
             )
     } else {
         config
-    }
+    };
+
+    // The Relay behaviour is constructed once with its bounded capacity so an
+    // offline transition never rebuilds the Swarm. These runtime gates keep
+    // pre-armed HOP/STOP handlers from accepting reservations or circuits until
+    // relay serving is actually enabled for the current mode.
+    let reservation_gate = relay_server_runtime_enabled.clone();
+    config.reservation_rate_limiters.push(Box::new(move |
+        _peer_id: libp2p::PeerId,
+        _remote_addr: &Multiaddr,
+        _now: Instant,
+    | {
+        reservation_gate.load(Ordering::Acquire)
+    }));
+    let circuit_gate = relay_server_runtime_enabled;
+    config.circuit_src_rate_limiters.push(Box::new(move |
+        _peer_id: libp2p::PeerId,
+        _remote_addr: &Multiaddr,
+        _now: Instant,
+    | {
+        circuit_gate.load(Ordering::Acquire)
+    }));
+    config
 }
 
 async fn run_node(
@@ -2353,8 +2416,9 @@ async fn run_node(
         download_updates,
         transfer_updates,
         remote_recipient_updates,
-        relay_server_enabled,
+        relay_server_enabled: relay_server_enabled_state,
     } = channels;
+    let mut relay_server_enabled = relay_server_enabled_state.load(Ordering::Acquire);
     let retry_context = RetryProviderContext {
         updates: download_updates.clone(),
         transfer_updates: transfer_updates.clone(),
@@ -2476,8 +2540,15 @@ async fn run_node(
         .with_relay_client(noise::Config::new, yamux::Config::default)?
         .with_behaviour(|key, relay_client| {
             let peer_id = key.public().to_peer_id();
-            // Keep the publicly exposed relay service bounded.
-            let relay_config = relay_server_config(relay_server_enabled);
+            // Pre-arm the bounded relay server when offline mode is enabled.
+            // This allows a live Matrix -> offline transition without rebuilding
+            // the Swarm or dropping its established peer and relay connections.
+            let relay_capacity_enabled = relay_server_enabled
+                || crate::config::current().relay.offline_server_enabled;
+            let relay_config = relay_server_config(
+                relay_capacity_enabled,
+                relay_server_enabled_state.clone(),
+            );
 
             Behaviour {
                 kademlia: kad::Behaviour::new(peer_id, kademlia_memory_store(peer_id)),
@@ -5102,7 +5173,7 @@ async fn run_node(
                             active_relay_peer: &mut active_relay_peer,
                             active_relay_address: &mut active_relay_address,
                             relay_reservation_listeners: &mut relay_reservation_listeners,
-                        }.add_address(&address, discovery::ANNOUNCEMENT_TTL_SECS, true);
+                        }.add_address(&address, discovery::ANNOUNCEMENT_TTL_SECS, true, false);
                         match result {
                             Ok(true) => {
                                 if let Err(error) = peer_directory.save().await {
@@ -5129,6 +5200,7 @@ async fn run_node(
                         {
                             continue;
                         }
+                        let relay_eligible = peer_directory.supports_capability(&peer_id.to_string(), "relay");
                         let result = BootstrapRouting {
                             swarm: &mut swarm,
                             peer_directory: &mut peer_directory,
@@ -5142,7 +5214,7 @@ async fn run_node(
                             active_relay_peer: &mut active_relay_peer,
                             active_relay_address: &mut active_relay_address,
                             relay_reservation_listeners: &mut relay_reservation_listeners,
-                        }.add_address(&address, discovery::ANNOUNCEMENT_TTL_SECS, false);
+                        }.add_address(&address, discovery::ANNOUNCEMENT_TTL_SECS, false, relay_eligible);
                         match result {
                             Ok(true) => {
                                 if let Err(error) = peer_directory.save().await {
@@ -5277,7 +5349,12 @@ async fn run_node(
                                                 active_relay_peer: &mut active_relay_peer,
                                                 active_relay_address: &mut active_relay_address,
                                                 relay_reservation_listeners: &mut relay_reservation_listeners,
-                                            }.add_address(address, discovery::ANNOUNCEMENT_TTL_SECS, false)?;
+                                            }.add_address(
+                                                address,
+                                                discovery::ANNOUNCEMENT_TTL_SECS,
+                                                false,
+                                                announcement.capabilities.iter().any(|capability| capability == "relay"),
+                                            )?;
                                         }
                                         active_room_peer_ids.insert(peer_id);
                                     } else {
@@ -5322,6 +5399,7 @@ async fn run_node(
                                             &address,
                                             discovery::ANNOUNCEMENT_TTL_SECS,
                                             false,
+                                            false,
                                         )?;
                                     }
                                 }
@@ -5338,6 +5416,33 @@ async fn run_node(
                             warn!(%error, "could not apply local peer trust decision");
                         }
                         let _ = completed.send(result);
+                    }
+                    Command::DetachMatrix { completed } => {
+                        // Remove Matrix callbacks from the DHT worker immediately,
+                        // then pause the Matrix SDK out-of-band. Never block the
+                        // Swarm event loop while waiting for sync/crypto shutdown.
+                        let controller = matrix.take();
+                        if let Some(controller) = controller.as_ref() {
+                            controller.clear_dht_announcement_targets();
+                        }
+                        relay_server_enabled |= crate::config::current().relay.offline_server_enabled;
+                        relay_server_enabled_state.store(relay_server_enabled, Ordering::Release);
+                        info!(
+                            relay_server_enabled,
+                            active_room = ?active_room_id,
+                            "detached Matrix synchronization; retaining the cached room P2P overlay"
+                        );
+                        tokio::spawn(async move {
+                            let result = match controller {
+                                Some(controller) => controller.pause_for_offline().await
+                                    .context("offline P2P is active, but Matrix cleanup reported an error"),
+                                None => Ok(()),
+                            };
+                            if let Err(error) = &result {
+                                warn!(%error, "Matrix-to-offline transition reported a shutdown error");
+                            }
+                            let _ = completed.send(result);
+                        });
                     }
                     Command::AttachMatrix { matrix: controller, completed } => {
                         let result: Result<()> = async {
@@ -5777,6 +5882,7 @@ async fn run_node(
                                 protocols = ?info.protocols,
                                 "identified remote P2P peer"
                             );
+                            let remote_supports_relay = identify_protocols_support_relay(&info.protocols);
                             if peer_is_allowed_in_active_overlay(
                                 &peer_id, matrix.is_some(), &active_room_peer_ids, &peer_directory,
                             ) {
@@ -5804,6 +5910,59 @@ async fn run_node(
                                 if learned_addresses > 0 {
                                     info!(%peer_id, learned_addresses,
                                         "learned remote listen addresses for Kademlia routing");
+                                }
+                                // A direct address alone does not make a peer a
+                                // Circuit Relay v2 server. Confirm the HOP protocol
+                                // through Identify before enrolling it as an upstream
+                                // relay in the offline cached topology.
+                                if remote_supports_relay {
+                                    if let Some(relay_base) = bootstrap_addresses.get(&peer_id)
+                                        .and_then(|addresses| addresses.iter().find(|address| {
+                                            !address.iter().any(|protocol| protocol == Protocol::P2pCircuit)
+                                        }))
+                                        .cloned()
+                                    {
+                                        let relay_address = relay_base.with(Protocol::P2p(peer_id));
+                                        let changed = relay_addresses
+                                            .insert(peer_id, relay_address.clone())
+                                            .is_some_and(|previous| previous != relay_address);
+                                        if changed {
+                                            clear_relay_reservations_for_peer(
+                                                &mut swarm,
+                                                &mut relay_reservation_listeners,
+                                                &mut relay_reservations,
+                                                &mut accepted_relay_reservations,
+                                                &mut active_relay_peer,
+                                                &mut active_relay_address,
+                                                peer_id,
+                                            );
+                                        }
+                                        if !relay_reservations.contains(&peer_id)
+                                            && relay_reservations.len() < relay_client_reservation_limit()
+                                            && relay_can_accept_reservation(&peer_id, &relay_load_by_peer, unix_time())
+                                        {
+                                            match swarm.listen_on(relay_address.with(Protocol::P2pCircuit)) {
+                                                Ok(listener_id) => {
+                                                    relay_reservations.insert(peer_id);
+                                                    relay_reservation_listeners.insert(listener_id, peer_id);
+                                                    info!(%peer_id, "Identify confirmed Circuit Relay v2 HOP support; requesting an upstream reservation");
+                                                }
+                                                Err(error) => warn!(%error, %peer_id, "could not request the identified upstream relay reservation"),
+                                            }
+                                        }
+                                    }
+                                } else if relay_addresses.remove(&peer_id).is_some() {
+                                    relay_load_by_peer.remove(&peer_id);
+                                    clear_relay_reservations_for_peer(
+                                        &mut swarm,
+                                        &mut relay_reservation_listeners,
+                                        &mut relay_reservations,
+                                        &mut accepted_relay_reservations,
+                                        &mut active_relay_peer,
+                                        &mut active_relay_address,
+                                        peer_id,
+                                    );
+                                    info!(%peer_id, "Identify did not advertise Circuit Relay v2 HOP support; removed it from upstream relay candidates");
                                 }
                             }
                             // Identify observations are candidates. AutoNAT, not an IP lookup
@@ -6428,10 +6587,11 @@ async fn run_node(
                                 let response = if peer_has_current_room_authorization(
                                     &peer, &active_room_peer_ids, &peer_directory, matrix.is_none(),
                                 ) {
-                                    // Report currently served snapshots only after their
-                                    // Kademlia provider publication has completed. Downloads
-                                    // from this inventory use the same provider-routing path.
-                                    let offers = live_seed_offers(&provided_files, &published_providers);
+                                    // Live inventory is exchanged directly over authenticated
+                                    // libp2p connections. Kademlia publication is an additional
+                                    // discovery path, not a prerequisite for a room peer to see
+                                    // a file that this worker is already serving.
+                                    let offers = live_seed_offers(&provided_files);
                                     let (start, end, next_cursor) = seed_inventory_page_bounds(
                                         offers.len(), request.cursor,
                                     );
@@ -8603,6 +8763,15 @@ fn drive_room_seed_inventory_queue(
     probe_queue: &mut RoomSeedInventoryProbeQueue<'_>,
 ) {
     while probe_queue.probing.len() < MAX_CONCURRENT_ROOM_INVENTORY_PROBES {
+        let connected_room_peers = swarm.connected_peers()
+            .filter(|peer| active_room_peer_ids.contains(peer))
+            .count();
+        let dialing_room_peers = probe_queue.dialing.iter()
+            .filter(|peer| active_room_peer_ids.contains(peer))
+            .count();
+        if connected_room_peers + dialing_room_peers >= room_peer_connection_limit() {
+            break;
+        }
         let Some(peer_id) = probe_queue.queue.pop_front() else {
             break;
         };
@@ -8645,18 +8814,13 @@ fn drive_room_seed_inventory_queue(
     }
 }
 
-/// Return snapshots registered for local serving whose Kademlia provider
-/// publication has completed, so every inventory entry can be resolved by the
-/// existing download provider-discovery path.
+/// Return every locally registered file snapshot that this worker can serve.
+/// Live room inventory is connection-scoped; Kademlia publication remains a
+/// separate, supplementary discovery mechanism.
 fn live_seed_offers(
     provided_files: &HashMap<String, SharedFile>,
-    published_providers: &HashSet<(String, u8)>,
 ) -> Vec<FileOffer> {
     let mut offers = provided_files.values()
-        .filter(|shared| published_providers.contains(&(
-            shared.offer.sha256.clone(),
-            shared.offer.protocol_version,
-        )))
         .map(|shared| shared.offer.clone())
         .collect::<Vec<_>>();
     offers.sort_by(|left, right| left.filename.cmp(&right.filename)
@@ -9010,18 +9174,9 @@ mod tests {
             }),
         ]);
 
-        // Only seeds whose provider keys have completed Kademlia publication
-        // are exposed as downloadable entries in the room inventory.
-        let mut published = HashSet::from([(
-            first.sha256.clone(),
-            first.protocol_version,
-        )]);
-        let offers = live_seed_offers(&provided_files, &published);
-        assert_eq!(offers.len(), 1);
-        assert_eq!(offers[0].transfer_id, first.transfer_id);
-
-        published.insert((second.sha256.clone(), second.protocol_version));
-        let offers = live_seed_offers(&provided_files, &published);
+        // Both snapshots are locally servable before Kademlia provider
+        // publication completes. Directly connected room peers must see them.
+        let offers = live_seed_offers(&provided_files);
         assert_eq!(offers.len(), 2);
         assert_eq!(offers[0].transfer_id, first.transfer_id);
         assert_eq!(offers[1].transfer_id, second.transfer_id);
@@ -9036,7 +9191,7 @@ mod tests {
                 download_path: None,
             },
         )]);
-        let offers = live_seed_offers(&remaining, &published);
+        let offers = live_seed_offers(&remaining);
         assert_eq!(offers.len(), 1);
         assert_eq!(offers[0].transfer_id, first.transfer_id);
     }
@@ -10481,6 +10636,30 @@ mod tests {
         listener.local_addr().expect("read ephemeral port").port()
     }
 
+    async fn cache_expired_room_peer(
+        data_dir: &Path,
+        peer_id: &str,
+        address: &str,
+        room_id: &str,
+    ) -> Result<()> {
+        let mut directory = PeerDirectory::load(data_dir).await?;
+        let now = unix_time();
+        let issued_at = now.saturating_sub(1_800);
+        let expires_at = now.saturating_sub(900);
+        anyhow::ensure!(directory.remember(address, discovery::ANNOUNCEMENT_TTL_SECS));
+        anyhow::ensure!(directory.mark_room_trusted(peer_id));
+        anyhow::ensure!(directory.set_room_authorization(
+            peer_id,
+            room_id,
+            "@cached-peer:example.org",
+            issued_at,
+            expires_at,
+            &["kad".to_owned(), "file-transfer".to_owned()],
+        ));
+        anyhow::ensure!(directory.set_active_room_id(Some(room_id)));
+        directory.save().await
+    }
+
     async fn wait_for_test_listener(port: u16) -> Result<()> {
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
@@ -10539,6 +10718,123 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }).await.context("verified download did not enter the automatic seed catalogue")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn offline_cached_membership_keeps_peer_links_and_live_seed_inventory_after_lease_expiry() -> Result<()> {
+        let root = std::env::temp_dir()
+            .join(format!("thematrix-offline-room-inventory-{}", uuid::Uuid::new_v4()));
+        let provider_data = root.join("provider-data");
+        let receiver_data = root.join("receiver-data");
+        let provider_downloads = root.join("provider-downloads");
+        let receiver_downloads = root.join("receiver-downloads");
+        for directory in [&provider_data, &receiver_data, &provider_downloads, &receiver_downloads] {
+            tokio::fs::create_dir_all(directory).await?;
+        }
+
+        let provider_port = available_test_port();
+        let mut receiver_port = available_test_port();
+        while receiver_port == provider_port {
+            receiver_port = available_test_port();
+        }
+        let provider_id = load_or_create_identity(&provider_data).await?.public().to_peer_id();
+        let receiver_id = load_or_create_identity(&receiver_data).await?.public().to_peer_id();
+        let provider_address = format!("/ip4/127.0.0.1/tcp/{provider_port}/p2p/{provider_id}");
+        let receiver_address = format!("/ip4/127.0.0.1/tcp/{receiver_port}/p2p/{receiver_id}");
+        let room_id = "!cached-offline-room:example.org";
+
+        // Both peers have a previously verified identity for the same room, but
+        // the signed 15-minute announcement has already expired. Offline mode
+        // must keep this one cached room usable until Matrix can reconcile it.
+        cache_expired_room_peer(
+            &provider_data, &receiver_id.to_string(), &receiver_address, room_id,
+        ).await?;
+        cache_expired_room_peer(
+            &receiver_data, &provider_id.to_string(), &provider_address, room_id,
+        ).await?;
+
+        let provider = start_offline_test_worker(
+            provider_port, provider_data.clone(), provider_downloads,
+        ).await?;
+        let receiver = match start_offline_test_worker(
+            receiver_port, receiver_data.clone(), receiver_downloads,
+        ).await {
+            Ok(handle) => handle,
+            Err(error) => {
+                let _ = provider.shutdown().await;
+                return Err(error);
+            }
+        };
+
+        let test_result: Result<()> = async {
+            wait_for_test_listener(provider_port).await?;
+            wait_for_test_listener(receiver_port).await?;
+            wait_for_test_peer(&provider, &receiver_id.to_string()).await?;
+            wait_for_test_peer(&receiver, &provider_id.to_string()).await?;
+
+            let provider_directory = PeerDirectory::load(&provider_data).await?;
+            anyhow::ensure!(
+                !provider_directory.is_room_authorized(&receiver_id.to_string(), room_id, unix_time()),
+                "fixture must exercise an expired signed lease"
+            );
+            anyhow::ensure!(
+                provider_directory.is_cached_room_member(&receiver_id.to_string(), room_id),
+                "the previously verified selected-room member must remain authorized offline"
+            );
+
+            let plaintext = b"hello";
+            let digest = hex::encode(sha2::Sha256::digest(plaintext));
+            let mut offer = seed_offer("offline-live-room-seed", &digest);
+            offer.origin_room_id = Some(room_id.to_owned());
+            let source_path = provider_data.join("offline-seed-source.bin");
+            tokio::fs::write(&source_path, plaintext).await?;
+            let snapshot = transfer::create_downloaded_provider_snapshot(
+                &provider_data, &offer, &source_path,
+            ).await?;
+            provider.advertise_file(offer.clone(), snapshot).await?;
+
+            let receiver_errors = receiver.subscribe_errors();
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    let inventory = receiver.room_seed_inventory();
+                    if inventory.iter().any(|entry| {
+                        entry.offer.transfer_id == offer.transfer_id
+                            && entry.provider_peer_ids.contains(&provider_id.to_string())
+                    }) {
+                        break Ok::<(), anyhow::Error>(());
+                    }
+                    if let Some(error) = receiver_errors.borrow().clone() {
+                        break Err(anyhow::anyhow!("receiver DHT worker stopped: {error}"));
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }).await.context("offline peer did not receive the live seed inventory")??;
+
+            // Stay connected past the reconnect timer interval. The inventory
+            // request must not be treated as a temporary probe that disconnects
+            // the authorized peer immediately after returning its catalogue.
+            let until = Instant::now() + Duration::from_secs(7);
+            while Instant::now() < until {
+                anyhow::ensure!(
+                    provider.connected_peer_ids().contains(&receiver_id.to_string()),
+                    "provider lost its authorized offline room connection after inventory probing"
+                );
+                anyhow::ensure!(
+                    receiver.connected_peer_ids().contains(&provider_id.to_string()),
+                    "receiver lost its authorized offline room connection after inventory probing"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Ok(())
+        }.await;
+
+        let provider_shutdown = provider.shutdown().await;
+        let receiver_shutdown = receiver.shutdown().await;
+        tokio::fs::remove_dir_all(&root).await?;
+        test_result?;
+        provider_shutdown?;
+        receiver_shutdown?;
         Ok(())
     }
 
@@ -10776,6 +11072,62 @@ mod tests {
             &peer_id, &historical_offer, false, &room_peers, &directory,
         ), "local blocks reject file requests regardless of offline room membership");
         let _ = tokio::fs::remove_dir_all(directory_path).await;
+    }
+
+    #[test]
+    fn prearmed_relay_reservations_and_circuits_follow_the_runtime_mode_gate() {
+        let enabled = Arc::new(AtomicBool::new(false));
+        let mut config = relay_server_config(true, enabled.clone());
+        let peer = libp2p::PeerId::random();
+        let address = "/ip4/127.0.0.1/tcp/4001".parse::<Multiaddr>().unwrap();
+        let now = Instant::now();
+
+        assert!(
+            !config.reservation_rate_limiters.last_mut().unwrap()
+                .try_next(peer, &address, now),
+            "pre-armed relay capacity must reject reservation requests while the mode gate is off"
+        );
+        assert!(
+            !config.circuit_src_rate_limiters.last_mut().unwrap()
+                .try_next(peer, &address, now),
+            "pre-armed relay capacity must reject circuit requests while the mode gate is off"
+        );
+
+        enabled.store(true, Ordering::Release);
+        assert!(
+            config.reservation_rate_limiters.last_mut().unwrap()
+                .try_next(peer, &address, Instant::now()),
+            "the same live behaviour should accept reservations after offline mode enables it"
+        );
+        assert!(
+            config.circuit_src_rate_limiters.last_mut().unwrap()
+                .try_next(peer, &address, Instant::now()),
+            "the same live behaviour should accept circuits after offline mode enables it"
+        );
+    }
+
+    #[test]
+    fn identify_relay_capability_requires_the_circuit_relay_hop_protocol() {
+        assert!(identify_protocols_support_relay(&[
+            relay::HOP_PROTOCOL_NAME,
+        ]));
+        assert!(!identify_protocols_support_relay(&[
+            StreamProtocol::new("/thematrix/file-transfer/3"),
+        ]));
+    }
+
+    #[test]
+    fn live_inventory_does_not_wait_for_kademlia_provider_publication() {
+        let offer = seed_offer("direct-inventory-before-kad", &"f".repeat(64));
+        let provided_files = HashMap::from([(
+            offer.transfer_id.clone(),
+            SharedFile {
+                offer: offer.clone(),
+                path: PathBuf::from("unpublished.snapshot"),
+                download_path: None,
+            },
+        )]);
+        assert_eq!(live_seed_offers(&provided_files).len(), 1);
     }
 
     #[test]

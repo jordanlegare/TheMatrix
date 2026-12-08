@@ -37,15 +37,23 @@ fn main() -> anyhow::Result<()> {
     }
 
     let mut launch_tui = false;
+    let mut launch_offline_service = false;
     for argument in std::env::args().skip(1) {
         match argument.as_str() {
             "--tui" => launch_tui = true,
+            "--offline-service" => launch_offline_service = true,
             "--help" | "-h" => {
-                println!("TheMatrix {}\n\nUsage: thematrix [--tui]\n\n  (no switch)  Launch the Iced desktop application\n  --tui        Launch the Ratatui terminal chat interface\n", env!("CARGO_PKG_VERSION"));
+                println!(
+                    "TheMatrix {}\n\nUsage: thematrix [--tui | --offline-service]\n\n  (no switch)       Launch the Iced desktop application\n  --tui             Launch the Ratatui terminal chat interface\n  --offline-service Run the cached offline P2P swarm without a UI until Ctrl+C\n",
+                    env!("CARGO_PKG_VERSION")
+                );
                 return Ok(());
             }
             unknown => anyhow::bail!("unknown argument {unknown:?}; use --help for usage"),
         }
+    }
+    if launch_tui && launch_offline_service {
+        anyhow::bail!("--tui and --offline-service are mutually exclusive");
     }
 
     // Load the documented executable-adjacent file before constructing any
@@ -86,6 +94,15 @@ fn main() -> anyhow::Result<()> {
             .try_init();
     }
 
+    if launch_offline_service {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .context("create Tokio runtime for headless offline P2P service")?;
+        runtime.block_on(run_offline_service())?;
+        return Ok(());
+    }
+
     if launch_tui {
         #[cfg(feature = "tui")]
         {
@@ -114,6 +131,38 @@ fn main() -> anyhow::Result<()> {
     {
         anyhow::bail!("this build has no desktop frontend; pass --tui or rebuild with --features desktop")
     }
+}
+
+
+/// Run only the production offline DHT worker. The persisted peer directory,
+/// selected-room identity, provider snapshots, and automatic reseeding survive
+/// process restarts; SIGINT performs a graceful worker shutdown.
+async fn run_offline_service() -> anyhow::Result<()> {
+    let data_dir = dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("thematrix");
+    let relay_enabled = config::current().relay.offline_server_enabled;
+    let handle = dht::start_offline(
+        config::current().network.listen_port,
+        data_dir,
+        relay_enabled,
+    )
+    .await
+    .context("start cached offline P2P service")?;
+
+    eprintln!(
+        "TheMatrix offline P2P service running. Peer ID: {}. Cached room: {}. Relay server: {}. Press Ctrl+C to stop.",
+        handle.local_peer_id(),
+        handle.active_room_id().as_deref().unwrap_or("(no cached room)"),
+        if relay_enabled { "enabled" } else { "disabled" },
+    );
+    tokio::signal::ctrl_c()
+        .await
+        .context("wait for Ctrl+C while offline P2P service is running")?;
+    handle.shutdown()
+        .await
+        .context("gracefully stop offline P2P service")?;
+    Ok(())
 }
 
 #[cfg(feature = "process-test")]

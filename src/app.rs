@@ -117,6 +117,7 @@ pub enum Message {
     ChatDraftChanged(String),
     Connect,
     StartOfflineP2p,
+    DhtDetached(Result<(), String>),
     DhtAttached(Result<(), String>),
     RoomPeerAnnouncementPublished(Result<(), String>),
     Connected(Result<MatrixController, String>),
@@ -915,8 +916,22 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         Message::BootstrapAddressCopyFieldChanged(value) => state.bootstrap_address_copy_field = value,
         Message::ChatDraftChanged(value) => state.chat_draft = value,
         Message::StartOfflineP2p => {
-            if state.dht.is_some() || state.dht_starting {
+            if state.dht_starting || state.dht_attaching || state.busy {
                 return Task::none();
+            }
+            if state.dht_offline {
+                state.set_status("Offline P2P is already active; cached room peers and seeds remain available.".to_owned());
+                return Task::none();
+            }
+            if let Some(dht) = state.dht.clone() {
+                state.busy = true;
+                state.set_status("Pausing Matrix synchronization and retaining the current P2P swarm…".to_owned());
+                return Task::perform(
+                    async move {
+                        dht.detach_matrix().await.map_err(|error| format!("{error:#}"))
+                    },
+                    Message::DhtDetached,
+                );
             }
             state.dht_starting = true;
             state.dht_offline = true;
@@ -1236,6 +1251,29 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 state.set_status(format!(
                     "The room switched, but the local libp2p peer announcement could not be refreshed: {error}"
                 ));
+            }
+        }
+        Message::DhtDetached(result) => {
+            // The DHT command detaches Matrix even when its store-pause cleanup
+            // reports a warning. The existing P2P worker is intentionally kept.
+            state.busy = false;
+            state.dht_offline = true;
+            state.matrix = None;
+            state.room_events = None;
+            state.matrix_transfer_updates = None;
+            // Keep the last room roster, timeline and offers visible as a
+            // read-only offline snapshot until Matrix reconnects and reconciles.
+            state.set_status(match result {
+                Ok(()) => "Offline P2P is active. The existing swarm, connections, cached room authorization, relay reservations, and seeds were retained.".to_owned(),
+                Err(error) => format!("Offline P2P is active and the existing swarm was retained, but Matrix cleanup reported: {error}"),
+            });
+            if let Some(dht) = state.dht.clone() {
+                return Task::perform(
+                    async move {
+                        dht.refresh_room_seed_inventory().await.map_err(|error| format!("{error:#}"))
+                    },
+                    Message::RoomSeedInventoryRefreshFinished,
+                );
             }
         }
         Message::DhtAttached(result) => {
@@ -1802,7 +1840,7 @@ fn login_view(state: &App) -> Element<'_, Message> {
                         .then_some(Message::RelayModeChanged as fn(bool) -> Message),
                 ),
             text(if state.dht_offline {
-                "Offline relay serving is controlled by relay.offline_server_enabled in config.toml (true by default). While Matrix is unavailable, the relay admits unexpired peers with a previously verified room announcement or an explicitly trusted bootstrap."
+                "Offline relay capacity is controlled by relay.offline_server_enabled in config.toml (true by default). Offline mode keeps previously verified members of the last selected room authorized beyond their signed announcement lease; local blocks still apply until Matrix reconnects and reconciles membership."
             } else if state.dht.is_some() || state.dht_starting {
                 "Matrix-connected relay mode is fixed while the P2P worker is running. Restart P2P to change it."
             } else {
@@ -2088,6 +2126,16 @@ fn chat_view(state: &App) -> Element<'_, Message> {
             .on_press_maybe((!state.busy && !state.chat_draft.trim().is_empty()).then_some(Message::SendChat)),
         button("Downloads").on_press(Message::OpenDownloads),
         button("Network").on_press(Message::OpenNetwork),
+        button(if state.dht_offline {
+            "Offline P2P active"
+        } else {
+            "Disconnect Matrix · keep P2P running"
+        })
+        .on_press_maybe(
+            (state.dht.is_some() && !state.dht_offline && state.matrix.is_some()
+                && !state.busy && !state.dht_starting && !state.dht_attaching)
+                .then_some(Message::StartOfflineP2p),
+        ),
         button("!").on_press(Message::OpenLog),
     ]
     .spacing(8);
@@ -2471,6 +2519,9 @@ fn network_view(state: &App) -> Element<'_, Message> {
                 text(relay_status).size(11),
             ].spacing(3),
             space().width(Length::Fill),
+            button(if state.dht_offline { "Offline P2P active" } else { "Switch to offline P2P" })
+                .on_press_maybe((state.dht.is_some() && !state.dht_offline && !state.busy && !state.dht_attaching)
+                    .then_some(Message::StartOfflineP2p)),
             button("Close").on_press(Message::CloseNetwork),
         ],
         text("Your advertised bootstrap address · select and copy").size(12),

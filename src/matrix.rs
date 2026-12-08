@@ -960,6 +960,31 @@ impl MatrixController {
         Ok(())
     }
 
+    /// Stop Matrix synchronization without leaving the encrypted room. Offline P2P
+    /// keeps the room's previously verified peer directory; membership is reconciled
+    /// the next time this account reconnects to Matrix.
+    pub async fn pause_for_offline(&self) -> Result<()> {
+        self.clear_dht_announcement_targets();
+        let mut errors = Vec::new();
+        if let Err(error) = self.stop_sync_loop().await {
+            errors.push(format!("Matrix sync shutdown: {error:#}"));
+        }
+        if let Err(error) = self.stop_room_key_worker().await {
+            errors.push(format!("Matrix room-key worker shutdown: {error:#}"));
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(8), self.client.pause()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => errors.push(format!("Matrix store pause: {error}")),
+            Err(_) => errors.push("timed out pausing the Matrix client stores".to_owned()),
+        }
+        if errors.is_empty() {
+            info!("Matrix session paused without leaving the selected encrypted room; offline P2P retains its cached authorization");
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!(errors.join("; ")))
+        }
+    }
+
     pub async fn leave_room_with_notice(&self) -> Result<()> {
         let room_id = self.room_id
             .read()

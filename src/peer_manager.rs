@@ -91,6 +91,15 @@ impl PeerDirectory {
   record.capabilities=capabilities.iter().take(16).cloned().collect();
   true
  }
+ /// Whether the last Matrix-verified room announcement advertised a capability.
+ /// The value is historical while offline; live protocol support is still checked
+ /// through Identify before a cached peer is used as an upstream relay.
+ pub fn supports_capability(&self,id:&str,capability:&str)->bool{
+  self.records.get(id).is_some_and(|record|{
+   record.trust!=TrustLevel::Blocked
+    && record.capabilities.iter().any(|known|known==capability)
+  })
+ }
  pub fn is_room_authorized(&self,id:&str,room_id:&str,now:u64)->bool{
   if self.active_room_id.as_deref()!=Some(room_id){return false;}
   self.is_cached_room_member(id,room_id)
@@ -235,20 +244,23 @@ impl PeerDirectory {
   )->Vec<String>{
    if peer_limit==0{return Vec::new();}
    let active_room=self.active_room_id.as_deref();
-   let mut candidates=Vec::new();
-   let mut selected=0usize;
-   for record in self.records.values(){
+   // Select the least-recently-connected eligible peers first. HashMap iteration
+   // order is intentionally not used here: on a large room it could repeatedly
+   // fill the bounded working set with the same arbitrary subset and starve the
+   // remaining cached peers from inventory refresh and provider discovery.
+   let mut eligible=self.records.values().filter(|record|{
     let route_expired=record.is_expired(now);
     let cached_room_route=allow_expired_cached_room
      && active_room.is_some_and(|room|self.is_cached_room_member(&record.peer_id,room));
-    if excluded.contains(&record.peer_id)
-     || !(record.trust==TrustLevel::Trusted||!route_expired||cached_room_route)
-     || !record.retry_ready(now) || record.addresses.is_empty(){continue;}
-    candidates.extend(record.addresses.iter().cloned());
-    selected+=1;
-    if selected>=peer_limit{break;}
-   }
-   candidates
+    !excluded.contains(&record.peer_id)
+     && (record.trust==TrustLevel::Trusted||!route_expired||cached_room_route)
+     && record.retry_ready(now) && !record.addresses.is_empty()
+   }).collect::<Vec<_>>();
+   eligible.sort_by_key(|record|{
+    (record.last_connected.unwrap_or(0),record.last_seen,record.peer_id.clone())
+   });
+   eligible.into_iter().take(peer_limit)
+    .flat_map(|record|record.addresses.iter().cloned()).collect()
   }
  pub fn expire(&mut self,now:u64,retain_cached_room_members:bool)->usize{
   let n=self.records.len();
@@ -305,6 +317,22 @@ pub fn retry_delay(failures:u32)->Duration{let e=failures.saturating_sub(1).min(
  assert!(d.set_trust(&peers[1],TrustLevel::Blocked));
  assert_eq!(d.retry_candidates(unix_time(),10).len(),2);
 }
+#[test]fn reconnect_candidates_rotate_by_least_recent_connection_not_hashmap_order(){
+ let mut directory=PeerDirectory{path:PathBuf::from("unused"),records:HashMap::new(),active_room_id:None};
+ let peers=(0..3).map(|_|libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string()).collect::<Vec<_>>();
+ let mut addresses=HashMap::new();
+ for (index,peer) in peers.iter().enumerate(){
+  let address=format!("/ip4/203.0.113.{}/tcp/4001/p2p/{peer}",20+index);
+  assert!(directory.remember(&address,600));
+  addresses.insert(peer.clone(),address);
+ }
+ directory.records.get_mut(&peers[0]).unwrap().last_connected=Some(300);
+ directory.records.get_mut(&peers[1]).unwrap().last_connected=Some(100);
+ directory.records.get_mut(&peers[2]).unwrap().last_connected=None;
+ let selected=directory.retry_candidates_excluding(unix_time(),2,&HashSet::new());
+ assert_eq!(selected,vec![addresses[&peers[2]].clone(),addresses[&peers[1]].clone()]);
+}
+
 #[test]fn reconnect_batch_excludes_connected_peers_before_applying_limit(){
   let mut directory=PeerDirectory{path:PathBuf::from("unused"),records:HashMap::new(),active_room_id:None};
   let peers=(0..3).map(|_|libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string()).collect::<Vec<_>>();
@@ -491,6 +519,23 @@ pub fn retry_delay(failures:u32)->Duration{let e=failures.saturating_sub(1).min(
  assert_eq!(d.retry_candidates(unix_time(),10),vec![address]);
 }
 }
+#[test]fn cached_relay_capability_is_taken_from_the_signed_room_record_and_blocks_win(){
+ let mut directory=PeerDirectory{path:PathBuf::from("unused"),records:HashMap::new(),active_room_id:None};
+ let key=libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string();
+ let address=format!("/ip4/203.0.113.11/tcp/4001/p2p/{key}");
+ let room="!relay-capability:example.org";
+ let now=unix_time();
+ assert!(directory.remember(&address,600));
+ assert!(directory.mark_room_trusted(&key));
+ assert!(directory.set_room_authorization(
+  &key,room,"@relay:example.org",now,now.saturating_add(600),&["kad".into(),"relay".into()],
+ ));
+ assert!(directory.supports_capability(&key,"relay"));
+ assert!(!directory.supports_capability(&key,"file-transfer"));
+ assert!(directory.remember_block(&key));
+ assert!(!directory.supports_capability(&key,"relay"));
+}
+
 #[test]fn cached_room_authorization_is_room_scoped_and_expires_at_the_signed_lease(){
  let mut directory=PeerDirectory{path:PathBuf::from("unused"),records:HashMap::new(),active_room_id:None};
  let key=libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string();
