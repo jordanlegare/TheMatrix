@@ -178,6 +178,8 @@ struct TuiApp {
     dht: Option<DhtHandle>,
     dht_offline: bool,
     room_updates: Option<broadcast::Receiver<RoomUpdate>>,
+    matrix_transfer_updates: Option<broadcast::Receiver<TransferProgress>>,
+    dht_transfer_updates: Option<broadcast::Receiver<TransferProgress>>,
     bootstrap_address_updates: Option<watch::Receiver<Option<String>>>,
     download_updates: Option<broadcast::Receiver<String>>,
     local_bootstrap_address: String,
@@ -234,6 +236,8 @@ impl Default for TuiApp {
             dht: None,
             dht_offline: false,
             room_updates: None,
+            matrix_transfer_updates: None,
+            dht_transfer_updates: None,
             bootstrap_address_updates: None,
             download_updates: None,
             local_bootstrap_address: String::new(),
@@ -805,6 +809,10 @@ impl TuiApp {
         self.password.clear();
         self.auto_download = controller.auto_download_enabled();
         self.room_updates = Some(controller.subscribe_room_updates());
+        self.matrix_transfer_updates = Some(controller.subscribe_transfer_updates());
+        for (_, progress) in controller.transfer_status_snapshot() {
+            self.upsert_transfer(progress);
+        }
         self.set_status(format!("Connected as {}. Create or join an encrypted room.", controller.user_id()));
         self.matrix = Some(controller);
         self.screen = Screen::RoomPicker;
@@ -899,6 +907,10 @@ impl TuiApp {
         self.bootstrap_address_updates = Some(handle.subscribe_bootstrap_address());
         self.download_updates = Some(handle.subscribe_download_updates());
         self.remote_recipient_updates = Some(handle.subscribe_remote_recipient_progress());
+        self.dht_transfer_updates = Some(handle.subscribe_transfer_updates());
+        for (_, progress) in handle.transfer_status_snapshot() {
+            self.upsert_transfer(progress);
+        }
         self.dht = Some(handle);
         self.dht_error_reported = false;
     }
@@ -1126,7 +1138,21 @@ impl TuiApp {
         let enabled = !self.auto_download;
         controller.set_auto_download(enabled).await.context("save automatic-download preference")?;
         self.auto_download = enabled;
-        self.set_status(format!("Automatic downloads {}.", if enabled { "enabled" } else { "disabled" }));
+
+        if enabled {
+            // Replaying the selected room after enabling auto-download routes
+            // existing offers into the DHT worker as well as future offers.
+            let snapshot = controller.room_snapshot().await
+                .context("replay existing room file offers for automatic downloads")?;
+            self.room_members = snapshot.members;
+            self.room_offers = snapshot.offers;
+            for entry in snapshot.timeline {
+                self.append_timeline(entry);
+            }
+            self.set_status("Automatic downloads enabled; existing room offers were queued for provider discovery.");
+        } else {
+            self.set_status("Automatic downloads disabled. Incoming Matrix file packets will be ignored.");
+        }
         Ok(())
     }
 
@@ -1212,17 +1238,36 @@ impl TuiApp {
             for entry in snapshot.timeline { self.append_timeline(entry); }
         }
 
-        self.refresh_dht_snapshots();
-        if let Some(matrix) = self.matrix.as_ref() {
+        // Matrix packets and P2P chunks publish through separate transfer hubs.
+        // Subscribe to both so the terminal UI can report automatic Matrix
+        // fallback downloads and user-requested libp2p downloads in real time.
+        let (matrix_progress, matrix_lagged) =
+            drain_transfer_updates(&mut self.matrix_transfer_updates);
+        for progress in matrix_progress {
+            self.upsert_transfer(progress);
+        }
+        if matrix_lagged
+            && let Some(matrix) = self.matrix.clone()
+        {
             for (_, progress) in matrix.transfer_status_snapshot() {
                 self.upsert_transfer(progress);
             }
         }
-        if let Some(dht) = self.dht.as_ref() {
+
+        let (dht_progress, dht_lagged) =
+            drain_transfer_updates(&mut self.dht_transfer_updates);
+        for progress in dht_progress {
+            self.upsert_transfer(progress);
+        }
+        if dht_lagged
+            && let Some(dht) = self.dht.clone()
+        {
             for (_, progress) in dht.transfer_status_snapshot() {
                 self.upsert_transfer(progress);
             }
         }
+
+        self.refresh_dht_snapshots();
         if let Some(address) = self.bootstrap_address_updates.as_ref().and_then(|receiver| receiver.borrow().clone()) {
             if self.local_bootstrap_address != address {
                 self.local_bootstrap_address = address.clone();
@@ -1884,6 +1929,27 @@ fn app_data_dir() -> PathBuf {
         .join("thematrix")
 }
 
+fn drain_transfer_updates(
+    receiver: &mut Option<broadcast::Receiver<TransferProgress>>,
+) -> (Vec<TransferProgress>, bool) {
+    let Some(receiver) = receiver.as_mut() else {
+        return (Vec::new(), false);
+    };
+    let mut updates = Vec::new();
+    let mut lagged = false;
+    loop {
+        match receiver.try_recv() {
+            Ok(update) => updates.push(update),
+            Err(broadcast::error::TryRecvError::Lagged(_)) => lagged = true,
+            Err(
+                broadcast::error::TryRecvError::Empty
+                | broadcast::error::TryRecvError::Closed,
+            ) => break,
+        }
+    }
+    (updates, lagged)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1955,6 +2021,31 @@ mod tests {
         assert_eq!(next_completion_index(Some(1), 2, false), 0);
         assert_eq!(next_completion_index(Some(0), 2, true), 1);
         assert_eq!(next_completion_index(Some(1), 2, true), 0);
+    }
+
+    #[test]
+    fn transfer_update_stream_reports_lag_and_keeps_newest_updates() {
+        let (sender, receiver) = broadcast::channel(1);
+        let progress = |transfer_id: &str, phase| TransferProgress {
+            transfer_id: transfer_id.to_owned(),
+            origin_room_id: None,
+            filename: format!("{transfer_id}.bin"),
+            direction: TransferDirection::Incoming,
+            phase,
+            completed_bytes: 0,
+            total_bytes: 1,
+            provider_count: None,
+            sha256: None,
+        };
+        sender.send(progress("first", crate::transfer::TransferPhase::Preparing)).unwrap();
+        sender.send(progress("second", crate::transfer::TransferPhase::Transferring)).unwrap();
+
+        let mut receiver = Some(receiver);
+        let (updates, lagged) = drain_transfer_updates(&mut receiver);
+
+        assert!(lagged);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].transfer_id, "second");
     }
 
     #[test]
