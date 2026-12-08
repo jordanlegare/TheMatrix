@@ -6,6 +6,10 @@ on:
     paths:
       - "Cargo.toml"
       - ".github/workflows/release.yml"
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - ".github/workflows/release.yml"
   workflow_dispatch:
 
 permissions:
@@ -118,6 +122,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
+    if: github.event_name != 'pull_request'
     needs: [release-metadata, build]
     runs-on: ubuntu-latest
     permissions:
