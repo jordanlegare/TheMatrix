@@ -64,7 +64,8 @@ impl RelayLoad {
             if maximum == 0 {
                 10_000
             } else {
-                active.saturating_mul(10_000).checked_div(maximum).unwrap_or(10_000).min(10_000)
+                (u64::from(active).saturating_mul(10_000) / u64::from(maximum))
+                    .min(10_000) as u32
             }
         };
         let reservations = utilisation(self.active_reservations, self.max_reservations);
