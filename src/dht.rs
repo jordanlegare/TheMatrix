@@ -381,7 +381,12 @@ enum Command {
     DiscoverProviders { offer: FileOffer },
     RefreshRoomSeedInventory,
     DownloadOffer { offer: FileOffer, attempt: u8, manual: bool },
-    DownloadOfferFromRoomPeers { offer: FileOffer, provider_peer_ids: Vec<String> },
+    DownloadOfferFromRoomPeers {
+        offer: FileOffer,
+        room_id: String,
+        provider_peer_ids: Vec<String>,
+        completed: oneshot::Sender<Result<()>>,
+    },
     CancelDownload { transfer_id: String, completed: oneshot::Sender<Result<bool>> },
     AddBootstrap(String),
     AddCachedBootstrap(String),
@@ -525,18 +530,29 @@ impl DhtHandle {
         }).await.context("DHT worker is not running while starting a download")
     }
 
-    /// Download a live room seed directly from the peers that advertised it.
-    /// Each provider is revalidated against the active Matrix room by the worker.
+    /// Download a live room seed from peers advertising it in the current room.
+    /// The offer's historical origin room is replaced with the current room as
+    /// local transfer context; this field is not part of the encrypted manifest.
+    /// Every provider is revalidated against live membership and block state.
     pub async fn download_offer_from_room_peers(
         &self,
-        offer: FileOffer,
+        mut offer: FileOffer,
+        room_id: String,
         provider_peer_ids: Vec<String>,
     ) -> Result<()> {
         transfer::validate_file_offer(&offer)?;
+        if room_id.trim().is_empty() {
+            bail!("a current Matrix room is required to download a live room seed");
+        }
+        offer.origin_room_id = Some(room_id.clone());
+        let (completed, result) = oneshot::channel();
         self.commands.send(Command::DownloadOfferFromRoomPeers {
             offer,
+            room_id,
             provider_peer_ids,
-        }).await.context("DHT worker is not running while starting a room-seed download")
+            completed,
+        }).await.context("DHT worker is not running while starting a room-seed download")?;
+        result.await.context("DHT worker stopped before validating the current room seed")?
     }
 
     /// Cancel an active or queued P2P download. Authenticated v3 resume data is retained.
@@ -1168,6 +1184,30 @@ fn should_admit_cached_peer_at_startup(
 ) -> bool {
     !is_blocked
         && (explicit_bootstrap || (!matrix_attached && !relay_member_gate && !is_expired))
+}
+
+fn authorize_room_seed_providers(
+    requested_room_id: &str,
+    active_room_id: Option<&str>,
+    provider_peer_ids: &[String],
+    active_room_peer_ids: &HashSet<libp2p::PeerId>,
+    blocked_peer_ids: &HashSet<String>,
+) -> Result<HashSet<libp2p::PeerId>> {
+    if active_room_id != Some(requested_room_id) {
+        bail!("the selected live seed was advertised in a different or inactive Matrix room");
+    }
+
+    let providers = provider_peer_ids.iter()
+        .filter_map(|peer_text| peer_text.parse::<libp2p::PeerId>().ok())
+        .filter(|peer_id| {
+            active_room_peer_ids.contains(peer_id)
+                && !blocked_peer_ids.contains(&peer_id.to_string())
+        })
+        .collect::<HashSet<_>>();
+    if providers.is_empty() {
+        bail!("none of this live seed's advertising peers are still authorized in the current room");
+    }
+    Ok(providers)
 }
 
 fn peer_is_allowed_in_active_overlay(
@@ -2212,7 +2252,7 @@ async fn run_node(
         (FileOffer, HashSet<libp2p::PeerId>),
     > = HashMap::new();
     // Live room seed providers are kept only for the active-room download attempt.
-    let mut room_seed_providers_by_transfer = HashMap::<String, HashSet<libp2p::PeerId>>::new();
+    let mut room_seed_providers_by_transfer = HashMap::<String, (String, HashSet<libp2p::PeerId>)>::new();
     let mut downloads: HashMap<String, DownloadState> = HashMap::new();
     // Explicit cancellation suppresses automatic replay/retry of the same offer;
     // a user-initiated retry clears this marker.
@@ -3450,33 +3490,36 @@ async fn run_node(
                         );
                         pending_discovery_queries.insert(query, (offer, HashSet::new()));
                     }
-                    Command::DownloadOfferFromRoomPeers { offer, provider_peer_ids } => {
-                        let mut authorized_providers = HashSet::new();
-                        if matrix.is_some() {
-                            for peer_text in provider_peer_ids {
-                                let Ok(peer_id) = peer_text.parse::<libp2p::PeerId>() else {
-                                    continue;
-                                };
-                                if active_room_peer_ids.contains(&peer_id)
-                                    && !peer_directory.is_blocked(&peer_id.to_string())
-                                {
-                                    authorized_providers.insert(peer_id);
-                                }
-                            }
-                        }
-                        if !authorized_providers.is_empty() {
+                    Command::DownloadOfferFromRoomPeers {
+                        mut offer,
+                        room_id,
+                        provider_peer_ids,
+                        completed,
+                    } => {
+                        let blocked_peer_ids = peer_directory.blocked_peer_ids();
+                        let result = authorize_room_seed_providers(
+                            &room_id,
+                            active_room_id.as_deref(),
+                            &provider_peer_ids,
+                            &active_room_peer_ids,
+                            &blocked_peer_ids,
+                        ).and_then(|authorized_providers| {
+                            offer.origin_room_id = Some(room_id.clone());
                             room_seed_providers_by_transfer.insert(
                                 offer.transfer_id.clone(),
-                                authorized_providers,
+                                (room_id, authorized_providers),
                             );
-                        }
-                        if command_sender.send(Command::DownloadOffer {
-                            offer,
-                            attempt: 0,
-                            manual: true,
-                        }).await.is_err() {
-                            warn!("could not enqueue room-seed manual download");
-                        }
+                            Ok(())
+                        });
+                        let result = match result {
+                            Ok(()) => command_sender.send(Command::DownloadOffer {
+                                offer,
+                                attempt: 0,
+                                manual: true,
+                            }).await.context("could not enqueue room-seed download"),
+                            Err(error) => Err(error),
+                        };
+                        let _ = completed.send(result);
                     }
                     Command::DownloadOffer { offer, attempt, manual } => {
                         if cancelled_download_ids.contains(&offer.transfer_id) {
@@ -3838,7 +3881,9 @@ async fn run_node(
                             provider_count: None,
                             sha256: None,
                         });
-                        if let Some(room_providers) = room_seed_providers_by_transfer.get(&offer.transfer_id) {
+                        if let Some((seed_room_id, room_providers)) = room_seed_providers_by_transfer.get(&offer.transfer_id)
+                            && active_room_id.as_deref() == Some(seed_room_id.as_str())
+                        {
                             let direct_providers = room_providers.iter().copied()
                                 .filter(|provider| {
                                     active_room_peer_ids.contains(provider)
@@ -7948,7 +7993,39 @@ mod tests {
     }
 
     #[test]
-    fn live_seed_inventory_lists_registered_files_after_kademlia_publication() {
+    fn room_seed_providers_must_be_current_room_members_and_not_blocked() {
+        let current_peer = libp2p::PeerId::random();
+        let old_room_peer = libp2p::PeerId::random();
+        let blocked_peer = libp2p::PeerId::random();
+        let active_room_peers = HashSet::from([current_peer, blocked_peer]);
+        let blocked = HashSet::from([blocked_peer.to_string()]);
+        let requested = vec![
+            current_peer.to_string(),
+            old_room_peer.to_string(),
+            blocked_peer.to_string(),
+            "not-a-peer-id".to_owned(),
+        ];
+
+        let authorized = authorize_room_seed_providers(
+            "!current:example.org",
+            Some("!current:example.org"),
+            &requested,
+            &active_room_peers,
+            &blocked,
+        ).expect("one current room seeder should be authorized");
+        assert_eq!(authorized, HashSet::from([current_peer]));
+
+        assert!(authorize_room_seed_providers(
+            "!previous:example.org",
+            Some("!current:example.org"),
+            &requested,
+            &active_room_peers,
+            &blocked,
+        ).is_err());
+    }
+
+    #[test]
+    fn room_seed_inventory_lists_registered_files_after_kademlia_publication() {
         let first = seed_offer("live-unpublished-a", &"a".repeat(64));
         let second = seed_offer("live-unpublished-b", &"b".repeat(64));
         let provided_files = HashMap::from([
