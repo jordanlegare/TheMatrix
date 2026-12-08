@@ -145,23 +145,23 @@ jobs:
         with:
           tag_name: ${{ needs.release-metadata.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: TheMatrix ${{ needs.release-metadata.outputs.version }} — Pre-production
+          name: TheMatrix ${{ needs.release-metadata.outputs.version }}
           prerelease: ${{ needs.release-metadata.outputs.prerelease }}
           draft: false
-          make_latest: false
+          make_latest: true
           overwrite_files: true
           generate_release_notes: true
           body: |
-            **TheMatrix ${{ needs.release-metadata.outputs.version }} — Pre-production**
+            **TheMatrix ${{ needs.release-metadata.outputs.version }} — Production release**
 
             Download the package for your operating system:
 
             - **Linux x86-64:** thematrix-${{ needs.release-metadata.outputs.version }}-linux-x86_64.tar.gz
             - **Windows x86-64:** thematrix-${{ needs.release-metadata.outputs.version }}-windows-x86_64.zip
 
-            SHA256SUMS.txt contains checksums for verifying the downloaded archives.
+            `SHA256SUMS.txt` contains checksums for verifying the downloaded archives.
 
-            This is a pre-production build. Review the README for setup instructions, security limitations, and known network constraints. Keep independent backups of important files.
+            Read the included README for installation, configuration, offline-P2P operation, and security limitations. TheMatrix has not received an independent security audit; keep independent backups of important files.
           files: |
             dist/thematrix-*
             dist/SHA256SUMS.txt
