@@ -1792,7 +1792,7 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
                     || item.provider_peer_ids.iter().any(|peer| app.room_peers.iter().any(|(user, ids)| ids.contains(peer) && user.to_lowercase().contains(&query)))
             }).collect::<Vec<_>>();
             let mut lines = vec![
-                Line::from("Live seed inventory is paginated over authenticated libp2p from peers with current signed authorization for the selected or cached room."),
+                Line::from("Live seed inventory is paginated over authenticated libp2p. Matrix mode requires a current signed lease; offline mode reuses previously verified membership for the cached room. Local blocks always apply."),
                 Line::from(format!("Live seeded files: {} / {} matching", app.seed_inventory.len(), visible.len())),
                 Line::from(format!("Filter: {}", app.swarm_search)),
                 Line::from(format!("Selected seed: {}", short_id(&app.selected_seed))),

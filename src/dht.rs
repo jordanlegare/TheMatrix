@@ -663,8 +663,9 @@ impl DhtHandle {
         self.peer_health.borrow().clone()
     }
 
-    /// Last selected room with locally cached, still-valid signed peer leases.
-    /// This remains available in offline mode until another room is selected.
+    /// Last selected room with locally cached, previously verified peer identities.
+    /// Offline mode can reuse this membership beyond the original signed lease;
+    /// the stored signed expiry is not modified and Matrix reconnect reconciles it.
     pub fn active_room_id(&self) -> Option<String> {
         self.active_room_id.borrow().clone()
     }
@@ -6400,7 +6401,7 @@ async fn run_node(
                                     SeedInventoryResponse {
                                         offers: Vec::new(),
                                         next_cursor: None,
-                                        error: Some("peer has no current signed authorization for the selected room".to_owned()),
+                                        error: Some("peer is blocked or has no verified membership in the selected room cache".to_owned()),
                                     }
                                 };
                                 let _ = swarm.behaviour_mut().seed_inventory.send_response(channel, response);
@@ -6534,7 +6535,7 @@ async fn run_node(
                                         transfer_id: request.transfer_id,
                                         first_chunk: request.first_chunk,
                                         chunks: Vec::new(),
-                                        error: Some("peer is blocked or its signed room authorization has expired".to_owned()),
+                                        error: Some("peer is blocked or is not authorized for this file's room".to_owned()),
                                     }
                                 };
                                 if response.error.is_none() {

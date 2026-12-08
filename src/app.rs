@@ -1814,7 +1814,7 @@ fn login_view(state: &App) -> Element<'_, Message> {
                 .size(13),
             button(if state.dht_starting { "Starting offline P2P…" } else if state.dht.is_some() { "Offline P2P is running" } else { "Start offline P2P" })
                 .on_press_maybe((!state.busy && !state.dht_starting && state.dht.is_none()).then_some(Message::StartOfflineP2p)),
-            text("Offline mode restores the saved P2P identity, cached peers, and provider snapshots without Matrix. Circuit Relay serving is enabled by default for cached peers; the signed room-trust lease still expires, and Matrix reconnect refreshes membership and discovery.")
+            text("Offline mode restores the saved P2P identity, cached room members, and provider snapshots without Matrix. Previously verified membership for the last selected room remains usable offline beyond its original 15-minute announcement lease. Local blocks still apply immediately; Matrix reconnect reconciles room membership.")
                 .size(12),
             button("Network")
                 .on_press_maybe(state.dht.is_some().then_some(Message::OpenNetwork)),
@@ -3375,7 +3375,7 @@ fn swarm_view(state: &App) -> Element<'_, Message> {
             row![
                 column![
                     text("Room swarm downloads").size(25),
-                    text("Live files actually seeded over libp2p by peers with current signed authorization for this room. Offline mode uses the last selected room's cached leases; expired and blocked peers are excluded. Nothing downloads until you select it.").size(11),
+                    text("Live files actually seeded over libp2p by peers authorized for this room. Matrix-connected mode enforces the 15-minute signed lease; offline mode continues using previously verified membership for the last selected room. Local blocks always apply. Nothing downloads until you select it.").size(11),
                     text(format!("Room: {}", state.room_id)).size(10),
                     row![
                         text(format!("{} live seeded files", offers.len())).size(10),
