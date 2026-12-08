@@ -536,6 +536,10 @@ fn relay_can_accept_reservation(
         .is_none_or(|load| load.can_accept_reservation(now))
 }
 
+fn identify_protocols_support_relay(protocols: &[StreamProtocol]) -> bool {
+    protocols.iter().any(|protocol| protocol.as_ref() == relay::HOP_PROTOCOL_NAME)
+}
+
 /// Select an ordered primary and standby set. Current health remains the first
 /// gate; fresh capacity pressure and locally observed path throughput then
 /// improve the choice. Missing/stale telemetry is neutral and never excludes
@@ -5385,23 +5389,28 @@ async fn run_node(
                         let _ = completed.send(result);
                     }
                     Command::DetachMatrix { completed } => {
-                        let result: Result<()> = async {
-                            if let Some(controller) = matrix.take() {
-                                controller.pause_for_offline().await
-                                    .context("could not stop Matrix synchronization before offline P2P transition")?;
-                            }
-                            // An offline-enabled relay was pre-armed in the Swarm
-                            // configuration so this transition does not rebuild the
-                            // network or close existing connections.
-                            relay_server_enabled |= crate::config::current().relay.offline_server_enabled;
-                            relay_server_enabled_state.store(relay_server_enabled, Ordering::Release);
-                            info!(
-                                relay_server_enabled,
-                                active_room = ?active_room_id,
-                                "detached Matrix synchronization; retaining the cached room P2P overlay"
-                            );
-                            Ok(())
-                        }.await;
+                        let mut pause_error = None;
+                        if let Some(controller) = matrix.take()
+                            && let Err(error) = controller.pause_for_offline().await
+                        {
+                            // The DHT worker still detaches from Matrix so it will
+                            // never fall back to a paused client. Surface the cleanup
+                            // warning to the UI after switching the overlay mode.
+                            pause_error = Some(error);
+                        }
+                        // An offline-enabled relay was pre-armed in the Swarm
+                        // configuration so this transition does not rebuild the
+                        // network or close existing connections.
+                        relay_server_enabled |= crate::config::current().relay.offline_server_enabled;
+                        relay_server_enabled_state.store(relay_server_enabled, Ordering::Release);
+                        info!(
+                            relay_server_enabled,
+                            active_room = ?active_room_id,
+                            "detached Matrix synchronization; retaining the cached room P2P overlay"
+                        );
+                        let result = pause_error.map_or(Ok(()), |error| {
+                            Err(error).context("offline P2P is active, but Matrix cleanup reported an error")
+                        });
                         if let Err(error) = &result {
                             warn!(%error, "Matrix-to-offline transition reported a shutdown error");
                         }
@@ -5845,6 +5854,7 @@ async fn run_node(
                                 protocols = ?info.protocols,
                                 "identified remote P2P peer"
                             );
+                            let remote_supports_relay = identify_protocols_support_relay(&info.protocols);
                             if peer_is_allowed_in_active_overlay(
                                 &peer_id, matrix.is_some(), &active_room_peer_ids, &peer_directory,
                             ) {
@@ -5872,6 +5882,60 @@ async fn run_node(
                                 if learned_addresses > 0 {
                                     info!(%peer_id, learned_addresses,
                                         "learned remote listen addresses for Kademlia routing");
+                                }
+                            }
+                                // A direct address alone does not make a peer a
+                                // Circuit Relay v2 server. Confirm the HOP protocol
+                                // through Identify before enrolling it as an upstream
+                                // relay in the offline cached topology.
+                                if remote_supports_relay {
+                                    if let Some(relay_base) = bootstrap_addresses.get(&peer_id)
+                                        .and_then(|addresses| addresses.iter().find(|address| {
+                                            !address.iter().any(|protocol| protocol == Protocol::P2pCircuit)
+                                        }))
+                                        .cloned()
+                                    {
+                                        let relay_address = relay_base.with(Protocol::P2p(peer_id));
+                                        let changed = relay_addresses
+                                            .insert(peer_id, relay_address.clone())
+                                            .is_some_and(|previous| previous != relay_address);
+                                        if changed {
+                                            clear_relay_reservations_for_peer(
+                                                &mut swarm,
+                                                &mut relay_reservation_listeners,
+                                                &mut relay_reservations,
+                                                &mut accepted_relay_reservations,
+                                                &mut active_relay_peer,
+                                                &mut active_relay_address,
+                                                peer_id,
+                                            );
+                                        }
+                                        if !relay_reservations.contains(&peer_id)
+                                            && relay_reservations.len() < relay_client_reservation_limit()
+                                            && relay_can_accept_reservation(&peer_id, &relay_load_by_peer, unix_time())
+                                        {
+                                            match swarm.listen_on(relay_address.with(Protocol::P2pCircuit)) {
+                                                Ok(listener_id) => {
+                                                    relay_reservations.insert(peer_id);
+                                                    relay_reservation_listeners.insert(listener_id, peer_id);
+                                                    info!(%peer_id, "Identify confirmed Circuit Relay v2 HOP support; requesting an upstream reservation");
+                                                }
+                                                Err(error) => warn!(%error, %peer_id, "could not request the identified upstream relay reservation"),
+                                            }
+                                        }
+                                    }
+                                } else if relay_addresses.remove(&peer_id).is_some() {
+                                    relay_load_by_peer.remove(&peer_id);
+                                    clear_relay_reservations_for_peer(
+                                        &mut swarm,
+                                        &mut relay_reservation_listeners,
+                                        &mut relay_reservations,
+                                        &mut accepted_relay_reservations,
+                                        &mut active_relay_peer,
+                                        &mut active_relay_address,
+                                        peer_id,
+                                    );
+                                    info!(%peer_id, "Identify did not advertise Circuit Relay v2 HOP support; removed it from upstream relay candidates");
                                 }
                             }
                             // Identify observations are candidates. AutoNAT, not an IP lookup
@@ -10840,6 +10904,16 @@ mod tests {
             &peer_id, &historical_offer, false, &room_peers, &directory,
         ), "local blocks reject file requests regardless of offline room membership");
         let _ = tokio::fs::remove_dir_all(directory_path).await;
+    }
+
+    #[test]
+    fn identify_relay_capability_requires_the_circuit_relay_hop_protocol() {
+        assert!(identify_protocols_support_relay(&[
+            StreamProtocol::new(relay::HOP_PROTOCOL_NAME),
+        ]));
+        assert!(!identify_protocols_support_relay(&[
+            StreamProtocol::new("/thematrix/file-transfer/3"),
+        ]));
     }
 
     #[test]
