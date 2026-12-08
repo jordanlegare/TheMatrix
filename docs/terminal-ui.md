@@ -37,9 +37,9 @@ The normal default-feature build continues to launch Iced when no switch is supp
 The terminal interface is organized as a chat workspace with contextual action menus:
 
 - `Tab` / `Shift+Tab` cycles Chat, Room, Transfers, Swarm, Network, Activity, and Settings.
-- `Up` / `Down` moves through the current menu.
-- `Page Up` / `Page Down` scrolls the current pane; `Home` returns to the top.
-- `Enter` activates the selected item.
+- `Up` / `Down` moves through the current menu. The selected row remains visible as long menus scroll, including Swarm inventories with hundreds of files.
+- `Page Up` / `Page Down` scrolls the current content pane; `Home` returns to the top.
+- `Enter` activates the selected item. In the Swarm menu, move to a `Seed:` entry and press Enter to select it; then move to `Download selected live seed via P2P` and press Enter to start the manual download.
 - In file/path prompts, `Tab` completes matching paths, shows ambiguous matches, and cycles through them; `Shift+Tab` cycles backwards. Directory matches include a trailing `/`, so another `Tab` completes inside that directory. `~/`, relative paths, absolute paths, spaces, and hidden-file prefixes are supported.
 - `Esc` cancels text entry or a confirmation; `y` confirms and `n` cancels.
 - `Ctrl+C` requests a clean shutdown.
