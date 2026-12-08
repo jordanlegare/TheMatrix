@@ -225,12 +225,24 @@ impl PeerDirectory {
   pub fn retry_candidates_excluding(
    &self,now:u64,peer_limit:usize,excluded:&HashSet<String>,
   )->Vec<String>{
+   self.retry_candidates_excluding_with_cached_room(now,peer_limit,excluded,false)
+  }
+  /// Offline mode may reconnect a cached room member after its generic route
+  /// TTL expires. This does not grant membership by itself: callers still
+  /// re-check the active room binding and local block policy before dialing.
+  pub fn retry_candidates_excluding_with_cached_room(
+   &self,now:u64,peer_limit:usize,excluded:&HashSet<String>,allow_expired_cached_room:bool,
+  )->Vec<String>{
    if peer_limit==0{return Vec::new();}
+   let active_room=self.active_room_id.as_deref();
    let mut candidates=Vec::new();
    let mut selected=0usize;
    for record in self.records.values(){
+    let route_expired=record.is_expired(now);
+    let cached_room_route=allow_expired_cached_room
+     && active_room.is_some_and(|room|self.is_cached_room_member(&record.peer_id,room));
     if excluded.contains(&record.peer_id)
-     || !(record.trust==TrustLevel::Trusted||!record.is_expired(now))
+     || !(record.trust==TrustLevel::Trusted||!route_expired||cached_room_route)
      || !record.retry_ready(now) || record.addresses.is_empty(){continue;}
     candidates.extend(record.addresses.iter().cloned());
     selected+=1;
@@ -538,4 +550,20 @@ pub fn retry_delay(failures:u32)->Duration{let e=failures.saturating_sub(1).min(
  assert!(!d.is_cached_room_member(&key,"!different:example.org"));
  assert!(d.remember_block(&key));
  assert!(!d.is_cached_room_member(&key,"!offline:example.org"));
+}
+
+#[test]fn offline_cached_room_members_remain_retry_candidates_after_route_ttl(){
+ let mut d=PeerDirectory{path:PathBuf::from("unused"),records:HashMap::new(),active_room_id:Some("!offline-retry:example.org".into())};
+ let key=libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string();
+ let address=format!("/ip4/203.0.113.23/tcp/4001/p2p/{key}");
+ let now=unix_time();
+ assert!(d.remember(&address,10));
+ assert!(d.mark_room_trusted(&key));
+ assert!(d.set_room_authorization(
+  &key,"!offline-retry:example.org","@peer:example.org",now,now+900,&["kad".into()]
+ ));
+ assert!(d.retry_candidates_excluding_with_cached_room(now+11,10,&HashSet::new(),false).is_empty());
+ assert_eq!(d.retry_candidates_excluding_with_cached_room(now+11,10,&HashSet::new(),true),vec![address.clone()]);
+ assert!(d.remember_block(&key));
+ assert!(d.retry_candidates_excluding_with_cached_room(now+11,10,&HashSet::new(),true).is_empty());
 }

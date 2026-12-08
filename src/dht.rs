@@ -3130,10 +3130,11 @@ async fn run_node(
                 // one multi-address attempt rather than a retry that repeatedly
                 // gets stuck on the same primary relay.
                 let mut retry_addresses_by_peer = HashMap::<libp2p::PeerId, Vec<Multiaddr>>::new();
-                for address in peer_directory.retry_candidates_excluding(
+                for address in peer_directory.retry_candidates_excluding_with_cached_room(
                     unix_time(),
                     MAX_RECONNECT_PEERS_PER_TICK,
                     &reconnect_exclusions,
+                    matrix.is_none(),
                 ) {
                     let Ok((transport, peer_id)) = split_peer_address(&address) else { continue; };
                     let addresses = retry_addresses_by_peer.entry(peer_id).or_default();
