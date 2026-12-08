@@ -581,11 +581,11 @@ impl TuiApp {
                     let body = std::mem::take(&mut self.input_value);
                     self.input_purpose = None;
                     self.chat_draft.clear();
-                    if !body.trim().is_empty() {
-                        if let Err(error) = self.send_chat(&body).await {
-                            self.chat_draft = body;
-                            self.set_status(format!("Message failed: {error:#}"));
-                        }
+                    if !body.trim().is_empty()
+                        && let Err(error) = self.send_chat(&body).await
+                    {
+                        self.chat_draft = body;
+                        self.set_status(format!("Message failed: {error:#}"));
                     }
                 }
                 KeyCode::Enter => {
@@ -619,10 +619,10 @@ impl TuiApp {
             KeyCode::Home => self.content_scroll = 0,
             KeyCode::Enter => {
                 let items = self.menu_items();
-                if let Some(selected) = items.get(self.menu_index) {
-                    if let Err(error) = self.activate(selected.action.clone()).await {
-                        self.set_status(format!("Action failed: {error:#}"));
-                    }
+                if let Some(selected) = items.get(self.menu_index)
+                    && let Err(error) = self.activate(selected.action.clone()).await
+                {
+                    self.set_status(format!("Action failed: {error:#}"));
                 }
             }
             KeyCode::Esc => {
@@ -1190,9 +1190,8 @@ impl TuiApp {
                     self.room_id = room_id;
                     self.set_status("Automatically accepted a Matrix room invitation; refreshing the active room.");
                     if let Err(error) = self.select_active_room().await {
-                    self.set_status(format!("Room update could not be applied: {error:#}"));
-                }
-                return Ok(());
+                        self.set_status(format!("Room update could not be applied: {error:#}"));
+                    }
                     return Ok(());
                 }
                 RoomUpdate::InvitationJoined { room_id, selected: false } => {
@@ -1203,13 +1202,11 @@ impl TuiApp {
                 }
             }
         }
-        if lagged {
-            if let Some(controller) = self.matrix.clone() {
-                let snapshot = controller.room_snapshot().await.context("reconcile Matrix room after missed updates")?;
-                self.room_members = snapshot.members;
-                self.room_offers = snapshot.offers;
-                for entry in snapshot.timeline { self.append_timeline(entry); }
-            }
+        if lagged && let Some(controller) = self.matrix.clone() {
+            let snapshot = controller.room_snapshot().await.context("reconcile Matrix room after missed updates")?;
+            self.room_members = snapshot.members;
+            self.room_offers = snapshot.offers;
+            for entry in snapshot.timeline { self.append_timeline(entry); }
         }
 
         self.refresh_dht_snapshots();
@@ -1270,32 +1267,29 @@ impl TuiApp {
         if let Some(error) = self.dht.as_ref().and_then(|dht| {
             let mut receiver = dht.subscribe_errors();
             (*receiver.borrow_and_update()).clone()
-        }) {
-            if !self.dht_error_reported {
-                self.dht_error_reported = true;
-                self.dht = None;
-                self.connected_peers.clear();
-                self.peer_connections.clear();
-                self.peer_health.clear();
-                self.provider_peers.clear();
-                self.seed_inventory.clear();
-                self.remote_recipient_updates = None;
-                self.set_status(format!("P2P worker stopped: {error}"));
-            }
+        }) && !self.dht_error_reported
+        {
+            self.dht_error_reported = true;
+            self.dht = None;
+            self.connected_peers.clear();
+            self.peer_connections.clear();
+            self.peer_health.clear();
+            self.provider_peers.clear();
+            self.seed_inventory.clear();
+            self.remote_recipient_updates = None;
+            self.set_status(format!("P2P worker stopped: {error}"));
         }
         if self.screen == Screen::Chat
             && self.tab == Tab::Swarm
             && !self.dht_offline
-            && self.dht.is_some()
             && self.last_inventory_refresh.elapsed() >= Duration::from_secs(15)
+            && let Some(dht) = self.dht.clone()
         {
-            if let Some(dht) = self.dht.clone() {
-                if let Err(error) = dht.refresh_room_seed_inventory().await {
-                    self.set_status(format!("Live seed inventory refresh failed: {error:#}"));
-                } else {
-                    self.last_inventory_refresh = Instant::now();
-                    self.seed_inventory = dht.room_seed_inventory();
-                }
+            if let Err(error) = dht.refresh_room_seed_inventory().await {
+                self.set_status(format!("Live seed inventory refresh failed: {error:#}"));
+            } else {
+                self.last_inventory_refresh = Instant::now();
+                self.seed_inventory = dht.room_seed_inventory();
             }
         }
         Ok(())
@@ -1358,10 +1352,10 @@ impl TuiApp {
                 Err(_) => failures.push("P2P worker shutdown timed out".to_owned()),
             }
         }
-        if let Some(matrix) = self.matrix.take() {
-            if let Err(error) = matrix.leave_room_with_notice().await {
-                failures.push(format!("Matrix room cleanup: {error:#}"));
-            }
+        if let Some(matrix) = self.matrix.take()
+            && let Err(error) = matrix.leave_room_with_notice().await
+        {
+            failures.push(format!("Matrix room cleanup: {error:#}"));
         }
         self.should_quit = true;
         if failures.is_empty() { Ok(()) } else { bail!("{}", failures.join("\n")) }
@@ -1375,7 +1369,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &TuiApp) {
         .constraints([
             Constraint::Length(if app.screen == Screen::Chat { 3 } else { 0 }),
             Constraint::Min(8),
-            Constraint::Length(3),
+            Constraint::Length(4),
             Constraint::Length(2),
         ])
         .split(area);
@@ -1674,8 +1668,10 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
             ];
             for (user, peer) in sorted_room_peers(&app.room_peers).into_iter().take(200) {
                 lines.push(Line::from(format!("{} · {} · {}", peer_status(app, &peer), peer, user)));
-                if let Some(caps) = app.capabilities.get(&peer) {
-                    if !caps.is_empty() { lines.push(Line::from(format!("   capabilities: {}", caps.join(", ")))); }
+                if let Some(caps) = app.capabilities.get(&peer)
+                    && !caps.is_empty()
+                {
+                    lines.push(Line::from(format!("   capabilities: {}", caps.join(", "))));
                 }
             }
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true })
@@ -1878,9 +1874,11 @@ mod tests {
 
     #[test]
     fn tab_cycle_wraps_in_both_directions() {
-        let mut app = TuiApp::default();
-        app.screen = Screen::Chat;
-        app.tab = Tab::Settings;
+        let mut app = TuiApp {
+            screen: Screen::Chat,
+            tab: Tab::Settings,
+            ..TuiApp::default()
+        };
         app.cycle_tab(1);
         assert_eq!(app.tab, Tab::Chat);
         app.cycle_tab(-1);
