@@ -62,9 +62,29 @@ fn main() -> anyhow::Result<()> {
     let log_filter = EnvFilter::try_new(&runtime_config.logging.filter)
         .expect("config.toml logging.filter was validated before startup");
 
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(log_filter)
-        .try_init();
+    if launch_tui {
+        // Keep tracing output out of the alternate-screen UI. Matrix and libp2p
+        // logs go to a file so background sync/network activity cannot corrupt
+        // the user's terminal chat display.
+        let log_dir = dirs::data_local_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("thematrix");
+        std::fs::create_dir_all(&log_dir)
+            .context("create TheMatrix log directory for terminal mode")?;
+        let log_file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_dir.join("thematrix-tui.log"))
+            .context("open TheMatrix terminal log file")?;
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(log_filter)
+            .with_writer(move || log_file.try_clone().expect("clone terminal log file handle"))
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(log_filter)
+            .try_init();
+    }
 
     if launch_tui {
         #[cfg(feature = "tui")]
