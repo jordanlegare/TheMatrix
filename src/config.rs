@@ -66,7 +66,7 @@ impl Default for NetworkConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RelayConfig {
-    /// Enable this installation's Circuit Relay v2 server at startup.
+    /// Enable this installation's Circuit Relay v2 server for Matrix-connected P2P.
     /// Relay-client behavior remains enabled for ordinary clients when this is false.
     pub server_enabled: bool,
     /// Enable Circuit Relay v2 service during Matrix-independent offline P2P startup.
