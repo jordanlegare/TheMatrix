@@ -10,7 +10,7 @@
 [![Stars](https://img.shields.io/github/stars/jordanlegare/TheMatrix?style=flat-square)](https://github.com/jordanlegare/TheMatrix/stargazers)
 [![Contributors](https://img.shields.io/github/contributors/jordanlegare/TheMatrix?style=flat-square)](https://github.com/jordanlegare/TheMatrix/graphs/contributors)
 
-This version is currently distributed as source code; the repository does not have a published binary release. Build it using the steps below.
+The 0.9.0-pre-prod release workflow builds native 64-bit Linux and Windows packages and publishes them on the repository's GitHub Releases page. Until the release appears there, build from source using the steps below.
 
 TheMatrix is a file-sharing application built around **end-to-end encrypted Matrix rooms** and **peer-to-peer (P2P) file transfers**. Matrix provides the account, encrypted room, chat, and membership context. When peers can connect, libp2p transfers encrypted file chunks directly between their devices.
 
