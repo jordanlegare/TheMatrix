@@ -40,10 +40,11 @@ The terminal interface is organized as a chat workspace with contextual action m
 - `Up` / `Down` moves through the current menu.
 - `Page Up` / `Page Down` scrolls the current pane; `Home` returns to the top.
 - `Enter` activates the selected item.
+- In file/path prompts, `Tab` completes matching paths, shows ambiguous matches, and cycles through them; `Shift+Tab` cycles backwards. Directory matches include a trailing `/`, so another `Tab` completes inside that directory. `~/`, relative paths, absolute paths, spaces, and hidden-file prefixes are supported.
 - `Esc` cancels text entry or a confirmation; `y` confirms and `n` cancels.
 - `Ctrl+C` requests a clean shutdown.
 
-The Chat view contains the recent encrypted room timeline, message composer, and room-member list. Text-entry actions accept paths and Matrix IDs directly, replacing desktop file pickers in a console environment.
+The Chat view contains the recent encrypted room timeline, message composer, and room-member list. Text-entry actions accept paths and Matrix IDs directly, replacing desktop file pickers in a console environment. Path fields have filesystem-aware Tab completion rather than relying on shell expansion.
 
 ## Available workflows
 

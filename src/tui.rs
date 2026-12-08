@@ -140,6 +140,13 @@ enum InputPurpose {
     SwarmSearch,
 }
 
+#[derive(Debug, Clone)]
+struct PathCompletion {
+    original_input: String,
+    candidates: Vec<String>,
+    active_index: Option<usize>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Confirmation {
     Invite,
@@ -165,6 +172,7 @@ struct TuiApp {
     chat_draft: String,
     input_purpose: Option<InputPurpose>,
     input_value: String,
+    path_completion: Option<PathCompletion>,
     confirmation: Option<Confirmation>,
     matrix: Option<MatrixController>,
     dht: Option<DhtHandle>,
@@ -220,6 +228,7 @@ impl Default for TuiApp {
             chat_draft: String::new(),
             input_purpose: None,
             input_value: String::new(),
+            path_completion: None,
             confirmation: None,
             matrix: None,
             dht: None,
@@ -321,6 +330,64 @@ impl TuiApp {
     fn begin_input(&mut self, purpose: InputPurpose, initial: impl Into<String>) {
         self.input_purpose = Some(purpose);
         self.input_value = initial.into();
+        self.path_completion = None;
+    }
+
+    fn complete_path(&mut self, reverse: bool) {
+        let current = self.input_value.clone();
+        if let Some(previous) = self.path_completion.clone()
+            && !previous.candidates.is_empty()
+            && (previous.active_index.is_none() && previous.original_input == current
+                || previous.active_index.is_some_and(|index| {
+                    previous.candidates.get(index).is_some_and(|candidate| candidate == &current)
+                        && !current.ends_with('/')
+                }))
+        {
+            let next_index = next_completion_index(
+                previous.active_index,
+                previous.candidates.len(),
+                reverse,
+            );
+            let candidate = previous.candidates[next_index].clone();
+            self.input_value = candidate.clone();
+            self.path_completion = Some(PathCompletion {
+                original_input: previous.original_input,
+                candidates: previous.candidates,
+                active_index: Some(next_index),
+            });
+            self.set_status(format!("Path completion: {candidate}"));
+            return;
+        }
+
+        let candidates = complete_filesystem_path(&current);
+        if candidates.is_empty() {
+            self.path_completion = None;
+            self.set_status("No filesystem path matches this prefix.");
+            return;
+        }
+
+        if candidates.len() == 1 {
+            let candidate = candidates[0].clone();
+            self.input_value = candidate.clone();
+            self.path_completion = Some(PathCompletion {
+                original_input: current,
+                candidates,
+                active_index: Some(0),
+            });
+            self.set_status(format!("Completed path: {candidate}"));
+        } else {
+            let preview = candidates.iter().take(8).cloned().collect::<Vec<_>>().join("  ");
+            let remainder = if candidates.len() > 8 { "  …" } else { "" };
+            self.path_completion = Some(PathCompletion {
+                original_input: current,
+                candidates: candidates.clone(),
+                active_index: None,
+            });
+            self.set_status(format!(
+                "{} matches: {preview}{remainder} · Tab / Shift+Tab cycles candidates",
+                candidates.len()
+            ));
+        }
     }
 
     fn visible_members(&self) -> Vec<&RoomMemberInfo> {
@@ -505,8 +572,11 @@ impl TuiApp {
                 KeyCode::Esc => {
                     self.input_purpose = None;
                     self.input_value.clear();
+                    self.path_completion = None;
                     self.set_status("Input cancelled.");
                 }
+                KeyCode::Tab if is_path_input(purpose) => self.complete_path(false),
+                KeyCode::BackTab if is_path_input(purpose) => self.complete_path(true),
                 KeyCode::Enter if purpose == InputPurpose::ChatDraft => {
                     let body = std::mem::take(&mut self.input_value);
                     self.input_purpose = None;
@@ -525,9 +595,13 @@ impl TuiApp {
                         self.set_status(format!("Input failed: {error:#}"));
                     }
                 }
-                KeyCode::Backspace => { self.input_value.pop(); }
+                KeyCode::Backspace => {
+                    self.input_value.pop();
+                    self.path_completion = None;
+                }
                 KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     self.input_value.push(character);
+                    self.path_completion = None;
                 }
                 KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End => {}
                 _ => {}
@@ -1354,9 +1428,21 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &TuiApp) {
         } else {
             app.input_value.clone()
         };
-        Paragraph::new(format!("{}  {}", input_label(purpose), value))
+        let completion_hint = app.path_completion.as_ref()
+            .filter(|_| is_path_input(purpose))
+            .filter(|completion| completion.candidates.len() > 1)
+            .map(|completion| {
+                let names = completion.candidates.iter().take(6).cloned().collect::<Vec<_>>().join("  ");
+                format!("Matches: {names}{}", if completion.candidates.len() > 6 { "  …" } else { "" })
+            });
+        let mut prompt = format!("{}  {}", input_label(purpose), value);
+        if let Some(hint) = completion_hint {
+            prompt.push('\n');
+            prompt.push_str(&hint);
+        }
+        Paragraph::new(prompt)
             .style(Style::default().fg(Color::Yellow))
-            .block(Block::default().borders(Borders::ALL).title("Input · Enter accepts · Esc cancels"))
+            .block(Block::default().borders(Borders::ALL).title(if is_path_input(purpose) { "Path · Tab completes · Shift+Tab cycles back · Enter accepts" } else { "Input · Enter accepts · Esc cancels" }))
     } else if let Some(confirmation) = app.confirmation {
         Paragraph::new(format!("{}  [y] confirm  [n] cancel", confirmation_text(confirmation)))
             .style(Style::default().fg(Color::Yellow))
@@ -1650,6 +1736,78 @@ fn input_label(purpose: InputPurpose) -> &'static str {
     }
 }
 
+fn next_completion_index(active_index: Option<usize>, candidate_count: usize, reverse: bool) -> usize {
+    if candidate_count == 0 {
+        return 0;
+    }
+    match (active_index, reverse) {
+        (Some(index), true) => (index + candidate_count - 1) % candidate_count,
+        (Some(index), false) => (index + 1) % candidate_count,
+        (None, true) => candidate_count - 1,
+        (None, false) => 0,
+    }
+}
+
+fn is_path_input(purpose: InputPurpose) -> bool {
+    matches!(
+        purpose,
+        InputPurpose::FilePath
+            | InputPurpose::RosterExportPath
+            | InputPurpose::RosterImportPath
+            | InputPurpose::DiagnosticsPath
+    )
+}
+
+/// Return matching filesystem entries while keeping the user's original path
+/// spelling (including relative paths and ~/ prefixes) in the completion.
+fn complete_filesystem_path(input: &str) -> Vec<String> {
+    if input == "~" {
+        return dirs::home_dir().filter(|home| home.is_dir()).map(|_| "~/".to_owned()).into_iter().collect();
+    }
+
+    let (typed_parent, name_prefix) = match input.rfind('/') {
+        Some(index) => (&input[..=index], &input[index + 1..]),
+        None => ("", input),
+    };
+    let search_parent = if typed_parent.is_empty() {
+        PathBuf::from(".")
+    } else if typed_parent == "~/" {
+        match dirs::home_dir() {
+            Some(home) => home,
+            None => return Vec::new(),
+        }
+    } else if let Some(relative_to_home) = typed_parent.strip_prefix("~/") {
+        match dirs::home_dir() {
+            Some(home) => home.join(relative_to_home),
+            None => return Vec::new(),
+        }
+    } else {
+        PathBuf::from(typed_parent)
+    };
+
+    let Ok(entries) = std::fs::read_dir(search_parent) else {
+        return Vec::new();
+    };
+    let mut candidates = entries.filter_map(|entry| {
+        let entry = entry.ok()?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(name_prefix) || name.is_empty() {
+            return None;
+        }
+        // Match shell behavior: hidden entries are omitted unless the typed
+        // component itself begins with a dot.
+        if name.starts_with('.') && !name_prefix.starts_with('.') {
+            return None;
+        }
+        let is_directory = entry.metadata().ok()?.is_dir();
+        Some(format!("{typed_parent}{name}{}", if is_directory { "/" } else { "" }))
+    }).collect::<Vec<_>>();
+    candidates.sort_by(|left, right| {
+        left.to_lowercase().cmp(&right.to_lowercase()).then_with(|| left.cmp(right))
+    });
+    candidates
+}
+
 fn presence_label(presence: MemberPresence) -> &'static str {
     match presence {
         MemberPresence::Online => "online",
@@ -1737,6 +1895,42 @@ mod tests {
         let rows = sorted_room_peers(&peers);
         assert_eq!(rows[0].1, "peer-a");
         assert_eq!(rows[1].1, "peer-z");
+    }
+
+    #[test]
+    fn path_completion_preserves_spaces_and_marks_directories() {
+        let root = std::env::temp_dir().join(format!("thematrix-tui-completion-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("alpha folder")).unwrap();
+        std::fs::write(root.join("alpha file.txt"), b"test").unwrap();
+        let prefix = format!("{}/alpha", root.display());
+        let candidates = complete_filesystem_path(&prefix);
+        assert!(candidates.contains(&format!("{}/alpha folder/", root.display())));
+        assert!(candidates.contains(&format!("{}/alpha file.txt", root.display())));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn path_completion_hides_dotfiles_until_dot_is_typed() {
+        let root = std::env::temp_dir().join(format!("thematrix-tui-hidden-completion-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("visible.txt"), b"test").unwrap();
+        std::fs::write(root.join(".hidden"), b"test").unwrap();
+        let all = complete_filesystem_path(&format!("{}/", root.display()));
+        assert!(all.iter().any(|candidate| candidate.ends_with("visible.txt")));
+        assert!(!all.iter().any(|candidate| candidate.ends_with(".hidden")));
+        let hidden = complete_filesystem_path(&format!("/{}/.h", root.display().trim_start_matches('/')));
+        assert!(hidden.iter().any(|candidate| candidate.ends_with(".hidden")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn path_completion_cycles_forward_and_backward() {
+        assert_eq!(next_completion_index(None, 2, false), 0);
+        assert_eq!(next_completion_index(None, 2, true), 1);
+        assert_eq!(next_completion_index(Some(0), 2, false), 1);
+        assert_eq!(next_completion_index(Some(1), 2, false), 0);
+        assert_eq!(next_completion_index(Some(0), 2, true), 1);
+        assert_eq!(next_completion_index(Some(1), 2, true), 0);
     }
 
     #[test]
