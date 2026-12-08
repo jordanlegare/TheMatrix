@@ -7641,23 +7641,6 @@ mod tests {
         assert_eq!(offers[0].transfer_id, first.transfer_id);
         assert_eq!(offers[1].transfer_id, second.transfer_id);
 
-        // A room withdrawal removes that peer from the aggregate immediately,
-        // while retaining the same file if another active room peer still seeds it.
-        let remaining_room_peers = HashSet::from([second_peer]);
-        let (output, snapshot) = watch::channel(Vec::new());
-        let by_room_peer = HashMap::from([
-            (first_peer, HashMap::from([(first.transfer_id.clone(), first.clone())])),
-            (second_peer, HashMap::from([(first.transfer_id.clone(), first.clone())])),
-        ]);
-        publish_room_seed_inventory(&output, &by_room_peer, &remaining_room_peers);
-        let files = snapshot.borrow().clone();
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].provider_peer_ids, vec![second_peer.to_string()]);
-
-        // Once every provider leaves the selected room, its live seed disappears.
-        publish_room_seed_inventory(&output, &by_room_peer, &HashSet::new());
-        assert!(snapshot.borrow().is_empty());
-
         // Once a seed is unregistered from the serving map it disappears from
         // the next inventory response.
         let remaining = HashMap::from([(
@@ -7695,6 +7678,18 @@ mod tests {
         let mut expected_providers = vec![first_peer.to_string(), second_peer.to_string()];
         expected_providers.sort();
         assert_eq!(files[0].provider_peer_ids, expected_providers);
+
+        // A room withdrawal removes that peer from the aggregate immediately,
+        // while retaining the same file if another active room peer still seeds it.
+        let remaining_room_peers = HashSet::from([second_peer]);
+        publish_room_seed_inventory(&output, &by_peer, &remaining_room_peers);
+        let files = snapshot.borrow().clone();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].provider_peer_ids, vec![second_peer.to_string()]);
+
+        // Once every provider leaves the selected room, its live seed disappears.
+        publish_room_seed_inventory(&output, &by_peer, &HashSet::new());
+        assert!(snapshot.borrow().is_empty());
     }
 
     fn seed_offer(transfer_id: &str, digest: &str) -> FileOffer {
