@@ -26,6 +26,89 @@ struct AnnouncementPayload {
     expires_at: u64,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelayLoad {
+    pub max_reservations: u32,
+    pub active_reservations: u32,
+    pub max_circuits: u32,
+    pub active_circuits: u32,
+    pub sampled_at: u64,
+}
+
+impl RelayLoad {
+    fn as_capability(&self) -> String {
+        format!(
+            "{RELAY_LOAD_CAPABILITY_PREFIX}{}:{}:{}:{}:{}",
+            self.max_reservations,
+            self.active_reservations,
+            self.max_circuits,
+            self.active_circuits,
+            self.sampled_at,
+        )
+    }
+
+    fn from_capability(value: &str) -> Option<Self> {
+        let parts = value.strip_prefix(RELAY_LOAD_CAPABILITY_PREFIX)?
+            .split(':')
+            .collect::<Vec<_>>();
+        if parts.len() != 5 {
+            return None;
+        }
+        Some(Self {
+            max_reservations: parts[0].parse().ok()?,
+            active_reservations: parts[1].parse().ok()?,
+            max_circuits: parts[2].parse().ok()?,
+            active_circuits: parts[3].parse().ok()?,
+            sampled_at: parts[4].parse().ok()?,
+        })
+    }
+
+    /// Reject impossible counters and hostile capacity claims before they influence
+    /// route selection. The signature authenticates the claim, not its truth.
+    pub fn is_well_formed(&self, now: u64) -> bool {
+        const MAX_REPORTED_CAPACITY: u32 = 1_000_000;
+        self.max_reservations <= MAX_REPORTED_CAPACITY
+            && self.max_circuits <= MAX_REPORTED_CAPACITY
+            && self.active_reservations <= self.max_reservations
+            && self.active_circuits <= self.max_circuits
+            && self.sampled_at <= now.saturating_add(60)
+    }
+
+    /// Relay capacity is advisory and expires quickly; missing or stale reports
+    /// must never make a relay unusable.
+    pub fn is_fresh(&self, now: u64) -> bool {
+        now >= self.sampled_at && now.saturating_sub(self.sampled_at) <= 120
+    }
+
+    /// Combined capacity pressure in basis points (0..=10,000). Circuits carry
+    /// more weight because they represent active forwarding work.
+    pub fn pressure_basis_points(&self) -> u16 {
+        let utilisation = |active: u32, maximum: u32| -> u32 {
+            if maximum == 0 {
+                10_000
+            } else {
+                (u64::from(active).saturating_mul(10_000) / u64::from(maximum))
+                    .min(10_000) as u32
+            }
+        };
+        let reservations = utilisation(self.active_reservations, self.max_reservations);
+        let circuits = utilisation(self.active_circuits, self.max_circuits);
+        ((reservations.saturating_mul(3) + circuits.saturating_mul(7)) / 10) as u16
+    }
+
+    /// Whether a fresh report says a new destination reservation is admissible.
+    /// Stale data returns true so the pre-existing libp2p admission policy remains
+    /// authoritative when telemetry is unavailable.
+    pub fn can_accept_reservation(&self, now: u64) -> bool {
+        !self.is_fresh(now) || (
+            self.max_reservations > self.active_reservations
+                && self.max_circuits > self.active_circuits
+        )
+    }
+}
+
+const RELAY_LOAD_CAPABILITY_PREFIX: &str = "relay-load-v1:";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SignedAnnouncement {
     payload: AnnouncementPayload,
@@ -34,12 +117,28 @@ struct SignedAnnouncement {
 
 /// Build a signed announcement. The Matrix sender is included in the signed
 /// payload so a room member cannot simply replay another member's peer record.
+#[allow(dead_code)] // Retained for callers constructing announcements without load telemetry.
 pub fn create_announcement(
     identity: &Keypair,
     matrix_user_id: &str,
     kind: &str,
     addresses: Vec<String>,
     relay_server_enabled: bool,
+) -> Result<String> {
+    create_announcement_with_relay_load(
+        identity, matrix_user_id, kind, addresses, relay_server_enabled, None,
+    )
+}
+
+/// Build a signed v1 announcement with optional advisory relay capacity. The
+/// load snapshot is covered by the existing peer signature and sender binding.
+pub fn create_announcement_with_relay_load(
+    identity: &Keypair,
+    matrix_user_id: &str,
+    kind: &str,
+    addresses: Vec<String>,
+    relay_server_enabled: bool,
+    relay_load: Option<RelayLoad>,
 ) -> Result<String> {
     let now = unix_time()?;
     let public_key = identity.public();
@@ -51,6 +150,14 @@ pub fn create_announcement(
     ];
     if relay_server_enabled {
         capabilities.push("relay".to_owned());
+    }
+    // Store the snapshot as an extensible capability, not as a new JSON field.
+    // Legacy v1 verifiers sign/verify the original payload shape and ignore
+    // unknown capabilities, so they can still authenticate these announcements.
+    if relay_server_enabled && kind == "announce"
+        && let Some(load) = relay_load
+    {
+        capabilities.push(load.as_capability());
     }
     let payload = AnnouncementPayload {
         protocol: PROTOCOL.to_owned(),
@@ -93,6 +200,7 @@ pub struct VerifiedAnnouncement {
     pub capabilities: Vec<String>,
     pub issued_at: u64,
     pub expires_at: u64,
+    pub relay_load: Option<RelayLoad>,
 }
 
 /// Matrix is the authoritative source for the active room's peer set. A
@@ -143,6 +251,7 @@ impl VerifiedAnnouncement {
             capabilities: Vec::new(),
             issued_at: self.issued_at,
             expires_at: self.expires_at,
+            relay_load: None,
         }
     }
 
@@ -158,6 +267,7 @@ impl VerifiedAnnouncement {
             capabilities: Vec::new(),
             issued_at: 0,
             expires_at: 0,
+            relay_load: None,
         }
     }
 }
@@ -225,7 +335,22 @@ pub fn verify_announcement_details(
         }
     }
 
+    let load_capabilities = payload.capabilities.iter()
+        .filter(|capability| capability.starts_with(RELAY_LOAD_CAPABILITY_PREFIX))
+        .collect::<Vec<_>>();
+    let relay_load = if kind == AnnouncementKind::Announce
+        && payload.capabilities.iter().any(|capability| capability == "relay")
+        && load_capabilities.len() == 1
+    {
+        RelayLoad::from_capability(load_capabilities[0])
+            .filter(|load| load.is_well_formed(now))
+    } else {
+        None
+    };
     let mut capabilities = payload.capabilities;
+    // Internal telemetry is parsed separately and is not exposed as a negotiated
+    // application capability to the libp2p behaviour or UI.
+    capabilities.retain(|capability| !capability.starts_with(RELAY_LOAD_CAPABILITY_PREFIX));
     capabilities.sort();
     capabilities.dedup();
     Some(VerifiedAnnouncement {
@@ -236,6 +361,7 @@ pub fn verify_announcement_details(
         capabilities,
         issued_at: payload.issued_at,
         expires_at: payload.expires_at,
+        relay_load,
     })
 }
 
@@ -252,7 +378,8 @@ fn unix_time() -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        create_announcement, verify_announcement_details, AnnouncementKind,
+        create_announcement, create_announcement_with_relay_load,
+        verify_announcement_details, AnnouncementKind, RelayLoad,
         SignedAnnouncement, ANNOUNCEMENT_PREFIX, ANNOUNCEMENT_TTL_SECS,
         STANDARD, SUPPORTED_CAPABILITIES,
     };
@@ -454,6 +581,134 @@ mod tests {
         assert_eq!(verified.peer_id, peer_id.to_string());
         assert_eq!(verified.kind, AnnouncementKind::Announce);
         assert_eq!(verified.addresses, vec![address]);
+    }
+
+    #[test]
+    fn signed_relay_capacity_is_verified_and_bound_to_the_announcement() {
+        let identity = Keypair::generate_ed25519();
+        let peer_id = identity.public().to_peer_id();
+        let address = format!("/ip4/203.0.113.40/tcp/4001/p2p/{peer_id}");
+        let load = RelayLoad {
+            max_reservations: 32,
+            active_reservations: 7,
+            max_circuits: 64,
+            active_circuits: 11,
+            sampled_at: super::unix_time().expect("current time"),
+        };
+        let message = create_announcement_with_relay_load(
+            &identity,
+            "@relay:example.org",
+            "announce",
+            vec![address],
+            true,
+            Some(load),
+        ).expect("create signed relay announcement");
+
+        let verified = verify_announcement_details(&message, "@relay:example.org")
+            .expect("verify relay announcement");
+        assert_eq!(verified.relay_load, Some(load));
+        assert_eq!(
+            verify_announcement_details(&message, "@different:example.org"),
+            None,
+            "load telemetry is covered by the Matrix sender-bound signature",
+        );
+    }
+
+    #[test]
+    fn relay_load_capability_preserves_the_original_v1_signed_payload_shape() {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct LegacyPayload {
+            protocol: String,
+            version: u8,
+            kind: String,
+            peer_id: String,
+            public_key: String,
+            matrix_user_id: String,
+            addresses: Vec<String>,
+            capabilities: Vec<String>,
+            issued_at: u64,
+            expires_at: u64,
+        }
+
+        let identity = Keypair::generate_ed25519();
+        let peer_id = identity.public().to_peer_id();
+        let address = format!("/ip4/203.0.113.42/tcp/4001/p2p/{peer_id}");
+        let load = RelayLoad {
+            max_reservations: 32,
+            active_reservations: 3,
+            max_circuits: 64,
+            active_circuits: 5,
+            sampled_at: super::unix_time().expect("current time"),
+        };
+        let message = create_announcement_with_relay_load(
+            &identity, "@relay:example.org", "announce", vec![address], true, Some(load),
+        ).expect("create signed announcement");
+        let envelope: SignedAnnouncement = serde_json::from_str(
+            message.strip_prefix(ANNOUNCEMENT_PREFIX).expect("prefix"),
+        ).expect("decode envelope");
+
+        // Model the pre-extension v1 payload struct: it has no relay_load field,
+        // but it retains the full capabilities vector exactly as signed.
+        let legacy: LegacyPayload = serde_json::from_value(
+            serde_json::to_value(&envelope.payload).expect("serialize v1 payload"),
+        ).expect("decode with legacy payload schema");
+        assert!(legacy.capabilities.iter().any(|value| value.starts_with("relay-load-v1:")));
+        let legacy_bytes = serde_json::to_vec(&legacy).expect("serialize legacy v1 payload");
+        let signature = STANDARD.decode(envelope.signature).expect("decode signature");
+        assert!(
+            identity.public().verify(&legacy_bytes, &signature),
+            "a pre-extension v1 verifier can reserialize and verify the signed payload",
+        );
+    }
+
+    #[test]
+    fn invalid_or_legacy_relay_load_falls_back_without_rejecting_peer_discovery() {
+        let identity = Keypair::generate_ed25519();
+        let peer_id = identity.public().to_peer_id();
+        let address = format!("/ip4/203.0.113.41/tcp/4001/p2p/{peer_id}");
+        let invalid_load = RelayLoad {
+            max_reservations: 2,
+            active_reservations: 3,
+            max_circuits: 4,
+            active_circuits: 1,
+            sampled_at: super::unix_time().expect("current time"),
+        };
+        let malformed = create_announcement_with_relay_load(
+            &identity, "@relay:example.org", "announce", vec![address.clone()], true,
+            Some(invalid_load),
+        ).expect("sign malformed advisory telemetry");
+        let verified = verify_announcement_details(&malformed, "@relay:example.org")
+            .expect("valid peer identity and addresses remain usable");
+        assert!(verified.relay_load.is_none());
+
+        let legacy = create_announcement(
+            &identity, "@relay:example.org", "announce", vec![address], true,
+        ).expect("create legacy v1 announcement without load");
+        let verified_legacy = verify_announcement_details(&legacy, "@relay:example.org")
+            .expect("legacy announcement remains verifiable");
+        assert!(verified_legacy.relay_load.is_none());
+        assert!(verified_legacy.capabilities.iter().any(|capability| capability == "relay"));
+    }
+
+    #[test]
+    fn relay_load_pressure_and_freshness_are_bounded() {
+        let low = RelayLoad {
+            max_reservations: 10, active_reservations: 1,
+            max_circuits: 10, active_circuits: 1, sampled_at: 1_000,
+        };
+        let busy = RelayLoad {
+            max_reservations: 10, active_reservations: 9,
+            max_circuits: 10, active_circuits: 8, sampled_at: 1_000,
+        };
+        let disabled = RelayLoad {
+            max_reservations: 0, active_reservations: 0,
+            max_circuits: 0, active_circuits: 0, sampled_at: 1_000,
+        };
+        assert!(low.pressure_basis_points() < busy.pressure_basis_points());
+        assert_eq!(disabled.pressure_basis_points(), 10_000);
+        assert!(!low.is_fresh(1_121));
+        assert!(low.is_fresh(1_120));
+        assert!(!disabled.can_accept_reservation(1_000));
     }
 
     #[test]

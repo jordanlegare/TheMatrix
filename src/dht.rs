@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    cmp::Reverse,
     fmt,
     net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
     path::{Path, PathBuf},
@@ -326,6 +327,113 @@ pub struct PeerHealth {
     pub consecutive_failures: u8,
 }
 
+const RELAY_THROUGHPUT_MAX_AGE_SECS: u64 = 5 * 60;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RelayThroughputSample {
+    bytes_per_second: u64,
+    sampled_at: u64,
+}
+
+#[derive(Debug, Default)]
+struct RelayLoadTracker {
+    // Observed lower-bound counters from libp2p relay events. The protocol
+    // does not expose aggregate forwarded-byte totals.
+    reservations: HashSet<libp2p::PeerId>,
+    circuits: HashMap<(libp2p::PeerId, libp2p::PeerId), u32>,
+}
+
+impl RelayLoadTracker {
+    #[allow(deprecated)]
+    fn apply_event(&mut self, event: relay::Event) -> bool {
+        match event {
+            relay::Event::ReservationReqAccepted { src_peer_id, renewed: _ } => {
+                self.reservations.insert(src_peer_id)
+            }
+            relay::Event::ReservationClosed { src_peer_id }
+            | relay::Event::ReservationTimedOut { src_peer_id } => {
+                self.reservations.remove(&src_peer_id)
+            }
+            relay::Event::CircuitReqAccepted { src_peer_id, dst_peer_id } => {
+                let count = self.circuits.entry((src_peer_id, dst_peer_id)).or_default();
+                *count = count.saturating_add(1);
+                true
+            }
+            relay::Event::CircuitClosed { src_peer_id, dst_peer_id, .. } => {
+                let key = (src_peer_id, dst_peer_id);
+                let should_remove = match self.circuits.get_mut(&key) {
+                    Some(count) if *count > 1 => {
+                        *count -= 1;
+                        false
+                    }
+                    Some(_) => true,
+                    None => return false,
+                };
+                if should_remove {
+                    self.circuits.remove(&key);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn snapshot(&self, enabled: bool) -> Option<discovery::RelayLoad> {
+        if !enabled {
+            return None;
+        }
+        const MAX_REPORTED_CAPACITY: usize = 1_000_000;
+        let config = &crate::config::current().relay;
+        let max_reservations = config.max_reservations.min(MAX_REPORTED_CAPACITY) as u32;
+        let max_circuits = config.max_circuits.min(MAX_REPORTED_CAPACITY) as u32;
+        let active_circuits = self.circuits.values().copied()
+            .fold(0_u32, u32::saturating_add);
+        Some(discovery::RelayLoad {
+            max_reservations,
+            active_reservations: (self.reservations.len() as u32).min(max_reservations),
+            max_circuits,
+            active_circuits: active_circuits.min(max_circuits),
+            sampled_at: unix_time(),
+        })
+    }
+}
+
+fn record_relay_throughput(
+    samples: &mut HashMap<libp2p::PeerId, RelayThroughputSample>,
+    relay_peer_id: libp2p::PeerId,
+    transferred_bytes: u64,
+    elapsed: Duration,
+    now: u64,
+) {
+    let elapsed_millis = elapsed.as_millis().max(1);
+    let measured = (u128::from(transferred_bytes).saturating_mul(1_000) / elapsed_millis)
+        .min(u128::from(u64::MAX)) as u64;
+    let previous = samples.get(&relay_peer_id).copied()
+        .filter(|sample| now >= sample.sampled_at
+            && now.saturating_sub(sample.sampled_at) <= RELAY_THROUGHPUT_MAX_AGE_SECS);
+    let bytes_per_second = previous.map_or(measured, |sample| {
+        ((u128::from(sample.bytes_per_second) * 3 + u128::from(measured)) / 4)
+            .min(u128::from(u64::MAX)) as u64
+    });
+    samples.insert(relay_peer_id, RelayThroughputSample {
+        bytes_per_second,
+        sampled_at: now,
+    });
+}
+
+/// Extract the relay server's Peer ID from a relayed circuit multiaddress.
+fn relay_peer_from_multiaddr(address: &Multiaddr) -> Option<libp2p::PeerId> {
+    let mut last_peer = None;
+    for protocol in address.iter() {
+        match protocol {
+            Protocol::P2p(peer_id) => last_peer = Some(peer_id),
+            Protocol::P2pCircuit => return last_peer,
+            _ => {}
+        }
+    }
+    None
+}
+
 fn record_ping_success(health: &mut PeerHealth, rtt: Duration) {
     health.status = PeerHealthStatus::Healthy;
     health.last_rtt_ms = Some(rtt.as_millis().min(u128::from(u64::MAX)) as u64);
@@ -385,7 +493,10 @@ fn clear_relay_reservations_for_peer(
 fn relay_candidate_score(
     peer_id: &libp2p::PeerId,
     peer_health: &HashMap<String, PeerHealth>,
-) -> (u8, u8, u64, String) {
+    relay_load_by_peer: &HashMap<libp2p::PeerId, discovery::RelayLoad>,
+    relay_throughput_by_peer: &HashMap<libp2p::PeerId, RelayThroughputSample>,
+    now: u64,
+) -> (u8, u8, u16, Reverse<u64>, u64, String) {
     let health = peer_health.get(&peer_id.to_string());
     let quality = match health.map(|health| health.status).unwrap_or(PeerHealthStatus::Checking) {
         PeerHealthStatus::Healthy => 0,
@@ -394,23 +505,55 @@ fn relay_candidate_score(
         PeerHealthStatus::Degraded => 3,
     };
     let failures = health.map(|health| health.consecutive_failures).unwrap_or(0);
+    let load_pressure = relay_load_by_peer.get(peer_id)
+        .filter(|load| load.is_fresh(now))
+        .map(discovery::RelayLoad::pressure_basis_points)
+        .unwrap_or(5_000);
+    let throughput = relay_throughput_by_peer.get(peer_id)
+        .filter(|sample| now >= sample.sampled_at
+            && now.saturating_sub(sample.sampled_at) <= RELAY_THROUGHPUT_MAX_AGE_SECS)
+        .map(|sample| sample.bytes_per_second)
+        .unwrap_or(0);
     let rtt_ms = health.and_then(|health| health.last_rtt_ms).unwrap_or(u64::MAX);
-    (quality, failures, rtt_ms, peer_id.to_string())
+    (
+        quality,
+        failures,
+        load_pressure,
+        Reverse(throughput),
+        rtt_ms,
+        peer_id.to_string(),
+    )
 }
 
-/// Select an ordered primary and standby set. Peer ID is the final stable
-/// tie-breaker so peers do not oscillate when measurements are identical.
+fn relay_can_accept_reservation(
+    peer_id: &libp2p::PeerId,
+    relay_load_by_peer: &HashMap<libp2p::PeerId, discovery::RelayLoad>,
+    now: u64,
+) -> bool {
+    relay_load_by_peer.get(peer_id)
+        .is_none_or(|load| load.can_accept_reservation(now))
+}
+
+/// Select an ordered primary and standby set. Current health remains the first
+/// gate; fresh capacity pressure and locally observed path throughput then
+/// improve the choice. Missing/stale telemetry is neutral and never excludes
+/// a route. Peer ID is the stable final tie-breaker.
 fn select_relay_routes(
     accepted: &HashSet<libp2p::PeerId>,
     relay_addresses: &HashMap<libp2p::PeerId, Multiaddr>,
     peer_health: &HashMap<String, PeerHealth>,
+    relay_load_by_peer: &HashMap<libp2p::PeerId, discovery::RelayLoad>,
+    relay_throughput_by_peer: &HashMap<libp2p::PeerId, RelayThroughputSample>,
+    now: u64,
     limit: usize,
 ) -> Vec<(libp2p::PeerId, Multiaddr)> {
     let mut routes = accepted.iter()
         .filter_map(|peer_id| relay_addresses.get(peer_id)
             .map(|address| (*peer_id, address.clone())))
         .collect::<Vec<_>>();
-    routes.sort_by_key(|(peer_id, _)| relay_candidate_score(peer_id, peer_health));
+    routes.sort_by_key(|(peer_id, _)| relay_candidate_score(
+        peer_id, peer_health, relay_load_by_peer, relay_throughput_by_peer, now,
+    ));
     routes.truncate(limit);
     routes
 }
@@ -1726,6 +1869,7 @@ struct BootstrapRouting<'a> {
     dialing_peer_ids: &'a mut HashSet<libp2p::PeerId>,
     bootstrap_addresses: &'a mut HashMap<libp2p::PeerId, Vec<Multiaddr>>,
     relay_addresses: &'a mut HashMap<libp2p::PeerId, Multiaddr>,
+    relay_load_by_peer: &'a mut HashMap<libp2p::PeerId, discovery::RelayLoad>,
     relay_reservations: &'a mut HashSet<libp2p::PeerId>,
     accepted_relay_reservations: &'a mut HashSet<libp2p::PeerId>,
     active_relay_peer: &'a mut Option<libp2p::PeerId>,
@@ -1782,6 +1926,7 @@ impl BootstrapRouting<'_> {
             }
             if !self.relay_reservations.contains(&peer_id)
                 && self.relay_reservations.len() < relay_client_reservation_limit()
+                && relay_can_accept_reservation(&peer_id, self.relay_load_by_peer, unix_time())
             {
                 match self.swarm.listen_on(relay_address.with(Protocol::P2pCircuit)) {
                     Ok(listener_id) => {
@@ -1871,11 +2016,19 @@ impl BootstrapRouting<'_> {
             self.swarm.behaviour_mut().kademlia.add_address(&peer_id, address.clone());
         }
 
-        // Only reserve through peers that explicitly advertise the signed
-        // relay capability. This avoids spending reservation slots on ordinary
-        // direct peers whose Circuit Relay server is disabled.
+        // Keep signed load telemetry scoped to this selected-room relay record.
+        // Missing data from pre-balancing clients restores health/RTT fallback.
         let offers_relay_service = announcement.capabilities.iter()
             .any(|capability| capability == "relay");
+        if offers_relay_service {
+            if let Some(load) = announcement.relay_load {
+                self.relay_load_by_peer.insert(peer_id, load);
+            } else {
+                self.relay_load_by_peer.remove(&peer_id);
+            }
+        } else {
+            self.relay_load_by_peer.remove(&peer_id);
+        }
         let direct_address = new_transport_addresses.iter().find(|address| {
             !address.iter().any(|protocol| protocol == Protocol::P2pCircuit)
         });
@@ -1897,6 +2050,7 @@ impl BootstrapRouting<'_> {
             }
             if !self.relay_reservations.contains(&peer_id)
                 && self.relay_reservations.len() < relay_client_reservation_limit()
+                && relay_can_accept_reservation(&peer_id, self.relay_load_by_peer, unix_time())
             {
                 match self.swarm.listen_on(relay_address.with(Protocol::P2pCircuit)) {
                     Ok(listener_id) => {
@@ -1909,6 +2063,7 @@ impl BootstrapRouting<'_> {
             }
         } else {
             self.relay_addresses.remove(&peer_id);
+            self.relay_load_by_peer.remove(&peer_id);
             clear_relay_reservations_for_peer(
                 self.swarm,
                 self.relay_reservation_listeners,
@@ -1972,6 +2127,7 @@ impl BootstrapRouting<'_> {
         self.bootstrap_ids.retain(|known| *known != peer_id);
         self.dialing_peer_ids.remove(&peer_id);
         self.relay_addresses.remove(&peer_id);
+        self.relay_load_by_peer.remove(&peer_id);
         clear_relay_reservations_for_peer(
             self.swarm,
             self.relay_reservation_listeners,
@@ -2277,10 +2433,12 @@ async fn run_node(
     // Direct bootstrap peers can provide relay reservations. A relayed peer
     // address is a valid DHT route but must not be mistaken for a relay server.
     let mut relay_addresses: HashMap<libp2p::PeerId, Multiaddr> = HashMap::new();
+    let mut relay_load_by_peer = HashMap::<libp2p::PeerId, discovery::RelayLoad>::new();
     // Tracks reservation listeners that are pending or currently active.
     // Swarm listener lifecycle events identify reservations that need retry.
     let mut relay_reservations = HashSet::new();
     let mut accepted_relay_reservations = HashSet::new();
+    let mut relay_load_tracker = RelayLoadTracker::default();
     let mut relay_reservation_listeners = HashMap::<libp2p::core::transport::ListenerId, libp2p::PeerId>::new();
     let mut active_relay_peer: Option<libp2p::PeerId> = None;
     let mut active_relay_address: Option<Multiaddr> = None;
@@ -2295,7 +2453,14 @@ async fn run_node(
     };
     let mut nat_is_public = test_assume_public;
     let mut current_announcement_addresses = Vec::<String>::new();
-    let mut announcement_timer = tokio::time::interval(Duration::from_secs(5 * 60));
+    // Relay operators refresh signed capacity snapshots once a minute; ordinary
+    // peer announcements retain the longer five-minute cadence.
+    let announcement_interval = if relay_server_enabled {
+        Duration::from_secs(60)
+    } else {
+        Duration::from_secs(5 * 60)
+    };
+    let mut announcement_timer = tokio::time::interval(announcement_interval);
     announcement_timer.tick().await;
 
     info!(peer_id = %swarm.local_peer_id(), port = listen_port, "DHT TCP and QUIC listeners started");
@@ -2483,6 +2648,7 @@ async fn run_node(
      "announce",
      current_announcement_addresses.clone(),
      relay_server_enabled,
+     relay_load_tracker.snapshot(relay_server_enabled),
  ).await {
             warn!(%error, "could not publish the candidate peer address");
         } else {
@@ -2500,6 +2666,8 @@ async fn run_node(
     let mut connected_peer_ids = HashSet::<String>::new();
     let mut peer_connection_details = HashMap::<String, (bool, u64)>::new();
     let mut peer_health_by_id = HashMap::<String, PeerHealth>::new();
+    let mut relay_throughput_by_peer = HashMap::<libp2p::PeerId, RelayThroughputSample>::new();
+    let mut relay_by_connection = HashMap::<(libp2p::PeerId, ConnectionId), libp2p::PeerId>::new();
     let mut ping_failures_by_connection = HashMap::<(libp2p::PeerId, ConnectionId), u8>::new();
     let mut peer_connection_routes =
         HashMap::<libp2p::PeerId, HashMap<ConnectionId, (bool, u64)>>::new();
@@ -2589,6 +2757,10 @@ async fn run_node(
                         accepted: &accepted_relay_reservations,
                         relay_addresses: &relay_addresses,
                         peer_health: &peer_health_by_id,
+                                            relay_load_by_peer: &relay_load_by_peer,
+                                            relay_throughput_by_peer: &relay_throughput_by_peer,
+                                            now: unix_time(),
+                                            relay_load: relay_load_tracker.snapshot(relay_server_enabled),
                         local_peer_id: *swarm.local_peer_id(),
                         max_announced_relays: relay_announcement_limit(),
                         nat_is_public,
@@ -2611,12 +2783,21 @@ async fn run_node(
                     .saturating_sub(relay_reservations.len());
                 let mut retry_peers: Vec<(libp2p::PeerId, Multiaddr)> = relay_addresses
                     .iter()
-                    .filter(|(peer_id, _)| !relay_reservations.contains(*peer_id))
+                    .filter(|(peer_id, _)| {
+                        !relay_reservations.contains(*peer_id)
+                            && relay_can_accept_reservation(
+                                peer_id, &relay_load_by_peer, unix_time(),
+                            )
+                    })
                     .map(|(peer_id, address)| (*peer_id, address.clone()))
                     .collect();
-                retry_peers.sort_by_key(|(peer_id, _)| {
-                    relay_candidate_score(peer_id, &peer_health_by_id)
-                });
+                retry_peers.sort_by_key(|(peer_id, _)| relay_candidate_score(
+                    peer_id,
+                    &peer_health_by_id,
+                    &relay_load_by_peer,
+                    &relay_throughput_by_peer,
+                    unix_time(),
+                ));
                 retry_peers.truncate(relay_slots);
                 for (peer_id, relay_address) in retry_peers {
                     match swarm.listen_on(relay_address.with(Protocol::P2pCircuit)) {
@@ -2661,6 +2842,7 @@ async fn run_node(
                                             dialing_peer_ids: &mut dialing_peer_ids,
                         bootstrap_addresses: &mut bootstrap_addresses,
                         relay_addresses: &mut relay_addresses,
+                            relay_load_by_peer: &mut relay_load_by_peer,
                         relay_reservations: &mut relay_reservations,
                             accepted_relay_reservations: &mut accepted_relay_reservations,
                             active_relay_peer: &mut active_relay_peer,
@@ -2853,6 +3035,7 @@ async fn run_node(
      "announce",
      current_announcement_addresses.clone(),
      relay_server_enabled,
+     relay_load_tracker.snapshot(relay_server_enabled),
  ).await {
                     Ok(()) => {
                         announced_any_address = true;
@@ -4222,6 +4405,7 @@ async fn run_node(
                                             dialing_peer_ids: &mut dialing_peer_ids,
                                             bootstrap_addresses: &mut bootstrap_addresses,
                                             relay_addresses: &mut relay_addresses,
+                            relay_load_by_peer: &mut relay_load_by_peer,
                                             relay_reservations: &mut relay_reservations,
                             accepted_relay_reservations: &mut accepted_relay_reservations,
                             active_relay_peer: &mut active_relay_peer,
@@ -4336,6 +4520,7 @@ async fn run_node(
                                             dialing_peer_ids: &mut dialing_peer_ids,
                                         bootstrap_addresses: &mut bootstrap_addresses,
                                         relay_addresses: &mut relay_addresses,
+                            relay_load_by_peer: &mut relay_load_by_peer,
                                         relay_reservations: &mut relay_reservations,
                             accepted_relay_reservations: &mut accepted_relay_reservations,
                             active_relay_peer: &mut active_relay_peer,
@@ -4375,6 +4560,7 @@ async fn run_node(
                                         dialing_peer_ids: &mut dialing_peer_ids,
                                         bootstrap_addresses: &mut bootstrap_addresses,
                                         relay_addresses: &mut relay_addresses,
+                            relay_load_by_peer: &mut relay_load_by_peer,
                                         relay_reservations: &mut relay_reservations,
                             accepted_relay_reservations: &mut accepted_relay_reservations,
                             active_relay_peer: &mut active_relay_peer,
@@ -4557,6 +4743,7 @@ async fn run_node(
                                             dialing_peer_ids: &mut dialing_peer_ids,
                                             bootstrap_addresses: &mut bootstrap_addresses,
                                             relay_addresses: &mut relay_addresses,
+                            relay_load_by_peer: &mut relay_load_by_peer,
                                             relay_reservations: &mut relay_reservations,
                             accepted_relay_reservations: &mut accepted_relay_reservations,
                             active_relay_peer: &mut active_relay_peer,
@@ -4643,6 +4830,7 @@ async fn run_node(
                                             dialing_peer_ids: &mut dialing_peer_ids,
                                             bootstrap_addresses: &mut bootstrap_addresses,
                                             relay_addresses: &mut relay_addresses,
+                            relay_load_by_peer: &mut relay_load_by_peer,
                                             relay_reservations: &mut relay_reservations,
                             accepted_relay_reservations: &mut accepted_relay_reservations,
                             active_relay_peer: &mut active_relay_peer,
@@ -4697,6 +4885,7 @@ async fn run_node(
                                             dialing_peer_ids: &mut dialing_peer_ids,
                             bootstrap_addresses: &mut bootstrap_addresses,
                             relay_addresses: &mut relay_addresses,
+                            relay_load_by_peer: &mut relay_load_by_peer,
                             relay_reservations: &mut relay_reservations,
                             accepted_relay_reservations: &mut accepted_relay_reservations,
                             active_relay_peer: &mut active_relay_peer,
@@ -4731,6 +4920,7 @@ async fn run_node(
                                             dialing_peer_ids: &mut dialing_peer_ids,
                             bootstrap_addresses: &mut bootstrap_addresses,
                             relay_addresses: &mut relay_addresses,
+                            relay_load_by_peer: &mut relay_load_by_peer,
                             relay_reservations: &mut relay_reservations,
                             accepted_relay_reservations: &mut accepted_relay_reservations,
                             active_relay_peer: &mut active_relay_peer,
@@ -4843,6 +5033,7 @@ async fn run_node(
                                             dialing_peer_ids: &mut dialing_peer_ids,
                                         bootstrap_addresses: &mut bootstrap_addresses,
                                         relay_addresses: &mut relay_addresses,
+                            relay_load_by_peer: &mut relay_load_by_peer,
                                         relay_reservations: &mut relay_reservations,
                             accepted_relay_reservations: &mut accepted_relay_reservations,
                             active_relay_peer: &mut active_relay_peer,
@@ -4865,6 +5056,7 @@ async fn run_node(
                                             dialing_peer_ids: &mut dialing_peer_ids,
                                             bootstrap_addresses: &mut bootstrap_addresses,
                                             relay_addresses: &mut relay_addresses,
+                            relay_load_by_peer: &mut relay_load_by_peer,
                                             relay_reservations: &mut relay_reservations,
                             accepted_relay_reservations: &mut accepted_relay_reservations,
                             active_relay_peer: &mut active_relay_peer,
@@ -4906,6 +5098,7 @@ async fn run_node(
                                     "announce",
                                     addresses.clone(),
                                     relay_server_enabled,
+                                    relay_load_tracker.snapshot(relay_server_enabled),
                                 ).await?;
                                 announced_any_address = true;
                                 candidate_address_announced = !nat_is_public && active_relay_address.is_none();
@@ -4945,6 +5138,7 @@ async fn run_node(
                                             dialing_peer_ids: &mut dialing_peer_ids,
                                     bootstrap_addresses: &mut bootstrap_addresses,
                                     relay_addresses: &mut relay_addresses,
+                            relay_load_by_peer: &mut relay_load_by_peer,
                                     relay_reservations: &mut relay_reservations,
                             accepted_relay_reservations: &mut accepted_relay_reservations,
                             active_relay_peer: &mut active_relay_peer,
@@ -5016,6 +5210,7 @@ async fn run_node(
                                 "announce",
                                 current_announcement_addresses.clone(),
                                 relay_server_enabled,
+                                relay_load_tracker.snapshot(relay_server_enabled),
                             ).await
                         }.await;
                         if let Err(error) = &result {
@@ -5037,6 +5232,7 @@ async fn run_node(
      "withdraw",
      Vec::new(),
      relay_server_enabled,
+     None,
  ).await
                         {
                             warn!(%error, "could not publish signed peer withdrawal");
@@ -5066,6 +5262,12 @@ async fn run_node(
                         ..
                     } => {
                         dialing_peer_ids.remove(&peer_id);
+                        if endpoint.is_relayed()
+                            && let Some(relay_peer_id) =
+                                relay_peer_from_multiaddr(endpoint.get_remote_address())
+                        {
+                            relay_by_connection.insert((peer_id, connection_id), relay_peer_id);
+                        }
                         // Inbound-first peers with an admitted directory record are
                         // bootstrap candidates too, not just peers we dialed ourselves.
                         if peer_directory.records().any(|record| record.peer_id == peer_id.to_string())
@@ -5182,6 +5384,7 @@ async fn run_node(
                         // libp2p reports None for a successful active close (it
                         // does not identify which side initiated it); Some(cause)
                         // identifies an error. Keep this detail in the Activity log.
+                        relay_by_connection.remove(&(peer_id, connection_id));
                         tracing::info!(
                             %peer_id,
                             %connection_id,
@@ -5379,6 +5582,7 @@ async fn run_node(
      "announce",
      current_announcement_addresses.clone(),
      relay_server_enabled,
+     relay_load_tracker.snapshot(relay_server_enabled),
  ).await {
                                     Ok(()) => {
                                         public_address_announced = true;
@@ -5405,6 +5609,10 @@ async fn run_node(
                                             accepted: &accepted_relay_reservations,
                                             relay_addresses: &relay_addresses,
                                             peer_health: &peer_health_by_id,
+                                            relay_load_by_peer: &relay_load_by_peer,
+                                            relay_throughput_by_peer: &relay_throughput_by_peer,
+                                            now: unix_time(),
+                                            relay_load: relay_load_tracker.snapshot(relay_server_enabled),
                                             local_peer_id: *swarm.local_peer_id(),
                                             max_announced_relays: relay_announcement_limit(),
                                             nat_is_public: false,
@@ -5471,6 +5679,10 @@ async fn run_node(
                                     accepted: &accepted_relay_reservations,
                                     relay_addresses: &relay_addresses,
                                     peer_health: &peer_health_by_id,
+                                            relay_load_by_peer: &relay_load_by_peer,
+                                            relay_throughput_by_peer: &relay_throughput_by_peer,
+                                            now: unix_time(),
+                                            relay_load: relay_load_tracker.snapshot(relay_server_enabled),
                                     local_peer_id: *swarm.local_peer_id(),
                                     max_announced_relays: relay_announcement_limit(),
                                     nat_is_public,
@@ -5510,6 +5722,10 @@ async fn run_node(
                                     accepted: &accepted_relay_reservations,
                                     relay_addresses: &relay_addresses,
                                     peer_health: &peer_health_by_id,
+                                            relay_load_by_peer: &relay_load_by_peer,
+                                            relay_throughput_by_peer: &relay_throughput_by_peer,
+                                            now: unix_time(),
+                                            relay_load: relay_load_tracker.snapshot(relay_server_enabled),
                                     local_peer_id: *swarm.local_peer_id(),
                                     max_announced_relays: relay_announcement_limit(),
                                     nat_is_public,
@@ -5539,6 +5755,10 @@ async fn run_node(
                                     accepted: &accepted_relay_reservations,
                                     relay_addresses: &relay_addresses,
                                     peer_health: &peer_health_by_id,
+                                            relay_load_by_peer: &relay_load_by_peer,
+                                            relay_throughput_by_peer: &relay_throughput_by_peer,
+                                            now: unix_time(),
+                                            relay_load: relay_load_tracker.snapshot(relay_server_enabled),
                                     local_peer_id: *swarm.local_peer_id(),
                                     max_announced_relays: relay_announcement_limit(),
                                     nat_is_public,
@@ -5566,6 +5786,14 @@ async fn run_node(
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::RelayServer(event)) => {
                         info!(?event, "Circuit Relay v2 server event");
+                        if relay_load_tracker.apply_event(event) {
+                            tracing::debug!(
+                                reservations = relay_load_tracker.reservations.len(),
+                                circuits = relay_load_tracker.circuits.values()
+                                    .copied().fold(0_u32, u32::saturating_add),
+                                "updated observed Circuit Relay v2 capacity counters"
+                            );
+                        }
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::RelayClient(event)) => {
                         tracing::debug!(?event, "Circuit Relay v2 client event");
@@ -6081,7 +6309,7 @@ async fn run_node(
                         );
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(_)) => {}
-                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::FileTransfer(request_response::Event::Message { peer, message, .. })) => {
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::FileTransfer(request_response::Event::Message { peer, connection_id, message })) => {
                         match message {
                             request_response::Message::Request { request, channel, .. } => {
                                 let transfer_id = request.transfer_id.clone();
@@ -6118,6 +6346,17 @@ async fn run_node(
                                                         transferred_bytes,
                                                         request_elapsed,
                                                     );
+                                                    if let Some(relay_peer_id) =
+                                                        relay_by_connection.get(&(peer, connection_id)).copied()
+                                                    {
+                                                        record_relay_throughput(
+                                                            &mut relay_throughput_by_peer,
+                                                            relay_peer_id,
+                                                            transferred_bytes,
+                                                            request_elapsed,
+                                                            unix_time(),
+                                                        );
+                                                    }
                                                     let completed_bytes = completed_plaintext_bytes(&state.offer, &state.received_chunks);
                                                     let progress_key = (state.offer.transfer_id.clone(), pending.provider);
                                                     let should_report = last_progress_sent.get(&progress_key)
@@ -6332,6 +6571,10 @@ struct RelayTopologyContext<'a> {
     accepted: &'a HashSet<libp2p::PeerId>,
     relay_addresses: &'a HashMap<libp2p::PeerId, Multiaddr>,
     peer_health: &'a HashMap<String, PeerHealth>,
+    relay_load_by_peer: &'a HashMap<libp2p::PeerId, discovery::RelayLoad>,
+    relay_throughput_by_peer: &'a HashMap<libp2p::PeerId, RelayThroughputSample>,
+    now: u64,
+    relay_load: Option<discovery::RelayLoad>,
     local_peer_id: libp2p::PeerId,
     max_announced_relays: usize,
     nat_is_public: bool,
@@ -6359,6 +6602,10 @@ async fn refresh_relay_topology(
         accepted,
         relay_addresses,
         peer_health,
+        relay_load_by_peer,
+        relay_throughput_by_peer,
+        now,
+        relay_load,
         local_peer_id,
         max_announced_relays,
         nat_is_public,
@@ -6377,6 +6624,9 @@ async fn refresh_relay_topology(
         accepted,
         relay_addresses,
         peer_health,
+        relay_load_by_peer,
+        relay_throughput_by_peer,
+        now,
         max_announced_relays,
     );
     let circuit_addresses = relay_circuit_addresses(&routes, local_peer_id);
@@ -6403,6 +6653,7 @@ async fn refresh_relay_topology(
                 "announce",
                 next_announcement_addresses.clone(),
                 relay_server_enabled,
+                relay_load,
             ).await.context("publish distributed relay route set")?;
 
             *current_announcement_addresses = next_announcement_addresses;
@@ -6434,6 +6685,7 @@ async fn publish_peer_announcement_if_online(
     kind: &str,
     addresses: Vec<String>,
     relay_server_enabled: bool,
+    relay_load: Option<discovery::RelayLoad>,
 ) -> Result<()> {
     match matrix {
         Some(matrix) => publish_peer_announcement(
@@ -6442,6 +6694,7 @@ async fn publish_peer_announcement_if_online(
             kind,
             addresses,
             relay_server_enabled,
+            relay_load,
         ).await,
         None => Ok(()),
     }
@@ -6453,13 +6706,15 @@ async fn publish_peer_announcement(
     kind: &str,
     addresses: Vec<String>,
     relay_server_enabled: bool,
+    relay_load: Option<discovery::RelayLoad>,
 ) -> Result<()> {
-    let message = discovery::create_announcement(
+    let message = discovery::create_announcement_with_relay_load(
         identity,
         &matrix.user_id(),
         kind,
         addresses,
         relay_server_enabled,
+        relay_load,
     )?;
     matrix.send_dht_announcement(&message).await
 }
@@ -8204,7 +8459,11 @@ mod tests {
             (peers[4].to_string(), PeerHealth { status: PeerHealthStatus::Degraded, last_rtt_ms: Some(2), consecutive_failures: 2 }),
         ]);
 
-        let selected = select_relay_routes(&accepted, &addresses, &health, 4);
+        let no_load = HashMap::new();
+        let no_throughput = HashMap::new();
+        let selected = select_relay_routes(
+            &accepted, &addresses, &health, &no_load, &no_throughput, 1_000, 4,
+        );
         assert_eq!(selected.len(), 4);
         assert_eq!(selected[0].0, peers[1], "fast healthy relay is the primary");
         assert_eq!(selected[1].0, peers[0], "next healthy relay is the first standby");
@@ -8212,7 +8471,160 @@ mod tests {
         assert_eq!(selected[3].0, peers[2], "unsupported ping remains usable");
         assert!(!selected.iter().any(|(peer, _)| *peer == peers[4]),
             "degraded relay should be excluded when the advertised route cap is full");
-        assert!(select_relay_routes(&accepted, &addresses, &health, 0).is_empty());
+        assert!(select_relay_routes(
+            &accepted, &addresses, &health, &no_load, &no_throughput, 1_000, 0,
+        ).is_empty());
+    }
+
+    #[test]
+    fn intelligent_relay_selection_prefers_capacity_then_observed_path_throughput() {
+        let peers = (0..3).map(|_| libp2p::PeerId::random()).collect::<Vec<_>>();
+        let addresses = peers.iter().enumerate().map(|(index, peer)| (
+            *peer,
+            format!("/ip4/198.51.100.{}/tcp/4001", 20 + index).parse::<Multiaddr>().unwrap(),
+        )).collect::<HashMap<_, _>>();
+        let accepted = peers.iter().copied().collect::<HashSet<_>>();
+        let health = peers.iter().map(|peer| (
+            peer.to_string(),
+            PeerHealth {
+                status: PeerHealthStatus::Healthy,
+                last_rtt_ms: Some(10),
+                consecutive_failures: 0,
+            },
+        )).collect::<HashMap<_, _>>();
+        let loads = HashMap::from([
+            (peers[0], discovery::RelayLoad {
+                max_reservations: 4, active_reservations: 3,
+                max_circuits: 10, active_circuits: 8, sampled_at: 1_000,
+            }),
+            (peers[1], discovery::RelayLoad {
+                max_reservations: 20, active_reservations: 2,
+                max_circuits: 20, active_circuits: 2, sampled_at: 1_000,
+            }),
+            (peers[2], discovery::RelayLoad {
+                max_reservations: 20, active_reservations: 2,
+                max_circuits: 20, active_circuits: 2, sampled_at: 1_000,
+            }),
+        ]);
+        let throughput = HashMap::from([
+            (peers[1], RelayThroughputSample { bytes_per_second: 8_000_000, sampled_at: 1_000 }),
+            (peers[2], RelayThroughputSample { bytes_per_second: 2_000_000, sampled_at: 1_000 }),
+        ]);
+
+        let selected = select_relay_routes(
+            &accepted, &addresses, &health, &loads, &throughput, 1_000, 3,
+        );
+        assert_eq!(selected.iter().map(|(peer, _)| *peer).collect::<Vec<_>>(),
+            vec![peers[1], peers[2], peers[0]],
+            "low-pressure relays win first; throughput breaks an equal-load tie");
+    }
+
+    #[test]
+    fn stale_or_missing_relay_load_falls_back_to_health_and_rtt() {
+        let peers = (0..2).map(|_| libp2p::PeerId::random()).collect::<Vec<_>>();
+        let addresses = peers.iter().enumerate().map(|(index, peer)| (
+            *peer,
+            format!("/ip4/203.0.113.{}/tcp/4001", 30 + index).parse::<Multiaddr>().unwrap(),
+        )).collect::<HashMap<_, _>>();
+        let accepted = peers.iter().copied().collect::<HashSet<_>>();
+        let health = HashMap::from([
+            (peers[0].to_string(), PeerHealth { status: PeerHealthStatus::Healthy, last_rtt_ms: Some(100), consecutive_failures: 0 }),
+            (peers[1].to_string(), PeerHealth { status: PeerHealthStatus::Healthy, last_rtt_ms: Some(10), consecutive_failures: 0 }),
+        ]);
+        let stale_load = HashMap::from([(
+            peers[0],
+            discovery::RelayLoad {
+                max_reservations: 1, active_reservations: 1,
+                max_circuits: 1, active_circuits: 1, sampled_at: 700,
+            },
+        )]);
+        let selected = select_relay_routes(
+            &accepted, &addresses, &health, &stale_load, &HashMap::new(), 1_000, 2,
+        );
+        assert_eq!(selected[0].0, peers[1],
+            "a stale saturated report must not disable or penalize a fallback relay");
+    }
+
+    #[test]
+    fn relay_reservation_admission_skips_freshly_reported_full_relays_only() {
+        let full = libp2p::PeerId::random();
+        let available = libp2p::PeerId::random();
+        let stale = libp2p::PeerId::random();
+        let loads = HashMap::from([
+            (full, discovery::RelayLoad {
+                max_reservations: 2, active_reservations: 2,
+                max_circuits: 4, active_circuits: 1, sampled_at: 1_000,
+            }),
+            (available, discovery::RelayLoad {
+                max_reservations: 2, active_reservations: 1,
+                max_circuits: 4, active_circuits: 3, sampled_at: 1_000,
+            }),
+            (stale, discovery::RelayLoad {
+                max_reservations: 2, active_reservations: 2,
+                max_circuits: 4, active_circuits: 4, sampled_at: 700,
+            }),
+        ]);
+        assert!(!relay_can_accept_reservation(&full, &loads, 1_000));
+        assert!(relay_can_accept_reservation(&available, &loads, 1_000));
+        assert!(relay_can_accept_reservation(&stale, &loads, 1_000));
+        assert!(relay_can_accept_reservation(&libp2p::PeerId::random(), &loads, 1_000));
+    }
+
+    #[test]
+    fn relay_load_tracker_counts_reservations_and_active_circuits() {
+        #[allow(deprecated)]
+        fn event_tests() {
+            let relay_a = libp2p::PeerId::random();
+            let relay_b = libp2p::PeerId::random();
+            let mut tracker = RelayLoadTracker::default();
+            assert!(tracker.apply_event(relay::Event::ReservationReqAccepted {
+                src_peer_id: relay_a, renewed: false,
+            }));
+            assert!(!tracker.apply_event(relay::Event::ReservationReqAccepted {
+                src_peer_id: relay_a, renewed: true,
+            }));
+            assert_eq!(tracker.reservations.len(), 1);
+            assert!(tracker.apply_event(relay::Event::CircuitReqAccepted {
+                src_peer_id: relay_a, dst_peer_id: relay_b,
+            }));
+            assert!(tracker.apply_event(relay::Event::CircuitReqAccepted {
+                src_peer_id: relay_a, dst_peer_id: relay_b,
+            }));
+            assert_eq!(tracker.circuits.values().copied().sum::<u32>(), 2);
+            assert!(tracker.apply_event(relay::Event::CircuitClosed {
+                src_peer_id: relay_a, dst_peer_id: relay_b, error: None,
+            }));
+            assert_eq!(tracker.circuits.values().copied().sum::<u32>(), 1);
+            assert!(tracker.apply_event(relay::Event::ReservationClosed { src_peer_id: relay_a }));
+            assert!(tracker.reservations.is_empty());
+        }
+        event_tests();
+    }
+
+    #[test]
+    fn relay_throughput_uses_a_smoothed_recent_path_sample() {
+        let relay_peer = libp2p::PeerId::random();
+        let mut samples = HashMap::new();
+        record_relay_throughput(&mut samples, relay_peer, 1_000, Duration::from_secs(1), 100);
+        assert_eq!(samples[&relay_peer].bytes_per_second, 1_000);
+        record_relay_throughput(&mut samples, relay_peer, 3_000, Duration::from_secs(1), 101);
+        assert_eq!(samples[&relay_peer].bytes_per_second, 1_500);
+        record_relay_throughput(&mut samples, relay_peer, 4_000, Duration::from_secs(1), 500);
+        assert_eq!(samples[&relay_peer].bytes_per_second, 4_000,
+            "expired samples must not distort a new route measurement");
+    }
+
+    #[test]
+    fn relay_peer_is_extracted_only_before_the_circuit_boundary() {
+        let relay_peer = libp2p::PeerId::random();
+        let destination = libp2p::PeerId::random();
+        let address = format!(
+            "/ip4/192.0.2.40/tcp/4001/p2p/{relay_peer}/p2p-circuit/p2p/{destination}"
+        ).parse::<Multiaddr>().unwrap();
+        assert_eq!(relay_peer_from_multiaddr(&address), Some(relay_peer));
+        let direct = format!("/ip4/192.0.2.40/tcp/4001/p2p/{relay_peer}")
+            .parse::<Multiaddr>().unwrap();
+        assert_eq!(relay_peer_from_multiaddr(&direct), None);
     }
 
     #[test]
@@ -9161,6 +9573,7 @@ mod tests {
             capabilities: vec!["kad".to_owned()],
             issued_at: 1,
             expires_at: u64::MAX,
+            relay_load: None,
         };
         let mut owners = HashMap::new();
         let mut announcements = HashMap::new();
