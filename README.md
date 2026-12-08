@@ -1,6 +1,6 @@
 # TheMatrix — BETA
 
-TheMatrix is a Rust desktop application for sharing files through end-to-end encrypted Matrix rooms. Its Iced desktop UI uses the Matrix Rust SDK for login, room membership, chat, synchronization, and room encryption. A libp2p overlay provides peer discovery and an optional peer-to-peer file-data path.
+TheMatrix is a Rust application for sharing files through end-to-end encrypted Matrix rooms. It provides an Iced desktop interface by default and an optional Ratatui terminal chat interface selected at startup with `--tui`. Both frontends use the same Matrix SDK session, room and encryption runtime, libp2p overlay, transfer engine, and local configuration.
 
 > **Project status: BETA (pre-release).** Core room, discovery, P2P transfer, recovery, and seeding workflows are implemented and covered by automated tests, but the application and its protocols are still evolving. The separate-process suite now includes a test that launches the actual TheMatrix application binary in independent OS processes and exercises production v3 provider registration, a durable partial-download checkpoint, abrupt receiver/provider termination, provider-catalogue restoration, receiver resume, automatic reseeding, and a third process downloading from that new seed. The suite also retains dedicated transport probes for IPv4/IPv6 QUIC, relay circuits, and specific Docker NAT/relay topologies. This is integration evidence for the exercised loopback topology, not exhaustive NAT coverage or a release certification. There has been no independent security audit, broad consumer-router testing, or production-readiness review. Keep independent backups and do not rely on TheMatrix as the sole copy of valuable or highly sensitive data.
 
@@ -12,6 +12,7 @@ TheMatrix is a Rust desktop application for sharing files through end-to-end enc
 - [Matrix rooms and access control](#matrix-rooms-members-and-invitations)
 - [NAT traversal and peer discovery](#nat-traversal-and-libp2p-discovery)
 - [Build, run, and test](#build-and-run)
+- [Terminal interface](docs/terminal-ui.md)
 - [Local data and backups](#local-application-data)
 - [Security model and limitations](#security-model-and-current-limitations)
 - [Detailed architecture notes](docs/matrix-peer-discovery.md) · [Network resilience guide](docs/network-resilience.md)
@@ -45,7 +46,7 @@ The application presents one active Matrix room at a time. A restored Matrix ses
 
 ## Quick start
 
-1. Build and launch the desktop client using the [development build](#development-build) instructions below.
+1. Build the application using the [development build](#development-build) instructions below. Launch the Iced desktop interface normally, or pass `--tui` to start the terminal chat interface.
 2. Sign in with a Matrix account on a homeserver that supports end-to-end encrypted rooms.
 3. Create a private encrypted room or join an existing room. The selected room becomes the peer-discovery scope for this client.
 4. Review the room member list and local sender authorization. Joined members are automatically added to the local sender allow-list; an invitee is not treated as a joined peer until they actually join.
@@ -268,7 +269,7 @@ See [`.github/workflows/ci.yml`](.github/workflows/ci.yml) for the exact pipelin
 
 - Rust toolchain **1.96 or newer**, including Cargo.
 - A Matrix account on a homeserver that supports end-to-end encrypted rooms.
-- A desktop environment supported by Iced and the native file picker.
+- A desktop environment is required only for the default Iced frontend. The Ratatui `--tui` frontend runs in a terminal without a graphical display server.
 - For offline P2P recovery, cached application data containing the libp2p identity, peer directory, and retained provider snapshots.
 - For direct IPv4 connectivity or IPv4 relay serving, permit inbound TCP 4001 and/or UDP 4001, depending on the transport. UPnP is attempted where a compatible gateway is available; otherwise configure forwarding manually. Direct IPv6 connectivity requires a usable public IPv6 address and matching host/network firewall rules. Clients using another peer's relay do not need their own inbound forwarding.
 
@@ -279,7 +280,15 @@ git clone https://github.com/jordanlegare/TheMatrix.git
 cd TheMatrix
 
 cargo check
-cargo run
+cargo run                 # Iced desktop frontend
+cargo run -- --tui       # Ratatui terminal frontend
+~~~
+
+To build a terminal-only executable without compiling Iced or the desktop file picker:
+
+~~~bash
+cargo build --release --no-default-features --features tui
+./target/release/thematrix --tui
 ~~~
 
 Run the local Rust checks:

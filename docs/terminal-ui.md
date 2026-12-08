@@ -1,0 +1,59 @@
+# Terminal interface
+
+TheMatrix can be launched with the existing desktop frontend or the optional Ratatui chat interface.
+
+## Launch modes
+
+- `thematrix` launches the Iced desktop application.
+- `thematrix --tui` launches the Ratatui terminal interface.
+- `thematrix --help` prints command-line usage.
+
+Both modes load the same executable-adjacent `config.toml`, use the same local Matrix SDK session and crypto store, and share the same Matrix and libp2p controllers, download state, provider inventory, peer identity, and encrypted provider snapshots.
+
+## Build
+
+Build both frontends (the default):
+
+```sh
+cargo build --release
+```
+
+Build a terminal-only binary without compiling or linking Iced, its renderer, or the desktop file-dialog dependency:
+
+```sh
+cargo build --release --no-default-features --features tui
+```
+
+Run the terminal-only binary with:
+
+```sh
+./target/release/thematrix --tui
+```
+
+The normal default-feature build continues to launch Iced when no switch is supplied. `--tui` chooses Ratatui at process startup; it does not spawn a second process or use a reduced networking implementation.
+
+## Navigation
+
+The terminal interface is organized as a chat workspace with contextual action menus:
+
+- `Tab` / `Shift+Tab` cycles Chat, Room, Transfers, Swarm, Network, Activity, and Settings.
+- `Up` / `Down` moves through the current menu.
+- `Page Up` / `Page Down` scrolls the current pane; `Home` returns to the top.
+- `Enter` activates the selected item.
+- In file/path prompts, `Tab` completes matching paths, shows ambiguous matches, and cycles through them; `Shift+Tab` cycles backwards. Directory matches include a trailing `/`, so another `Tab` completes inside that directory. `~/`, relative paths, absolute paths, spaces, and hidden-file prefixes are supported.
+- `Esc` cancels text entry or a confirmation; `y` confirms and `n` cancels.
+- `Ctrl+C` requests a clean shutdown.
+
+The Chat view contains the recent encrypted room timeline, message composer, and room-member list. Text-entry actions accept paths and Matrix IDs directly, replacing desktop file pickers in a console environment. Path fields have filesystem-aware Tab completion rather than relying on shell expansion.
+
+## Available workflows
+
+The action menus expose Matrix login/session restoration, private encrypted room creation and joining, encrypted chat, sender authorization and invitations, file sharing, auto-download preferences, room participant roster import/export, transfer progress and cancellation, failed-download retry, stopping a seed, live room-scoped swarm inventory and manual P2P downloads, peer health and block controls, bootstrap multiaddresses, relay-server selection, and diagnostics export.
+
+Downloads from the Swarm tab are manual. Its inventory is populated from peers' live libp2p seed registries in the selected Matrix room; room chat history alone does not cause a file to appear as a live seed.
+
+Relay mode is selected for the next P2P worker start. Other runtime configuration remains governed by `config.toml`.
+
+## Terminal behavior
+
+The TUI uses the alternate screen and raw keyboard input while running, and restores the caller's terminal on normal exit or an error. It does not require a graphical display server. A terminal must support the alternate screen and standard cursor/key events.

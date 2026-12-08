@@ -1,5 +1,6 @@
 #![recursion_limit = "512"]
 
+#[cfg(feature = "desktop")]
 mod app;
 mod config;
 mod crypto;
@@ -11,13 +12,16 @@ pub mod peer_manager;
 mod provider_store;
 mod resume_store;
 mod transfer;
+#[cfg(feature = "tui")]
+mod tui;
 
+use anyhow::Context;
 use tracing_subscriber::EnvFilter;
 
 #[cfg(feature = "process-test")]
 const PROCESS_TEST_EVENT_PREFIX: &str = "THEMATRIX_PRODUCTION_P2P_EVENT ";
 
-fn main() -> iced::Result {
+fn main() -> anyhow::Result<()> {
     #[cfg(feature = "process-test")]
     if std::env::args().any(|argument| argument == "--p2p-runtime-test-worker") {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -30,6 +34,18 @@ fn main() -> iced::Result {
             std::process::exit(1);
         }
         return Ok(());
+    }
+
+    let mut launch_tui = false;
+    for argument in std::env::args().skip(1) {
+        match argument.as_str() {
+            "--tui" => launch_tui = true,
+            "--help" | "-h" => {
+                println!("TheMatrix {}\n\nUsage: thematrix [--tui]\n\n  (no switch)  Launch the Iced desktop application\n  --tui        Launch the Ratatui terminal chat interface\n", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            unknown => anyhow::bail!("unknown argument {unknown:?}; use --help for usage"),
+        }
     }
 
     // Load the documented executable-adjacent file before constructing any
@@ -46,15 +62,58 @@ fn main() -> iced::Result {
     let log_filter = EnvFilter::try_new(&runtime_config.logging.filter)
         .expect("config.toml logging.filter was validated before startup");
 
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(log_filter)
-        .try_init();
+    if launch_tui {
+        // Keep tracing output out of the alternate-screen UI. Matrix and libp2p
+        // logs go to a file so background sync/network activity cannot corrupt
+        // the user's terminal chat display.
+        let log_dir = dirs::data_local_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("thematrix");
+        std::fs::create_dir_all(&log_dir)
+            .context("create TheMatrix log directory for terminal mode")?;
+        let log_file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_dir.join("thematrix-tui.log"))
+            .context("open TheMatrix terminal log file")?;
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(log_filter)
+            .with_writer(move || log_file.try_clone().expect("clone terminal log file handle"))
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(log_filter)
+            .try_init();
+    }
 
-    iced::daemon(app::App::new, app::update, app::view)
-        .subscription(app::subscription)
-        .title(app::title)
-        .theme(app::theme)
-        .run()
+    if launch_tui {
+        #[cfg(feature = "tui")]
+        {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("create Tokio runtime for terminal interface")?;
+            runtime.block_on(tui::run())?;
+            return Ok(());
+        }
+        #[cfg(not(feature = "tui"))]
+        anyhow::bail!("this build does not include the TUI; rebuild with --features tui");
+    }
+
+    #[cfg(feature = "desktop")]
+    {
+        iced::daemon(app::App::new, app::update, app::view)
+            .subscription(app::subscription)
+            .title(app::title)
+            .theme(app::theme)
+            .run()
+            .map_err(anyhow::Error::from)?;
+        Ok(())
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        anyhow::bail!("this build has no desktop frontend; pass --tui or rebuild with --features desktop")
+    }
 }
 
 #[cfg(feature = "process-test")]

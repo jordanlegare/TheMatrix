@@ -17,8 +17,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Format sources
         run: cargo fmt --all
-      - name: Compile
+      - name: Compile desktop and integration targets
         run: cargo check --all-targets --features process-test
+      - name: Compile terminal-only frontend (without Iced)
+        run: cargo check --no-default-features --features tui --all-targets
       - name: Unit tests
         run: cargo test --features process-test --bins
       - name: Build process and NAT integration images
