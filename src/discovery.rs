@@ -334,7 +334,8 @@ fn unix_time() -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        create_announcement, verify_announcement_details, AnnouncementKind,
+        create_announcement, create_announcement_with_relay_load,
+        verify_announcement_details, AnnouncementKind, RelayLoad,
         SignedAnnouncement, ANNOUNCEMENT_PREFIX, ANNOUNCEMENT_TTL_SECS,
         STANDARD, SUPPORTED_CAPABILITIES,
     };
@@ -536,6 +537,87 @@ mod tests {
         assert_eq!(verified.peer_id, peer_id.to_string());
         assert_eq!(verified.kind, AnnouncementKind::Announce);
         assert_eq!(verified.addresses, vec![address]);
+    }
+
+    #[test]
+    fn signed_relay_capacity_is_verified_and_bound_to_the_announcement() {
+        let identity = Keypair::generate_ed25519();
+        let peer_id = identity.public().to_peer_id();
+        let address = format!("/ip4/203.0.113.40/tcp/4001/p2p/{peer_id}");
+        let load = RelayLoad {
+            max_reservations: 32,
+            active_reservations: 7,
+            max_circuits: 64,
+            active_circuits: 11,
+            sampled_at: super::unix_time().expect("current time"),
+        };
+        let message = create_announcement_with_relay_load(
+            &identity,
+            "@relay:example.org",
+            "announce",
+            vec![address],
+            true,
+            Some(load),
+        ).expect("create signed relay announcement");
+
+        let verified = verify_announcement_details(&message, "@relay:example.org")
+            .expect("verify relay announcement");
+        assert_eq!(verified.relay_load, Some(load));
+        assert_eq!(
+            verify_announcement_details(&message, "@different:example.org"),
+            None,
+            "load telemetry is covered by the Matrix sender-bound signature",
+        );
+    }
+
+    #[test]
+    fn invalid_or_legacy_relay_load_falls_back_without_rejecting_peer_discovery() {
+        let identity = Keypair::generate_ed25519();
+        let peer_id = identity.public().to_peer_id();
+        let address = format!("/ip4/203.0.113.41/tcp/4001/p2p/{peer_id}");
+        let invalid_load = RelayLoad {
+            max_reservations: 2,
+            active_reservations: 3,
+            max_circuits: 4,
+            active_circuits: 1,
+            sampled_at: super::unix_time().expect("current time"),
+        };
+        let malformed = create_announcement_with_relay_load(
+            &identity, "@relay:example.org", "announce", vec![address.clone()], true,
+            Some(invalid_load),
+        ).expect("sign malformed advisory telemetry");
+        let verified = verify_announcement_details(&malformed, "@relay:example.org")
+            .expect("valid peer identity and addresses remain usable");
+        assert!(verified.relay_load.is_none());
+
+        let legacy = create_announcement(
+            &identity, "@relay:example.org", "announce", vec![address], true,
+        ).expect("create legacy v1 announcement without load");
+        let verified_legacy = verify_announcement_details(&legacy, "@relay:example.org")
+            .expect("legacy announcement remains verifiable");
+        assert!(verified_legacy.relay_load.is_none());
+        assert!(verified_legacy.capabilities.iter().any(|capability| capability == "relay"));
+    }
+
+    #[test]
+    fn relay_load_pressure_and_freshness_are_bounded() {
+        let low = RelayLoad {
+            max_reservations: 10, active_reservations: 1,
+            max_circuits: 10, active_circuits: 1, sampled_at: 1_000,
+        };
+        let busy = RelayLoad {
+            max_reservations: 10, active_reservations: 9,
+            max_circuits: 10, active_circuits: 8, sampled_at: 1_000,
+        };
+        let disabled = RelayLoad {
+            max_reservations: 0, active_reservations: 0,
+            max_circuits: 0, active_circuits: 0, sampled_at: 1_000,
+        };
+        assert!(low.pressure_basis_points() < busy.pressure_basis_points());
+        assert_eq!(disabled.pressure_basis_points(), 10_000);
+        assert!(!low.is_fresh(1_121));
+        assert!(low.is_fresh(1_120));
+        assert!(!disabled.can_accept_reservation(1_000));
     }
 
     #[test]
