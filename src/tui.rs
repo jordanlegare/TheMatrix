@@ -151,6 +151,7 @@ struct TuiApp {
     screen: Screen,
     tab: Tab,
     menu_index: usize,
+    content_scroll: u16,
     homeserver: String,
     username: String,
     password: String,
@@ -205,6 +206,7 @@ impl Default for TuiApp {
             screen: Screen::Login,
             tab: Tab::Chat,
             menu_index: 0,
+            content_scroll: 0,
             homeserver: "https://matrix.org".to_owned(),
             username: String::new(),
             password: String::new(),
@@ -538,6 +540,9 @@ impl TuiApp {
             KeyCode::BackTab => self.cycle_tab(-1),
             KeyCode::Up => self.move_menu(-1),
             KeyCode::Down => self.move_menu(1),
+            KeyCode::PageUp => self.content_scroll = self.content_scroll.saturating_sub(10),
+            KeyCode::PageDown => self.content_scroll = self.content_scroll.saturating_add(10),
+            KeyCode::Home => self.content_scroll = 0,
             KeyCode::Enter => {
                 let items = self.menu_items();
                 if let Some(selected) = items.get(self.menu_index) {
@@ -568,6 +573,7 @@ impl TuiApp {
         let next = (current + delta).rem_euclid(len) as usize;
         self.tab = Tab::ALL[next];
         self.menu_index = 0;
+        self.content_scroll = 0;
         if self.tab == Tab::Swarm {
             self.last_inventory_refresh = Instant::now() - Duration::from_secs(30);
         }
@@ -779,6 +785,7 @@ impl TuiApp {
         self.screen = Screen::Chat;
         self.tab = Tab::Chat;
         self.menu_index = 0;
+        self.content_scroll = 0;
 
         if let Some(handle) = self.dht.clone() {
             if let Err(error) = controller.attach_dht(&handle).await {
@@ -932,12 +939,14 @@ impl TuiApp {
     }
 
     fn selected_offer(&self) -> Option<FileOffer> {
+        if self.tab == Tab::Swarm {
+            return self.seed_inventory.iter()
+                .find(|entry| entry.offer.transfer_id == self.selected_seed)
+                .map(|entry| entry.offer.clone());
+        }
         self.room_offers.iter()
             .find(|entry| entry.offer.transfer_id == self.selected_transfer)
             .map(|entry| entry.offer.clone())
-            .or_else(|| self.seed_inventory.iter()
-                .find(|entry| entry.offer.transfer_id == self.selected_seed || entry.offer.transfer_id == self.selected_transfer)
-                .map(|entry| entry.offer.clone()))
     }
 
     async fn discover_selected(&mut self) -> Result<()> {
@@ -1432,7 +1441,7 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
                 lines.push(Line::from("No recent messages. Write a message from the Chat action menu."));
             }
             frame.render_widget(
-                Paragraph::new(lines).wrap(Wrap { trim: true }).block(Block::default().borders(Borders::ALL).title(title)),
+                Paragraph::new(lines).wrap(Wrap { trim: true }).scroll((app.content_scroll, 0)).block(Block::default().borders(Borders::ALL).title(title)),
                 chat_chunks[0],
             );
             frame.render_widget(
@@ -1456,6 +1465,7 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
             frame.render_widget(
                 Paragraph::new(format!("Filter: {} · Sort: {:?}\n{}", app.member_search, app.member_sort, if members.is_empty() { "No matching room members.".to_owned() } else { members.join("\n") }))
                     .wrap(Wrap { trim: true })
+                    .scroll((app.content_scroll, 0))
                     .block(Block::default().borders(Borders::ALL).title(format!("Members · {}", app.room_members.len()))),
                 split[1],
             );
@@ -1478,6 +1488,7 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
                 )));
             }
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true })
+                    .scroll((app.content_scroll, 0))
                 .block(Block::default().borders(Borders::ALL).title("Room members and roster tools")), area);
         }
         Tab::Transfers => {
@@ -1518,6 +1529,7 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
                 )));
             }
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true })
+                    .scroll((app.content_scroll, 0))
                 .block(Block::default().borders(Borders::ALL).title("Transfers and room offers")), area);
         }
         Tab::Swarm => {
@@ -1552,6 +1564,7 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
                 lines.push(Line::from("No live seeds reported yet. Refresh inventory or wait for room peers to respond."));
             }
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true })
+                    .scroll((app.content_scroll, 0))
                 .block(Block::default().borders(Borders::ALL).title("Browse swarm · manual downloads")), area);
         }
         Tab::Network => {
@@ -1573,11 +1586,13 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
                 }
             }
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true })
+                    .scroll((app.content_scroll, 0))
                 .block(Block::default().borders(Borders::ALL).title("Network · peer health · trust · bootstrap")), area);
         }
         Tab::Activity => {
             let lines = app.activity.iter().rev().take(250).map(|line| Line::from(line.clone())).collect::<Vec<_>>();
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true })
+                    .scroll((app.content_scroll, 0))
                 .block(Block::default().borders(Borders::ALL).title("Recent application activity")), area);
         }
         Tab::Settings => {
@@ -1592,6 +1607,7 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
                 Line::from("Relay server selection here applies to the next P2P worker start."),
             ];
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true })
+                    .scroll((app.content_scroll, 0))
                 .block(Block::default().borders(Borders::ALL).title("Application settings")), area);
         }
     }
