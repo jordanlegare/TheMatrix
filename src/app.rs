@@ -579,19 +579,18 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 return Task::none();
             };
             let room_seed_providers = swarm_seed
-                .map(|seed| seed.provider_peer_ids)
-                .unwrap_or_default();
+                .map(|seed| seed.provider_peer_ids);
             let room_id = state.room_id.clone();
             return Task::perform(
                 async move {
-                    let result = if room_seed_providers.is_empty() {
-                        dht.download_offer(offer).await
-                    } else {
+                    let result = if let Some(provider_peer_ids) = room_seed_providers {
                         dht.download_offer_from_room_peers(
                             offer,
                             room_id,
-                            room_seed_providers,
+                            provider_peer_ids,
                         ).await
+                    } else {
+                        dht.download_offer(offer).await
                     };
                     result.map_err(|error| format!("{error:#}"))
                 },
@@ -2887,9 +2886,11 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
         provider_ids.retain(|peer_id| !state.blocked_peer_ids.contains(peer_id));
         provider_ids.sort();
         provider_ids.dedup();
-        let provider_count = state.provider_peers_by_transfer
-            .contains_key(&offer.transfer_id)
+        let provider_count = (!provider_ids.is_empty())
             .then_some(provider_ids.len())
+            .or_else(|| state.provider_peers_by_transfer
+                .contains_key(&offer.transfer_id)
+                .then_some(0))
             .or_else(|| progress.and_then(|item| item.provider_count));
         let provider_detail = if provider_ids.is_empty() {
             match provider_count {
