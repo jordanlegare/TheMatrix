@@ -747,6 +747,18 @@ async fn run_peer_process() -> Result<()> {
                         if let Ok(advertise_ip) = std::env::var("THEMATRIX_P2P_TEST_ADVERTISE_IP") {
                             text = text.replace("/ip4/0.0.0.0", &format!("/ip4/{advertise_ip}"));
                         }
+                        // Circuit Relay v2 reservations include the relay server's
+                        // externally reachable addresses. Rewriting the address in
+                        // our test event/ready message is not enough: the Swarm must
+                        // also know that address or the relay rejects reservations
+                        // with NoAddressesInReservation. For loopback process tests,
+                        // the actual 127.0.0.1 listener address is reachable by all
+                        // child processes and serves as the external address.
+                        if relay_enabled && text.contains("/tcp/") {
+                            let external_address = text.parse::<Multiaddr>()
+                                .context("relay TCP listener address must be a valid multiaddress")?;
+                            swarm.add_external_address(external_address);
+                        }
                         if !text.contains("/p2p-circuit") {
                             if text.contains("/tcp/") {
                                 tcp_address = Some(text);

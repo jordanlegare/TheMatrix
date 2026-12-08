@@ -81,6 +81,14 @@ pub enum InviteStatus {
     AlreadyJoined,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct InviteBatchResult {
+    pub invited: usize,
+    pub already_invited: usize,
+    pub already_joined: usize,
+    pub failed: Vec<(String, String)>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MemberPresence {
     Online,
@@ -700,6 +708,22 @@ impl MatrixController {
         Ok(RoomSnapshot { members, timeline, offers })
     }
 
+    /// Return every active Matrix room account (joined and pending-invite) in the
+    /// selected room. Matrix user IDs are stable across rooms; display names and
+    /// libp2p peer IDs are deliberately not part of the portable roster.
+    pub async fn export_room_participants(&self) -> Result<(String, Vec<String>)> {
+        let room_id = self.current_room_id()?;
+        let room = self.client.get_room(&room_id)
+            .context("selected room is not available")?;
+        let members = self.refresh_room_members(&room).await?;
+        let mut user_ids = members.into_iter()
+            .map(|member| member.user_id)
+            .collect::<Vec<_>>();
+        user_ids.sort();
+        user_ids.dedup();
+        Ok((room_id.to_string(), user_ids))
+    }
+
     pub async fn send_chat_message(&self, body: &str) -> Result<()> {
         let body = body.trim();
         if body.is_empty() {
@@ -770,6 +794,23 @@ impl MatrixController {
             .with_context(|| format!("{state_description}, but local sender authorization could not be saved"))?;
 
         Ok(status)
+    }
+
+    /// Restore a portable participant roster into the selected room. Failures are
+    /// collected per account so one stale or unreachable user does not abort the
+    /// remaining invitations.
+    pub async fn invite_users(&self, user_ids: &[String]) -> Result<InviteBatchResult> {
+        self.current_room_id()?;
+        let mut summary = InviteBatchResult::default();
+        for user_id in user_ids {
+            match self.authorize_and_invite(user_id).await {
+                Ok(InviteStatus::Invited) => summary.invited += 1,
+                Ok(InviteStatus::AlreadyInvited) => summary.already_invited += 1,
+                Ok(InviteStatus::AlreadyJoined) => summary.already_joined += 1,
+                Err(error) => summary.failed.push((user_id.clone(), format!("{error:#}"))),
+            }
+        }
+        Ok(summary)
     }
 
     pub async fn share_file(&self, file_path: &Path, dht: Option<&DhtHandle>) -> Result<String> {
@@ -1841,6 +1882,38 @@ async fn collect_room_members(
         .collect())
 }
 
+/// Parse one Matrix user ID per line. Blank lines and lines beginning with '#'
+/// are comments; duplicate IDs are normalized and kept only once.
+pub fn parse_room_participant_list(contents: &str) -> Result<Vec<String>> {
+    let mut user_ids = Vec::new();
+    let mut seen = HashSet::new();
+
+    for (index, raw_line) in contents.lines().enumerate() {
+        let raw_line = if index == 0 {
+            raw_line.strip_prefix('\u{feff}').unwrap_or(raw_line)
+        } else {
+            raw_line
+        };
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+
+        let user_id = UserId::parse(line)
+            .with_context(|| format!("invalid Matrix user ID on line {}", index + 1))?
+            .to_string();
+        if seen.insert(user_id.clone()) {
+            user_ids.push(user_id);
+        }
+    }
+
+    if user_ids.is_empty() {
+        bail!("participant file does not contain any Matrix user IDs");
+    }
+
+    Ok(user_ids)
+}
+
 fn set_private_directory_permissions(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -1868,9 +1941,9 @@ fn set_private_file_permissions(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        MemberPresence, RoomMemberInfo, RoomPeerTracker, reconcile_room_peer_members,
-        reconcile_room_peer_membership_event, validate_room_members_authorized,
-        record_room_peer_announcement,
+        MemberPresence, RoomMemberInfo, RoomPeerTracker, parse_room_participant_list,
+        reconcile_room_peer_members, reconcile_room_peer_membership_event,
+        validate_room_members_authorized, record_room_peer_announcement,
     };
     use crate::discovery::{AnnouncementKind, VerifiedAnnouncement};
     use std::{collections::{HashMap, HashSet}, sync::{Arc, RwLock}};
@@ -1883,6 +1956,30 @@ mod tests {
             trusted: true,
             presence: MemberPresence::Unknown,
         }
+    }
+
+    #[test]
+    fn participant_list_parser_ignores_comments_and_deduplicates_ids() {
+        let parsed = parse_room_participant_list(
+            "# TheMatrix room participants v1\n@alice:example.org\n\n@bob:example.org\n@alice:example.org\n",
+        ).expect("valid participant file");
+        assert_eq!(
+            parsed,
+            vec!["@alice:example.org".to_owned(), "@bob:example.org".to_owned()]
+        );
+    }
+
+    #[test]
+    fn participant_list_parser_rejects_invalid_ids_with_line_number() {
+        let error = parse_room_participant_list(
+            "# participants\n@alice:example.org\nnot-a-matrix-id\n",
+        ).expect_err("invalid ID must be rejected");
+        assert!(format!("{error:#}").contains("line 3"));
+    }
+
+    #[test]
+    fn participant_list_parser_rejects_empty_files() {
+        assert!(parse_room_participant_list("# no participants yet\n\n").is_err());
     }
 
     fn announcement(user_id: &str, peer_id: &str) -> VerifiedAnnouncement {

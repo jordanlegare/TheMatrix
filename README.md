@@ -21,6 +21,7 @@ TheMatrix is a Rust desktop application for sharing files through end-to-end enc
 - Matrix username/password login, local session restoration, and the Matrix SDK SQLite crypto store.
 - Creation of a private encrypted Matrix room or joining an existing room by ID or alias.
 - Text chat, a room member list, and a recent-message timeline.
+- Room participant rosters can be saved as portable UTF-8 `.txt` files containing Matrix user IDs and restored into another selected room. Loading a valid roster starts invitations immediately, skips the signed-in account and duplicate IDs, and reports per-account failures; already joined or invited users are not sent duplicate invites.
 - Local sender authorization, a confirmation step before sending an invitation, and a confirmation step before sharing a file.
 - Automatic acceptance of incoming Matrix room invitations. The client retries a failed join up to eight times with increasing delays, then switches the active chat to the newly joined room.
 - Matrix message transfers use whole-file AES-256-GCM followed by 24 KiB transport packetization; new P2P v3 transfers use independently authenticated 24 KiB AES-256-GCM chunks with disk-backed resume.
