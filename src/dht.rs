@@ -901,7 +901,18 @@ async fn start_worker(
     let (blocked_peer_ids_tx, blocked_peer_ids_rx) = watch::channel(HashSet::<String>::new());
     let (peer_connection_details_tx, peer_connection_details_rx) = watch::channel(HashMap::<String, (bool, u64)>::new());
     let (peer_health_tx, peer_health_rx) = watch::channel(HashMap::<String, PeerHealth>::new());
-    let (active_room_id_tx, active_room_id_rx) = watch::channel::<Option<String>>(None);
+    // Seed the public handle with the cached selection before the worker task
+    // starts. Offline UIs can then browse the retained room immediately instead
+    // of racing the asynchronous peer-directory load inside run_node.
+    let initial_active_room_id = if matrix.is_none() {
+        PeerDirectory::load(&data_dir).await
+            .context("could not load the cached selected room before starting P2P")?
+            .active_room_id()
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    let (active_room_id_tx, active_room_id_rx) = watch::channel(initial_active_room_id);
     let (seeded_files_tx, seeded_files_rx) = watch::channel(HashMap::<String, SeededFile>::new());
     let (provider_peers_tx, provider_peers_rx) = watch::channel(HashMap::<String, Vec<String>>::new());
     let (room_seed_inventory_tx, room_seed_inventory_rx) = watch::channel(Vec::<RoomSeededFile>::new());
@@ -8901,17 +8912,17 @@ mod tests {
         ).is_err());
     }
 
-    #[test]
-    fn room_seed_providers_must_be_current_room_members_and_not_blocked() {
+    #[tokio::test]
+    async fn room_seed_providers_must_be_current_room_members_and_not_blocked() {
         let current_peer = libp2p::PeerId::random();
         let old_room_peer = libp2p::PeerId::random();
         let blocked_peer = libp2p::PeerId::random();
         let room_id = "!current:example.org";
-        let mut directory = PeerDirectory {
-            path: PathBuf::from("unused"),
-            records: HashMap::new(),
-            active_room_id: Some(room_id.to_owned()),
-        };
+        let directory_path = std::env::temp_dir()
+            .join(format!("thematrix-room-seed-auth-{}", uuid::Uuid::new_v4()));
+        let mut directory = PeerDirectory::load(&directory_path).await
+            .expect("load room seed authorization test directory");
+        assert!(directory.set_active_room_id(Some(room_id)));
         for (peer, port) in [(current_peer, 4101), (blocked_peer, 4102)] {
             let address = format!("/ip4/127.0.0.1/tcp/{port}/p2p/{peer}");
             assert!(directory.remember(&address, discovery::ANNOUNCEMENT_TTL_SECS));
@@ -8948,6 +8959,7 @@ mod tests {
             &directory,
             false,
         ).is_err());
+        let _ = tokio::fs::remove_dir_all(directory_path).await;
     }
 
     #[test]
