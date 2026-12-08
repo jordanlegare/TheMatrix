@@ -24,6 +24,63 @@ struct AnnouncementPayload {
     capabilities: Vec<String>,
     issued_at: u64,
     expires_at: u64,
+    // Optional, signed advisory telemetry. Omitting it preserves wire compatibility
+    // with announcements created by pre-balancing v1 clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relay_load: Option<RelayLoad>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelayLoad {
+    pub max_reservations: u32,
+    pub active_reservations: u32,
+    pub max_circuits: u32,
+    pub active_circuits: u32,
+    pub sampled_at: u64,
+}
+
+impl RelayLoad {
+    /// Reject impossible counters and hostile capacity claims before they influence
+    /// route selection. The signature authenticates the claim, not its truth.
+    pub fn is_well_formed(&self, now: u64) -> bool {
+        const MAX_REPORTED_CAPACITY: u32 = 1_000_000;
+        self.max_reservations <= MAX_REPORTED_CAPACITY
+            && self.max_circuits <= MAX_REPORTED_CAPACITY
+            && self.active_reservations <= self.max_reservations
+            && self.active_circuits <= self.max_circuits
+            && self.sampled_at <= now.saturating_add(60)
+    }
+
+    /// Relay capacity is advisory and expires quickly; missing or stale reports
+    /// must never make a relay unusable.
+    pub fn is_fresh(&self, now: u64) -> bool {
+        now >= self.sampled_at && now.saturating_sub(self.sampled_at) <= 120
+    }
+
+    /// Combined capacity pressure in basis points (0..=10,000). Circuits carry
+    /// more weight because they represent active forwarding work.
+    pub fn pressure_basis_points(&self) -> u16 {
+        let utilisation = |active: u32, maximum: u32| -> u32 {
+            if maximum == 0 {
+                10_000
+            } else {
+                active.saturating_mul(10_000).checked_div(maximum).unwrap_or(10_000).min(10_000)
+            }
+        };
+        let reservations = utilisation(self.active_reservations, self.max_reservations);
+        let circuits = utilisation(self.active_circuits, self.max_circuits);
+        ((reservations.saturating_mul(3) + circuits.saturating_mul(7)) / 10) as u16
+    }
+
+    /// Whether a fresh report says a new destination reservation is admissible.
+    /// Stale data returns true so the pre-existing libp2p admission policy remains
+    /// authoritative when telemetry is unavailable.
+    pub fn can_accept_reservation(&self, now: u64) -> bool {
+        !self.is_fresh(now) || (
+            self.max_reservations > self.active_reservations
+                && self.max_circuits > self.active_circuits
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,6 +97,21 @@ pub fn create_announcement(
     kind: &str,
     addresses: Vec<String>,
     relay_server_enabled: bool,
+) -> Result<String> {
+    create_announcement_with_relay_load(
+        identity, matrix_user_id, kind, addresses, relay_server_enabled, None,
+    )
+}
+
+/// Build a signed v1 announcement with optional advisory relay capacity. The
+/// load snapshot is covered by the existing peer signature and sender binding.
+pub fn create_announcement_with_relay_load(
+    identity: &Keypair,
+    matrix_user_id: &str,
+    kind: &str,
+    addresses: Vec<String>,
+    relay_server_enabled: bool,
+    relay_load: Option<RelayLoad>,
 ) -> Result<String> {
     let now = unix_time()?;
     let public_key = identity.public();
@@ -63,6 +135,7 @@ pub fn create_announcement(
         capabilities,
         issued_at: now,
         expires_at: now.saturating_add(ANNOUNCEMENT_TTL_SECS),
+        relay_load: if relay_server_enabled { relay_load } else { None },
     };
     let bytes = serde_json::to_vec(&payload).context("could not serialize peer announcement")?;
     let signature = identity.sign(&bytes).context("could not sign peer announcement")?;
@@ -93,6 +166,7 @@ pub struct VerifiedAnnouncement {
     pub capabilities: Vec<String>,
     pub issued_at: u64,
     pub expires_at: u64,
+    pub relay_load: Option<RelayLoad>,
 }
 
 /// Matrix is the authoritative source for the active room's peer set. A
@@ -143,6 +217,7 @@ impl VerifiedAnnouncement {
             capabilities: Vec::new(),
             issued_at: self.issued_at,
             expires_at: self.expires_at,
+            relay_load: None,
         }
     }
 
@@ -158,6 +233,7 @@ impl VerifiedAnnouncement {
             capabilities: Vec::new(),
             issued_at: 0,
             expires_at: 0,
+            relay_load: None,
         }
     }
 }
@@ -228,6 +304,10 @@ pub fn verify_announcement_details(
     let mut capabilities = payload.capabilities;
     capabilities.sort();
     capabilities.dedup();
+    let relay_load = payload.relay_load.filter(|load| {
+        capabilities.iter().any(|capability| capability == "relay")
+            && load.is_well_formed(now)
+    });
     Some(VerifiedAnnouncement {
         matrix_user_id: payload.matrix_user_id,
         peer_id: peer_id.to_string(),
@@ -236,6 +316,7 @@ pub fn verify_announcement_details(
         capabilities,
         issued_at: payload.issued_at,
         expires_at: payload.expires_at,
+        relay_load,
     })
 }
 
