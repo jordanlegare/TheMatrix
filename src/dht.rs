@@ -537,7 +537,7 @@ fn relay_can_accept_reservation(
 }
 
 fn identify_protocols_support_relay(protocols: &[StreamProtocol]) -> bool {
-    protocols.iter().any(|protocol| protocol.as_ref() == relay::HOP_PROTOCOL_NAME)
+    protocols.contains(&relay::HOP_PROTOCOL_NAME)
 }
 
 /// Select an ordered primary and standby set. Current health remains the first
@@ -10909,7 +10909,7 @@ mod tests {
     #[test]
     fn identify_relay_capability_requires_the_circuit_relay_hop_protocol() {
         assert!(identify_protocols_support_relay(&[
-            StreamProtocol::new(relay::HOP_PROTOCOL_NAME),
+            relay::HOP_PROTOCOL_NAME,
         ]));
         assert!(!identify_protocols_support_relay(&[
             StreamProtocol::new("/thematrix/file-transfer/3"),
