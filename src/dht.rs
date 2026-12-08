@@ -5533,15 +5533,12 @@ async fn run_node(
                                     && active_room_peer_ids.contains(&peer)
                                     && !peer_directory.is_blocked(&peer.to_string())
                                 {
-                                    let mut offers = provided_files.values()
-                                        .filter(|shared| published_providers.contains(&(
-                                            shared.offer.sha256.clone(),
-                                            shared.offer.protocol_version,
-                                        )))
-                                        .map(|shared| shared.offer.clone())
-                                        .collect::<Vec<_>>();
-                                    offers.sort_by(|left, right| left.filename.cmp(&right.filename)
-                                        .then_with(|| left.transfer_id.cmp(&right.transfer_id)));
+                                    // The inventory protocol is a direct, authenticated
+                                    // request to this room peer. Report every snapshot that
+                                    // is currently registered for serving; Kademlia provider
+                                    // publication is a separate routing optimization and must
+                                    // not hide a live seed while that publication is pending.
+                                    let offers = live_seed_offers(&provided_files);
                                     let start = request.cursor as usize;
                                     let end = start.saturating_add(SEED_INVENTORY_PAGE_SIZE).min(offers.len());
                                     let page = if start < offers.len() {
@@ -7522,6 +7519,19 @@ fn drive_room_seed_inventory_queue(
     }
 }
 
+/// Return the offers whose encrypted snapshots are currently registered
+/// with the local file-serving behaviour. Do not couple this live inventory to
+/// Kademlia publication: request/response peers can serve a seed before its
+/// provider record has propagated through the DHT.
+fn live_seed_offers(provided_files: &HashMap<String, SharedFile>) -> Vec<FileOffer> {
+    let mut offers = provided_files.values()
+        .map(|shared| shared.offer.clone())
+        .collect::<Vec<_>>();
+    offers.sort_by(|left, right| left.filename.cmp(&right.filename)
+        .then_with(|| left.transfer_id.cmp(&right.transfer_id)));
+    offers
+}
+
 fn publish_room_seed_inventory(
     output: &watch::Sender<Vec<RoomSeededFile>>,
     by_peer: &HashMap<libp2p::PeerId, HashMap<String, FileOffer>>,
@@ -7594,6 +7604,38 @@ mod tests {
         assert_ne!(selected.0, unreserved);
         assert_eq!(selected.1, addresses[&selected.0]);
         assert_eq!(select_relay_failover(&HashSet::new(), &addresses), None);
+    }
+
+    #[test]
+    fn live_seed_inventory_includes_served_files_before_kademlia_publication() {
+        let first = seed_offer("live-unpublished-a", &"a".repeat(64));
+        let second = seed_offer("live-unpublished-b", &"b".repeat(64));
+        let provided_files = HashMap::from([
+            (first.transfer_id.clone(), SharedFile {
+                offer: first.clone(),
+                path: PathBuf::from("seed-a.snapshot"),
+            }),
+            (second.transfer_id.clone(), SharedFile {
+                offer: second.clone(),
+                path: PathBuf::from("seed-b.snapshot"),
+            }),
+        ]);
+
+        // This helper deliberately has no Kademlia publication state: a peer
+        // serving an authorized inventory request can list either live seed.
+        let offers = live_seed_offers(&provided_files);
+        assert_eq!(offers.len(), 2);
+        assert_eq!(offers[0].filename, first.filename);
+        assert_eq!(offers[1].filename, second.filename);
+
+        // Once a seed is unregistered from the serving map it disappears from
+        // the next inventory response.
+        let remaining = HashMap::from([
+            (first.transfer_id.clone(), provided_files[&first.transfer_id].clone()),
+        ]);
+        let offers = live_seed_offers(&remaining);
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].transfer_id, first.transfer_id);
     }
 
     #[test]
