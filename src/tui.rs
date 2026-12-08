@@ -507,6 +507,20 @@ impl TuiApp {
             ],
         };
 
+        // Put the Matrix disconnect/offline transition in the active room's own
+        // action menu, where it is available without navigating to Network or
+        // Settings. It detaches Matrix but keeps the existing P2P worker alive.
+        if matches!(self.tab, Tab::Chat | Tab::Room) && self.dht.is_some() {
+            items.push(item(
+                if self.dht_offline {
+                    "Offline P2P active".to_owned()
+                } else {
+                    "Disconnect Matrix · keep P2P running".to_owned()
+                },
+                Action::StartOfflineP2p,
+            ));
+        }
+
         match self.tab {
             Tab::Chat | Tab::Room => {
                 for member in self.visible_members() {
