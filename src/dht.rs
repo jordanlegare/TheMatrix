@@ -1515,6 +1515,28 @@ fn peer_is_allowed_for_offer(
     }
 }
 
+/// A locally held file may have been first seeded in another room. Once it is
+/// listed in the live inventory for this selected room, authorize the requester
+/// against the provider's *current* room membership, not the seed's historical
+/// origin_room_id. Generic offers without room context retain overlay policy.
+fn peer_is_allowed_to_request_file(
+    peer_id: &libp2p::PeerId,
+    offer: &FileOffer,
+    matrix_attached: bool,
+    active_room_peer_ids: &HashSet<libp2p::PeerId>,
+    peer_directory: &PeerDirectory,
+) -> bool {
+    if offer.origin_room_id.is_some() && peer_directory.active_room_id().is_some() {
+        peer_has_current_room_authorization(
+            peer_id, active_room_peer_ids, peer_directory, !matrix_attached,
+        )
+    } else {
+        peer_is_allowed_in_active_overlay(
+            peer_id, matrix_attached, active_room_peer_ids, peer_directory,
+        )
+    }
+}
+
 fn peer_is_allowed_in_active_overlay(
     peer_id: &libp2p::PeerId,
     matrix_attached: bool,
@@ -6532,7 +6554,7 @@ async fn run_node(
                             request_response::Message::Request { request, channel, .. } => {
                                 let transfer_id = request.transfer_id.clone();
                                 let requester_is_authorized = provided_files.get(&request.transfer_id)
-                                    .is_some_and(|shared| peer_is_allowed_for_offer(
+                                    .is_some_and(|shared| peer_is_allowed_to_request_file(
                                         &peer,
                                         &shared.offer,
                                         matrix.is_some(),
@@ -10735,6 +10757,15 @@ mod tests {
         assert!(peer_is_allowed_for_offer(
             &peer_id, &offer, false, &room_peers, &directory,
         ), "offline mode intentionally keeps the cached membership usable after the signed lease");
+        let mut historical_offer = offer.clone();
+        historical_offer.origin_room_id = Some("!previous-room:example.org".to_owned());
+        assert!(peer_is_allowed_to_request_file(
+            &peer_id, &historical_offer, false, &room_peers, &directory,
+        ), "a live seed is shared to the cached selected room even when it originated in a previous room");
+        assert!(directory.remember_block(&peer_text));
+        assert!(!peer_is_allowed_to_request_file(
+            &peer_id, &historical_offer, false, &room_peers, &directory,
+        ), "local blocks reject file requests regardless of offline room membership");
         let _ = tokio::fs::remove_dir_all(directory_path).await;
     }
 
