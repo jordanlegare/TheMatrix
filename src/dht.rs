@@ -2647,6 +2647,7 @@ async fn run_node(
      "announce",
      current_announcement_addresses.clone(),
      relay_server_enabled,
+     relay_load_tracker.snapshot(relay_server_enabled),
  ).await {
             warn!(%error, "could not publish the candidate peer address");
         } else {
@@ -2755,6 +2756,10 @@ async fn run_node(
                         accepted: &accepted_relay_reservations,
                         relay_addresses: &relay_addresses,
                         peer_health: &peer_health_by_id,
+                                            relay_load_by_peer: &relay_load_by_peer,
+                                            relay_throughput_by_peer: &relay_throughput_by_peer,
+                                            now: unix_time(),
+                                            relay_load: relay_load_tracker.snapshot(relay_server_enabled),
                         local_peer_id: *swarm.local_peer_id(),
                         max_announced_relays: relay_announcement_limit(),
                         nat_is_public,
@@ -2777,12 +2782,21 @@ async fn run_node(
                     .saturating_sub(relay_reservations.len());
                 let mut retry_peers: Vec<(libp2p::PeerId, Multiaddr)> = relay_addresses
                     .iter()
-                    .filter(|(peer_id, _)| !relay_reservations.contains(*peer_id))
+                    .filter(|(peer_id, _)| {
+                        !relay_reservations.contains(*peer_id)
+                            && relay_can_accept_reservation(
+                                peer_id, &relay_load_by_peer, unix_time(),
+                            )
+                    })
                     .map(|(peer_id, address)| (*peer_id, address.clone()))
                     .collect();
-                retry_peers.sort_by_key(|(peer_id, _)| {
-                    relay_candidate_score(peer_id, &peer_health_by_id)
-                });
+                retry_peers.sort_by_key(|(peer_id, _)| relay_candidate_score(
+                    peer_id,
+                    &peer_health_by_id,
+                    &relay_load_by_peer,
+                    &relay_throughput_by_peer,
+                    unix_time(),
+                ));
                 retry_peers.truncate(relay_slots);
                 for (peer_id, relay_address) in retry_peers {
                     match swarm.listen_on(relay_address.with(Protocol::P2pCircuit)) {
@@ -3020,6 +3034,7 @@ async fn run_node(
      "announce",
      current_announcement_addresses.clone(),
      relay_server_enabled,
+     relay_load_tracker.snapshot(relay_server_enabled),
  ).await {
                     Ok(()) => {
                         announced_any_address = true;
@@ -5082,6 +5097,7 @@ async fn run_node(
                                     "announce",
                                     addresses.clone(),
                                     relay_server_enabled,
+                                    relay_load_tracker.snapshot(relay_server_enabled),
                                 ).await?;
                                 announced_any_address = true;
                                 candidate_address_announced = !nat_is_public && active_relay_address.is_none();
@@ -5193,6 +5209,7 @@ async fn run_node(
                                 "announce",
                                 current_announcement_addresses.clone(),
                                 relay_server_enabled,
+                                relay_load_tracker.snapshot(relay_server_enabled),
                             ).await
                         }.await;
                         if let Err(error) = &result {
@@ -5214,6 +5231,7 @@ async fn run_node(
      "withdraw",
      Vec::new(),
      relay_server_enabled,
+     None,
  ).await
                         {
                             warn!(%error, "could not publish signed peer withdrawal");
@@ -5556,6 +5574,7 @@ async fn run_node(
      "announce",
      current_announcement_addresses.clone(),
      relay_server_enabled,
+     relay_load_tracker.snapshot(relay_server_enabled),
  ).await {
                                     Ok(()) => {
                                         public_address_announced = true;
@@ -5582,6 +5601,10 @@ async fn run_node(
                                             accepted: &accepted_relay_reservations,
                                             relay_addresses: &relay_addresses,
                                             peer_health: &peer_health_by_id,
+                                            relay_load_by_peer: &relay_load_by_peer,
+                                            relay_throughput_by_peer: &relay_throughput_by_peer,
+                                            now: unix_time(),
+                                            relay_load: relay_load_tracker.snapshot(relay_server_enabled),
                                             local_peer_id: *swarm.local_peer_id(),
                                             max_announced_relays: relay_announcement_limit(),
                                             nat_is_public: false,
@@ -5648,6 +5671,10 @@ async fn run_node(
                                     accepted: &accepted_relay_reservations,
                                     relay_addresses: &relay_addresses,
                                     peer_health: &peer_health_by_id,
+                                            relay_load_by_peer: &relay_load_by_peer,
+                                            relay_throughput_by_peer: &relay_throughput_by_peer,
+                                            now: unix_time(),
+                                            relay_load: relay_load_tracker.snapshot(relay_server_enabled),
                                     local_peer_id: *swarm.local_peer_id(),
                                     max_announced_relays: relay_announcement_limit(),
                                     nat_is_public,
@@ -5687,6 +5714,10 @@ async fn run_node(
                                     accepted: &accepted_relay_reservations,
                                     relay_addresses: &relay_addresses,
                                     peer_health: &peer_health_by_id,
+                                            relay_load_by_peer: &relay_load_by_peer,
+                                            relay_throughput_by_peer: &relay_throughput_by_peer,
+                                            now: unix_time(),
+                                            relay_load: relay_load_tracker.snapshot(relay_server_enabled),
                                     local_peer_id: *swarm.local_peer_id(),
                                     max_announced_relays: relay_announcement_limit(),
                                     nat_is_public,
@@ -5716,6 +5747,10 @@ async fn run_node(
                                     accepted: &accepted_relay_reservations,
                                     relay_addresses: &relay_addresses,
                                     peer_health: &peer_health_by_id,
+                                            relay_load_by_peer: &relay_load_by_peer,
+                                            relay_throughput_by_peer: &relay_throughput_by_peer,
+                                            now: unix_time(),
+                                            relay_load: relay_load_tracker.snapshot(relay_server_enabled),
                                     local_peer_id: *swarm.local_peer_id(),
                                     max_announced_relays: relay_announcement_limit(),
                                     nat_is_public,
@@ -6509,6 +6544,10 @@ struct RelayTopologyContext<'a> {
     accepted: &'a HashSet<libp2p::PeerId>,
     relay_addresses: &'a HashMap<libp2p::PeerId, Multiaddr>,
     peer_health: &'a HashMap<String, PeerHealth>,
+    relay_load_by_peer: &'a HashMap<libp2p::PeerId, discovery::RelayLoad>,
+    relay_throughput_by_peer: &'a HashMap<libp2p::PeerId, RelayThroughputSample>,
+    now: u64,
+    relay_load: Option<discovery::RelayLoad>,
     local_peer_id: libp2p::PeerId,
     max_announced_relays: usize,
     nat_is_public: bool,
@@ -6536,6 +6575,10 @@ async fn refresh_relay_topology(
         accepted,
         relay_addresses,
         peer_health,
+        relay_load_by_peer,
+        relay_throughput_by_peer,
+        now,
+        relay_load,
         local_peer_id,
         max_announced_relays,
         nat_is_public,
@@ -6554,6 +6597,9 @@ async fn refresh_relay_topology(
         accepted,
         relay_addresses,
         peer_health,
+        relay_load_by_peer,
+        relay_throughput_by_peer,
+        now,
         max_announced_relays,
     );
     let circuit_addresses = relay_circuit_addresses(&routes, local_peer_id);
@@ -6580,6 +6626,7 @@ async fn refresh_relay_topology(
                 "announce",
                 next_announcement_addresses.clone(),
                 relay_server_enabled,
+                relay_load,
             ).await.context("publish distributed relay route set")?;
 
             *current_announcement_addresses = next_announcement_addresses;
@@ -6611,6 +6658,7 @@ async fn publish_peer_announcement_if_online(
     kind: &str,
     addresses: Vec<String>,
     relay_server_enabled: bool,
+    relay_load: Option<discovery::RelayLoad>,
 ) -> Result<()> {
     match matrix {
         Some(matrix) => publish_peer_announcement(
@@ -6619,6 +6667,7 @@ async fn publish_peer_announcement_if_online(
             kind,
             addresses,
             relay_server_enabled,
+            relay_load,
         ).await,
         None => Ok(()),
     }
@@ -6630,13 +6679,15 @@ async fn publish_peer_announcement(
     kind: &str,
     addresses: Vec<String>,
     relay_server_enabled: bool,
+    relay_load: Option<discovery::RelayLoad>,
 ) -> Result<()> {
-    let message = discovery::create_announcement(
+    let message = discovery::create_announcement_with_relay_load(
         identity,
         &matrix.user_id(),
         kind,
         addresses,
         relay_server_enabled,
+        relay_load,
     )?;
     matrix.send_dht_announcement(&message).await
 }
