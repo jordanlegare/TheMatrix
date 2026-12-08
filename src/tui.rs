@@ -158,6 +158,7 @@ struct TuiApp {
     screen: Screen,
     tab: Tab,
     menu_index: usize,
+    menu_scroll_offset: usize,
     content_scroll: u16,
     homeserver: String,
     username: String,
@@ -216,6 +217,7 @@ impl Default for TuiApp {
             screen: Screen::Login,
             tab: Tab::Chat,
             menu_index: 0,
+            menu_scroll_offset: 0,
             content_scroll: 0,
             homeserver: "https://matrix.org".to_owned(),
             username: String::new(),
@@ -295,7 +297,7 @@ pub async fn run() -> Result<()> {
     let mut app = TuiApp::default();
 
     while !app.should_quit {
-        terminal.draw(|frame| draw(frame, &app)).context("draw terminal interface")?;
+        terminal.draw(|frame| draw(frame, &mut app)).context("draw terminal interface")?;
         tokio::select! {
             event = events.next() => {
                 match event {
@@ -623,6 +625,11 @@ impl TuiApp {
             KeyCode::Home => self.content_scroll = 0,
             KeyCode::Enter => {
                 let items = self.menu_items();
+                self.menu_index = if items.is_empty() {
+                    0
+                } else {
+                    self.menu_index.min(items.len() - 1)
+                };
                 if let Some(selected) = items.get(self.menu_index)
                     && let Err(error) = self.activate(selected.action.clone()).await
                 {
@@ -651,6 +658,7 @@ impl TuiApp {
         let next = (current + delta).rem_euclid(len) as usize;
         self.tab = Tab::ALL[next];
         self.menu_index = 0;
+        self.menu_scroll_offset = 0;
         self.content_scroll = 0;
         if self.tab == Tab::Swarm {
             self.last_inventory_refresh = Instant::now() - Duration::from_secs(30);
@@ -686,7 +694,11 @@ impl TuiApp {
                 self.set_status(format!("Diagnostics exported to {}.", path.display()));
             }
             InputPurpose::MemberSearch => self.member_search = value.trim().to_owned(),
-            InputPurpose::SwarmSearch => self.swarm_search = value.trim().to_owned(),
+            InputPurpose::SwarmSearch => {
+                self.swarm_search = value.trim().to_owned();
+                self.menu_index = 0;
+                self.menu_scroll_offset = 0;
+            },
         }
         if self.input_purpose.is_none() && matches!(purpose, InputPurpose::Password | InputPurpose::Username) {
             self.set_status("Login field updated.");
@@ -1430,7 +1442,7 @@ impl TuiApp {
     }
 }
 
-fn draw(frame: &mut ratatui::Frame<'_>, app: &TuiApp) {
+fn draw(frame: &mut ratatui::Frame<'_>, app: &mut TuiApp) {
     let area = frame.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -1461,9 +1473,17 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &TuiApp) {
         .split(chunks[1]);
 
     let items = app.menu_items();
+    app.menu_index = if items.is_empty() {
+        0
+    } else {
+        app.menu_index.min(items.len() - 1)
+    };
     let menu_rows = items.iter().map(|item| ListItem::new(item.label.clone())).collect::<Vec<_>>();
-    let mut menu_state = ListState::default();
-    if !items.is_empty() { menu_state.select(Some(app.menu_index.min(items.len() - 1))); }
+    // Preserve ListState's viewport offset between frames. Ratatui adjusts it
+    // while rendering whenever the selected row leaves the visible pane.
+    let mut menu_state = ListState::default()
+        .with_selected((!items.is_empty()).then_some(app.menu_index))
+        .with_offset(app.menu_scroll_offset);
     let menu_title = match app.screen {
         Screen::Login => "Startup",
         Screen::RoomPicker => "Encrypted room",
@@ -1477,6 +1497,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &TuiApp) {
         body[0],
         &mut menu_state,
     );
+    app.menu_scroll_offset = menu_state.offset();
 
     match app.screen {
         Screen::Login => draw_login(frame, body[1], app),
