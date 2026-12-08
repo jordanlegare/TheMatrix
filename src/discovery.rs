@@ -24,10 +24,6 @@ struct AnnouncementPayload {
     capabilities: Vec<String>,
     issued_at: u64,
     expires_at: u64,
-    // Optional, signed advisory telemetry. Omitting it preserves wire compatibility
-    // with announcements created by pre-balancing v1 clients.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    relay_load: Option<RelayLoad>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -40,6 +36,33 @@ pub struct RelayLoad {
 }
 
 impl RelayLoad {
+    fn as_capability(&self) -> String {
+        format!(
+            "{RELAY_LOAD_CAPABILITY_PREFIX}{}:{}:{}:{}:{}",
+            self.max_reservations,
+            self.active_reservations,
+            self.max_circuits,
+            self.active_circuits,
+            self.sampled_at,
+        )
+    }
+
+    fn from_capability(value: &str) -> Option<Self> {
+        let parts = value.strip_prefix(RELAY_LOAD_CAPABILITY_PREFIX)?
+            .split(':')
+            .collect::<Vec<_>>();
+        if parts.len() != 5 {
+            return None;
+        }
+        Some(Self {
+            max_reservations: parts[0].parse().ok()?,
+            active_reservations: parts[1].parse().ok()?,
+            max_circuits: parts[2].parse().ok()?,
+            active_circuits: parts[3].parse().ok()?,
+            sampled_at: parts[4].parse().ok()?,
+        })
+    }
+
     /// Reject impossible counters and hostile capacity claims before they influence
     /// route selection. The signature authenticates the claim, not its truth.
     pub fn is_well_formed(&self, now: u64) -> bool {
@@ -84,6 +107,8 @@ impl RelayLoad {
     }
 }
 
+const RELAY_LOAD_CAPABILITY_PREFIX: &str = "relay-load-v1:";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SignedAnnouncement {
     payload: AnnouncementPayload,
@@ -126,6 +151,14 @@ pub fn create_announcement_with_relay_load(
     if relay_server_enabled {
         capabilities.push("relay".to_owned());
     }
+    // Store the snapshot as an extensible capability, not as a new JSON field.
+    // Legacy v1 verifiers sign/verify the original payload shape and ignore
+    // unknown capabilities, so they can still authenticate these announcements.
+    if relay_server_enabled && kind == "announce"
+        && let Some(load) = relay_load
+    {
+        capabilities.push(load.as_capability());
+    }
     let payload = AnnouncementPayload {
         protocol: PROTOCOL.to_owned(),
         version: VERSION,
@@ -137,11 +170,6 @@ pub fn create_announcement_with_relay_load(
         capabilities,
         issued_at: now,
         expires_at: now.saturating_add(ANNOUNCEMENT_TTL_SECS),
-        relay_load: if relay_server_enabled && kind == "announce" {
-            relay_load
-        } else {
-            None
-        },
     };
     let bytes = serde_json::to_vec(&payload).context("could not serialize peer announcement")?;
     let signature = identity.sign(&bytes).context("could not sign peer announcement")?;
@@ -307,14 +335,24 @@ pub fn verify_announcement_details(
         }
     }
 
+    let load_capabilities = payload.capabilities.iter()
+        .filter(|capability| capability.starts_with(RELAY_LOAD_CAPABILITY_PREFIX))
+        .collect::<Vec<_>>();
+    let relay_load = if kind == AnnouncementKind::Announce
+        && payload.capabilities.iter().any(|capability| capability == "relay")
+        && load_capabilities.len() == 1
+    {
+        RelayLoad::from_capability(load_capabilities[0])
+            .filter(|load| load.is_well_formed(now))
+    } else {
+        None
+    };
     let mut capabilities = payload.capabilities;
+    // Internal telemetry is parsed separately and is not exposed as a negotiated
+    // application capability to the libp2p behaviour or UI.
+    capabilities.retain(|capability| !capability.starts_with(RELAY_LOAD_CAPABILITY_PREFIX));
     capabilities.sort();
     capabilities.dedup();
-    let relay_load = payload.relay_load.filter(|load| {
-        kind == AnnouncementKind::Announce
-            && capabilities.iter().any(|capability| capability == "relay")
-            && load.is_well_formed(now)
-    });
     Some(VerifiedAnnouncement {
         matrix_user_id: payload.matrix_user_id,
         peer_id: peer_id.to_string(),
