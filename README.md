@@ -2,6 +2,8 @@
 
 **Version 0.9.0-pre-prod — Pre-production**
 
+This version is currently distributed as source code; the repository does not have a published binary release. Build it using the steps below.
+
 TheMatrix is a file-sharing application built around **end-to-end encrypted Matrix rooms** and **peer-to-peer (P2P) file transfers**. Matrix provides the account, encrypted room, chat, and membership context. When peers can connect, libp2p transfers encrypted file chunks directly between their devices.
 
 Use the Iced desktop application for a graphical workspace, or start the Ratatui terminal interface with `--tui`. Both modes use the same account session, selected room, peer identity, transfer engine, and local configuration.
@@ -98,7 +100,7 @@ When you select a live seed, the download is attached to the **currently selecte
 - **P2P recovery:** Failed P2P downloads can be retried and may reuse already verified chunks. For eligible transfers up to 512 MiB, Matrix fallback may be requested when P2P providers are exhausted. The original sender must still have the encrypted provider snapshot and be able to respond from the originating room.
 - **Automatic seeding:** Successfully verified P2P downloads are prepared as local seeds. Use **Stop seeding** to stop serving a downloaded copy; this does not delete the plaintext file from your Downloads folder.
 
-Verified plaintext downloads are saved in the operating system's Downloads directory under `TheMatrix/`. If the platform does not provide a Downloads directory, TheMatrix uses a fallback under its local application-data directory.
+Verified plaintext downloads are saved in the operating system's Downloads directory under `TheMatrix/`. If the platform does not expose a Downloads directory, TheMatrix falls back to `~/Downloads/TheMatrix/` and then to a directory under its local application-data folder.
 
 ## Using the terminal interface
 
