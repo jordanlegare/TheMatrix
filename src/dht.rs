@@ -541,10 +541,7 @@ impl DhtHandle {
         provider_peer_ids: Vec<String>,
     ) -> Result<()> {
         transfer::validate_file_offer(&offer)?;
-        if room_id.trim().is_empty() {
-            bail!("a current Matrix room is required to download a live room seed");
-        }
-        offer.origin_room_id = Some(room_id.clone());
+        offer = attach_room_seed_offer(offer, &room_id)?;
         let (completed, result) = oneshot::channel();
         self.commands.send(Command::DownloadOfferFromRoomPeers {
             offer,
@@ -1184,6 +1181,16 @@ fn should_admit_cached_peer_at_startup(
 ) -> bool {
     !is_blocked
         && (explicit_bootstrap || (!matrix_attached && !relay_member_gate && !is_expired))
+}
+
+fn attach_room_seed_offer(mut offer: FileOffer, room_id: &str) -> Result<FileOffer> {
+    if room_id.trim().is_empty() {
+        bail!("a current Matrix room is required to download a live room seed");
+    }
+    // origin_room_id is local transfer context, not part of the encrypted
+    // manifest. A live seed may have been first advertised in a different room.
+    offer.origin_room_id = Some(room_id.to_owned());
+    Ok(offer)
 }
 
 fn authorize_room_seed_providers(
@@ -7993,6 +8000,27 @@ mod tests {
     }
 
     #[test]
+    fn live_seed_offer_is_attached_to_the_current_room_not_its_historical_room() {
+        let mut offer = seed_offer("cross-room-seed", &"c".repeat(64));
+        offer.origin_room_id = Some("!previous-room:example.org".to_owned());
+        let transfer_id = offer.transfer_id.clone();
+        let key = offer.key_b64.clone();
+        let nonce = offer.nonce_b64.clone();
+
+        let attached = attach_room_seed_offer(offer, "!current-room:example.org")
+            .expect("live seed can be attached to the room that advertised it");
+
+        assert_eq!(attached.transfer_id, transfer_id);
+        assert_eq!(attached.origin_room_id.as_deref(), Some("!current-room:example.org"));
+        assert_eq!(attached.key_b64, key);
+        assert_eq!(attached.nonce_b64, nonce);
+        assert!(attach_room_seed_offer(
+            seed_offer("invalid-room", &"d".repeat(64)),
+            " ",
+        ).is_err());
+    }
+
+    #[test]
     fn room_seed_providers_must_be_current_room_members_and_not_blocked() {
         let current_peer = libp2p::PeerId::random();
         let old_room_peer = libp2p::PeerId::random();
@@ -8077,7 +8105,8 @@ mod tests {
         let first_peer = libp2p::PeerId::random();
         let second_peer = libp2p::PeerId::random();
         let outside_peer = libp2p::PeerId::random();
-        let offer = seed_offer("room-shared-seed", &"a".repeat(64));
+        let mut offer = seed_offer("room-shared-seed", &"a".repeat(64));
+        offer.origin_room_id = Some("!historical-room:example.org".to_owned());
         let outside_offer = seed_offer("outside-room-seed", &"b".repeat(64));
         let by_peer = HashMap::from([
             (first_peer, HashMap::from([(offer.transfer_id.clone(), offer.clone())])),
@@ -8092,6 +8121,11 @@ mod tests {
         let files = snapshot.borrow().clone();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].offer.transfer_id, offer.transfer_id);
+        assert_eq!(
+            files[0].offer.origin_room_id.as_deref(),
+            Some("!historical-room:example.org"),
+            "inventory must not discard a live seed just because its offer originated elsewhere",
+        );
         let mut expected_providers = vec![first_peer.to_string(), second_peer.to_string()];
         expected_providers.sort();
         assert_eq!(files[0].provider_peer_ids, expected_providers);
