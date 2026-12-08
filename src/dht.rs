@@ -5533,12 +5533,10 @@ async fn run_node(
                                     && active_room_peer_ids.contains(&peer)
                                     && !peer_directory.is_blocked(&peer.to_string())
                                 {
-                                    // The inventory protocol is a direct, authenticated
-                                    // request to this room peer. Report every snapshot that
-                                    // is currently registered for serving; Kademlia provider
-                                    // publication is a separate routing optimization and must
-                                    // not hide a live seed while that publication is pending.
-                                    let offers = live_seed_offers(&provided_files);
+                                    // Report currently served snapshots only after their
+                                    // Kademlia provider publication has completed. Downloads
+                                    // from this inventory use the same provider-routing path.
+                                    let offers = live_seed_offers(&provided_files, &published_providers);
                                     let start = request.cursor as usize;
                                     let end = start.saturating_add(SEED_INVENTORY_PAGE_SIZE).min(offers.len());
                                     let page = if start < offers.len() {
@@ -7519,12 +7517,18 @@ fn drive_room_seed_inventory_queue(
     }
 }
 
-/// Return the offers whose encrypted snapshots are currently registered
-/// with the local file-serving behaviour. Do not couple this live inventory to
-/// Kademlia publication: request/response peers can serve a seed before its
-/// provider record has propagated through the DHT.
-fn live_seed_offers(provided_files: &HashMap<String, SharedFile>) -> Vec<FileOffer> {
+/// Return snapshots registered for local serving whose Kademlia provider
+/// publication has completed, so every inventory entry can be resolved by the
+/// existing download provider-discovery path.
+fn live_seed_offers(
+    provided_files: &HashMap<String, SharedFile>,
+    published_providers: &HashSet<(String, u8)>,
+) -> Vec<FileOffer> {
     let mut offers = provided_files.values()
+        .filter(|shared| published_providers.contains(&(
+            shared.offer.sha256.clone(),
+            shared.offer.protocol_version,
+        )))
         .map(|shared| shared.offer.clone())
         .collect::<Vec<_>>();
     offers.sort_by(|left, right| left.filename.cmp(&right.filename)
@@ -7623,7 +7627,16 @@ mod tests {
 
         // This helper deliberately has no Kademlia publication state: a peer
         // serving an authorized inventory request can list either live seed.
-        let offers = live_seed_offers(&provided_files);
+        let mut published = HashSet::from([(
+            first.sha256.clone(),
+            first.protocol_version,
+        )]);
+        let offers = live_seed_offers(&provided_files, &published);
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].transfer_id, first.transfer_id);
+
+        published.insert((second.sha256.clone(), second.protocol_version));
+        let offers = live_seed_offers(&provided_files, &published);
         assert_eq!(offers.len(), 2);
         assert_eq!(offers[0].filename, first.filename);
         assert_eq!(offers[1].filename, second.filename);
@@ -7637,7 +7650,7 @@ mod tests {
                 path: PathBuf::from("seed-a.snapshot"),
             },
         )]);
-        let offers = live_seed_offers(&remaining);
+        let offers = live_seed_offers(&remaining, &published);
         assert_eq!(offers.len(), 1);
         assert_eq!(offers[0].transfer_id, first.transfer_id);
     }
