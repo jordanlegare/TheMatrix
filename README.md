@@ -1,33 +1,33 @@
 # TheMatrix
 
-**Version 0.9.0-pre-prod — Pre-production**
+**Version 1.0.0 — Production release**
 
 [![Rust CI](https://github.com/jordanlegare/TheMatrix/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jordanlegare/TheMatrix/actions/workflows/ci.yml)
-![Version](https://img.shields.io/badge/version-0.9.0--pre--prod-orange?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.0.0-brightgreen?style=flat-square)
 [![License](https://img.shields.io/github/license/jordanlegare/TheMatrix?style=flat-square)](LICENSE)
 [![Top language](https://img.shields.io/github/languages/top/jordanlegare/TheMatrix?style=flat-square)](https://github.com/jordanlegare/TheMatrix)
 [![Last commit](https://img.shields.io/github/last-commit/jordanlegare/TheMatrix/main?style=flat-square)](https://github.com/jordanlegare/TheMatrix/commits/main)
 [![Stars](https://img.shields.io/github/stars/jordanlegare/TheMatrix?style=flat-square)](https://github.com/jordanlegare/TheMatrix/stargazers)
 [![Contributors](https://img.shields.io/github/contributors/jordanlegare/TheMatrix?style=flat-square)](https://github.com/jordanlegare/TheMatrix/graphs/contributors)
 
-The 0.9.0-pre-prod release workflow builds native 64-bit Linux and Windows packages and publishes them on the repository's GitHub Releases page. Until the release appears there, build from source using the steps below.
+When the versioned change is merged to `main`, the release workflow builds native x86-64 Linux and Windows packages and publishes them on the [GitHub Releases page](https://github.com/jordanlegare/TheMatrix/releases). Each release includes a `SHA256SUMS.txt` file for archive verification. Until the v1.0.0 release is published, build from source using the steps below.
 
 TheMatrix is a file-sharing application built around **end-to-end encrypted Matrix rooms** and **peer-to-peer (P2P) file transfers**. Matrix provides the account, encrypted room, chat, and membership context. When peers can connect, libp2p transfers encrypted file chunks directly between their devices.
 
 Use the Iced desktop application for a graphical workspace, or start the Ratatui terminal interface with `--tui`. Both modes use the same account session, selected room, peer identity, transfer engine, and local configuration.
 
-> **Pre-production notice:** 0.9.0-pre-prod is a testing release, not a production-certified product. The project has no independent security audit and its network tests cover specific automated topologies, not every home router, carrier-grade NAT, firewall, or ISP. Keep separate backups of important files and do not rely on TheMatrix as the only copy of valuable or highly sensitive data.
+> **Production release notice:** v1.0.0 is the first stable production release, but it is not an independent security certification. The project has not received an external security audit, and automated network tests cannot establish compatibility with every home router, carrier-grade NAT, firewall, or ISP. Keep independent backups and do not use TheMatrix as the sole copy of important data.
 
 ## What you can do
 
 - Sign in to a Matrix account, create a private encrypted room, or join an existing room.
 - Chat and see the members of the selected room.
-- Share files with other room participants using P2P transfers when peers are available, or encrypted Matrix message transfers when no P2P peer is connected at share time.
+- Share files through the libp2p P2P data plane when a P2P worker is network-ready, with the encrypted manifest exchanged through the selected Matrix room; use encrypted Matrix-message transfer when the P2P worker is unavailable.
 - Browse files that room participants are **actively seeding** over libp2p, including files that were first shared in a different room session and do not appear in the current room's chat history.
 - Download manually, retry failed transfers, cancel active P2P downloads, and resume verified P2P chunks after a restart.
 - Automatically seed successfully verified P2P downloads so other authorized peers can obtain them.
 - Inspect connections, add a trusted bootstrap address, block or unblock a peer, and export diagnostic information.
-- Start P2P without Matrix using the persistent identity, cached peers, and encrypted provider snapshots; offline startup enables a bounded Circuit Relay v2 server by default for previously authorized peers.
+- Switch an active Matrix room to offline P2P without restarting the application or rebuilding the existing libp2p Swarm; cached room authorization, connections, relay reservations, and seeds are retained.
 - Run the same core workflows in a terminal without a graphical desktop.
 
 ## Getting started
@@ -37,7 +37,7 @@ Use the Iced desktop application for a graphical workspace, or start the Ratatui
 - A Matrix account on a homeserver that supports end-to-end encrypted rooms.
 - TheMatrix running on each device that should participate in sharing or seeding.
 - A network connection. P2P availability depends on peer reachability, firewalls, NAT, and relay availability.
-- To build from source: a recent stable Rust toolchain and Git. A desktop build also requires the platform dependencies used by Iced; a terminal-only build avoids the desktop frontend.
+- To build from source: Rust 1.96 or newer and Git. A desktop build also requires the platform development libraries used by Iced; a terminal-only build avoids the desktop frontend and its file-dialog dependency.
 
 ### Build and launch
 
@@ -61,6 +61,14 @@ Launch the terminal interface instead:
 ./target/release/thematrix --tui
 ```
 
+Run the cached offline P2P node without a graphical or terminal UI:
+
+```sh
+./target/release/thematrix --offline-service
+```
+
+This headless mode restores the local peer identity, cached selected-room peer directory, and encrypted provider snapshots. It does not sign in to Matrix, send room messages, or perform Matrix fallback. Stop it with `Ctrl+C`. Do not start it alongside another TheMatrix process using the same application-data directory and listen port.
+
 To build a terminal-only executable without the Iced desktop frontend:
 
 ```sh
@@ -79,14 +87,14 @@ The default launch opens the desktop interface. The `--tui` switch selects the t
 ## First launch
 
 1. Start TheMatrix and sign in with your Matrix homeserver, username, and password.
-2. Create a private encrypted room or join an existing room using its room ID or alias.
+2. Create a private encrypted room or join an existing room using its Matrix room ID.
 3. Check the room member list and make sure the people and devices in the room are ones you trust.
 4. Share files from the chat composer, or open the Downloads / Swarm views to find files that are already being seeded.
 5. Use the Network view if you need to inspect peers, add a trusted bootstrap multiaddress, or block a peer.
 
 TheMatrix keeps **one active room selected at a time** for peer discovery and room-scoped file inventory. A saved login session can be restored on the next launch, but you must select or join a room again before room-based peer discovery starts. Selecting another room replaces the active room's peer set; peers known only from the previous room are not treated as members of the newly selected room.
 
-Incoming Matrix room invitations are accepted automatically. Joined room members are added to this installation's local sender authorization list. Treat room membership as a trust decision, and review the room before enabling automatic downloads.
+Incoming Matrix room invitations are joined automatically, with retries if the homeserver temporarily rejects the join. The newly joined room becomes the active room. Joined members are added to this installation's local sender-authorization list. Because invitation acceptance is automatic, use Matrix-side invite controls and treat room membership as a trust decision; review the room before enabling automatic downloads.
 
 ## Finding and downloading files
 
@@ -94,7 +102,7 @@ TheMatrix has two related sources of downloadable files:
 
 **Room offers** are file offers posted to the selected encrypted Matrix room. The Downloads view keeps the room's offer history and can search for P2P providers through Kademlia.
 
-**Live swarm inventory** lists files that current members of the selected room are actually serving through libp2p. The inventory is collected from authenticated room peers and includes only files registered with their active provider service whose provider publication has completed. A file appearing in chat history is not, by itself, proof that anyone is still seeding it.
+**Live swarm inventory** lists files that authorized peers in the selected room are currently serving through libp2p. The inventory is collected through authenticated libp2p requests to those peers and includes files registered with their live file-serving workers. Kademlia provider publication is a supplementary, wider discovery path; it is not required for a connected authorized room peer to report a live seed. A file appearing in chat history is not, by itself, proof that anyone is still seeding it.
 
 This distinction is important: a participant can seed a file that was originally advertised in another room or an earlier session. Other members of the currently selected room can still discover and download that live seed even when there is no matching offer in the current room's chat history. These live seeds are available in the Swarm view and the regular Transfers / Downloads actions.
 
@@ -104,12 +112,20 @@ When you select a live seed, the download is attached to the **currently selecte
 
 ### Sharing and transfer behavior
 
-- **P2P v3:** When a libp2p peer is connected at the time a file is shared, TheMatrix uses streaming P2P transfer. Files are encrypted in independently authenticated chunks, received to disk, verified against the expected file digest, and can resume from durable checkpoints after restart. Multiple authorized providers can contribute to one download.
-- **Matrix message transfer:** If no libp2p peer is connected when the file is shared, TheMatrix uses encrypted Matrix room messages. This path buffers the whole file in memory and is limited to **512 MiB**.
-- **P2P recovery:** Failed P2P downloads can be retried and may reuse already verified chunks. For eligible transfers up to 512 MiB, Matrix fallback may be requested when P2P providers are exhausted. The original sender must still have the encrypted provider snapshot and be able to respond from the originating room.
-- **Automatic seeding:** Successfully verified P2P downloads are prepared as local seeds. Use **Stop seeding** to stop serving a downloaded copy; this does not delete the plaintext file from your Downloads folder.
+- **P2P v3:** When a P2P worker is running and network-ready, sharing creates a locally stored encrypted provider snapshot and posts its manifest to the encrypted Matrix room. File data is streamed over libp2p in independently authenticated 24 KiB AES-256-GCM chunks. Receivers verify each chunk and the complete SHA-256 digest; resumable downloads reuse durable verified-chunk checkpoints. Multiple providers can contribute to one download. The current v3 chunk-count limit is approximately **96 GiB per file**.
+- **Matrix-message transfer:** When the P2P worker is unavailable, TheMatrix uses the encrypted Matrix room-message transfer path. This legacy path buffers the whole file in memory and is limited to **512 MiB**.
+- **P2P recovery:** Failed P2P downloads can be retried and may reuse already verified chunks. For eligible transfers up to 512 MiB, the receiver can request Matrix fallback after P2P providers are exhausted. The original sender must still retain the encrypted provider snapshot and be able to respond in the originating room.
+- **Automatic seeding:** Successfully verified P2P downloads are registered as local seeds. Use **Stop seeding** to stop serving a downloaded copy; this does not delete the plaintext file from your Downloads folder.
 
-Verified plaintext downloads are saved in the operating system's Downloads directory under `TheMatrix/`. If the platform does not expose a Downloads directory, TheMatrix falls back to `~/Downloads/TheMatrix/` and then to a directory under its local application-data folder.
+Verified plaintext downloads are saved in the operating system's Downloads directory under `TheMatrix/`. If the platform does not expose a Downloads directory, TheMatrix falls back to `~/Downloads/TheMatrix/` and then to `Downloads/TheMatrix/` under its local application-data directory.
+
+## Switching to offline P2P
+
+Offline P2P is a mode transition on the existing worker, not a second networking stack. In the desktop chat view, use **Disconnect Matrix · keep P2P running** (also available from the Network view). In the TUI, use the corresponding action in the active Chat/Room menu or the Network/Settings menu. The application pauses Matrix synchronization but keeps the same libp2p Swarm running, so established P2P connections, relay reservations, cached peer state, provider snapshots, and active seeds can continue without closing or restarting the application.
+
+Offline mode reuses the last verified membership of the last selected Matrix room even after the signed 15-minute peer-announcement lease expires. This deliberately preserves availability; it does not mean the remote member is still in the room. A node cannot learn about room departures or withdrawals while Matrix is disconnected. Local peer blocks still take effect immediately, and reconnecting Matrix reconciles the cache against the current room membership before normal Matrix-authorized operation resumes. Matrix chat, invitations, new Matrix-based peer announcements, and Matrix fallback are unavailable while detached.
+
+For a machine that should run only as a cached seed/relay node, use `thematrix --offline-service` instead of the desktop or TUI. It restores the same local application data and provider snapshots without signing in to Matrix, prints the Peer ID and cached room, and runs until `Ctrl+C`. It does not perform Matrix fallback or discover new room members from Matrix. The `relay.offline_server_enabled` setting controls whether the local Circuit Relay v2 server is enabled in this mode.
 
 ## Using the terminal interface
 
@@ -122,7 +138,7 @@ The terminal interface is documented in detail in [docs/terminal-ui.md](docs/ter
 | `Enter` | Select the highlighted item or activate the selected action |
 | `Page Up` / `Page Down` | Scroll the current content pane |
 | `Home` | Return the current content pane to the top |
-| `Tab` in a file/path prompt | Complete a path; press again to cycle through matches |
+| `Tab` / `Shift+Tab` in a file/path prompt | Complete a path and cycle forward/backward through matches |
 | `Esc` | Cancel the current prompt or confirmation |
 | `Ctrl+C` | Shut down cleanly |
 
@@ -156,11 +172,13 @@ The main settings are:
 | `relay` | `max_circuit_seconds` | `3600` | Maximum lifetime of one circuit |
 | `relay` | `max_circuit_bytes` | `68719476736` | Maximum bytes per circuit (64 GiB) |
 | `relay` | `reservations_per_minute` | `4` | Reservation requests per peer per minute |
+| `relay` | `max_client_reservations` | `4` | Upstream relay reservations maintained by this client |
+| `relay` | `max_announced_relays` | `3` | Upstream relay routes published in the signed room announcement |
 | `relay` | `circuits_per_minute` | `12` | Circuit requests per peer per minute |
 
-The complete generated file is the reference for accepted values and limits. Increasing concurrency or relay limits consumes more sockets, CPU, memory, disk I/O, or bandwidth; raise them only after testing the device and network you intend to use. Matrix-connected relay serving is off by default. Offline relay capacity is pre-armed by default so an existing Matrix P2P worker can switch offline without rebuilding the Swarm; a runtime admission gate keeps it from accepting relay reservations/circuits in Matrix mode unless `server_enabled = true`. Offline mode reuses the last verified membership of the selected Matrix room even after signed announcement leases expire. This is a deliberate availability override, not proof that members remain in the room: departures cannot be observed while Matrix is disconnected. Local blocks always take precedence, and reconnecting to Matrix reconciles membership and revocations before returning to Matrix-authorized mode. Relay-client behavior remains available regardless of whether this device serves as a relay.
+The generated `config.toml` is the authoritative reference for accepted values and inline operational notes. Changes take effect after restart; values are validated at startup, and unknown keys are rejected. Increasing concurrency or relay limits consumes sockets, CPU, memory, disk I/O, or bandwidth, so tune them against the hardware and network you operate.
 
-The desktop and TUI can switch an active P2P worker to offline mode without restarting its libp2p Swarm. For a node that must keep relaying/seeding after its UI exits, run `thematrix --offline-service`; it starts the cached offline swarm without a desktop or TUI and shuts down gracefully on Ctrl+C.
+Matrix-connected relay serving is off by default (`server_enabled = false`). Offline relay capacity is pre-armed by default so a running P2P worker can switch modes without rebuilding its Swarm; the runtime admission gate prevents it from accepting relay reservations or circuits in Matrix mode unless `server_enabled = true`. `max_client_reservations` controls how many upstream relay reservations this client maintains, while `max_announced_relays` limits how many accepted relay routes it publishes in its signed room announcement. `require_room_members` is not an open-relay switch: cached selected-room membership and explicit local bootstrap trust remain subject to the overlay's authorization rules, and local blocks always take precedence. Offline membership remains usable beyond its signed announcement lease because departures cannot be observed until Matrix reconnects. Relay-client behavior remains available even when this device does not serve as a relay.
 
 ## Local files and backups
 
@@ -178,7 +196,7 @@ The libp2p identity is device-specific. Losing `libp2p-identity.key` creates a n
 
 - Matrix end-to-end encryption protects room events from the homeserver, but not from room members or devices that can decrypt the room.
 - File-transfer keys and capabilities are included in manifests sent inside the encrypted room. Eligible room devices that can read a manifest can obtain the key; file keys are not separately wrapped for each recipient.
-- Membership is a major trust boundary. Incoming invitations are accepted automatically, and joined members are added to the local sender authorization list.
+- Membership is a major trust boundary. Incoming Matrix invitations are automatically joined, and joined members are added to the local sender authorization list. Review your Matrix account's room-invitation exposure.
 - Automatic downloads are **off by default**. Enable them only in rooms where you trust the senders and devices. Automatic downloading is a local preference, not a per-file approval prompt.
 - NAT traversal, direct connectivity, and relay use are best-effort. Host firewalls, double NAT, CGNAT, ISP filtering, and router-specific behavior can prevent direct P2P connections.
 - Room membership is not a promise of unlimited capacity. Each device has bounded connection, download, queue, CPU, memory, storage, and network resources. Matrix homeserver policies and other participants' availability also apply.
@@ -188,7 +206,7 @@ The libp2p identity is device-specific. Losing `libp2p-identity.key` creates a n
 
 **I cannot see peers in Network.** Confirm that you and the other participants selected the same encrypted room, that they have TheMatrix running, and that they have joined the room. A peer announcement is not proof that its address is reachable.
 
-**The Swarm list is empty.** The Swarm view shows active, published seeds, not every file ever mentioned in chat. Ask a room participant to keep TheMatrix running and confirm the file is registered as a seed. The provider may also be temporarily unreachable or still publishing its provider record.
+**The Swarm list is empty.** The Swarm view shows files currently registered with authorized peers' live libp2p file-serving workers, not every file ever mentioned in chat. Ask a room participant to keep TheMatrix running and confirm the file is registered as a seed. Check that you are viewing the same selected room and that a P2P route to the seeder can be established. Kademlia publication helps wider provider discovery but is not required for a directly connected room peer to report its live inventory.
 
 **A download is waiting or fails.** Check the provider's availability and the Network view. Try the download again after connectivity returns. P2P v3 can retain authenticated chunks from durable checkpoints, but data written after the last checkpoint may need to be fetched again.
 
