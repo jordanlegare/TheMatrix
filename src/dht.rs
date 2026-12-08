@@ -2165,9 +2165,10 @@ fn relay_room_admission_required(relay_server_enabled: bool) -> bool {
     relay_server_enabled && crate::config::current().relay.require_room_members
 }
 
-/// Relay service is opt-in because Circuit Relay v2 does not enforce Matrix
-/// room membership. Operators can tune capacity and the per-circuit byte budget
-/// without changing the relay-client behavior used by ordinary peers.
+/// Relay server service is selected per worker startup mode. Circuit Relay v2
+/// does not enforce Matrix room membership, so the caller installs the peer
+/// admission policy and this function keeps resource limits bounded. Relay-client
+/// behavior remains available whether or not local relay serving is enabled.
 fn relay_server_config(relay_server_enabled: bool) -> relay::Config {
     let settings = &crate::config::current().relay;
     let enabled = relay_server_enabled;
