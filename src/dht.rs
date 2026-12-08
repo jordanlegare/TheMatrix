@@ -1398,11 +1398,15 @@ fn should_admit_cached_peer_at_startup(
     matrix_attached: bool,
     relay_member_gate: bool,
     explicit_bootstrap: bool,
+    room_trusted: bool,
     is_blocked: bool,
     is_expired: bool,
 ) -> bool {
     !is_blocked
-        && (explicit_bootstrap || (!matrix_attached && !relay_member_gate && !is_expired))
+        && (explicit_bootstrap
+            || (!matrix_attached
+                && !is_expired
+                && (!relay_member_gate || room_trusted)))
 }
 
 fn attach_room_seed_offer(mut offer: FileOffer, room_id: &str) -> Result<FileOffer> {
@@ -2275,6 +2279,7 @@ async fn run_node(
             matrix.is_some(),
             relay_member_gate,
             record.explicit_bootstrap,
+            record.trust == crate::peer_manager::TrustLevel::RoomTrusted,
             record.trust == crate::peer_manager::TrustLevel::Blocked,
             record.is_expired(now),
         ))
@@ -9594,19 +9599,25 @@ mod tests {
     #[test]
     fn startup_admission_uses_room_or_offline_cache_policy() {
         // Matrix mode starts with only operator-added bootstraps. Room members
-        // are allow-listed as soon as their signed room snapshot is applied.
-        assert!(should_admit_cached_peer_at_startup(true, false, true, false, false));
-        assert!(!should_admit_cached_peer_at_startup(true, false, false, false, false));
-        assert!(!should_admit_cached_peer_at_startup(true, false, false, false, true));
+        // are allow-listed after the fresh selected-room membership snapshot.
+        assert!(should_admit_cached_peer_at_startup(true, false, true, false, false, false));
+        assert!(!should_admit_cached_peer_at_startup(true, false, false, true, false, false));
+        assert!(!should_admit_cached_peer_at_startup(true, false, false, false, false, false));
+        assert!(!should_admit_cached_peer_at_startup(true, false, false, false, false, true));
 
-        // Offline relay serving retains the stricter explicit-bootstrap gate.
-        assert!(should_admit_cached_peer_at_startup(false, true, true, false, false));
-        assert!(!should_admit_cached_peer_at_startup(false, true, false, false, false));
+        // Offline relay serving admits manual bootstraps and peers whose last
+        // signed room authorization lease is still current. Unknown or expired
+        // room peers are not admitted while the relay member gate is enabled.
+        assert!(should_admit_cached_peer_at_startup(false, true, true, false, false, false));
+        assert!(should_admit_cached_peer_at_startup(false, true, false, true, false, false));
+        assert!(!should_admit_cached_peer_at_startup(false, true, false, false, false, false));
+        assert!(!should_admit_cached_peer_at_startup(false, true, false, true, false, true));
+        assert!(!should_admit_cached_peer_at_startup(false, true, true, true, true, false));
 
         // Ordinary offline mode may use unexpired cached peers, but never blocks.
-        assert!(should_admit_cached_peer_at_startup(false, false, false, false, false));
-        assert!(!should_admit_cached_peer_at_startup(false, false, false, false, true));
-        assert!(!should_admit_cached_peer_at_startup(false, false, true, true, false));
+        assert!(should_admit_cached_peer_at_startup(false, false, false, false, false, false));
+        assert!(should_admit_cached_peer_at_startup(false, false, false, true, false, false));
+        assert!(!should_admit_cached_peer_at_startup(false, false, false, false, false, true));
     }
 
     #[test]
