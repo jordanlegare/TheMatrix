@@ -148,7 +148,7 @@ The main settings are:
 | `network` | `max_queued_p2p_downloads` | `256` | Waiting P2P downloads per device |
 | `relay` | `server_enabled` | `false` | Whether this device offers Circuit Relay v2 service in Matrix-connected sessions |
 | `relay` | `offline_server_enabled` | `true` | Whether offline P2P starts a local Circuit Relay v2 server automatically |
-| `relay` | `require_room_members` | `true` | Whether relay-node connections require current-room or explicit local bootstrap authorization |
+| `relay` | `require_room_members` | `true` | Require cached selected-room trust or explicit bootstrap trust when restoring the offline relay allow-list |
 | `relay` | `max_reservations` | `32` | Total relay reservations |
 | `relay` | `max_reservations_per_peer` | `1` | Reservations held by one peer |
 | `relay` | `max_circuits` | `8` | Total simultaneous relay circuits |
