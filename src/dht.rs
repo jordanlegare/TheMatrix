@@ -2980,8 +2980,8 @@ async fn run_node(
                         info!(%peer_id, "Matrix peer announcement lease expired; revoking peer route");
                         expired_peer_ids.push(peer_id);
                         active_room_peer_ids.remove(&peer_id);
-                        room_seed_inventory_by_peer.remove(peer_id);
-                        refreshing_seed_inventory_peers.remove(peer_id);
+                        room_seed_inventory_by_peer.remove(&peer_id);
+                        refreshing_seed_inventory_peers.remove(&peer_id);
                         queued_seed_inventory_peers.retain(|peer| *peer != peer_id);
                         queued_seed_inventory_peer_ids.remove(&peer_id);
                         if inventory_probe_peer_ids.remove(&peer_id) {
@@ -2994,8 +2994,8 @@ async fn run_node(
                             &room_seed_inventory_by_peer,
                             &active_room_peer_ids,
                         );
-                        active_room_peer_owners.remove(peer_id);
-                        active_room_announcements.remove(peer_id);
+                        active_room_peer_owners.remove(&peer_id);
+                        active_room_announcements.remove(&peer_id);
                         connected_peer_ids.remove(&peer_id.to_string());
                         peer_connection_details.remove(&peer_id.to_string());
                         removed_connection = true;
@@ -4977,8 +4977,8 @@ async fn run_node(
                                             "received signed Matrix peer withdrawal"
                                         );
                                         active_room_peer_ids.remove(&peer_id);
-                                        room_seed_inventory_by_peer.remove(peer_id);
-                                        refreshing_seed_inventory_peers.remove(peer_id);
+                                        room_seed_inventory_by_peer.remove(&peer_id);
+                                        refreshing_seed_inventory_peers.remove(&peer_id);
                                         queued_seed_inventory_peers.retain(|peer| *peer != peer_id);
                                         queued_seed_inventory_peer_ids.remove(&peer_id);
                                         if inventory_probe_peer_ids.remove(&peer_id) {
@@ -4991,8 +4991,8 @@ async fn run_node(
                                             &room_seed_inventory_by_peer,
                                             &active_room_peer_ids,
                                         );
-                                        active_room_peer_owners.remove(peer_id);
-                                        active_room_announcements.remove(peer_id);
+                                        active_room_peer_owners.remove(&peer_id);
+                                        active_room_announcements.remove(&peer_id);
                                         let removed = BootstrapRouting {
                                             swarm: &mut swarm,
                                             peer_directory: &mut peer_directory,
@@ -5127,11 +5127,11 @@ async fn run_node(
                                 // but do not treat it as an active room member while
                                 // the local block policy is in force.
                                 active_room_peer_ids.remove(&peer_id);
-                                room_seed_inventory_by_peer.remove(peer_id);
-                                refreshing_seed_inventory_peers.remove(peer_id);
+                                room_seed_inventory_by_peer.remove(&peer_id);
+                                refreshing_seed_inventory_peers.remove(&peer_id);
                                 queued_seed_inventory_peers.retain(|known| *known != peer_id);
                                 queued_seed_inventory_peer_ids.remove(&peer_id);
-                                pending_seed_inventory_requests.retain(|_, (known, _)| *known != *peer_id);
+                                pending_seed_inventory_requests.retain(|_, (known, _)| *known != peer_id);
                                 publish_room_seed_inventory(
                                     &room_seed_inventory_tx,
                                     &room_seed_inventory_by_peer,
@@ -5344,8 +5344,8 @@ async fn run_node(
                             let mut removed_connection = false;
                             for peer_id in stale_peers {
                                 active_room_peer_ids.remove(&peer_id);
-                                active_room_peer_owners.remove(peer_id);
-                                active_room_announcements.remove(peer_id);
+                                active_room_peer_owners.remove(&peer_id);
+                                active_room_announcements.remove(&peer_id);
                                 let removed = (BootstrapRouting {
                                     swarm: &mut swarm,
                                     peer_directory: &mut peer_directory,
@@ -5563,9 +5563,9 @@ async fn run_node(
                     libp2p::swarm::SwarmEvent::OutgoingConnectionError { peer_id: Some(peer_id), error, .. } => {
                         dialing_peer_ids.remove(&peer_id);
                         if inventory_probe_peer_ids.remove(&peer_id) {
-                            refreshing_seed_inventory_peers.remove(peer_id);
+                            refreshing_seed_inventory_peers.remove(&peer_id);
                             pending_seed_inventory_requests.retain(|_, (peer, _)| *peer != peer_id);
-                            room_seed_inventory_by_peer.remove(peer_id);
+                            room_seed_inventory_by_peer.remove(&peer_id);
                             publish_room_seed_inventory(
                                 &room_seed_inventory_tx,
                                 &room_seed_inventory_by_peer,
@@ -5629,10 +5629,10 @@ async fn run_node(
                         ping_failures_by_connection.remove(&(peer_id, connection_id));
                         if !still_connected {
                             if inventory_probe_peer_ids.remove(&peer_id) {
-                                refreshing_seed_inventory_peers.remove(peer_id);
+                                refreshing_seed_inventory_peers.remove(&peer_id);
                                 pending_seed_inventory_requests.retain(|_, (peer, _)| *peer != peer_id);
                                 if !completed_inventory_probe_peer_ids.contains(&peer_id) {
-                                    room_seed_inventory_by_peer.remove(peer_id);
+                                    room_seed_inventory_by_peer.remove(&peer_id);
                                     publish_room_seed_inventory(
                                         &room_seed_inventory_tx,
                                         &room_seed_inventory_by_peer,
@@ -6156,7 +6156,7 @@ async fn run_node(
                                 &providers,
                                 &address_map,
                                 swarm.local_peer_id(),
-                                &blocked_provider_ids,
+                                &peer_directory.blocked_peer_ids(),
                             ) {
                                 let provider_count = entry.providers.len();
                                 let mut provider_ids = entry.providers.iter()
