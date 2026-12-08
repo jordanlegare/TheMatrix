@@ -72,6 +72,8 @@ pub fn configured_listen_port() -> u16 {
 }
 const FALLBACK_AFTER: Duration = Duration::from_secs(5 * 60);
 const LOOKUP_RETRY_DELAY: Duration = Duration::from_secs(15);
+const P2P_REQUEST_STALL_TIMEOUT: Duration = Duration::from_secs(45);
+const P2P_REQUEST_STALL_SCAN_INTERVAL: Duration = Duration::from_secs(5);
 const EXTERNAL_IP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(8);
 const UPNP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 const UPNP_RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -379,6 +381,7 @@ enum Command {
     DiscoverProviders { offer: FileOffer },
     RefreshRoomSeedInventory,
     DownloadOffer { offer: FileOffer, attempt: u8, manual: bool },
+    DownloadOfferFromRoomPeers { offer: FileOffer, provider_peer_ids: Vec<String> },
     CancelDownload { transfer_id: String, completed: oneshot::Sender<Result<bool>> },
     AddBootstrap(String),
     AddCachedBootstrap(String),
@@ -520,6 +523,20 @@ impl DhtHandle {
             attempt: 0,
             manual: true,
         }).await.context("DHT worker is not running while starting a download")
+    }
+
+    /// Download a live room seed directly from the peers that advertised it.
+    /// Each provider is revalidated against the active Matrix room by the worker.
+    pub async fn download_offer_from_room_peers(
+        &self,
+        offer: FileOffer,
+        provider_peer_ids: Vec<String>,
+    ) -> Result<()> {
+        transfer::validate_file_offer(&offer)?;
+        self.commands.send(Command::DownloadOfferFromRoomPeers {
+            offer,
+            provider_peer_ids,
+        }).await.context("DHT worker is not running while starting a room-seed download")
     }
 
     /// Cancel an active or queued P2P download. Authenticated v3 resume data is retained.
@@ -2037,7 +2054,8 @@ async fn run_node(
                             request_response::ProtocolSupport::Full,
                         ),
                     ],
-                    request_response::Config::default(),
+                    request_response::Config::default()
+                        .with_request_timeout(P2P_REQUEST_STALL_TIMEOUT),
                 ),
                 autonat: autonat::Behaviour::new(peer_id, autonat::Config::default()),
                 dcutr: dcutr::Behaviour::new(peer_id),
@@ -2193,6 +2211,8 @@ async fn run_node(
         kad::QueryId,
         (FileOffer, HashSet<libp2p::PeerId>),
     > = HashMap::new();
+    // Live room seed providers are kept only for the active-room download attempt.
+    let mut room_seed_providers_by_transfer = HashMap::<String, HashSet<libp2p::PeerId>>::new();
     let mut downloads: HashMap<String, DownloadState> = HashMap::new();
     // Explicit cancellation suppresses automatic replay/retry of the same offer;
     // a user-initiated retry clears this marker.
@@ -2347,6 +2367,8 @@ async fn run_node(
     connection_snapshot_timer.tick().await;
     let mut download_queue_timer = tokio::time::interval(Duration::from_secs(1));
     download_queue_timer.tick().await;
+    let mut download_stall_timer = tokio::time::interval(P2P_REQUEST_STALL_SCAN_INTERVAL);
+    download_stall_timer.tick().await;
 
     let mut shutdown_ack = None;
     loop {
@@ -2370,6 +2392,36 @@ async fn run_node(
                         queued_download_offers.push_front((offer, attempt, manual));
                         break;
                     }
+                }
+            }
+            _ = download_stall_timer.tick() => {
+                let stalled = stalled_provider_requests(
+                    pending_requests.values().cloned(),
+                    Instant::now(),
+                    P2P_REQUEST_STALL_TIMEOUT,
+                );
+                for request in stalled {
+                    if let Some(state) = downloads.get(&request.transfer_id) {
+                        warn!(
+                            transfer_id = %request.transfer_id,
+                            provider = %request.provider,
+                            filename = %state.offer.filename,
+                            "P2P provider request exceeded the no-response deadline"
+                        );
+                        let _ = download_updates.send(format!(
+                            "Provider {} stopped responding for {}; switching providers and resuming missing chunks.",
+                            request.provider,
+                            state.offer.filename
+                        ));
+                    }
+                    retry_provider(
+                        &mut swarm,
+                        &mut downloads,
+                        &mut pending_requests,
+                        request,
+                        &retry_context,
+                        "request stalled without a response",
+                    );
                 }
             }
             _ = relay_reservation_timer.tick() => {
@@ -3398,6 +3450,34 @@ async fn run_node(
                         );
                         pending_discovery_queries.insert(query, (offer, HashSet::new()));
                     }
+                    Command::DownloadOfferFromRoomPeers { offer, provider_peer_ids } => {
+                        let mut authorized_providers = HashSet::new();
+                        if matrix.is_some() {
+                            for peer_text in provider_peer_ids {
+                                let Ok(peer_id) = peer_text.parse::<libp2p::PeerId>() else {
+                                    continue;
+                                };
+                                if active_room_peer_ids.contains(&peer_id)
+                                    && !peer_directory.is_blocked(&peer_id.to_string())
+                                {
+                                    authorized_providers.insert(peer_id);
+                                }
+                            }
+                        }
+                        if !authorized_providers.is_empty() {
+                            room_seed_providers_by_transfer.insert(
+                                offer.transfer_id.clone(),
+                                authorized_providers,
+                            );
+                        }
+                        if command_sender.send(Command::DownloadOffer {
+                            offer,
+                            attempt: 0,
+                            manual: true,
+                        }).await.is_err() {
+                            warn!("could not enqueue room-seed manual download");
+                        }
+                    }
                     Command::DownloadOffer { offer, attempt, manual } => {
                         if cancelled_download_ids.contains(&offer.transfer_id) {
                             if manual {
@@ -3534,6 +3614,36 @@ async fn run_node(
                             *queued_attempt = (*queued_attempt).min(attempt);
                             *queued_manual |= manual;
                             continue;
+                        }
+                        if manual {
+                            // A manual retry supersedes a stale automatic attempt.
+                            // Verified protocol-v3 chunks remain in the resume journal
+                            // and are reopened after this volatile state is retired.
+                            let had_download = downloads.remove(&offer.transfer_id).is_some();
+                            let had_requests = pending_requests.values().any(|request| {
+                                request.transfer_id == offer.transfer_id
+                            });
+                            pending_requests.retain(|_, request| {
+                                request.transfer_id != offer.transfer_id
+                            });
+                            let had_lookup = pending_offer_queries.values().any(|(pending, _, _)| {
+                                pending.transfer_id == offer.transfer_id
+                            });
+                            pending_offer_queries.retain(|_, (pending, _, _)| {
+                                pending.transfer_id != offer.transfer_id
+                            });
+                            pending_discovery_queries.retain(|_, (pending, _)| {
+                                pending.transfer_id != offer.transfer_id
+                            });
+                            pending_room_offers.retain(|(pending, _, _)| {
+                                pending.transfer_id != offer.transfer_id
+                            });
+                            if had_download || had_requests || had_lookup {
+                                let _ = download_updates.send(format!(
+                                    "Manual retry is restarting {} from its verified resume data.",
+                                    offer.filename
+                                ));
+                            }
                         }
                         if downloads.contains_key(&offer.transfer_id)
                             || pending_offer_queries.values().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id)
@@ -3728,6 +3838,91 @@ async fn run_node(
                             provider_count: None,
                             sha256: None,
                         });
+                        if let Some(room_providers) = room_seed_providers_by_transfer.get(&offer.transfer_id) {
+                            let direct_providers = room_providers.iter().copied()
+                                .filter(|provider| {
+                                    active_room_peer_ids.contains(provider)
+                                        && !peer_directory.is_blocked(&provider.to_string())
+                                        && peer_is_allowed_in_active_overlay(
+                                            provider,
+                                            matrix.is_some(),
+                                            &active_room_peer_ids,
+                                            &peer_directory,
+                                        )
+                                })
+                                .collect::<HashSet<_>>();
+                            if !direct_providers.is_empty() {
+                                let resume_files = if offer.protocol_version == 3 {
+                                    match resume_store::prepare(&downloads_dir, &offer).await {
+                                        Ok(files) => Some(files),
+                                        Err(error) => {
+                                            warn!(%error, transfer_id = %offer.transfer_id, "could not prepare room-seed download resume state");
+                                            let _ = download_updates.send(format!(
+                                                "Could not prepare the download for {}: {error:#}. Check Downloads storage and retry.",
+                                                offer.filename
+                                            ));
+                                            None
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
+                                if offer.protocol_version != 3 || resume_files.is_some() {
+                                    let received_chunks = resume_files.as_ref()
+                                        .map(|files| files.received_chunks.clone())
+                                        .unwrap_or_else(|| vec![false; offer.total_chunks as usize]);
+                                    let next_chunk = received_chunks.iter().position(|received| !received)
+                                        .unwrap_or(offer.total_chunks as usize) as u32;
+                                    let mut provider_addresses = HashMap::new();
+                                    for provider in &direct_providers {
+                                        if let Some(addresses) = bootstrap_addresses.get(provider) {
+                                            provider_addresses.insert(*provider, addresses.clone());
+                                        }
+                                    }
+                                    let state = DownloadState {
+                                        offer: offer.clone(),
+                                        providers: direct_providers.iter().copied().collect(),
+                                        provider_addresses,
+                                        provider_throughput: HashMap::new(),
+                                        provider_index: 0,
+                                        next_chunk,
+                                        ciphertext: None,
+                                        received_chunks,
+                                        in_flight_chunks: HashSet::new(),
+                                        resume_files,
+                                        manual: true,
+                                        discovery_attempt: attempt,
+                                    };
+                                    let provider_count = state.providers.len();
+                                    let provider_ids = state.providers.iter()
+                                        .map(|provider| provider.to_string())
+                                        .collect::<Vec<_>>();
+                                    downloads.insert(offer.transfer_id.clone(), state);
+                                    provider_peers_tx.send_modify(|snapshot| {
+                                        snapshot.insert(offer.transfer_id.clone(), provider_ids);
+                                    });
+                                    if let Some(state) = downloads.get_mut(&offer.transfer_id) {
+                                        start_next_batch(&mut swarm, state, &mut pending_requests);
+                                        let _ = transfer_updates.send(transfer::TransferProgress {
+                                            transfer_id: offer.transfer_id.clone(),
+                                            origin_room_id: offer.origin_room_id.clone(),
+                                            filename: offer.filename.clone(),
+                                            direction: transfer::TransferDirection::Incoming,
+                                            phase: transfer::TransferPhase::Transferring,
+                                            completed_bytes: completed_plaintext_bytes(&offer, &state.received_chunks),
+                                            total_bytes: offer.total_bytes,
+                                            provider_count: Some(provider_count),
+                                            sha256: None,
+                                        });
+                                    }
+                                    let _ = download_updates.send(format!(
+                                        "Starting {} directly from {} authorized room seed peer(s).",
+                                        offer.filename,
+                                        provider_count
+                                    ));
+                                }
+                            }
+                        }
                         let query = swarm.behaviour_mut().kademlia.get_providers(provider_key(&offer.sha256, offer.protocol_version));
                         pending_offer_queries.insert(query, (offer, attempt, manual));
                     }
@@ -3758,6 +3953,7 @@ async fn run_node(
                             }
                             discovery::RoomPeerUpdate::BeginSnapshot { room_id, completed } => {
                                 if active_room_id.as_deref() != Some(room_id.as_str()) {
+                                    room_seed_providers_by_transfer.clear();
                                     // Queued offers belong to the room whose history
                                     // produced them. Do not carry an unstarted transfer
                                     // across a room switch; the new snapshot will replay
@@ -6376,6 +6572,26 @@ fn provider_exhaustion_rediscovery_is_bounded() {
     assert_eq!(next_provider_discovery_attempt(u8::MAX), None);
 }
 
+fn stalled_provider_requests(
+    pending: impl IntoIterator<Item = PendingFileRequest>,
+    now: Instant,
+    timeout: Duration,
+) -> Vec<PendingFileRequest> {
+    let mut stalled = HashMap::<(String, libp2p::PeerId), PendingFileRequest>::new();
+    for request in pending {
+        if now.saturating_duration_since(request.started_at) < timeout {
+            continue;
+        }
+        let key = (request.transfer_id.clone(), request.provider);
+        let replace = stalled.get(&key)
+            .is_none_or(|existing| request.started_at < existing.started_at);
+        if replace {
+            stalled.insert(key, request);
+        }
+    }
+    stalled.into_values().collect()
+}
+
 fn retry_provider(
     swarm: &mut libp2p::Swarm<Behaviour>,
     downloads: &mut HashMap<String, DownloadState>,
@@ -6479,6 +6695,50 @@ fn retry_provider(
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn stalled_provider_requests_are_deduplicated_by_transfer_and_provider() {
+    let now = Instant::now();
+    let slow_peer = libp2p::PeerId::random();
+    let other_peer = libp2p::PeerId::random();
+    let pending = vec![
+        PendingFileRequest {
+            transfer_id: "transfer-a".to_owned(),
+            provider: slow_peer,
+            first_chunk: 0,
+            chunk_count: 4,
+            started_at: now - Duration::from_secs(90),
+        },
+        PendingFileRequest {
+            transfer_id: "transfer-a".to_owned(),
+            provider: slow_peer,
+            first_chunk: 4,
+            chunk_count: 4,
+            started_at: now - Duration::from_secs(60),
+        },
+        PendingFileRequest {
+            transfer_id: "transfer-a".to_owned(),
+            provider: other_peer,
+            first_chunk: 8,
+            chunk_count: 4,
+            started_at: now - Duration::from_secs(10),
+        },
+        PendingFileRequest {
+            transfer_id: "transfer-b".to_owned(),
+            provider: slow_peer,
+            first_chunk: 0,
+            chunk_count: 4,
+            started_at: now - Duration::from_secs(60),
+        },
+    ];
+
+    let stalled = stalled_provider_requests(pending, now, Duration::from_secs(45));
+    assert_eq!(stalled.len(), 2);
+    assert!(stalled.iter().all(|request| request.provider == slow_peer));
+    assert!(stalled.iter().any(|request| request.transfer_id == "transfer-a"));
+    assert!(stalled.iter().any(|request| request.transfer_id == "transfer-b"));
 }
 
 #[cfg(test)]
