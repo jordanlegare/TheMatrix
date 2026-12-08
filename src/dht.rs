@@ -7611,7 +7611,7 @@ mod tests {
     }
 
     #[test]
-    fn live_seed_inventory_includes_served_files_before_kademlia_publication() {
+    fn live_seed_inventory_lists_registered_files_after_kademlia_publication() {
         let first = seed_offer("live-unpublished-a", &"a".repeat(64));
         let second = seed_offer("live-unpublished-b", &"b".repeat(64));
         let provided_files = HashMap::from([
@@ -7625,8 +7625,8 @@ mod tests {
             }),
         ]);
 
-        // This helper deliberately has no Kademlia publication state: a peer
-        // serving an authorized inventory request can list either live seed.
+        // Only seeds whose provider keys have completed Kademlia publication
+        // are exposed as downloadable entries in the room inventory.
         let mut published = HashSet::from([(
             first.sha256.clone(),
             first.protocol_version,
