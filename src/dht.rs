@@ -367,7 +367,7 @@ fn clear_relay_reservations_for_peer(
 ) {
     let listeners = relay_reservation_listeners.iter()
         .filter_map(|(listener_id, known_peer)| {
-            (*known_peer == peer_id).then_some(listener_id.clone())
+            (*known_peer == peer_id).then_some(*listener_id)
         })
         .collect::<Vec<_>>();
     for listener_id in listeners {
