@@ -17,7 +17,7 @@ const MAX_AUTOMATIC_PROVIDER_SEARCHES: usize = 32;
 const MAX_EVENT_LOG_ENTRIES: usize = 2_000;
 
 use crate::{
-    dht::{DhtHandle, PeerHealth, PeerHealthStatus, RemoteRecipientProgress},
+    dht::{DhtHandle, PeerHealth, PeerHealthStatus, RemoteRecipientProgress, RoomSeededFile},
     matrix::{
         InviteBatchResult, InviteStatus, MatrixController, MemberPresence, RoomFileOffer,
         RoomMemberInfo, RoomPeerInfo, RoomSnapshot, RoomTimelineContent, RoomTimelineEntry,
@@ -571,14 +571,25 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 state.set_status("Kademlia is not running; connect to P2P before downloading.".to_owned());
                 return Task::none();
             };
-            let Some(offer) = swarm_offer_for_transfer(state, &transfer_id)
-                .or_else(|| p2p_offer_for_transfer(state, &transfer_id))
-            else {
+            let swarm_seed = swarm_seed_for_transfer(state, &transfer_id);
+            let offer = swarm_seed.as_ref().map(|seed| seed.offer.clone())
+                .or_else(|| p2p_offer_for_transfer(state, &transfer_id));
+            let Some(offer) = offer else {
                 state.set_status("This item is not a live P2P seed or a room-shared P2P offer.".to_owned());
                 return Task::none();
             };
+            let room_seed_providers = swarm_seed
+                .map(|seed| seed.provider_peer_ids)
+                .unwrap_or_default();
             return Task::perform(
-                async move { dht.download_offer(offer).await.map_err(|error| format!("{error:#}")) },
+                async move {
+                    let result = if room_seed_providers.is_empty() {
+                        dht.download_offer(offer).await
+                    } else {
+                        dht.download_offer_from_room_peers(offer, room_seed_providers).await
+                    };
+                    result.map_err(|error| format!("{error:#}"))
+                },
                 Message::DownloadRequested,
             );
         }
@@ -2625,10 +2636,13 @@ fn p2p_offer_for_transfer(state: &App, transfer_id: &str) -> Option<FileOffer> {
         .map(|item| item.offer.clone())
 }
 
-fn swarm_offer_for_transfer(state: &App, transfer_id: &str) -> Option<FileOffer> {
+fn swarm_seed_for_transfer(state: &App, transfer_id: &str) -> Option<RoomSeededFile> {
     state.dht.as_ref()?.room_seed_inventory().into_iter()
         .find(|item| item.offer.transfer_id == transfer_id)
-        .map(|item| item.offer)
+}
+
+fn swarm_offer_for_transfer(state: &App, transfer_id: &str) -> Option<FileOffer> {
+    swarm_seed_for_transfer(state, transfer_id).map(|seed| seed.offer)
 }
 
 fn swarm_provider_label(state: &App, peer_id: &str) -> String {
@@ -3007,7 +3021,9 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
         .filter(|item| matches!(item.phase, TransferPhase::Failed | TransferPhase::Cancelled))
         .rev()
         .fold(column![], |list, item| {
-            let offer_available = p2p_offer_for_transfer(state, &item.transfer_id).is_some();
+            let offer_available = p2p_offer_for_transfer(state, &item.transfer_id)
+                .or_else(|| swarm_offer_for_transfer(state, &item.transfer_id))
+                .is_some();
             let action: Element<'_, Message> = if offer_available {
                 button("Retry download")
                     .on_press(Message::RetryDownload(item.transfer_id.clone()))
