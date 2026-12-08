@@ -2585,20 +2585,24 @@ async fn run_node(
                 // Re-rank accepted reservations as fresh ping RTT samples
                 // arrive, then reserve independent upstream relays to the cap.
                 if let Err(error) = refresh_relay_topology(
-                    &accepted_relay_reservations,
-                    &relay_addresses,
-                    &peer_health_by_id,
-                    *swarm.local_peer_id(),
-                    relay_announcement_limit(),
-                    nat_is_public,
-                    matrix.as_ref(),
-                    &identity,
-                    relay_server_enabled,
-                    &mut current_announcement_addresses,
-                    &mut active_relay_peer,
-                    &mut active_relay_address,
-                    &bootstrap_address_tx,
-                    &mut announced_any_address,
+                    RelayTopologyContext {
+                        accepted: &accepted_relay_reservations,
+                        relay_addresses: &relay_addresses,
+                        peer_health: &peer_health_by_id,
+                        local_peer_id: *swarm.local_peer_id(),
+                        max_announced_relays: relay_announcement_limit(),
+                        nat_is_public: nat_is_public,
+                        matrix: matrix.as_ref(),
+                        identity: &identity,
+                        relay_server_enabled,
+                    },
+                    RelayTopologyState {
+                        current_announcement_addresses: &mut current_announcement_addresses,
+                        active_relay_peer: &mut active_relay_peer,
+                        active_relay_address: &mut active_relay_address,
+                        bootstrap_address_tx: &bootstrap_address_tx,
+                        announced_any_address: &mut announced_any_address,
+                    },
                 ).await {
                     warn!(%error, "could not reconcile distributed relay routes");
                 }
@@ -5397,20 +5401,24 @@ async fn run_node(
                                     public_address_announced = false;
                                     candidate_address_announced = false;
                                     match refresh_relay_topology(
-                                        &accepted_relay_reservations,
-                                        &relay_addresses,
-                                        &peer_health_by_id,
-                                        *swarm.local_peer_id(),
-                                        relay_announcement_limit(),
-                                        false,
-                                        matrix.as_ref(),
-                                        &identity,
-                                        relay_server_enabled,
-                                        &mut current_announcement_addresses,
-                                        &mut active_relay_peer,
-                                        &mut active_relay_address,
-                                        &bootstrap_address_tx,
-                                        &mut announced_any_address,
+                                        RelayTopologyContext {
+                                            accepted: &accepted_relay_reservations,
+                                            relay_addresses: &relay_addresses,
+                                            peer_health: &peer_health_by_id,
+                                            local_peer_id: *swarm.local_peer_id(),
+                                            max_announced_relays: relay_announcement_limit(),
+                                            nat_is_public: false,
+                                            matrix: matrix.as_ref(),
+                                            identity: &identity,
+                                            relay_server_enabled,
+                                        },
+                                        RelayTopologyState {
+                                            current_announcement_addresses: &mut current_announcement_addresses,
+                                            active_relay_peer: &mut active_relay_peer,
+                                            active_relay_address: &mut active_relay_address,
+                                            bootstrap_address_tx: &bootstrap_address_tx,
+                                            announced_any_address: &mut announced_any_address,
+                                        },
                                     ).await {
                                         Ok(_) => {
                                             if let Some(relayed) = active_relay_address.as_ref() {
@@ -5459,20 +5467,24 @@ async fn run_node(
                             info!(%relay_peer_id, "Circuit Relay v2 reservation accepted");
 
                             if let Err(error) = refresh_relay_topology(
-                                &accepted_relay_reservations,
-                                &relay_addresses,
-                                &peer_health_by_id,
-                                *swarm.local_peer_id(),
-                                relay_announcement_limit(),
-                                nat_is_public,
-                                matrix.as_ref(),
-                                &identity,
-                                relay_server_enabled,
-                                &mut current_announcement_addresses,
-                                &mut active_relay_peer,
-                                &mut active_relay_address,
-                                &bootstrap_address_tx,
-                                &mut announced_any_address,
+                                RelayTopologyContext {
+                                    accepted: &accepted_relay_reservations,
+                                    relay_addresses: &relay_addresses,
+                                    peer_health: &peer_health_by_id,
+                                    local_peer_id: *swarm.local_peer_id(),
+                                    max_announced_relays: relay_announcement_limit(),
+                                    nat_is_public: nat_is_public,
+                                    matrix: matrix.as_ref(),
+                                    identity: &identity,
+                                    relay_server_enabled,
+                                },
+                                RelayTopologyState {
+                                    current_announcement_addresses: &mut current_announcement_addresses,
+                                    active_relay_peer: &mut active_relay_peer,
+                                    active_relay_address: &mut active_relay_address,
+                                    bootstrap_address_tx: &bootstrap_address_tx,
+                                    announced_any_address: &mut announced_any_address,
+                                },
                             ).await {
                                 warn!(%error, %relay_peer_id, "could not publish accepted distributed relay routes");
                             }
@@ -5494,20 +5506,24 @@ async fn run_node(
                             accepted_relay_reservations.remove(&relay_peer_id);
                             warn!(%relay_peer_id, %address, "Circuit Relay v2 reservation expired; recovery scheduled");
                             if let Err(error) = refresh_relay_topology(
-                                &accepted_relay_reservations,
-                                &relay_addresses,
-                                &peer_health_by_id,
-                                *swarm.local_peer_id(),
-                                relay_announcement_limit(),
-                                nat_is_public,
-                                matrix.as_ref(),
-                                &identity,
-                                relay_server_enabled,
-                                &mut current_announcement_addresses,
-                                &mut active_relay_peer,
-                                &mut active_relay_address,
-                                &bootstrap_address_tx,
-                                &mut announced_any_address,
+                                RelayTopologyContext {
+                                    accepted: &accepted_relay_reservations,
+                                    relay_addresses: &relay_addresses,
+                                    peer_health: &peer_health_by_id,
+                                    local_peer_id: *swarm.local_peer_id(),
+                                    max_announced_relays: relay_announcement_limit(),
+                                    nat_is_public: nat_is_public,
+                                    matrix: matrix.as_ref(),
+                                    identity: &identity,
+                                    relay_server_enabled,
+                                },
+                                RelayTopologyState {
+                                    current_announcement_addresses: &mut current_announcement_addresses,
+                                    active_relay_peer: &mut active_relay_peer,
+                                    active_relay_address: &mut active_relay_address,
+                                    bootstrap_address_tx: &bootstrap_address_tx,
+                                    announced_any_address: &mut announced_any_address,
+                                },
                             ).await {
                                 warn!(%error, %relay_peer_id, "could not publish distributed relay routes after reservation expiry");
                             }
@@ -5519,20 +5535,24 @@ async fn run_node(
                             accepted_relay_reservations.remove(&relay_peer_id);
                             warn!(%relay_peer_id, ?reason, ?addresses, "Circuit Relay v2 listener closed; recovery scheduled");
                             if let Err(error) = refresh_relay_topology(
-                                &accepted_relay_reservations,
-                                &relay_addresses,
-                                &peer_health_by_id,
-                                *swarm.local_peer_id(),
-                                relay_announcement_limit(),
-                                nat_is_public,
-                                matrix.as_ref(),
-                                &identity,
-                                relay_server_enabled,
-                                &mut current_announcement_addresses,
-                                &mut active_relay_peer,
-                                &mut active_relay_address,
-                                &bootstrap_address_tx,
-                                &mut announced_any_address,
+                                RelayTopologyContext {
+                                    accepted: &accepted_relay_reservations,
+                                    relay_addresses: &relay_addresses,
+                                    peer_health: &peer_health_by_id,
+                                    local_peer_id: *swarm.local_peer_id(),
+                                    max_announced_relays: relay_announcement_limit(),
+                                    nat_is_public: nat_is_public,
+                                    matrix: matrix.as_ref(),
+                                    identity: &identity,
+                                    relay_server_enabled,
+                                },
+                                RelayTopologyState {
+                                    current_announcement_addresses: &mut current_announcement_addresses,
+                                    active_relay_peer: &mut active_relay_peer,
+                                    active_relay_address: &mut active_relay_address,
+                                    bootstrap_address_tx: &bootstrap_address_tx,
+                                    announced_any_address: &mut announced_any_address,
+                                },
                             ).await {
                                 warn!(%error, %relay_peer_id, "could not publish distributed relay routes after listener close");
                             }
@@ -6308,25 +6328,51 @@ async fn load_or_create_identity(data_dir: &Path) -> Result<Keypair> {
     }
 }
 
+struct RelayTopologyContext<'a> {
+    accepted: &'a HashSet<libp2p::PeerId>,
+    relay_addresses: &'a HashMap<libp2p::PeerId, Multiaddr>,
+    peer_health: &'a HashMap<String, PeerHealth>,
+    local_peer_id: libp2p::PeerId,
+    max_announced_relays: usize,
+    nat_is_public: bool,
+    matrix: Option<&'a MatrixController>,
+    identity: &'a Keypair,
+    relay_server_enabled: bool,
+}
+
+struct RelayTopologyState<'a> {
+    current_announcement_addresses: &'a mut Vec<String>,
+    active_relay_peer: &'a mut Option<libp2p::PeerId>,
+    active_relay_address: &'a mut Option<Multiaddr>,
+    bootstrap_address_tx: &'a watch::Sender<Option<String>>,
+    announced_any_address: &'a mut bool,
+}
+
 /// Keep the local active relay and signed room announcement synchronized with
 /// the best accepted reservations. The announcement contains an ordered list,
 /// providing a primary circuit address plus independent standby relay routes.
 async fn refresh_relay_topology(
-    accepted: &HashSet<libp2p::PeerId>,
-    relay_addresses: &HashMap<libp2p::PeerId, Multiaddr>,
-    peer_health: &HashMap<String, PeerHealth>,
-    local_peer_id: libp2p::PeerId,
-    max_announced_relays: usize,
-    nat_is_public: bool,
-    matrix: Option<&MatrixController>,
-    identity: &Keypair,
-    relay_server_enabled: bool,
-    current_announcement_addresses: &mut Vec<String>,
-    active_relay_peer: &mut Option<libp2p::PeerId>,
-    active_relay_address: &mut Option<Multiaddr>,
-    bootstrap_address_tx: &watch::Sender<Option<String>>,
-    announced_any_address: &mut bool,
+    context: RelayTopologyContext<'_>,
+    state: RelayTopologyState<'_>,
 ) -> Result<bool> {
+    let RelayTopologyContext {
+        accepted,
+        relay_addresses,
+        peer_health,
+        local_peer_id,
+        max_announced_relays,
+        nat_is_public,
+        matrix,
+        identity,
+        relay_server_enabled,
+    } = context;
+    let RelayTopologyState {
+        current_announcement_addresses,
+        active_relay_peer,
+        active_relay_address,
+        bootstrap_address_tx,
+        announced_any_address,
+    } = state;
     let routes = select_relay_routes(
         accepted,
         relay_addresses,
