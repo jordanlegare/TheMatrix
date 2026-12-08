@@ -340,7 +340,7 @@ impl TuiApp {
             && (previous.active_index.is_none() && previous.original_input == current
                 || previous.active_index.is_some_and(|index| {
                     previous.candidates.get(index).is_some_and(|candidate| candidate == &current)
-                        && !current.ends_with('/')
+                        && (reverse || !current.ends_with('/'))
                 }))
         {
             let next_index = next_completion_index(
