@@ -5261,6 +5261,12 @@ async fn run_node(
                         ..
                     } => {
                         dialing_peer_ids.remove(&peer_id);
+                        if endpoint.is_relayed()
+                            && let Some(relay_peer_id) =
+                                relay_peer_from_multiaddr(endpoint.get_remote_address())
+                        {
+                            relay_by_connection.insert((peer_id, connection_id), relay_peer_id);
+                        }
                         // Inbound-first peers with an admitted directory record are
                         // bootstrap candidates too, not just peers we dialed ourselves.
                         if peer_directory.records().any(|record| record.peer_id == peer_id.to_string())
@@ -5377,6 +5383,7 @@ async fn run_node(
                         // libp2p reports None for a successful active close (it
                         // does not identify which side initiated it); Some(cause)
                         // identifies an error. Keep this detail in the Activity log.
+                        relay_by_connection.remove(&(peer_id, connection_id));
                         tracing::info!(
                             %peer_id,
                             %connection_id,
@@ -5778,6 +5785,14 @@ async fn run_node(
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::RelayServer(event)) => {
                         info!(?event, "Circuit Relay v2 server event");
+                        if relay_load_tracker.apply_event(event) {
+                            tracing::debug!(
+                                reservations = relay_load_tracker.reservations.len(),
+                                circuits = relay_load_tracker.circuits.values()
+                                    .copied().fold(0_u32, u32::saturating_add),
+                                "updated observed Circuit Relay v2 capacity counters"
+                            );
+                        }
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::RelayClient(event)) => {
                         tracing::debug!(?event, "Circuit Relay v2 client event");
@@ -6293,7 +6308,7 @@ async fn run_node(
                         );
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(_)) => {}
-                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::FileTransfer(request_response::Event::Message { peer, message, .. })) => {
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::FileTransfer(request_response::Event::Message { peer, connection_id, message })) => {
                         match message {
                             request_response::Message::Request { request, channel, .. } => {
                                 let transfer_id = request.transfer_id.clone();
@@ -6330,6 +6345,17 @@ async fn run_node(
                                                         transferred_bytes,
                                                         request_elapsed,
                                                     );
+                                                    if let Some(relay_peer_id) =
+                                                        relay_by_connection.get(&(peer, connection_id)).copied()
+                                                    {
+                                                        record_relay_throughput(
+                                                            &mut relay_throughput_by_peer,
+                                                            relay_peer_id,
+                                                            transferred_bytes,
+                                                            request_elapsed,
+                                                            unix_time(),
+                                                        );
+                                                    }
                                                     let completed_bytes = completed_plaintext_bytes(&state.offer, &state.received_chunks);
                                                     let progress_key = (state.offer.transfer_id.clone(), pending.provider);
                                                     let should_report = last_progress_sent.get(&progress_key)
