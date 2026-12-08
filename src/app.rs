@@ -1840,7 +1840,7 @@ fn login_view(state: &App) -> Element<'_, Message> {
                         .then_some(Message::RelayModeChanged as fn(bool) -> Message),
                 ),
             text(if state.dht_offline {
-                "Offline relay serving is controlled by relay.offline_server_enabled in config.toml (true by default). While Matrix is unavailable, the relay admits unexpired peers with a previously verified room announcement or an explicitly trusted bootstrap."
+                "Offline relay capacity is controlled by relay.offline_server_enabled in config.toml (true by default). Offline mode keeps previously verified members of the last selected room authorized beyond their signed announcement lease; local blocks still apply until Matrix reconnects and reconciles membership."
             } else if state.dht.is_some() || state.dht_starting {
                 "Matrix-connected relay mode is fixed while the P2P worker is running. Restart P2P to change it."
             } else {
