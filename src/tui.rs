@@ -866,10 +866,16 @@ impl TuiApp {
         ).await.context("start offline P2P worker")?;
         self.install_dht(handle);
         self.dht_offline = true;
+        if !self.room_id.is_empty() {
+            self.screen = Screen::Chat;
+            self.tab = Tab::Swarm;
+            self.last_inventory_refresh = Instant::now() - Duration::from_secs(30);
+            self.refresh_swarm().await?;
+        }
         self.set_status(if offline_relay_enabled {
-            "Offline P2P is running with automatic Circuit Relay enabled. Cached room trust expires with its signed lease; sign in and select a room to refresh authorization."
+            "Offline P2P is running with automatic Circuit Relay enabled. The last verified room membership stays usable offline; reconnect to Matrix to reconcile membership."
         } else {
-            "Offline P2P is running without Circuit Relay serving. Sign in and select a Matrix room to attach room authorization."
+            "Offline P2P is running without Circuit Relay serving. The cached room inventory remains available over direct P2P connections."
         });
         Ok(())
     }
@@ -931,7 +937,7 @@ impl TuiApp {
         }
         self.refresh_dht_snapshots();
         self.set_status(if self.dht_offline {
-            format!("Encrypted room ready: {} · cached P2P is running but room authorization has not attached.", self.room_id)
+            format!("Encrypted room ready: {} · cached P2P is running with the last verified room membership.", self.room_id)
         } else if self.dht.is_some() {
             format!("Encrypted room ready: {} · P2P discovery is active.", self.room_id)
         } else {
@@ -941,6 +947,9 @@ impl TuiApp {
     }
 
     fn install_dht(&mut self, handle: DhtHandle) {
+        if let Some(room_id) = handle.active_room_id() {
+            self.room_id = room_id;
+        }
         self.bootstrap_address_updates = Some(handle.subscribe_bootstrap_address());
         self.download_updates = Some(handle.subscribe_download_updates());
         self.remote_recipient_updates = Some(handle.subscribe_remote_recipient_progress());
@@ -1139,10 +1148,10 @@ impl TuiApp {
     }
 
     async fn refresh_swarm(&mut self) -> Result<()> {
-        if self.dht_offline {
-            bail!("Sign in and attach the P2P worker to the selected Matrix room before refreshing its authorized live seed inventory");
-        }
         let dht = self.dht.clone().context("P2P worker is not running")?;
+        if self.room_id.is_empty() {
+            bail!("no cached selected-room authorization is available; sign in to Matrix and select a room first");
+        }
         dht.refresh_room_seed_inventory().await.context("refresh selected-room live seed inventory")?;
         self.last_inventory_refresh = Instant::now();
         self.refresh_dht_snapshots();
@@ -1151,10 +1160,10 @@ impl TuiApp {
     }
 
     async fn download_seed(&mut self) -> Result<()> {
-        if self.dht_offline {
-            bail!("Attach P2P networking to the selected Matrix room before downloading room-authorized live seeds");
-        }
         let dht = self.dht.clone().context("P2P worker is not running")?;
+        if self.room_id.is_empty() {
+            bail!("no cached selected-room authorization is available; sign in to Matrix and select a room first");
+        }
         let seeded = self.seed_inventory.iter()
             .find(|entry| entry.offer.transfer_id == self.selected_seed)
             .context("select a live seed in the Swarm menu first")?;
@@ -1316,7 +1325,6 @@ impl TuiApp {
         if room_inventory_changed
             && self.screen == Screen::Chat
             && self.tab == Tab::Swarm
-            && !self.dht_offline
             && let Some(dht) = self.dht.clone()
         {
             if let Err(error) = dht.refresh_room_seed_inventory().await {
@@ -1417,7 +1425,6 @@ impl TuiApp {
         }
         if self.screen == Screen::Chat
             && self.tab == Tab::Swarm
-            && !self.dht_offline
             && self.last_inventory_refresh.elapsed() >= Duration::from_secs(15)
             && let Some(dht) = self.dht.clone()
         {
@@ -1785,7 +1792,7 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
                     || item.provider_peer_ids.iter().any(|peer| app.room_peers.iter().any(|(user, ids)| ids.contains(peer) && user.to_lowercase().contains(&query)))
             }).collect::<Vec<_>>();
             let mut lines = vec![
-                Line::from("Live seed inventory is requested over authenticated libp2p from peers authorized in the selected Matrix room."),
+                Line::from("Live seed inventory is paginated over authenticated libp2p. Matrix mode requires a current signed lease; offline mode reuses previously verified membership for the cached room. Local blocks always apply."),
                 Line::from(format!("Live seeded files: {} / {} matching", app.seed_inventory.len(), visible.len())),
                 Line::from(format!("Filter: {}", app.swarm_search)),
                 Line::from(format!("Selected seed: {}", short_id(&app.selected_seed))),

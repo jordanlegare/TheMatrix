@@ -160,3 +160,14 @@ The peer-directory unit tests exercise policy and cache logic. The separate inte
 6. Withdraw one peer and confirm other peers remove its stale address while retaining other routing candidates.
 
 The existing GitHub CI pipeline runs formatting, all-target compilation, unit tests, and Clippy. The manual topology checks above remain necessary for transport-level validation.
+
+
+## Offline room-seed inventory
+
+When Matrix is unavailable, offline P2P restores the last selected room and the peer identities whose signed Matrix announcements were previously verified for that room. In this mode, cached membership remains usable beyond the announcement's 15-minute lease so peers can continue browsing actually served libp2p seeds, discovering Kademlia providers, downloading from multiple seeders, and automatically seeding completed downloads.
+
+This is a deliberate offline availability override, not a lease renewal: the cached record retains its original signed issue and expiry times. The override applies only to the persisted selected room and its previously verified peer identities. A local block always wins and prevents inventory access and file transfer immediately. When Matrix reconnects, the selected-room membership snapshot becomes authoritative again; peers no longer in that room are removed, and fresh announcements renew leases. Selecting a different room does not carry the previous room's cached membership forward.
+
+The inventory contains files currently registered as libp2p providers and exposed by the live seed-inventory protocol, not files merely mentioned in Matrix room history. Inventory responses are paginated; downloads can combine multiple room seeders and continue using Kademlia provider discovery. Verified completed downloads remain registered for automatic seeding.
+
+For compatibility, peer-cache entries written before the room ID, Matrix sender, and signed room-expiry fields existed cannot safely be treated as members of a selected room. They remain fail-closed for offline room inventory until a Matrix-connected room snapshot repopulates their verified room binding.

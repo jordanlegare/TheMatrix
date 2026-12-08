@@ -301,6 +301,7 @@ pub struct DhtHandle {
     blocked_peer_ids: watch::Receiver<HashSet<String>>,
     peer_connection_details: watch::Receiver<HashMap<String, (bool, u64)>>,
     peer_health: watch::Receiver<HashMap<String, PeerHealth>>,
+    active_room_id: watch::Receiver<Option<String>>,
     download_updates: broadcast::Sender<String>,
     transfer_updates: transfer::TransferUpdateHub,
     remote_recipient_updates: broadcast::Sender<RemoteRecipientProgress>,
@@ -662,6 +663,13 @@ impl DhtHandle {
         self.peer_health.borrow().clone()
     }
 
+    /// Last selected room with locally cached, previously verified peer identities.
+    /// Offline mode can reuse this membership beyond the original signed lease;
+    /// the stored signed expiry is not modified and Matrix reconnect reconciles it.
+    pub fn active_room_id(&self) -> Option<String> {
+        self.active_room_id.borrow().clone()
+    }
+
     pub fn subscribe_download_updates(&self) -> broadcast::Receiver<String> {
         self.download_updates.subscribe()
     }
@@ -893,6 +901,18 @@ async fn start_worker(
     let (blocked_peer_ids_tx, blocked_peer_ids_rx) = watch::channel(HashSet::<String>::new());
     let (peer_connection_details_tx, peer_connection_details_rx) = watch::channel(HashMap::<String, (bool, u64)>::new());
     let (peer_health_tx, peer_health_rx) = watch::channel(HashMap::<String, PeerHealth>::new());
+    // Seed the public handle with the cached selection before the worker task
+    // starts. Offline UIs can then browse the retained room immediately instead
+    // of racing the asynchronous peer-directory load inside run_node.
+    let initial_active_room_id = if matrix.is_none() {
+        PeerDirectory::load(&data_dir).await
+            .context("could not load the cached selected room before starting P2P")?
+            .active_room_id()
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    let (active_room_id_tx, active_room_id_rx) = watch::channel(initial_active_room_id);
     let (seeded_files_tx, seeded_files_rx) = watch::channel(HashMap::<String, SeededFile>::new());
     let (provider_peers_tx, provider_peers_rx) = watch::channel(HashMap::<String, Vec<String>>::new());
     let (room_seed_inventory_tx, room_seed_inventory_rx) = watch::channel(Vec::<RoomSeededFile>::new());
@@ -910,6 +930,7 @@ async fn start_worker(
     let worker_connected_peers = peer_ids_tx.clone();
     let worker_connection_details = peer_connection_details_tx.clone();
     let worker_peer_health = peer_health_tx.clone();
+    let worker_active_room_id = active_room_id_tx.clone();
     let worker_provider_peers = provider_peers_tx.clone();
     let worker_bootstrap_address = bootstrap_tx.clone();
     let worker_transfer_updates = transfer_updates.clone();
@@ -934,6 +955,7 @@ async fn start_worker(
                 blocked_peer_ids_tx,
                 peer_connection_details_tx,
                 peer_health_tx,
+                active_room_id_tx,
                 seeded_files_tx,
                 provider_peers_tx: provider_peers_tx.clone(),
                 room_seed_inventory_tx: room_seed_inventory_tx.clone(),
@@ -946,6 +968,7 @@ async fn start_worker(
         if let Some(matrix) = worker_matrix {
             matrix.clear_dht_announcement_targets();
         }
+        let _ = worker_active_room_id.send(None);
         clear_network_watch_state(
             &worker_network_status,
             &worker_connected_peers,
@@ -973,6 +996,7 @@ async fn start_worker(
         blocked_peer_ids: blocked_peer_ids_rx,
         peer_connection_details: peer_connection_details_rx,
         peer_health: peer_health_rx,
+        active_room_id: active_room_id_rx,
         download_updates,
         transfer_updates,
         remote_recipient_updates,
@@ -1424,17 +1448,22 @@ fn authorize_room_seed_providers(
     active_room_id: Option<&str>,
     provider_peer_ids: &[String],
     active_room_peer_ids: &HashSet<libp2p::PeerId>,
-    blocked_peer_ids: &HashSet<String>,
+    peer_directory: &PeerDirectory,
+    allow_expired_cached_room: bool,
 ) -> Result<HashSet<libp2p::PeerId>> {
     if active_room_id != Some(requested_room_id) {
-        bail!("the selected live seed was advertised in a different or inactive Matrix room");
+        bail!("the selected live seed was advertised in a different or inactive room");
     }
 
+    let now = unix_time();
     let providers = provider_peer_ids.iter()
         .filter_map(|peer_text| peer_text.parse::<libp2p::PeerId>().ok())
         .filter(|peer_id| {
             active_room_peer_ids.contains(peer_id)
-                && !blocked_peer_ids.contains(&peer_id.to_string())
+                && (peer_directory.is_room_authorized(
+                    &peer_id.to_string(), requested_room_id, now,
+                ) || (allow_expired_cached_room
+                    && peer_directory.is_cached_room_member(&peer_id.to_string(), requested_room_id)))
         })
         .collect::<HashSet<_>>();
     if providers.is_empty() {
@@ -1443,16 +1472,81 @@ fn authorize_room_seed_providers(
     Ok(providers)
 }
 
+fn peer_has_current_room_authorization(
+    peer_id: &libp2p::PeerId,
+    active_room_peer_ids: &HashSet<libp2p::PeerId>,
+    peer_directory: &PeerDirectory,
+    allow_expired_cached_room: bool,
+) -> bool {
+    peer_has_current_room_authorization_at(
+        peer_id, active_room_peer_ids, peer_directory, unix_time(), allow_expired_cached_room,
+    )
+}
+
+fn peer_has_current_room_authorization_at(
+    peer_id: &libp2p::PeerId,
+    active_room_peer_ids: &HashSet<libp2p::PeerId>,
+    peer_directory: &PeerDirectory,
+    now: u64,
+    allow_expired_cached_room: bool,
+) -> bool {
+    let peer_text = peer_id.to_string();
+    active_room_peer_ids.contains(peer_id)
+        && peer_directory.active_room_id().is_some_and(|room_id| {
+            peer_directory.is_room_authorized(&peer_text, room_id, now)
+                || (allow_expired_cached_room && peer_directory.is_cached_room_member(&peer_text, room_id))
+        })
+}
+
+fn peer_is_allowed_for_offer(
+    peer_id: &libp2p::PeerId,
+    offer: &FileOffer,
+    matrix_attached: bool,
+    active_room_peer_ids: &HashSet<libp2p::PeerId>,
+    peer_directory: &PeerDirectory,
+) -> bool {
+    if let Some(room_id) = offer.origin_room_id.as_deref() {
+        peer_directory.active_room_id() == Some(room_id)
+            && peer_has_current_room_authorization(peer_id, active_room_peer_ids, peer_directory, !matrix_attached)
+    } else {
+        peer_is_allowed_in_active_overlay(
+            peer_id, matrix_attached, active_room_peer_ids, peer_directory,
+        )
+    }
+}
+
+/// A locally held file may have been first seeded in another room. Once it is
+/// listed in the live inventory for this selected room, authorize the requester
+/// against the provider's *current* room membership, not the seed's historical
+/// origin_room_id. Generic offers without room context retain overlay policy.
+fn peer_is_allowed_to_request_file(
+    peer_id: &libp2p::PeerId,
+    offer: &FileOffer,
+    matrix_attached: bool,
+    active_room_peer_ids: &HashSet<libp2p::PeerId>,
+    peer_directory: &PeerDirectory,
+) -> bool {
+    if offer.origin_room_id.is_some() && peer_directory.active_room_id().is_some() {
+        peer_has_current_room_authorization(
+            peer_id, active_room_peer_ids, peer_directory, !matrix_attached,
+        )
+    } else {
+        peer_is_allowed_in_active_overlay(
+            peer_id, matrix_attached, active_room_peer_ids, peer_directory,
+        )
+    }
+}
+
 fn peer_is_allowed_in_active_overlay(
     peer_id: &libp2p::PeerId,
     matrix_attached: bool,
     active_room_peer_ids: &HashSet<libp2p::PeerId>,
     peer_directory: &PeerDirectory,
 ) -> bool {
-    !peer_directory.is_blocked(&peer_id.to_string())
-        && (!matrix_attached
-            || active_room_peer_ids.contains(peer_id)
-            || peer_directory.is_trusted(&peer_id.to_string()))
+    let peer_text = peer_id.to_string();
+    !peer_directory.is_blocked(&peer_text)
+        && (peer_directory.is_trusted(&peer_text)
+            || peer_has_current_room_authorization(peer_id, active_room_peer_ids, peer_directory, !matrix_attached))
 }
 
 fn peer_has_remaining_connections(num_established: u32) -> bool {
@@ -1852,6 +1946,7 @@ struct WorkerChannels {
     blocked_peer_ids_tx: watch::Sender<HashSet<String>>,
     peer_connection_details_tx: watch::Sender<HashMap<String, (bool, u64)>>,
     peer_health_tx: watch::Sender<HashMap<String, PeerHealth>>,
+    active_room_id_tx: watch::Sender<Option<String>>,
     seeded_files_tx: watch::Sender<HashMap<String, SeededFile>>,
     provider_peers_tx: watch::Sender<HashMap<String, Vec<String>>>,
     room_seed_inventory_tx: watch::Sender<Vec<RoomSeededFile>>,
@@ -1965,6 +2060,7 @@ impl BootstrapRouting<'_> {
     fn replace_room_announcement(
         &mut self,
         announcement: &discovery::VerifiedAnnouncement,
+        room_id: &str,
         now: u64,
     ) -> Result<Option<libp2p::PeerId>> {
         if announcement.kind != discovery::AnnouncementKind::Announce {
@@ -1999,7 +2095,16 @@ impl BootstrapRouting<'_> {
         // delivered by Matrix for a locally authorized user who is joined in
         // the selected room. Record trust locally without creating a permanent
         // operator-added bootstrap exception.
-        if !self.peer_directory.mark_room_trusted(&announcement.peer_id) {
+        if !self.peer_directory.mark_room_trusted(&announcement.peer_id)
+            || !self.peer_directory.set_room_authorization(
+                &announcement.peer_id,
+                room_id,
+                &announcement.matrix_user_id,
+                announcement.issued_at,
+                announcement.expires_at,
+                &announcement.capabilities,
+            )
+        {
             return Ok(None);
         }
 
@@ -2233,6 +2338,7 @@ async fn run_node(
         blocked_peer_ids_tx,
         peer_connection_details_tx,
         peer_health_tx,
+        active_room_id_tx,
         seeded_files_tx,
         provider_peers_tx,
         room_seed_inventory_tx,
@@ -2269,6 +2375,17 @@ async fn run_node(
     info!(count = restored_providers.len(), "restored persistent encrypted P2P provider snapshots");
     let _ = blocked_peer_ids_tx.send(peer_directory.blocked_peer_ids());
     let relay_member_gate = relay_room_admission_required(relay_server_enabled);
+    let cached_room_id = if matrix.is_none() {
+        peer_directory.active_room_id().map(str::to_owned)
+    } else {
+        None
+    };
+    let cached_room_records = if matrix.is_none() {
+        peer_directory.room_records(cached_room_id.as_deref(), unix_time())
+    } else {
+        Vec::new()
+    };
+    let _ = active_room_id_tx.send(cached_room_id.clone());
     // Keep the allow-list behaviour installed for the lifetime of the swarm.
     // That lets an offline-started worker tighten admission immediately when
     // Matrix attaches instead of waiting for connections to finish and then
@@ -2282,8 +2399,15 @@ async fn run_node(
             record.explicit_bootstrap,
             record.trust == crate::peer_manager::TrustLevel::RoomTrusted,
             record.trust == crate::peer_manager::TrustLevel::Blocked,
-            record.is_expired(now),
+            record.is_expired(now) && !(matrix.is_none() && cached_room_id.as_deref()
+                .is_some_and(|room_id| peer_directory.is_cached_room_member(&record.peer_id, room_id))),
         ))
+        .filter(|record| {
+            record.explicit_bootstrap
+                || cached_room_id.as_deref().is_some_and(|room_id| {
+                    peer_directory.is_cached_room_member(&record.peer_id, room_id)
+                })
+        })
         .filter(|record| !record.addresses.is_empty())
         .filter_map(|record| record.peer_id.parse().ok())
         .collect();
@@ -2294,8 +2418,10 @@ async fn run_node(
         "configured libp2p connection admission"
     );
     let cached_addresses: Vec<String> = peer_directory.records()
-        .filter(|record| matrix.is_none()
-            || record.trust == crate::peer_manager::TrustLevel::Trusted)
+        .filter(|record| record.explicit_bootstrap
+            || cached_room_id.as_deref().is_some_and(|room_id| {
+                peer_directory.is_cached_room_member(&record.peer_id, room_id)
+            }))
         .flat_map(|record| record.addresses.iter().cloned()).collect();
     // Queue cached peers asynchronously: filling the command channel before
     // the swarm enters its select loop would otherwise deadlock startup.
@@ -2428,11 +2554,31 @@ async fn run_node(
 
     let mut bootstrap_ids = Vec::new();
     let mut dialing_peer_ids = HashSet::<libp2p::PeerId>::new();
-    let mut active_room_id: Option<String> = None;
-    let mut active_room_peer_ids = HashSet::<libp2p::PeerId>::new();
-    let mut active_room_peer_owners = HashMap::<libp2p::PeerId, String>::new();
-    let mut active_room_announcements =
-        HashMap::<libp2p::PeerId, discovery::VerifiedAnnouncement>::new();
+    let mut active_room_id: Option<String> = cached_room_id.clone();
+    let mut active_room_peer_ids = cached_room_records.iter()
+        .filter_map(|record| record.peer_id.parse::<libp2p::PeerId>().ok())
+        .collect::<HashSet<_>>();
+    let mut active_room_peer_owners = cached_room_records.iter()
+        .filter_map(|record| Some((
+            record.peer_id.parse::<libp2p::PeerId>().ok()?,
+            record.matrix_user_id.clone()?,
+        )))
+        .collect::<HashMap<_, _>>();
+    let mut active_room_announcements = cached_room_records.iter()
+        .filter_map(|record| Some((
+            record.peer_id.parse::<libp2p::PeerId>().ok()?,
+            discovery::VerifiedAnnouncement {
+                matrix_user_id: record.matrix_user_id.clone()?,
+                peer_id: record.peer_id.clone(),
+                kind: discovery::AnnouncementKind::Announce,
+                addresses: record.addresses.clone(),
+                capabilities: record.capabilities.clone(),
+                issued_at: record.room_issued_at,
+                expires_at: record.room_expires_at,
+                relay_load: None,
+            },
+        )))
+        .collect::<HashMap<_, _>>();
     let mut pending_room_offers = Vec::<(FileOffer, u8, bool)>::new();
     let mut pending_room_discoveries = Vec::<FileOffer>::new();
     let mut bootstrap_addresses: HashMap<libp2p::PeerId, Vec<Multiaddr>> = HashMap::new();
@@ -2677,7 +2823,7 @@ async fn run_node(
     let mut ping_failures_by_connection = HashMap::<(libp2p::PeerId, ConnectionId), u8>::new();
     let mut peer_connection_routes =
         HashMap::<libp2p::PeerId, HashMap<ConnectionId, (bool, u64)>>::new();
-    let mut peer_cache_timer = tokio::time::interval(Duration::from_secs(60));
+    let mut peer_cache_timer = tokio::time::interval(Duration::from_secs(1));
     peer_cache_timer.tick().await;
     // The retry policy itself applies exponential backoff per peer. Scan often
     // enough that a peer is retried shortly after its backoff becomes ready.
@@ -2700,6 +2846,9 @@ async fn run_node(
     download_queue_timer.tick().await;
     let mut download_stall_timer = tokio::time::interval(P2P_REQUEST_STALL_SCAN_INTERVAL);
     download_stall_timer.tick().await;
+
+    // Cached addresses are re-added with a fresh local routing TTL above,
+    // while their original signed room lease remains unchanged in the cache.
 
     let mut shutdown_ack = None;
     loop {
@@ -2836,7 +2985,12 @@ async fn run_node(
             }
             _ = peer_cache_timer.tick() => {
                 let now = unix_time();
-                let expired_peers = peer_directory.expired_untrusted_peer_ids(now);
+                let expired_peers = peer_directory.expired_untrusted_peer_ids(now).into_iter()
+                    .filter(|peer_text| !(matrix.is_none()
+                        && active_room_id.as_deref().is_some_and(|room_id| {
+                            peer_directory.is_cached_room_member(peer_text, room_id)
+                        })))
+                    .collect::<Vec<_>>();
                 let mut removed_connection = false;
                 let mut expired_peer_ids = Vec::new();
                 for peer_id_text in expired_peers {
@@ -2902,8 +3056,45 @@ async fn run_node(
                         remove_provider_peer_from_snapshot(snapshot, &peer_id.to_string());
                     });
                 }
-                let expired_records = peer_directory.expire(now) > 0;
-                if (expired_records || removed_connection)
+                let expired_room_peers = if matrix.is_some() {
+                    active_room_peer_ids.iter().copied()
+                        .filter(|peer_id| {
+                            active_room_id.as_deref().is_none_or(|room_id| {
+                                !peer_directory.is_room_authorized(&peer_id.to_string(), room_id, now)
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    // Offline mode overrides the signed announcement lease for
+                    // this one persisted room; local blocks still win.
+                    Vec::new()
+                };
+                for peer_id in &expired_room_peers {
+                    active_room_peer_ids.remove(peer_id);
+                    // Explicit bootstrap trust may keep a generic route alive,
+                    // but it must never outlive the signed room capability.
+                    if !peer_directory.is_trusted(&peer_id.to_string()) {
+                        let _ = swarm.disconnect_peer_id(*peer_id);
+                        connected_peer_ids.remove(&peer_id.to_string());
+                        peer_connection_details.remove(&peer_id.to_string());
+                        removed_connection = true;
+                    }
+                    room_seed_inventory_by_peer.remove(peer_id);
+                    refreshing_seed_inventory_peers.remove(peer_id);
+                    pending_seed_inventory_requests.retain(|_, (known, _)| *known != *peer_id);
+                    active_room_peer_owners.remove(peer_id);
+                    active_room_announcements.remove(peer_id);
+                    publish_room_seed_inventory(
+                        &room_seed_inventory_tx,
+                        &room_seed_inventory_by_peer,
+                        &active_room_peer_ids,
+                    );
+                    provider_peers_tx.send_modify(|snapshot| {
+                        remove_provider_peer_from_snapshot(snapshot, &peer_id.to_string());
+                    });
+                }
+                let expired_records = peer_directory.expire(now, matrix.is_none()) > 0;
+                if (expired_records || removed_connection || !expired_room_peers.is_empty())
                     && let Err(error) = peer_directory.save().await
                 {
                     warn!(%error, "could not save expired peer cache");
@@ -2972,10 +3163,11 @@ async fn run_node(
                 // one multi-address attempt rather than a retry that repeatedly
                 // gets stuck on the same primary relay.
                 let mut retry_addresses_by_peer = HashMap::<libp2p::PeerId, Vec<Multiaddr>>::new();
-                for address in peer_directory.retry_candidates_excluding(
+                for address in peer_directory.retry_candidates_excluding_with_cached_room(
                     unix_time(),
                     MAX_RECONNECT_PEERS_PER_TICK,
                     &reconnect_exclusions,
+                    matrix.is_none(),
                 ) {
                     let Ok((transport, peer_id)) = split_peer_address(&address) else { continue; };
                     let addresses = retry_addresses_by_peer.entry(peer_id).or_default();
@@ -3820,13 +4012,13 @@ async fn run_node(
                         provider_peer_ids,
                         completed,
                     } => {
-                        let blocked_peer_ids = peer_directory.blocked_peer_ids();
                         let result = authorize_room_seed_providers(
                             &room_id,
                             active_room_id.as_deref(),
                             &provider_peer_ids,
                             &active_room_peer_ids,
-                            &blocked_peer_ids,
+                            &peer_directory,
+                            matrix.is_none(),
                         ).map(|authorized_providers| {
                             offer.origin_room_id = Some(room_id.clone());
                             room_seed_providers_by_transfer.insert(
@@ -4209,14 +4401,13 @@ async fn run_node(
                         {
                             let direct_providers = room_providers.iter().copied()
                                 .filter(|provider| {
-                                    active_room_peer_ids.contains(provider)
-                                        && !peer_directory.is_blocked(&provider.to_string())
-                                        && peer_is_allowed_in_active_overlay(
-                                            provider,
-                                            matrix.is_some(),
-                                            &active_room_peer_ids,
-                                            &peer_directory,
-                                        )
+                                    peer_is_allowed_for_offer(
+                                        provider,
+                                        &offer,
+                                        matrix.is_some(),
+                                        &active_room_peer_ids,
+                                        &peer_directory,
+                                    )
                                 })
                                 .collect::<HashSet<_>>();
                             if !direct_providers.is_empty() {
@@ -4455,6 +4646,10 @@ async fn run_node(
                                         warn!(%error, %room_id, "could not persist old-room peer revocations");
                                     }
                                 }
+                                let _ = peer_directory.set_active_room_id(Some(&room_id));
+                                if let Err(error) = peer_directory.save().await {
+                                    warn!(%error, %room_id, "could not persist the newly selected room scope");
+                                }
                                 let _ = completed.send(());
                             }
                             discovery::RoomPeerUpdate::Snapshot { room_id, announcements, completed } => {
@@ -4547,6 +4742,8 @@ async fn run_node(
 
                                 let room_changed = active_room_id.as_deref() != Some(room_id.as_str());
                                 active_room_id = Some(room_id.clone());
+                                let _ = peer_directory.set_active_room_id(Some(&room_id));
+                                let _ = active_room_id_tx.send(Some(room_id.clone()));
                                 active_room_peer_ids.clear();
                                 active_room_peer_owners = next_peer_owners;
                                 active_room_announcements = next_peer_announcements;
@@ -4572,7 +4769,7 @@ async fn run_node(
                             active_relay_peer: &mut active_relay_peer,
                             active_relay_address: &mut active_relay_address,
                             relay_reservation_listeners: &mut relay_reservation_listeners,
-                                    }).replace_room_announcement(&announcement, now);
+                                    }).replace_room_announcement(&announcement, &room_id, now);
                                     match applied {
                                         Ok(Some(peer_id)) => {
                                             active_room_peer_ids.insert(peer_id);
@@ -4755,7 +4952,7 @@ async fn run_node(
                             active_relay_peer: &mut active_relay_peer,
                             active_relay_address: &mut active_relay_address,
                             relay_reservation_listeners: &mut relay_reservation_listeners,
-                                        }).replace_room_announcement(&announcement, unix_time());
+                                        }).replace_room_announcement(&announcement, &room_id, unix_time());
                                         match applied {
                                             Ok(Some(peer_id)) => {
                                                 active_room_peer_ids.insert(peer_id);
@@ -4916,7 +5113,12 @@ async fn run_node(
                         // Once Matrix is attached, unknown cache records are no
                         // longer proof of room membership. Keep only explicit
                         // operator-trusted bootstrap entries outside the room set.
-                        if matrix.is_some() && !peer_directory.is_trusted(&peer_id.to_string()) {
+                        if !peer_directory.is_trusted(&peer_id.to_string())
+                            && !active_room_id.as_deref().is_some_and(|room_id| {
+                                (matrix.is_none() && peer_directory.is_cached_room_member(&peer_id.to_string(), room_id))
+                                    || peer_directory.is_room_authorized(&peer_id.to_string(), room_id, unix_time())
+                            })
+                        {
                             continue;
                         }
                         let result = BootstrapRouting {
@@ -4958,6 +5160,16 @@ async fn run_node(
                                 // but do not treat it as an active room member while
                                 // the local block policy is in force.
                                 active_room_peer_ids.remove(&peer_id);
+                                room_seed_inventory_by_peer.remove(&peer_id);
+                                refreshing_seed_inventory_peers.remove(&peer_id);
+                                queued_seed_inventory_peers.retain(|known| *known != peer_id);
+                                queued_seed_inventory_peer_ids.remove(&peer_id);
+                                pending_seed_inventory_requests.retain(|_, (known, _)| *known != peer_id);
+                                publish_room_seed_inventory(
+                                    &room_seed_inventory_tx,
+                                    &room_seed_inventory_by_peer,
+                                    &active_room_peer_ids,
+                                );
                                 bootstrap_ids.retain(|known| *known != peer_id);
                                 dialing_peer_ids.remove(&peer_id);
                                 active_room_peer_ids.remove(&peer_id);
@@ -5025,29 +5237,59 @@ async fn run_node(
                                 let room_announcement = active_room_announcements.get(&peer_id).cloned();
                                 let restored_trust = if peer_directory.is_explicit_bootstrap(&peer_id.to_string()) {
                                     crate::peer_manager::TrustLevel::Trusted
+                                } else if room_announcement.is_some() {
+                                    // An explicit unblock restores the persisted room
+                                    // membership, including its offline cached override.
+                                    crate::peer_manager::TrustLevel::RoomTrusted
                                 } else {
                                     crate::peer_manager::TrustLevel::Unknown
                                 };
                                 if !peer_directory.set_trust(&peer_id.to_string(), restored_trust) {
                                     anyhow::bail!("peer trust record was not found");
                                 }
-                                if let Some(announcement) = room_announcement {
-                                    let restored = BootstrapRouting {
-                                        swarm: &mut swarm,
-                                        peer_directory: &mut peer_directory,
-                                        bootstrap_ids: &mut bootstrap_ids,
-                                            dialing_peer_ids: &mut dialing_peer_ids,
-                                        bootstrap_addresses: &mut bootstrap_addresses,
-                                        relay_addresses: &mut relay_addresses,
-                            relay_load_by_peer: &mut relay_load_by_peer,
-                                        relay_reservations: &mut relay_reservations,
-                            accepted_relay_reservations: &mut accepted_relay_reservations,
-                            active_relay_peer: &mut active_relay_peer,
-                            active_relay_address: &mut active_relay_address,
-                            relay_reservation_listeners: &mut relay_reservation_listeners,
-                                    }.replace_room_announcement(&announcement, unix_time())?;
-                                    if restored.is_some() {
+                                if let Some(announcement) = room_announcement
+                                    && active_room_id.as_deref().is_some_and(|room_id| {
+                                        (matrix.is_none() && peer_directory.is_cached_room_member(&peer_id.to_string(), room_id))
+                                            || peer_directory.is_room_authorized(&peer_id.to_string(), room_id, unix_time())
+                                    })
+                                {
+                                    let room_id = active_room_id.as_deref().unwrap_or_default();
+                                    if matrix.is_none() {
+                                        for address in &announcement.addresses {
+                                            BootstrapRouting {
+                                                swarm: &mut swarm,
+                                                peer_directory: &mut peer_directory,
+                                                bootstrap_ids: &mut bootstrap_ids,
+                                                dialing_peer_ids: &mut dialing_peer_ids,
+                                                bootstrap_addresses: &mut bootstrap_addresses,
+                                                relay_addresses: &mut relay_addresses,
+                                                relay_load_by_peer: &mut relay_load_by_peer,
+                                                relay_reservations: &mut relay_reservations,
+                                                accepted_relay_reservations: &mut accepted_relay_reservations,
+                                                active_relay_peer: &mut active_relay_peer,
+                                                active_relay_address: &mut active_relay_address,
+                                                relay_reservation_listeners: &mut relay_reservation_listeners,
+                                            }.add_address(address, discovery::ANNOUNCEMENT_TTL_SECS, false)?;
+                                        }
                                         active_room_peer_ids.insert(peer_id);
+                                    } else {
+                                        let restored = BootstrapRouting {
+                                            swarm: &mut swarm,
+                                            peer_directory: &mut peer_directory,
+                                            bootstrap_ids: &mut bootstrap_ids,
+                                            dialing_peer_ids: &mut dialing_peer_ids,
+                                            bootstrap_addresses: &mut bootstrap_addresses,
+                                            relay_addresses: &mut relay_addresses,
+                                            relay_load_by_peer: &mut relay_load_by_peer,
+                                            relay_reservations: &mut relay_reservations,
+                                            accepted_relay_reservations: &mut accepted_relay_reservations,
+                                            active_relay_peer: &mut active_relay_peer,
+                                            active_relay_address: &mut active_relay_address,
+                                            relay_reservation_listeners: &mut relay_reservation_listeners,
+                                        }.replace_room_announcement(&announcement, room_id, unix_time())?;
+                                        if restored.is_some() {
+                                            active_room_peer_ids.insert(peer_id);
+                                        }
                                     }
                                 } else if peer_directory.is_explicit_bootstrap(&peer_id.to_string()) {
                                     let cached_addresses = peer_directory.records()
@@ -5839,26 +6081,25 @@ async fn run_node(
                         result: kad::QueryResult::GetProviders(Ok(kad::GetProvidersOk::FoundProviders { providers, .. })),
                         ..
                     })) => {
-                        let blocked_provider_ids = peer_directory.blocked_peer_ids();
+                        let query_offer = pending_discovery_queries.get(&id).map(|(offer, _)| offer)
+                            .or_else(|| pending_offer_queries.get(&id).map(|(offer, _, _)| offer));
                         let providers: HashSet<libp2p::PeerId> = providers.into_iter()
                             .filter(|provider| {
                                 provider != swarm.local_peer_id()
-                                    && !blocked_provider_ids.contains(&provider.to_string())
-                                    && peer_is_allowed_in_active_overlay(
-                                        provider,
-                                        matrix.is_some(),
-                                        &active_room_peer_ids,
-                                        &peer_directory,
-                                    )
+                                    && query_offer.is_some_and(|offer| {
+                                        peer_is_allowed_for_offer(
+                                            provider,
+                                            offer,
+                                            matrix.is_some(),
+                                            &active_room_peer_ids,
+                                            &peer_directory,
+                                        )
+                                    })
                             })
                             .collect();
                         if let Some((offer, found)) = pending_discovery_queries.get_mut(&id) {
                             for provider in &providers {
-                                if provider != swarm.local_peer_id()
-                                    && !blocked_provider_ids.contains(&provider.to_string())
-                                {
-                                    found.insert(*provider);
-                                }
+                                found.insert(*provider);
                             }
                             let count = found.len();
                             let mut provider_ids = found.iter()
@@ -5896,10 +6137,7 @@ async fn run_node(
                             // Do not create an empty DownloadState when Kademlia only
                             // reports the local node (or no remote peers). The terminal
                             // query event must still be able to retry or report zero.
-                            if !providers.iter().any(|provider| {
-                                provider != swarm.local_peer_id()
-                                    && !blocked_provider_ids.contains(&provider.to_string())
-                            }) {
+                            if providers.is_empty() {
                                 continue;
                             }
                             let records = swarm.behaviour_mut().kademlia.store_mut().providers(&provider_key(&offer.sha256, offer.protocol_version));
@@ -5951,7 +6189,7 @@ async fn run_node(
                                 &providers,
                                 &address_map,
                                 swarm.local_peer_id(),
-                                &blocked_provider_ids,
+                                &peer_directory.blocked_peer_ids(),
                             ) {
                                 let provider_count = entry.providers.len();
                                 let mut provider_ids = entry.providers.iter()
@@ -6178,32 +6416,26 @@ async fn run_node(
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(request_response::Event::Message { peer, message, .. })) => {
                         match message {
                             request_response::Message::Request { request, channel, .. } => {
-                                let response = if matrix.is_some()
-                                    && active_room_id.is_some()
-                                    && active_room_peer_ids.contains(&peer)
-                                    && !peer_directory.is_blocked(&peer.to_string())
-                                {
+                                let response = if peer_has_current_room_authorization(
+                                    &peer, &active_room_peer_ids, &peer_directory, matrix.is_none(),
+                                ) {
                                     // Report currently served snapshots only after their
                                     // Kademlia provider publication has completed. Downloads
                                     // from this inventory use the same provider-routing path.
                                     let offers = live_seed_offers(&provided_files, &published_providers);
-                                    let start = request.cursor as usize;
-                                    let end = start.saturating_add(SEED_INVENTORY_PAGE_SIZE).min(offers.len());
-                                    let page = if start < offers.len() {
-                                        offers[start..end].to_vec()
-                                    } else {
-                                        Vec::new()
-                                    };
+                                    let (start, end, next_cursor) = seed_inventory_page_bounds(
+                                        offers.len(), request.cursor,
+                                    );
                                     SeedInventoryResponse {
-                                        offers: page,
-                                        next_cursor: (end < offers.len()).then_some(end as u32),
+                                        offers: offers[start..end].to_vec(),
+                                        next_cursor,
                                         error: None,
                                     }
                                 } else {
                                     SeedInventoryResponse {
                                         offers: Vec::new(),
                                         next_cursor: None,
-                                        error: Some("peer is not authorized in the active Matrix room".to_owned()),
+                                        error: Some("peer is blocked or has no verified membership in the selected room cache".to_owned()),
                                     }
                                 };
                                 let _ = swarm.behaviour_mut().seed_inventory.send_response(channel, response);
@@ -6211,7 +6443,9 @@ async fn run_node(
                             request_response::Message::Response { request_id, response } => {
                                 if let Some((expected_peer, cursor)) = pending_seed_inventory_requests.remove(&request_id) {
                                     if expected_peer == peer
-                                        && active_room_peer_ids.contains(&peer)
+                                        && peer_has_current_room_authorization(
+                                            &peer, &active_room_peer_ids, &peer_directory, matrix.is_none(),
+                                        )
                                         && response.error.is_none()
                                     {
                                         let entries = room_seed_inventory_by_peer.entry(peer).or_default();
@@ -6319,7 +6553,25 @@ async fn run_node(
                         match message {
                             request_response::Message::Request { request, channel, .. } => {
                                 let transfer_id = request.transfer_id.clone();
-                                let response = serve_file_request(&provided_files, peer, request).await;
+                                let requester_is_authorized = provided_files.get(&request.transfer_id)
+                                    .is_some_and(|shared| peer_is_allowed_to_request_file(
+                                        &peer,
+                                        &shared.offer,
+                                        matrix.is_some(),
+                                        &active_room_peer_ids,
+                                        &peer_directory,
+                                    ));
+                                let response = if requester_is_authorized {
+                                    serve_file_request(&provided_files, peer, request).await
+                                } else {
+                                    FileResponse {
+                                        sha256: request.sha256,
+                                        transfer_id: request.transfer_id,
+                                        first_chunk: request.first_chunk,
+                                        chunks: Vec::new(),
+                                        error: Some("peer is blocked or is not authorized for this file's room".to_owned()),
+                                    }
+                                };
                                 if response.error.is_none() {
                                     let recipients = authorized_recipients.entry(transfer_id).or_default();
                                     recipients.insert(peer);
@@ -6329,7 +6581,16 @@ async fn run_node(
                             request_response::Message::Response { request_id, response } => {
                                 if let Some(pending) = pending_requests.remove(&request_id) {
                                     let request_elapsed = pending.started_at.elapsed();
-                                    let valid = response.error.is_none()
+                                    let provider_is_still_authorized = downloads.get(&pending.transfer_id)
+                                        .is_some_and(|state| peer_is_allowed_for_offer(
+                                            &peer,
+                                            &state.offer,
+                                            matrix.is_some(),
+                                            &active_room_peer_ids,
+                                            &peer_directory,
+                                        ));
+                                    let valid = provider_is_still_authorized
+                                        && response.error.is_none()
                                         && response.transfer_id == pending.transfer_id
                                         && response.sha256 == downloads.get(&pending.transfer_id).map(|state| state.offer.sha256.clone()).unwrap_or_default()
                                         && response.first_chunk == pending.first_chunk
@@ -8427,6 +8688,12 @@ fn publish_room_seed_inventory(
     let _ = output.send(files);
 }
 
+fn seed_inventory_page_bounds(total: usize, cursor: u32) -> (usize, usize, Option<u32>) {
+    let start = (cursor as usize).min(total);
+    let end = start.saturating_add(SEED_INVENTORY_PAGE_SIZE).min(total);
+    (start, end, (end < total).then_some(end as u32))
+}
+
 fn provider_key(digest: &str, protocol_version: u8) -> kad::RecordKey {
     let key = format!("thematrix:file:v{protocol_version}:{digest}");
     kad::RecordKey::new(&key)
@@ -8667,13 +8934,28 @@ mod tests {
         ).is_err());
     }
 
-    #[test]
-    fn room_seed_providers_must_be_current_room_members_and_not_blocked() {
+    #[tokio::test]
+    async fn room_seed_providers_must_be_current_room_members_and_not_blocked() {
         let current_peer = libp2p::PeerId::random();
         let old_room_peer = libp2p::PeerId::random();
         let blocked_peer = libp2p::PeerId::random();
+        let room_id = "!current:example.org";
+        let directory_path = std::env::temp_dir()
+            .join(format!("thematrix-room-seed-auth-{}", uuid::Uuid::new_v4()));
+        let mut directory = PeerDirectory::load(&directory_path).await
+            .expect("load room seed authorization test directory");
+        assert!(directory.set_active_room_id(Some(room_id)));
+        for (peer, port) in [(current_peer, 4101), (blocked_peer, 4102)] {
+            let address = format!("/ip4/127.0.0.1/tcp/{port}/p2p/{peer}");
+            assert!(directory.remember(&address, discovery::ANNOUNCEMENT_TTL_SECS));
+            assert!(directory.mark_room_trusted(&peer.to_string()));
+            assert!(directory.set_room_authorization(
+                &peer.to_string(), room_id, "@member:example.org", unix_time(),
+                unix_time().saturating_add(discovery::ANNOUNCEMENT_TTL_SECS), &["kad".to_owned()],
+            ));
+        }
+        assert!(directory.remember_block(&blocked_peer.to_string()));
         let active_room_peers = HashSet::from([current_peer, blocked_peer]);
-        let blocked = HashSet::from([blocked_peer.to_string()]);
         let requested = vec![
             current_peer.to_string(),
             old_room_peer.to_string(),
@@ -8682,21 +8964,24 @@ mod tests {
         ];
 
         let authorized = authorize_room_seed_providers(
-            "!current:example.org",
-            Some("!current:example.org"),
+            room_id,
+            Some(room_id),
             &requested,
             &active_room_peers,
-            &blocked,
+            &directory,
+            false,
         ).expect("one current room seeder should be authorized");
         assert_eq!(authorized, HashSet::from([current_peer]));
 
         assert!(authorize_room_seed_providers(
             "!previous:example.org",
-            Some("!current:example.org"),
+            Some(room_id),
             &requested,
             &active_room_peers,
-            &blocked,
+            &directory,
+            false,
         ).is_err());
+        let _ = tokio::fs::remove_dir_all(directory_path).await;
     }
 
     #[test]
@@ -9431,6 +9716,13 @@ mod tests {
             let address = format!("/ip4/127.0.0.1/tcp/{port}/p2p/{peer_id}");
             assert!(directory.remember(&address, discovery::ANNOUNCEMENT_TTL_SECS));
         }
+        let room_id = "!snapshot:example.org";
+        assert!(directory.set_active_room_id(Some(room_id)));
+        assert!(directory.mark_room_trusted(&room_peer.to_string()));
+        assert!(directory.set_room_authorization(
+            &room_peer.to_string(), room_id, "@room:example.org", unix_time(),
+            unix_time().saturating_add(discovery::ANNOUNCEMENT_TTL_SECS), &["kad".to_owned()],
+        ));
         assert!(directory.mark_explicit_bootstrap(&trusted_peer.to_string()));
         assert!(directory.remember_block(&blocked_peer.to_string()));
 
@@ -9447,21 +9739,17 @@ mod tests {
             HashSet::from([room_peer.to_string(), trusted_peer.to_string()]),
         );
 
-        // Offline mode may retain an unexpired cached peer, but the durable
-        // local block remains authoritative in either mode.
+        // Offline mode exposes only room-scoped signed leases or explicit
+        // bootstrap trust. An arbitrary cached address is not membership proof.
         let offline_snapshot = connected_peer_snapshot(
             live,
             false,
-            &HashSet::new(),
+            &active_room,
             &directory,
         );
         assert_eq!(
             offline_snapshot,
-            HashSet::from([
-                room_peer.to_string(),
-                trusted_peer.to_string(),
-                unknown_peer.to_string(),
-            ]),
+            HashSet::from([room_peer.to_string(), trusted_peer.to_string()]),
         );
         let _ = tokio::fs::remove_dir_all(directory_path).await;
     }
@@ -9508,7 +9796,12 @@ mod tests {
             std::slice::from_ref(&address),
             discovery::ANNOUNCEMENT_TTL_SECS,
         ));
+        let room_id = "!lease:example.org";
         assert!(directory.mark_room_trusted(&peer_id.to_string()));
+        assert!(directory.set_room_authorization(
+            &peer_id.to_string(), room_id, "@peer:example.org", unix_time(),
+            unix_time().saturating_add(discovery::ANNOUNCEMENT_TTL_SECS), &["kad".to_owned(), "file-transfer".to_owned()],
+        ));
         assert!(directory.is_room_trusted(&peer_id.to_string()));
         assert!(!directory.is_trusted(&peer_id.to_string()));
 
@@ -9517,10 +9810,14 @@ mod tests {
             &peer_id, true, &no_active_room_peers, &directory,
         ));
 
+        assert!(directory.set_active_room_id(Some(room_id)));
         let active_room = HashSet::from([peer_id]);
         assert!(peer_is_allowed_in_active_overlay(
             &peer_id, true, &active_room, &directory,
         ));
+        assert!(peer_is_allowed_in_active_overlay(
+            &peer_id, false, &active_room, &directory,
+        ), "offline mode uses the previously verified cached membership after the announcement lease expires");
 
         assert!(directory.withdraw(&peer_id.to_string()));
         assert!(!peer_is_allowed_in_active_overlay(
@@ -9539,16 +9836,26 @@ mod tests {
         assert!(directory.remember(&address, discovery::ANNOUNCEMENT_TTL_SECS));
 
         let active_room = HashSet::new();
-        assert!(peer_is_allowed_in_active_overlay(
+        assert!(!peer_is_allowed_in_active_overlay(
             &peer_id, false, &active_room, &directory,
-        ));
+        ), "an unscoped cached address is not offline room authorization");
         assert!(!peer_is_allowed_in_active_overlay(
             &peer_id, true, &active_room, &directory,
         ));
 
+        let room_id = "!allowlist:example.org";
+        assert!(directory.mark_room_trusted(&peer_id.to_string()));
+        assert!(directory.set_room_authorization(
+            &peer_id.to_string(), room_id, "@peer:example.org", unix_time(),
+            unix_time().saturating_add(discovery::ANNOUNCEMENT_TTL_SECS), &["kad".to_owned()],
+        ));
+        assert!(directory.set_active_room_id(Some(room_id)));
         let room_peers = HashSet::from([peer_id]);
         assert!(peer_is_allowed_in_active_overlay(
             &peer_id, true, &room_peers, &directory,
+        ));
+        assert!(peer_is_allowed_in_active_overlay(
+            &peer_id, false, &room_peers, &directory,
         ));
 
         assert!(directory.set_trust(
@@ -9607,8 +9914,8 @@ mod tests {
         assert!(!should_admit_cached_peer_at_startup(true, false, false, false, false, true));
 
         // Offline relay serving admits manual bootstraps and peers whose last
-        // signed room authorization lease is still current. Unknown or expired
-        // room peers are not admitted while the relay member gate is enabled.
+        // signed room authorization lease is still current. The worker applies
+        // this lease check even when the relay member gate is disabled.
         assert!(should_admit_cached_peer_at_startup(false, true, true, false, false, false));
         assert!(should_admit_cached_peer_at_startup(false, true, false, true, false, false));
         assert!(!should_admit_cached_peer_at_startup(false, true, false, false, false, false));
@@ -10392,6 +10699,74 @@ mod tests {
         provider.shutdown().await?;
         tokio::fs::remove_dir_all(&root).await?;
         Ok(())
+    }
+
+    #[test]
+    fn live_seed_inventory_pages_are_bounded_and_cover_the_catalogue_once() {
+        let (start, end, next) = seed_inventory_page_bounds(130, 0);
+        assert_eq!((start, end, next), (0, 64, Some(64)));
+        let (start, end, next) = seed_inventory_page_bounds(130, 64);
+        assert_eq!((start, end, next), (64, 128, Some(128)));
+        let (start, end, next) = seed_inventory_page_bounds(130, 128);
+        assert_eq!((start, end, next), (128, 130, None));
+        let (start, end, next) = seed_inventory_page_bounds(130, 999);
+        assert_eq!((start, end, next), (130, 130, None));
+    }
+
+    #[tokio::test]
+    async fn offline_cached_room_grants_outlive_signed_lease_but_local_blocks_still_win() {
+        let directory_path = std::env::temp_dir()
+            .join(format!("thematrix-expired-room-offer-{}", uuid::Uuid::new_v4()));
+        let mut directory = PeerDirectory::load(&directory_path).await.expect("load peer directory");
+        let peer_id = libp2p::PeerId::random();
+        let peer_text = peer_id.to_string();
+        let room_id = "!expired-room:example.org";
+        let address = format!("/ip4/203.0.113.50/tcp/4101/p2p/{peer_id}");
+        assert!(directory.remember(&address, discovery::ANNOUNCEMENT_TTL_SECS));
+        assert!(directory.mark_explicit_bootstrap(&peer_text));
+        assert!(directory.set_room_authorization(
+            &peer_text, room_id, "@peer:example.org", unix_time(),
+            unix_time().saturating_add(discovery::ANNOUNCEMENT_TTL_SECS), &["kad".to_owned()],
+        ));
+        assert!(directory.set_active_room_id(Some(room_id)));
+        let room_peers = HashSet::from([peer_id]);
+        assert!(peer_has_current_room_authorization(&peer_id, &room_peers, &directory, false));
+        assert!(peer_is_allowed_in_active_overlay(&peer_id, false, &HashSet::new(), &directory),
+            "explicit bootstrap remains a generic route");
+        let expiry = directory.records().find(|record| record.peer_id == peer_text)
+            .expect("bootstrap record").expires_at;
+        assert!(!peer_has_current_room_authorization_at(
+            &peer_id, &room_peers, &directory, expiry, false,
+        ));
+        assert!(peer_has_current_room_authorization_at(
+            &peer_id, &room_peers, &directory, expiry, true,
+        ));
+        let offer = FileOffer {
+            protocol_version: 3,
+            transfer_id: "expired-room-transfer".to_owned(),
+            origin_room_id: Some(room_id.to_owned()),
+            filename: "expired.bin".to_owned(),
+            total_bytes: 1,
+            encrypted_bytes: 17,
+            total_chunks: 1,
+            sha256: "a".repeat(64),
+            key_b64: String::new(),
+            nonce_b64: String::new(),
+            capability_b64: String::new(),
+        };
+        assert!(peer_is_allowed_for_offer(
+            &peer_id, &offer, false, &room_peers, &directory,
+        ), "offline mode intentionally keeps the cached membership usable after the signed lease");
+        let mut historical_offer = offer.clone();
+        historical_offer.origin_room_id = Some("!previous-room:example.org".to_owned());
+        assert!(peer_is_allowed_to_request_file(
+            &peer_id, &historical_offer, false, &room_peers, &directory,
+        ), "a live seed is shared to the cached selected room even when it originated in a previous room");
+        assert!(directory.remember_block(&peer_text));
+        assert!(!peer_is_allowed_to_request_file(
+            &peer_id, &historical_offer, false, &room_peers, &directory,
+        ), "local blocks reject file requests regardless of offline room membership");
+        let _ = tokio::fs::remove_dir_all(directory_path).await;
     }
 
 }
