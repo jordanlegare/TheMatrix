@@ -5389,18 +5389,10 @@ async fn run_node(
                         let _ = completed.send(result);
                     }
                     Command::DetachMatrix { completed } => {
-                        let mut pause_error = None;
-                        if let Some(controller) = matrix.take()
-                            && let Err(error) = controller.pause_for_offline().await
-                        {
-                            // The DHT worker still detaches from Matrix so it will
-                            // never fall back to a paused client. Surface the cleanup
-                            // warning to the UI after switching the overlay mode.
-                            pause_error = Some(error);
-                        }
-                        // An offline-enabled relay was pre-armed in the Swarm
-                        // configuration so this transition does not rebuild the
-                        // network or close existing connections.
+                        // Remove Matrix callbacks from the DHT worker immediately,
+                        // then pause the Matrix SDK out-of-band. Never block the
+                        // Swarm event loop while waiting for sync/crypto shutdown.
+                        let controller = matrix.take();
                         relay_server_enabled |= crate::config::current().relay.offline_server_enabled;
                         relay_server_enabled_state.store(relay_server_enabled, Ordering::Release);
                         info!(
@@ -5408,13 +5400,17 @@ async fn run_node(
                             active_room = ?active_room_id,
                             "detached Matrix synchronization; retaining the cached room P2P overlay"
                         );
-                        let result = pause_error.map_or(Ok(()), |error| {
-                            Err(error).context("offline P2P is active, but Matrix cleanup reported an error")
+                        tokio::spawn(async move {
+                            let result = match controller {
+                                Some(controller) => controller.pause_for_offline().await
+                                    .context("offline P2P is active, but Matrix cleanup reported an error"),
+                                None => Ok(()),
+                            };
+                            if let Err(error) = &result {
+                                warn!(%error, "Matrix-to-offline transition reported a shutdown error");
+                            }
+                            let _ = completed.send(result);
                         });
-                        if let Err(error) = &result {
-                            warn!(%error, "Matrix-to-offline transition reported a shutdown error");
-                        }
-                        let _ = completed.send(result);
                     }
                     Command::AttachMatrix { matrix: controller, completed } => {
                         let result: Result<()> = async {
