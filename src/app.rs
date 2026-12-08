@@ -2126,6 +2126,16 @@ fn chat_view(state: &App) -> Element<'_, Message> {
             .on_press_maybe((!state.busy && !state.chat_draft.trim().is_empty()).then_some(Message::SendChat)),
         button("Downloads").on_press(Message::OpenDownloads),
         button("Network").on_press(Message::OpenNetwork),
+        button(if state.dht_offline {
+            "Offline P2P active"
+        } else {
+            "Disconnect Matrix · keep P2P running"
+        })
+        .on_press_maybe(
+            (state.dht.is_some() && !state.dht_offline && state.matrix.is_some()
+                && !state.busy && !state.dht_starting && !state.dht_attaching)
+                .then_some(Message::StartOfflineP2p),
+        ),
         button("!").on_press(Message::OpenLog),
     ]
     .spacing(8);
