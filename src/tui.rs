@@ -440,7 +440,7 @@ impl TuiApp {
                 item("Edit room ID / alias".into(), Action::EditRoomId),
                 item("Join encrypted room".into(), Action::JoinRoom),
                 item("Start offline P2P".into(), Action::StartOfflineP2p),
-                item(format!("Relay server for next start: {}", if self.relay_mode { "ON" } else { "OFF" }), Action::ToggleRelayMode),
+                item(format!("Relay server for Matrix-connected sessions: {}", if self.relay_mode { "ON" } else { "OFF" }), Action::ToggleRelayMode),
                 item("Quit".into(), Action::Quit),
             ];
         }
