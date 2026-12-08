@@ -361,17 +361,18 @@ impl RelayLoadTracker {
             }
             relay::Event::CircuitClosed { src_peer_id, dst_peer_id, .. } => {
                 let key = (src_peer_id, dst_peer_id);
-                match self.circuits.get_mut(&key) {
+                let should_remove = match self.circuits.get_mut(&key) {
                     Some(count) if *count > 1 => {
                         *count -= 1;
-                        true
+                        false
                     }
-                    Some(_) => {
-                        self.circuits.remove(&key);
-                        true
-                    }
-                    None => false,
+                    Some(_) => true,
+                    None => return false,
+                };
+                if should_remove {
+                    self.circuits.remove(&key);
                 }
+                true
             }
             _ => false,
         }
@@ -8458,7 +8459,11 @@ mod tests {
             (peers[4].to_string(), PeerHealth { status: PeerHealthStatus::Degraded, last_rtt_ms: Some(2), consecutive_failures: 2 }),
         ]);
 
-        let selected = select_relay_routes(&accepted, &addresses, &health, 4);
+        let no_load = HashMap::new();
+        let no_throughput = HashMap::new();
+        let selected = select_relay_routes(
+            &accepted, &addresses, &health, &no_load, &no_throughput, 1_000, 4,
+        );
         assert_eq!(selected.len(), 4);
         assert_eq!(selected[0].0, peers[1], "fast healthy relay is the primary");
         assert_eq!(selected[1].0, peers[0], "next healthy relay is the first standby");
@@ -8466,7 +8471,160 @@ mod tests {
         assert_eq!(selected[3].0, peers[2], "unsupported ping remains usable");
         assert!(!selected.iter().any(|(peer, _)| *peer == peers[4]),
             "degraded relay should be excluded when the advertised route cap is full");
-        assert!(select_relay_routes(&accepted, &addresses, &health, 0).is_empty());
+        assert!(select_relay_routes(
+            &accepted, &addresses, &health, &no_load, &no_throughput, 1_000, 0,
+        ).is_empty());
+    }
+
+    #[test]
+    fn intelligent_relay_selection_prefers_capacity_then_observed_path_throughput() {
+        let peers = (0..3).map(|_| libp2p::PeerId::random()).collect::<Vec<_>>();
+        let addresses = peers.iter().enumerate().map(|(index, peer)| (
+            *peer,
+            format!("/ip4/198.51.100.{}/tcp/4001", 20 + index).parse::<Multiaddr>().unwrap(),
+        )).collect::<HashMap<_, _>>();
+        let accepted = peers.iter().copied().collect::<HashSet<_>>();
+        let health = peers.iter().map(|peer| (
+            peer.to_string(),
+            PeerHealth {
+                status: PeerHealthStatus::Healthy,
+                last_rtt_ms: Some(10),
+                consecutive_failures: 0,
+            },
+        )).collect::<HashMap<_, _>>();
+        let loads = HashMap::from([
+            (peers[0], discovery::RelayLoad {
+                max_reservations: 4, active_reservations: 3,
+                max_circuits: 10, active_circuits: 8, sampled_at: 1_000,
+            }),
+            (peers[1], discovery::RelayLoad {
+                max_reservations: 20, active_reservations: 2,
+                max_circuits: 20, active_circuits: 2, sampled_at: 1_000,
+            }),
+            (peers[2], discovery::RelayLoad {
+                max_reservations: 20, active_reservations: 2,
+                max_circuits: 20, active_circuits: 2, sampled_at: 1_000,
+            }),
+        ]);
+        let throughput = HashMap::from([
+            (peers[1], RelayThroughputSample { bytes_per_second: 8_000_000, sampled_at: 1_000 }),
+            (peers[2], RelayThroughputSample { bytes_per_second: 2_000_000, sampled_at: 1_000 }),
+        ]);
+
+        let selected = select_relay_routes(
+            &accepted, &addresses, &health, &loads, &throughput, 1_000, 3,
+        );
+        assert_eq!(selected.iter().map(|(peer, _)| *peer).collect::<Vec<_>>(),
+            vec![peers[1], peers[2], peers[0]],
+            "low-pressure relays win first; throughput breaks an equal-load tie");
+    }
+
+    #[test]
+    fn stale_or_missing_relay_load_falls_back_to_health_and_rtt() {
+        let peers = (0..2).map(|_| libp2p::PeerId::random()).collect::<Vec<_>>();
+        let addresses = peers.iter().enumerate().map(|(index, peer)| (
+            *peer,
+            format!("/ip4/203.0.113.{}/tcp/4001", 30 + index).parse::<Multiaddr>().unwrap(),
+        )).collect::<HashMap<_, _>>();
+        let accepted = peers.iter().copied().collect::<HashSet<_>>();
+        let health = HashMap::from([
+            (peers[0].to_string(), PeerHealth { status: PeerHealthStatus::Healthy, last_rtt_ms: Some(100), consecutive_failures: 0 }),
+            (peers[1].to_string(), PeerHealth { status: PeerHealthStatus::Healthy, last_rtt_ms: Some(10), consecutive_failures: 0 }),
+        ]);
+        let stale_load = HashMap::from([(
+            peers[0],
+            discovery::RelayLoad {
+                max_reservations: 1, active_reservations: 1,
+                max_circuits: 1, active_circuits: 1, sampled_at: 700,
+            },
+        )]);
+        let selected = select_relay_routes(
+            &accepted, &addresses, &health, &stale_load, &HashMap::new(), 1_000, 2,
+        );
+        assert_eq!(selected[0].0, peers[1],
+            "a stale saturated report must not disable or penalize a fallback relay");
+    }
+
+    #[test]
+    fn relay_reservation_admission_skips_freshly_reported_full_relays_only() {
+        let full = libp2p::PeerId::random();
+        let available = libp2p::PeerId::random();
+        let stale = libp2p::PeerId::random();
+        let loads = HashMap::from([
+            (full, discovery::RelayLoad {
+                max_reservations: 2, active_reservations: 2,
+                max_circuits: 4, active_circuits: 1, sampled_at: 1_000,
+            }),
+            (available, discovery::RelayLoad {
+                max_reservations: 2, active_reservations: 1,
+                max_circuits: 4, active_circuits: 3, sampled_at: 1_000,
+            }),
+            (stale, discovery::RelayLoad {
+                max_reservations: 2, active_reservations: 2,
+                max_circuits: 4, active_circuits: 4, sampled_at: 700,
+            }),
+        ]);
+        assert!(!relay_can_accept_reservation(&full, &loads, 1_000));
+        assert!(relay_can_accept_reservation(&available, &loads, 1_000));
+        assert!(relay_can_accept_reservation(&stale, &loads, 1_000));
+        assert!(relay_can_accept_reservation(&libp2p::PeerId::random(), &loads, 1_000));
+    }
+
+    #[test]
+    fn relay_load_tracker_counts_reservations_and_active_circuits() {
+        #[allow(deprecated)]
+        fn event_tests() {
+            let relay_a = libp2p::PeerId::random();
+            let relay_b = libp2p::PeerId::random();
+            let mut tracker = RelayLoadTracker::default();
+            assert!(tracker.apply_event(relay::Event::ReservationReqAccepted {
+                src_peer_id: relay_a, renewed: false,
+            }));
+            assert!(!tracker.apply_event(relay::Event::ReservationReqAccepted {
+                src_peer_id: relay_a, renewed: true,
+            }));
+            assert_eq!(tracker.reservations.len(), 1);
+            assert!(tracker.apply_event(relay::Event::CircuitReqAccepted {
+                src_peer_id: relay_a, dst_peer_id: relay_b,
+            }));
+            assert!(tracker.apply_event(relay::Event::CircuitReqAccepted {
+                src_peer_id: relay_a, dst_peer_id: relay_b,
+            }));
+            assert_eq!(tracker.circuits.values().copied().sum::<u32>(), 2);
+            assert!(tracker.apply_event(relay::Event::CircuitClosed {
+                src_peer_id: relay_a, dst_peer_id: relay_b, error: None,
+            }));
+            assert_eq!(tracker.circuits.values().copied().sum::<u32>(), 1);
+            assert!(tracker.apply_event(relay::Event::ReservationClosed { src_peer_id: relay_a }));
+            assert!(tracker.reservations.is_empty());
+        }
+        event_tests();
+    }
+
+    #[test]
+    fn relay_throughput_uses_a_smoothed_recent_path_sample() {
+        let relay_peer = libp2p::PeerId::random();
+        let mut samples = HashMap::new();
+        record_relay_throughput(&mut samples, relay_peer, 1_000, Duration::from_secs(1), 100);
+        assert_eq!(samples[&relay_peer].bytes_per_second, 1_000);
+        record_relay_throughput(&mut samples, relay_peer, 3_000, Duration::from_secs(1), 101);
+        assert_eq!(samples[&relay_peer].bytes_per_second, 1_500);
+        record_relay_throughput(&mut samples, relay_peer, 4_000, Duration::from_secs(1), 500);
+        assert_eq!(samples[&relay_peer].bytes_per_second, 4_000,
+            "expired samples must not distort a new route measurement");
+    }
+
+    #[test]
+    fn relay_peer_is_extracted_only_before_the_circuit_boundary() {
+        let relay_peer = libp2p::PeerId::random();
+        let destination = libp2p::PeerId::random();
+        let address = format!(
+            "/ip4/192.0.2.40/tcp/4001/p2p/{relay_peer}/p2p-circuit/p2p/{destination}"
+        ).parse::<Multiaddr>().unwrap();
+        assert_eq!(relay_peer_from_multiaddr(&address), Some(relay_peer));
+        let direct = format!("/ip4/192.0.2.40/tcp/4001/p2p/{relay_peer}")
+            .parse::<Multiaddr>().unwrap();
+        assert_eq!(relay_peer_from_multiaddr(&direct), None);
     }
 
     #[test]
