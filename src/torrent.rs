@@ -280,7 +280,7 @@ async fn run_torrent(
         }
     };
 
-    for path in files {
+    for path in &files {
         if controller.active_room_id().as_deref() != Some(room_id.as_str())
             || dht.active_room_id().as_deref() != Some(room_id.as_str())
         {
@@ -289,7 +289,7 @@ async fn run_torrent(
         }
         let filename = path.file_name().map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        if let Err(error) = controller.share_file_p2p(&path, &dht).await {
+        if let Err(error) = controller.share_file_p2p(path, &dht).await {
             fail_job(&inner, &info_hash, format!("could not seed {filename} to the selected Matrix room: {error:#}"));
             return;
         }
