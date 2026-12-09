@@ -3013,6 +3013,7 @@ async fn run_node(
                         nat_is_public,
                         matrix: matrix.as_ref(),
                         identity: &identity,
+                        pqc_identity: pqc_identity.as_ref(),
                         relay_server_enabled,
                     },
                     RelayTopologyState {
@@ -6052,6 +6053,7 @@ async fn run_node(
                                             nat_is_public: false,
                                             matrix: matrix.as_ref(),
                                             identity: &identity,
+                                            pqc_identity: pqc_identity.as_ref(),
                                             relay_server_enabled,
                                         },
                                         RelayTopologyState {
@@ -6122,6 +6124,7 @@ async fn run_node(
                                     nat_is_public,
                                     matrix: matrix.as_ref(),
                                     identity: &identity,
+                                    pqc_identity: pqc_identity.as_ref(),
                                     relay_server_enabled,
                                 },
                                 RelayTopologyState {
@@ -6165,6 +6168,7 @@ async fn run_node(
                                     nat_is_public,
                                     matrix: matrix.as_ref(),
                                     identity: &identity,
+                                    pqc_identity: pqc_identity.as_ref(),
                                     relay_server_enabled,
                                 },
                                 RelayTopologyState {
@@ -6198,6 +6202,7 @@ async fn run_node(
                                     nat_is_public,
                                     matrix: matrix.as_ref(),
                                     identity: &identity,
+                                    pqc_identity: pqc_identity.as_ref(),
                                     relay_server_enabled,
                                 },
                                 RelayTopologyState {
