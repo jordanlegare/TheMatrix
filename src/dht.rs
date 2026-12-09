@@ -2373,10 +2373,6 @@ fn relay_room_admission_required(relay_server_enabled: bool) -> bool {
     relay_server_enabled && crate::config::current().relay.require_room_members
 }
 
-/// Relay server service is selected per worker startup mode. Circuit Relay v2
-/// does not enforce Matrix room membership, so the caller installs the peer
-/// admission policy and this function keeps resource limits bounded. Relay-client
-/// behavior remains available whether or not local relay serving is enabled.
 /// libp2p's current relay behaviour rejects a new reservation only when the
 /// existing active count is strictly greater than this threshold. Translate
 /// the user-facing maximum into that threshold so configured N means N active
@@ -2385,6 +2381,10 @@ fn libp2p_reservation_peer_threshold(configured_max: usize) -> usize {
     configured_max.saturating_sub(1)
 }
 
+/// Relay server service is selected per worker startup mode. Circuit Relay v2
+/// does not enforce Matrix room membership, so the caller installs the peer
+/// admission policy and this function keeps resource limits bounded. Relay-client
+/// behavior remains available whether or not local relay serving is enabled.
 fn relay_server_config(
     relay_capacity_enabled: bool,
     relay_server_runtime_enabled: Arc<AtomicBool>,
