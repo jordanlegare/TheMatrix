@@ -655,7 +655,7 @@ mod tests {
             encrypted_bytes: context.encrypted_bytes,
             total_chunks: context.total_chunks,
             sha256: context.sha256.to_owned(),
-            key_b64: encode_recipient_envelopes(&[envelope.clone()])
+            key_b64: encode_recipient_envelopes(std::slice::from_ref(&envelope))
                 .expect("encode public envelope"),
             nonce_b64: STANDARD.encode(context.nonce_prefix),
             capability_b64: String::new(),
