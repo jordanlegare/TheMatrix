@@ -2374,6 +2374,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn maximum_recipient_envelope_manifest_stays_under_room_message_limit() {
+        let mut envelopes = Vec::with_capacity(pqc::MAX_RECIPIENT_ENVELOPES);
+        for _ in 0..pqc::MAX_RECIPIENT_ENVELOPES {
+            envelopes.push(pqc::RecipientKeyEnvelope {
+                recipient_peer_id: libp2p::PeerId::random().to_string(),
+                ephemeral_x25519_public_b64: STANDARD.encode([1_u8; 32]),
+                ml_kem_ciphertext_b64: STANDARD.encode(vec![2_u8; 1_088]),
+                wrap_nonce_b64: STANDARD.encode([3_u8; 12]),
+                wrapped_secrets_b64: STANDARD.encode([4_u8; 80]),
+                capability_commitment_b64: STANDARD.encode([5_u8; 32]),
+            });
+        }
+        let encoded = pqc::encode_recipient_envelopes(&envelopes)
+            .expect("encode maximum-sized recipient envelope list");
+        assert!(encoded.len() <= pqc::MAX_ENCODED_RECIPIENT_ENVELOPES_LEN);
+
+        let packet = WirePacket::ManifestV4 {
+            transfer_id: "maximum-recipient-manifest".to_owned(),
+            filename: "payload.bin".to_owned(),
+            total_bytes: CHUNK_SIZE as u64,
+            encrypted_bytes: CHUNK_SIZE as u64 + GCM_TAG_LEN as u64,
+            total_chunks: 1,
+            chunk_size: CHUNK_SIZE as u32,
+            sha256: "d".repeat(64),
+            nonce_prefix_b64: STANDARD.encode([6_u8; 4]),
+            recipient_envelopes: envelopes,
+        };
+        let body = format!(
+            "{V4_PACKET_PREFIX}{}",
+            serde_json::to_string(&packet).expect("serialize maximum-sized v4 manifest"),
+        );
+        assert!(
+            body.len() <= 64 * 1024,
+            "maximum recipient manifest must fit the bounded Matrix room message",
+        );
+    }
+
     #[tokio::test]
     async fn transfer_update_snapshot_recovers_states_after_broadcast_lag() {
         let hub = TransferUpdateHub::new(2);
