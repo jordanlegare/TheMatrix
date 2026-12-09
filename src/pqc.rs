@@ -15,6 +15,7 @@ use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey, StaticSecret};
+use zeroize::Zeroize;
 
 use crate::{crypto::TransferKey, transfer::FileOffer};
 
@@ -212,7 +213,7 @@ impl PqcIdentity {
         ikm[..32].copy_from_slice(dh.as_bytes());
         ikm[32..].copy_from_slice(kem_shared.as_slice());
         let mut wrap_key = derive_wrap_key(&context_bytes, &ikm)?;
-        ikm.fill(0);
+        ikm.zeroize();
 
         let nonce_bytes = STANDARD.decode(&envelope.wrap_nonce_b64)
             .context("invalid recipient-envelope AES-GCM nonce encoding")?;
@@ -222,7 +223,7 @@ impl PqcIdentity {
             .context("invalid wrapped file-secret encoding")?;
         let aad = envelope_aad(&context_bytes, &ephemeral_bytes, &kem_ciphertext_bytes);
         let cipher_result = Aes256Gcm::new_from_slice(&wrap_key);
-        wrap_key.fill(0);
+        wrap_key.zeroize();
         let cipher = cipher_result
             .map_err(|_| anyhow::anyhow!("invalid derived AES-256-GCM wrapping key"))?;
         let mut plaintext = cipher.decrypt(
@@ -230,19 +231,19 @@ impl PqcIdentity {
             Payload { msg: &wrapped, aad: &aad },
         ).map_err(|_| anyhow::anyhow!("recipient-specific PQC file-key envelope authentication failed"))?;
         if plaintext.len() != 64 {
-            plaintext.fill(0);
+            plaintext.zeroize();
             bail!("recipient-specific PQC envelope did not contain exactly 64 secret bytes");
         }
         let mut file_key = [0_u8; 32];
         let mut capability = [0_u8; 32];
         file_key.copy_from_slice(&plaintext[..32]);
         capability.copy_from_slice(&plaintext[32..]);
-        plaintext.fill(0);
+        plaintext.zeroize();
         if envelope.capability_commitment_b64
             != capability_commitment(&context_bytes, &capability)
         {
-            file_key.fill(0);
-            capability.fill(0);
+            file_key.zeroize();
+            capability.zeroize();
             bail!("recipient-specific PQC envelope capability commitment is invalid");
         }
         Ok((file_key, capability))
@@ -352,7 +353,7 @@ pub fn create_recipient_envelope(
     ikm[..32].copy_from_slice(dh.as_bytes());
     ikm[32..].copy_from_slice(kem_shared.as_slice());
     let mut wrap_key = derive_wrap_key(&context_bytes, &ikm)?;
-    ikm.fill(0);
+    ikm.zeroize();
 
     let mut nonce = [0_u8; WRAP_NONCE_LEN];
     OsRng.try_fill_bytes(&mut nonce)
@@ -366,14 +367,14 @@ pub fn create_recipient_envelope(
         kem_ciphertext_bytes,
     );
     let cipher_result = Aes256Gcm::new_from_slice(&wrap_key);
-    wrap_key.fill(0);
+    wrap_key.zeroize();
     let cipher = cipher_result
         .map_err(|_| anyhow::anyhow!("invalid derived AES-256-GCM wrapping key"))?;
     let wrapped_result = cipher.encrypt(
         Nonce::from_slice(&nonce),
         Payload { msg: &plaintext, aad: &aad },
     );
-    plaintext.fill(0);
+    plaintext.zeroize();
     let wrapped = wrapped_result
         .map_err(|_| anyhow::anyhow!("could not encrypt recipient-specific file-key envelope"))?;
 
@@ -441,7 +442,7 @@ pub fn encode_local_secrets(file_key: &TransferKey, capability: &[u8; 32]) -> St
     bytes[..32].copy_from_slice(&file_key.0);
     bytes[32..].copy_from_slice(capability);
     let encoded = STANDARD.encode(bytes);
-    bytes.fill(0);
+    bytes.zeroize();
     encoded
 }
 
@@ -449,14 +450,14 @@ fn decode_local_secrets(encoded: &str) -> Result<([u8; 32], [u8; 32])> {
     let mut bytes = STANDARD.decode(encoded)
         .context("invalid locally unwrapped PQC file-secret encoding")?;
     if bytes.len() != 64 {
-        bytes.fill(0);
+        bytes.zeroize();
         bail!("locally unwrapped PQC secrets must contain exactly 64 bytes");
     }
     let mut file_key = [0_u8; 32];
     let mut capability = [0_u8; 32];
     file_key.copy_from_slice(&bytes[..32]);
     capability.copy_from_slice(&bytes[32..]);
-    bytes.fill(0);
+    bytes.zeroize();
     Ok((file_key, capability))
 }
 
