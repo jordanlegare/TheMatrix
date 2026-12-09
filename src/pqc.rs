@@ -1,4 +1,4 @@
-use std::{collections::HashSet, path::{Path, PathBuf}};
+use std::{collections::HashSet, path::Path};
 
 use aes_gcm::{
     Aes256Gcm, Nonce,
