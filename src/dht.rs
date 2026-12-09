@@ -6352,7 +6352,21 @@ async fn run_node(
                         }
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::RelayServer(event)) => {
-                        info!(?event, "Circuit Relay v2 server event");
+                        match &event {
+                            relay::Event::ReservationReqDenied { src_peer_id, status } => {
+                                let settings = &crate::config::current().relay;
+                                warn!(
+                                    %src_peer_id,
+                                    ?status,
+                                    observed_active_reservations = relay_load_tracker.reservations.len(),
+                                    max_reservations = settings.max_reservations,
+                                    max_reservations_per_peer = settings.max_reservations_per_peer,
+                                    reservations_per_minute = settings.reservations_per_minute,
+                                    "incoming Circuit Relay v2 reservation denied; check global capacity, per-peer capacity, and reservation rate limits"
+                                );
+                            }
+                            _ => info!(?event, "Circuit Relay v2 server event"),
+                        }
                         if relay_load_tracker.apply_event(event) {
                             tracing::debug!(
                                 reservations = relay_load_tracker.reservations.len(),
