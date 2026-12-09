@@ -1694,7 +1694,6 @@ fn pending_requests_for_peer(
             .map(|request| PendingFileRequest {
                 transfer_id: transfer_id.clone(),
                 provider: peer_id,
-                recipient_peer_id: String::new(),
                 first_chunk: request.first_chunk,
                 chunk_count: request.chunk_count,
                 started_at: request.started_at,
@@ -1702,7 +1701,6 @@ fn pending_requests_for_peer(
             .unwrap_or(PendingFileRequest {
                 transfer_id,
                 provider: peer_id,
-                recipient_peer_id: String::new(),
                 first_chunk: 0,
                 chunk_count: 0,
                 started_at: Instant::now(),
@@ -5368,7 +5366,6 @@ async fn run_node(
                                         .map(|request| PendingFileRequest {
                                             transfer_id: transfer_id.clone(),
                                             provider: peer_id,
-                                            recipient_peer_id: String::new(),
                                             first_chunk: request.first_chunk,
                                             chunk_count: request.chunk_count,
                                             started_at: request.started_at,
@@ -5376,7 +5373,6 @@ async fn run_node(
                                         .unwrap_or(PendingFileRequest {
                                             transfer_id,
                                             provider: peer_id,
-                                            recipient_peer_id: String::new(),
                                             first_chunk: 0,
                                             chunk_count: 0,
                                             started_at: Instant::now(),
@@ -7774,7 +7770,6 @@ fn stalled_provider_requests_are_deduplicated_by_transfer_and_provider() {
         PendingFileRequest {
             transfer_id: "transfer-a".to_owned(),
             provider: slow_peer,
-            recipient_peer_id: String::new(),
             first_chunk: 4,
             chunk_count: 4,
             started_at: now - Duration::from_secs(60),
@@ -7782,7 +7777,6 @@ fn stalled_provider_requests_are_deduplicated_by_transfer_and_provider() {
         PendingFileRequest {
             transfer_id: "transfer-a".to_owned(),
             provider: other_peer,
-            recipient_peer_id: String::new(),
             first_chunk: 8,
             chunk_count: 4,
             started_at: now - Duration::from_secs(10),
@@ -7790,7 +7784,6 @@ fn stalled_provider_requests_are_deduplicated_by_transfer_and_provider() {
         PendingFileRequest {
             transfer_id: "transfer-b".to_owned(),
             provider: slow_peer,
-            recipient_peer_id: String::new(),
             first_chunk: 0,
             chunk_count: 4,
             started_at: now - Duration::from_secs(60),
@@ -7844,7 +7837,6 @@ fn failed_provider_releases_in_flight_chunks_without_discarding_verified_chunks(
         PendingFileRequest {
             transfer_id: state.offer.transfer_id.clone(),
             provider: alternate,
-            recipient_peer_id: String::new(),
             first_chunk: 2,
             chunk_count: 1,
             started_at: Instant::now(),
@@ -10369,7 +10361,6 @@ mod tests {
         let pending = PendingFileRequest {
             transfer_id: transfer_id.clone(),
             provider,
-            recipient_peer_id: String::new(),
             first_chunk: 0,
             chunk_count: 2,
             started_at: Instant::now(),
