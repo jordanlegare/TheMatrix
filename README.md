@@ -119,6 +119,14 @@ When you select a live seed, the download is attached to the **currently selecte
 
 Verified plaintext downloads are saved in the operating system's Downloads directory under `TheMatrix/`. If the platform does not expose a Downloads directory, TheMatrix falls back to `~/Downloads/TheMatrix/` and then to `Downloads/TheMatrix/` under its local application-data directory.
 
+### Importing BitTorrent torrents
+
+The Downloads window in the Iced application and the Transfers tab in the TUI can import a local `.torrent` metainfo file. Each import starts a BitTorrent download and reports its byte progress in the torrent intake list. Multiple torrents can be imported; they are managed by the same local torrent session.
+
+When a torrent finishes, TheMatrix removes it from the BitTorrent session before sharing its payload. That ends this client’s BitTorrent participation for the torrent rather than continuing to seed it through the public or private tracker. The downloaded payload remains on disk under the TheMatrix downloads directory in `torrent-intake/`; regular files are then shared one by one through the selected encrypted Matrix room and TheMatrix's existing libp2p transfer protocol. Room members receive normal TheMatrix file offers and can seed/download the files through the room swarm.
+
+Torrent downloads use the tracker and peer-discovery settings embedded in the metainfo (subject to the torrent engine's protocol support). Room sharing still requires a selected encrypted Matrix room, an active P2P worker authorized for that room, and the existing room-member authorization checks. The original `.torrent` metainfo file is not sent to room members; only its completed payload files are shared.
+ 
 ## Switching to offline P2P
 
 Offline P2P is a mode transition on the existing worker, not a second networking stack. In the desktop chat view, use **Disconnect Matrix · keep P2P running** (also available from the Network view). In the TUI, use the corresponding action in the active Chat/Room menu or the Network/Settings menu. The application pauses Matrix synchronization but keeps the same libp2p Swarm running, so established P2P connections, relay reservations, cached peer state, provider snapshots, and active seeds can continue without closing or restarting the application.

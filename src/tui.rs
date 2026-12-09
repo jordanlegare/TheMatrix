@@ -28,6 +28,7 @@ use crate::{
         InviteStatus, MatrixController, MemberPresence, RoomFileOffer, RoomMemberInfo,
         RoomTimelineContent, RoomTimelineEntry, RoomUpdate, parse_room_participant_list,
     },
+    torrent::{TorrentJob, TorrentManager},
     transfer::{FileOffer, TransferDirection, TransferProgress},
 };
 
@@ -96,6 +97,7 @@ enum Action {
     Compose,
     EditFilePath,
     ShareFile,
+    ImportTorrent,
     SelectMember(String),
     SelectOffer(String),
     SelectTransfer(String),
@@ -131,6 +133,7 @@ enum InputPurpose {
     RoomId,
     UserId,
     FilePath,
+    TorrentFilePath,
     BootstrapAddress,
     ChatDraft,
     RosterExportPath,
@@ -200,6 +203,8 @@ struct TuiApp {
     provider_peers: HashMap<String, Vec<String>>,
     seed_inventory: Vec<RoomSeededFile>,
     transfer_queue: Vec<TransferProgress>,
+    torrent_manager: Option<TorrentManager>,
+    torrent_jobs: Vec<TorrentJob>,
     selected_member: String,
     selected_peer: String,
     selected_transfer: String,
@@ -259,6 +264,8 @@ impl Default for TuiApp {
             provider_peers: HashMap::new(),
             seed_inventory: Vec::new(),
             transfer_queue: Vec::new(),
+            torrent_manager: None,
+            torrent_jobs: Vec::new(),
             selected_member: String::new(),
             selected_peer: String::new(),
             selected_transfer: String::new(),
@@ -469,6 +476,7 @@ impl TuiApp {
                 item(format!("Member sort: {:?}", self.member_sort), Action::CycleMemberSort),
             ],
             Tab::Transfers => vec![
+                item("Import .torrent and seed its files to this room".into(), Action::ImportTorrent),
                 item("Find providers for selected offer".into(), Action::DiscoverSelected),
                 item("Download selected offer via P2P".into(), Action::DownloadSelected),
                 item("Retry selected P2P download".into(), Action::RetrySelected),
@@ -720,6 +728,10 @@ impl TuiApp {
             InputPurpose::RoomId => self.room_id = value.trim().to_owned(),
             InputPurpose::UserId => self.user_id = value.trim().to_owned(),
             InputPurpose::FilePath => self.file_path = value.trim().to_owned(),
+            InputPurpose::TorrentFilePath => {
+                self.file_path = value.trim().to_owned();
+                self.import_torrent().await?;
+            }
             InputPurpose::BootstrapAddress => self.bootstrap_address = value.trim().to_owned(),
             InputPurpose::ChatDraft => self.chat_draft = value,
             InputPurpose::RosterExportPath => self.export_roster(expand_user_path(PathBuf::from(value))).await?,
@@ -785,6 +797,14 @@ impl TuiApp {
                     self.set_status("Enter a file path, then choose Share selected file.");
                 } else {
                     self.confirmation = Some(Confirmation::Share);
+                }
+            }
+            Action::ImportTorrent => {
+                if self.file_path.trim().is_empty() {
+                    self.begin_input(InputPurpose::TorrentFilePath, String::new());
+                    self.set_status("Enter the path to a .torrent file and press Enter to queue it.");
+                } else {
+                    self.import_torrent().await?;
                 }
             }
             Action::SelectMember(user_id) => {
@@ -1059,6 +1079,33 @@ impl TuiApp {
         Ok(())
     }
 
+    async fn import_torrent(&mut self) -> Result<()> {
+        let controller = self.matrix.clone().context("connect to Matrix and select an encrypted room first")?;
+        let dht = self.dht.clone().context("start P2P before importing a torrent for room seeding")?;
+        if self.file_path.trim().is_empty() {
+            self.begin_input(InputPurpose::TorrentFilePath, String::new());
+            return Ok(());
+        }
+        let path = expand_user_path(PathBuf::from(&self.file_path));
+        let manager = match self.torrent_manager.as_ref() {
+            Some(manager) => manager.clone(),
+            None => {
+                let manager = TorrentManager::new(controller.downloads_dir());
+                self.torrent_manager = Some(manager.clone());
+                manager
+            }
+        };
+        self.set_status(format!("Adding {} to the BitTorrent download queue…", path.display()));
+        let job = manager.add_torrent(&path, controller, dht).await
+            .context("import torrent and schedule download")?;
+        self.torrent_jobs = manager.snapshot();
+        self.set_status(format!(
+            "Torrent queued: {} · downloading via BitTorrent, then detaching from trackers and seeding its files to this room.",
+            job.name
+        ));
+        Ok(())
+    }
+
     async fn share_file(&mut self) -> Result<()> {
         let controller = self.matrix.clone().context("connect to Matrix and select a room first")?;
         if self.file_path.trim().is_empty() {
@@ -1297,6 +1344,9 @@ impl TuiApp {
     }
 
     async fn poll_updates(&mut self) -> Result<()> {
+        if let Some(manager) = self.torrent_manager.as_ref() {
+            self.torrent_jobs = manager.snapshot();
+        }
         let mut updates = Vec::new();
         let mut lagged = false;
         let mut room_inventory_changed = false;
@@ -1536,8 +1586,13 @@ impl TuiApp {
     }
 
     async fn shutdown(&mut self) -> Result<()> {
-        self.set_status("Shutting down P2P and leaving the selected Matrix room…");
+        self.set_status("Shutting down torrent intake, P2P, and Matrix room sync…");
         let mut failures = Vec::new();
+        if let Some(manager) = self.torrent_manager.take() {
+            if tokio::time::timeout(Duration::from_secs(5), manager.shutdown()).await.is_err() {
+                failures.push("BitTorrent session shutdown timed out".to_owned());
+            }
+        }
         if let Some(dht) = self.dht.take() {
             match tokio::time::timeout(Duration::from_secs(8), dht.shutdown()).await {
                 Ok(Ok(())) => {}
@@ -1788,7 +1843,22 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
                 Line::from(format!("Selected transfer: {}", short_id(&app.selected_transfer))),
                 Line::from(format!("Active recipient reports: {}", app.remote_recipient_progress.len())),
                 Line::from("Room offers are not a list of active seeds. Use provider lookup, or Browse Swarm for live libp2p seeds."),
+                Line::from("Import .torrent from the action menu: BitTorrent download → tracker disconnect → encrypted room P2P seeding."),
                 Line::from(""),
+            ];
+            for job in app.torrent_jobs.iter().rev().take(60) {
+                let percent = if job.total_bytes == 0 { 0.0 } else {
+                    (job.completed_bytes as f64 / job.total_bytes as f64).clamp(0.0, 1.0) * 100.0
+                };
+                lines.push(Line::from(format!(
+                    "Torrent: {} · {} · {:.0}% · {} room file(s) shared",
+                    job.name, job.phase.label(), percent, job.shared_files
+                )));
+                if let Some(error) = job.error.as_ref() {
+                    lines.push(Line::from(format!("   error: {error}")));
+                }
+            }
+            lines.push(Line::from(""));
             ];
             for update in app.remote_recipient_progress.iter().rev().take(40) {
                 lines.push(Line::from(format!("Recipient {} · {} · {} / {} · {}", short_id(&update.recipient_peer_id), update.filename, format_bytes(update.completed_bytes), format_bytes(update.total_bytes), if update.complete { "COMPLETE" } else { "RECEIVING" })));
@@ -1941,6 +2011,7 @@ fn input_label(purpose: InputPurpose) -> &'static str {
         InputPurpose::RoomId => "Room ID or alias:",
         InputPurpose::UserId => "Matrix user ID:",
         InputPurpose::FilePath => "File path:",
+        InputPurpose::TorrentFilePath => "Torrent file path:",
         InputPurpose::BootstrapAddress => "Bootstrap multiaddress:",
         InputPurpose::ChatDraft => "Message:",
         InputPurpose::RosterExportPath => "Roster output path:",
@@ -1980,6 +2051,7 @@ fn is_path_input(purpose: InputPurpose) -> bool {
     matches!(
         purpose,
         InputPurpose::FilePath
+            | InputPurpose::TorrentFilePath
             | InputPurpose::RosterExportPath
             | InputPurpose::RosterImportPath
             | InputPurpose::DiagnosticsPath

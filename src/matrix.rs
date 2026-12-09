@@ -830,6 +830,22 @@ impl MatrixController {
         }
     }
 
+    /// Share a completed torrent payload through the room-authorized P2P protocol.
+    /// Unlike the regular share action, this never falls back to Matrix media upload:
+    /// torrent intake must finish by creating a real libp2p seed for room members.
+    pub async fn share_file_p2p(&self, file_path: &Path, dht: &DhtHandle) -> Result<String> {
+        let room_id = self.current_room_id()?;
+        self.ensure_all_members_authorized(&room_id).await?;
+        transfer::send_file_p2p(
+            &self.client,
+            &room_id,
+            file_path,
+            &self.data_dir,
+            dht,
+            &self.transfer_updates,
+        ).await
+    }
+
     pub(crate) fn downloads_dir(&self) -> PathBuf {
         self.downloads_dir.clone()
     }
