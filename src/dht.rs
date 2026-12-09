@@ -68,6 +68,11 @@ const P2P_PING_TIMEOUT: Duration = Duration::from_secs(20);
 // a normal protocol stream, unlike ping streams which are ignored for keep-alive.
 const P2P_IDENTIFY_PUSH_INTERVAL: Duration = Duration::from_secs(4);
 const MAX_REPORTED_PING_FAILURES: u8 = 2;
+// A relay may advertise HOP support while its reservation/circuit limits are
+// already consumed. Back off that upstream peer instead of retrying on every
+// Identify Push or room-announcement refresh.
+const RELAY_RESERVATION_RETRY_BASE_SECS: u64 = 60;
+const RELAY_RESERVATION_RETRY_MAX_SECS: u64 = 30 * 60;
 
 /// Resolve the listener port from the immutable startup configuration.
 pub fn configured_listen_port() -> u16 {
@@ -531,13 +536,36 @@ fn relay_candidate_score(
     )
 }
 
-fn relay_can_accept_reservation(
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RelayReservationRetry {
+    consecutive_failures: u8,
+    retry_at: u64,
+}
+
+fn relay_reservation_retry_allowed(
     peer_id: &libp2p::PeerId,
-    relay_load_by_peer: &HashMap<libp2p::PeerId, discovery::RelayLoad>,
+    backoff: &HashMap<libp2p::PeerId, RelayReservationRetry>,
     now: u64,
 ) -> bool {
-    relay_load_by_peer.get(peer_id)
-        .is_none_or(|load| load.can_accept_reservation(now))
+    backoff.get(peer_id).is_none_or(|retry| now >= retry.retry_at)
+}
+
+/// Record a failed reservation listener and return the delay before this peer
+/// becomes eligible again. The backoff is per Peer ID, so alternate relays can
+/// still be reserved while this peer is full or temporarily unreachable.
+fn record_relay_reservation_failure(
+    backoff: &mut HashMap<libp2p::PeerId, RelayReservationRetry>,
+    peer_id: libp2p::PeerId,
+    now: u64,
+) -> u64 {
+    let retry = backoff.entry(peer_id).or_default();
+    retry.consecutive_failures = retry.consecutive_failures.saturating_add(1).min(8);
+    let exponent = u32::from(retry.consecutive_failures.saturating_sub(1)).min(5);
+    let delay = RELAY_RESERVATION_RETRY_BASE_SECS
+        .saturating_mul(1_u64 << exponent)
+        .min(RELAY_RESERVATION_RETRY_MAX_SECS);
+    retry.retry_at = now.saturating_add(delay);
+    delay
 }
 
 fn identify_protocols_support_relay(protocols: &[StreamProtocol]) -> bool {
@@ -2014,6 +2042,7 @@ struct BootstrapRouting<'a> {
     bootstrap_addresses: &'a mut HashMap<libp2p::PeerId, Vec<Multiaddr>>,
     relay_addresses: &'a mut HashMap<libp2p::PeerId, Multiaddr>,
     relay_load_by_peer: &'a mut HashMap<libp2p::PeerId, discovery::RelayLoad>,
+    relay_reservation_backoff: &'a mut HashMap<libp2p::PeerId, RelayReservationRetry>,
     relay_reservations: &'a mut HashSet<libp2p::PeerId>,
     accepted_relay_reservations: &'a mut HashSet<libp2p::PeerId>,
     active_relay_peer: &'a mut Option<libp2p::PeerId>,
@@ -2077,6 +2106,7 @@ impl BootstrapRouting<'_> {
             if !self.relay_reservations.contains(&peer_id)
                 && self.relay_reservations.len() < relay_client_reservation_limit()
                 && relay_can_accept_reservation(&peer_id, self.relay_load_by_peer, unix_time())
+                && relay_reservation_retry_allowed(&peer_id, self.relay_reservation_backoff, unix_time())
             {
                 match self.swarm.listen_on(relay_address.with(Protocol::P2pCircuit)) {
                     Ok(listener_id) => {
@@ -2223,6 +2253,7 @@ impl BootstrapRouting<'_> {
             if !self.relay_reservations.contains(&peer_id)
                 && self.relay_reservations.len() < relay_client_reservation_limit()
                 && relay_can_accept_reservation(&peer_id, self.relay_load_by_peer, unix_time())
+                && relay_reservation_retry_allowed(&peer_id, self.relay_reservation_backoff, unix_time())
             {
                 match self.swarm.listen_on(relay_address.with(Protocol::P2pCircuit)) {
                     Ok(listener_id) => {
@@ -2687,6 +2718,7 @@ async fn run_node(
     // address is a valid DHT route but must not be mistaken for a relay server.
     let mut relay_addresses: HashMap<libp2p::PeerId, Multiaddr> = HashMap::new();
     let mut relay_load_by_peer = HashMap::<libp2p::PeerId, discovery::RelayLoad>::new();
+    let mut relay_reservation_backoff = HashMap::<libp2p::PeerId, RelayReservationRetry>::new();
     // Tracks reservation listeners that are pending or currently active.
     // Swarm listener lifecycle events identify reservations that need retry.
     let mut relay_reservations = HashSet::new();
@@ -3039,12 +3071,16 @@ async fn run_node(
 
                 let relay_slots = relay_client_reservation_limit()
                     .saturating_sub(relay_reservations.len());
+                relay_reservation_backoff.retain(|peer_id, _| relay_addresses.contains_key(peer_id));
                 let mut retry_peers: Vec<(libp2p::PeerId, Multiaddr)> = relay_addresses
                     .iter()
                     .filter(|(peer_id, _)| {
                         !relay_reservations.contains(*peer_id)
                             && relay_can_accept_reservation(
                                 peer_id, &relay_load_by_peer, unix_time(),
+                            )
+                            && relay_reservation_retry_allowed(
+                                peer_id, &relay_reservation_backoff, unix_time(),
                             )
                     })
                     .map(|(peer_id, address)| (*peer_id, address.clone()))
@@ -3106,6 +3142,7 @@ async fn run_node(
                         bootstrap_addresses: &mut bootstrap_addresses,
                         relay_addresses: &mut relay_addresses,
                             relay_load_by_peer: &mut relay_load_by_peer,
+                            relay_reservation_backoff: &mut relay_reservation_backoff,
                         relay_reservations: &mut relay_reservations,
                             accepted_relay_reservations: &mut accepted_relay_reservations,
                             active_relay_peer: &mut active_relay_peer,
@@ -4755,6 +4792,7 @@ async fn run_node(
                                             bootstrap_addresses: &mut bootstrap_addresses,
                                             relay_addresses: &mut relay_addresses,
                             relay_load_by_peer: &mut relay_load_by_peer,
+                            relay_reservation_backoff: &mut relay_reservation_backoff,
                                             relay_reservations: &mut relay_reservations,
                             accepted_relay_reservations: &mut accepted_relay_reservations,
                             active_relay_peer: &mut active_relay_peer,
@@ -4874,6 +4912,7 @@ async fn run_node(
                                         bootstrap_addresses: &mut bootstrap_addresses,
                                         relay_addresses: &mut relay_addresses,
                             relay_load_by_peer: &mut relay_load_by_peer,
+                            relay_reservation_backoff: &mut relay_reservation_backoff,
                                         relay_reservations: &mut relay_reservations,
                             accepted_relay_reservations: &mut accepted_relay_reservations,
                             active_relay_peer: &mut active_relay_peer,
@@ -4916,6 +4955,7 @@ async fn run_node(
                                         bootstrap_addresses: &mut bootstrap_addresses,
                                         relay_addresses: &mut relay_addresses,
                             relay_load_by_peer: &mut relay_load_by_peer,
+                            relay_reservation_backoff: &mut relay_reservation_backoff,
                                         relay_reservations: &mut relay_reservations,
                             accepted_relay_reservations: &mut accepted_relay_reservations,
                             active_relay_peer: &mut active_relay_peer,
@@ -5099,6 +5139,7 @@ async fn run_node(
                                             bootstrap_addresses: &mut bootstrap_addresses,
                                             relay_addresses: &mut relay_addresses,
                             relay_load_by_peer: &mut relay_load_by_peer,
+                            relay_reservation_backoff: &mut relay_reservation_backoff,
                                             relay_reservations: &mut relay_reservations,
                             accepted_relay_reservations: &mut accepted_relay_reservations,
                             active_relay_peer: &mut active_relay_peer,
@@ -5186,6 +5227,7 @@ async fn run_node(
                                             bootstrap_addresses: &mut bootstrap_addresses,
                                             relay_addresses: &mut relay_addresses,
                             relay_load_by_peer: &mut relay_load_by_peer,
+                            relay_reservation_backoff: &mut relay_reservation_backoff,
                                             relay_reservations: &mut relay_reservations,
                             accepted_relay_reservations: &mut accepted_relay_reservations,
                             active_relay_peer: &mut active_relay_peer,
@@ -5241,6 +5283,7 @@ async fn run_node(
                             bootstrap_addresses: &mut bootstrap_addresses,
                             relay_addresses: &mut relay_addresses,
                             relay_load_by_peer: &mut relay_load_by_peer,
+                            relay_reservation_backoff: &mut relay_reservation_backoff,
                             relay_reservations: &mut relay_reservations,
                             accepted_relay_reservations: &mut accepted_relay_reservations,
                             active_relay_peer: &mut active_relay_peer,
@@ -5282,6 +5325,7 @@ async fn run_node(
                             bootstrap_addresses: &mut bootstrap_addresses,
                             relay_addresses: &mut relay_addresses,
                             relay_load_by_peer: &mut relay_load_by_peer,
+                            relay_reservation_backoff: &mut relay_reservation_backoff,
                             relay_reservations: &mut relay_reservations,
                             accepted_relay_reservations: &mut accepted_relay_reservations,
                             active_relay_peer: &mut active_relay_peer,
@@ -5417,6 +5461,7 @@ async fn run_node(
                                                 bootstrap_addresses: &mut bootstrap_addresses,
                                                 relay_addresses: &mut relay_addresses,
                                                 relay_load_by_peer: &mut relay_load_by_peer,
+                            relay_reservation_backoff: &mut relay_reservation_backoff,
                                                 relay_reservations: &mut relay_reservations,
                                                 accepted_relay_reservations: &mut accepted_relay_reservations,
                                                 active_relay_peer: &mut active_relay_peer,
@@ -5439,6 +5484,7 @@ async fn run_node(
                                             bootstrap_addresses: &mut bootstrap_addresses,
                                             relay_addresses: &mut relay_addresses,
                                             relay_load_by_peer: &mut relay_load_by_peer,
+                            relay_reservation_backoff: &mut relay_reservation_backoff,
                                             relay_reservations: &mut relay_reservations,
                                             accepted_relay_reservations: &mut accepted_relay_reservations,
                                             active_relay_peer: &mut active_relay_peer,
@@ -5463,6 +5509,7 @@ async fn run_node(
                                             bootstrap_addresses: &mut bootstrap_addresses,
                                             relay_addresses: &mut relay_addresses,
                             relay_load_by_peer: &mut relay_load_by_peer,
+                            relay_reservation_backoff: &mut relay_reservation_backoff,
                                             relay_reservations: &mut relay_reservations,
                             accepted_relay_reservations: &mut accepted_relay_reservations,
                             active_relay_peer: &mut active_relay_peer,
@@ -5574,6 +5621,7 @@ async fn run_node(
                                     bootstrap_addresses: &mut bootstrap_addresses,
                                     relay_addresses: &mut relay_addresses,
                             relay_load_by_peer: &mut relay_load_by_peer,
+                            relay_reservation_backoff: &mut relay_reservation_backoff,
                                     relay_reservations: &mut relay_reservations,
                             accepted_relay_reservations: &mut accepted_relay_reservations,
                             active_relay_peer: &mut active_relay_peer,
@@ -6016,6 +6064,7 @@ async fn run_node(
                                         if !relay_reservations.contains(&peer_id)
                                             && relay_reservations.len() < relay_client_reservation_limit()
                                             && relay_can_accept_reservation(&peer_id, &relay_load_by_peer, unix_time())
+                                            && relay_reservation_retry_allowed(&peer_id, &relay_reservation_backoff, unix_time())
                                         {
                                             match swarm.listen_on(relay_address.with(Protocol::P2pCircuit)) {
                                                 Ok(listener_id) => {
@@ -6166,6 +6215,7 @@ async fn run_node(
                         } else {
                             relay_reservations.insert(relay_peer_id);
                             accepted_relay_reservations.insert(relay_peer_id);
+                            relay_reservation_backoff.remove(&relay_peer_id);
                             info!(%relay_peer_id, "Circuit Relay v2 reservation accepted");
 
                             if let Err(error) = refresh_relay_topology(
@@ -6245,7 +6295,18 @@ async fn run_node(
                         if let Some(relay_peer_id) = relay_reservation_listeners.remove(&listener_id) {
                             relay_reservations.remove(&relay_peer_id);
                             accepted_relay_reservations.remove(&relay_peer_id);
-                            warn!(%relay_peer_id, ?reason, ?addresses, "Circuit Relay v2 listener closed; recovery scheduled");
+                            let retry_after_secs = record_relay_reservation_failure(
+                                &mut relay_reservation_backoff,
+                                relay_peer_id,
+                                unix_time(),
+                            );
+                            warn!(
+                                %relay_peer_id,
+                                ?reason,
+                                ?addresses,
+                                retry_after_secs,
+                                "Circuit Relay v2 reservation failed; backing off this relay while alternatives remain eligible"
+                            );
                             if let Err(error) = refresh_relay_topology(
                                 RelayTopologyContext {
                                     accepted: &accepted_relay_reservations,
@@ -9142,6 +9203,36 @@ mod tests {
         assert!(relay_can_accept_reservation(&available, &loads, 1_000));
         assert!(relay_can_accept_reservation(&stale, &loads, 1_000));
         assert!(relay_can_accept_reservation(&libp2p::PeerId::random(), &loads, 1_000));
+    }
+
+    #[test]
+    fn rejected_relay_reservations_use_exponential_peer_specific_backoff() {
+        let relay_a = libp2p::PeerId::random();
+        let relay_b = libp2p::PeerId::random();
+        let mut backoff = HashMap::<libp2p::PeerId, RelayReservationRetry>::new();
+
+        assert!(relay_reservation_retry_allowed(&relay_a, &backoff, 100));
+        let first_delay = record_relay_reservation_failure(&mut backoff, relay_a, 100);
+        assert_eq!(first_delay, 60);
+        assert!(!relay_reservation_retry_allowed(&relay_a, &backoff, 159));
+        assert!(relay_reservation_retry_allowed(&relay_a, &backoff, 160));
+
+        let second_delay = record_relay_reservation_failure(&mut backoff, relay_a, 160);
+        assert_eq!(second_delay, 120);
+        assert!(!relay_reservation_retry_allowed(&relay_a, &backoff, 279));
+        assert!(relay_reservation_retry_allowed(&relay_a, &backoff, 280));
+
+        // A saturated relay does not block a distinct candidate.
+        assert!(relay_reservation_retry_allowed(&relay_b, &backoff, 160));
+
+        let mut delay = second_delay;
+        for _ in 0..8 {
+            delay = record_relay_reservation_failure(&mut backoff, relay_a, 1_000);
+        }
+        assert_eq!(delay, RELAY_RESERVATION_RETRY_MAX_SECS);
+        assert!(!relay_reservation_retry_allowed(&relay_a, &backoff, 1_000));
+        backoff.remove(&relay_a);
+        assert!(relay_reservation_retry_allowed(&relay_a, &backoff, 1_000));
     }
 
     #[test]
