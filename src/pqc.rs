@@ -22,6 +22,9 @@ use crate::{crypto::TransferKey, transfer::FileOffer};
 
 pub const PQC_KEY_CAPABILITY_PREFIX: &str = "pqc-hybrid-x25519-mlkem768-v1:";
 pub const MAX_RECIPIENT_ENVELOPES: usize = 16;
+/// Bound the base64-encoded JSON envelope list before decoding or parsing it.
+pub const MAX_ENCODED_RECIPIENT_ENVELOPES_LEN: usize = 48 * 1024;
+const MAX_PQC_ANNOUNCEMENT_CAPABILITY_LEN: usize = 4_096;
 const IDENTITY_FILE: &str = "pqc-hybrid-identity-v1.key";
 const IDENTITY_FILE_LEN: usize = 96;
 const ML_KEM_768_PUBLIC_KEY_LEN: usize = 1_184;
@@ -68,6 +71,9 @@ impl PqcPublicBundle {
     }
 
     pub fn from_announcement_capability(value: &str) -> Result<Self> {
+        if value.len() > MAX_PQC_ANNOUNCEMENT_CAPABILITY_LEN {
+            bail!("hybrid PQC peer capability exceeds its size limit");
+        }
         let encoded = value.strip_prefix(PQC_KEY_CAPABILITY_PREFIX)
             .context("peer announcement does not contain a supported PQC capability")?;
         let (x25519_b64, ml_kem_b64) = encoded.split_once('.')
@@ -423,6 +429,9 @@ pub fn encode_recipient_envelopes(envelopes: &[RecipientKeyEnvelope]) -> Result<
 }
 
 pub fn decode_recipient_envelopes(encoded: &str) -> Result<Vec<RecipientKeyEnvelope>> {
+    if encoded.len() > MAX_ENCODED_RECIPIENT_ENVELOPES_LEN {
+        bail!("P2P v4 recipient envelope list exceeds its encoded size limit");
+    }
     let bytes = STANDARD.decode(encoded)
         .context("invalid recipient-specific PQC envelope-list encoding")?;
     let envelopes: Vec<RecipientKeyEnvelope> = serde_json::from_slice(&bytes)
