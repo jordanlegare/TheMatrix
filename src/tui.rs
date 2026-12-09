@@ -1942,6 +1942,9 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
                 .block(Block::default().borders(Borders::ALL).title("Browse swarm · manual downloads")), area);
         }
         Tab::Network => {
+            let relay_directory_records = app.dht.as_ref()
+                .map(DhtHandle::relay_directory_records)
+                .unwrap_or_default();
             let mut lines = vec![
                 Line::from(format!("P2P worker: {}", if app.dht.is_some() { "running" } else { "offline" })),
                 Line::from(format!("Local Peer ID: {}", app.dht.as_ref().map(DhtHandle::local_peer_id).unwrap_or("not started"))),
@@ -1950,9 +1953,22 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
                 Line::from(format!("Local advertised bootstrap address: {}", if app.local_bootstrap_address.is_empty() { "(not available yet)" } else { &app.local_bootstrap_address })),
                 Line::from(format!("Bootstrap address to add: {}", app.bootstrap_address)),
                 Line::from(format!("Relay server: {}", app.dht.as_ref().map(DhtHandle::is_relay_server_enabled).map(|enabled| if enabled { "enabled" } else { "disabled" }).unwrap_or("not started"))),
+                Line::from(format!("Verified distributed relay directory: {} relay peer(s)", relay_directory_records.len())),
                 Line::from(format!("Selected peer: {}", app.selected_peer)),
                 Line::from(""),
             ];
+            for record in relay_directory_records.iter().take(200) {
+                let direct = record.addresses.iter()
+                    .filter(|address| !address.contains("/p2p-circuit/"))
+                    .count();
+                let circuits = record.addresses.len().saturating_sub(direct);
+                lines.push(Line::from(format!(
+                    "Relay: {} · {} · direct {direct} / circuit {circuits} · lease {}",
+                    record.peer_id,
+                    record.matrix_user_id,
+                    record.expires_at,
+                )));
+            }
             for (user, peer) in sorted_room_peers(&app.room_peers).into_iter().take(200) {
                 lines.push(Line::from(format!("{} · {} · {}", peer_status(app, &peer), peer, user)));
                 if let Some(caps) = app.capabilities.get(&peer)
