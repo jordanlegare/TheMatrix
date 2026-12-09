@@ -1030,7 +1030,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             state.busy = false;
             state.room_transition_pending = false;
             if state.shutting_down {
-                return shutdown_task(state.matrix.clone(), state.dht.clone());
+                return shutdown_task(state.matrix.clone(), state.dht.clone(), state.torrent_manager.clone());
             }
             match result {
                 Ok(room_id) => {
@@ -1073,7 +1073,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             state.busy = false;
             state.room_transition_pending = false;
             if state.shutting_down {
-                return shutdown_task(state.matrix.clone(), state.dht.clone());
+                return shutdown_task(state.matrix.clone(), state.dht.clone(), state.torrent_manager.clone());
             }
             match result {
                 Ok(()) => {
@@ -1183,7 +1183,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                         None
                     }
                 };
-                return shutdown_task(state.matrix.clone(), dht);
+                return shutdown_task(state.matrix.clone(), dht, state.torrent_manager.clone());
             }
             match result {
                 Ok(handle) => {
