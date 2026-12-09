@@ -1257,6 +1257,20 @@ fn schedule_fallback_ack_retry(
     });
 }
 
+fn unwrap_v4_offer_for_local_device(
+    offer: &mut FileOffer,
+    identity: &PqcIdentity,
+    local_peer_id: &str,
+) -> Result<()> {
+    if offer.protocol_version != 4 {
+        return Ok(());
+    }
+    let (file_key, capability) = identity.unlock_offer(offer, local_peer_id)
+        .context("could not unwrap this device's hybrid PQC file-key envelope")?;
+    offer.capability_b64 = pqc::encode_local_secrets(&file_key, &capability);
+    Ok(())
+}
+
 fn should_defer_to_matrix_fallback(
     transfer_id: &str,
     pending_fallback_ids: &HashMap<String, PendingMatrixFallback>,
@@ -4001,7 +4015,15 @@ async fn run_node(
                             },
                         );
                     }
-                    Command::DiscoverProviders { offer } => {
+                    Command::DiscoverProviders { mut offer } => {
+                        if let Err(error) = unwrap_v4_offer_for_local_device(
+                            &mut offer,
+                            pqc_identity.as_ref(),
+                            &swarm.local_peer_id().to_string(),
+                        ).context("refused PQC provider discovery for a device without a valid recipient envelope") {
+                            warn!(%error, transfer_id = %offer.transfer_id, "cannot use this v4 offer on the local device");
+                            continue;
+                        }
                         provider_peers_tx.send_modify(|snapshot| {
                             snapshot.remove(&offer.transfer_id);
                         });
@@ -4158,38 +4180,32 @@ async fn run_node(
                         // The room-visible v4 offer contains only recipient-specific
                         // hybrid envelopes. Unwrap this device's envelope before any
                         // download work; never fall back to a legacy shared-key path.
-                        if offer.protocol_version == 4 {
-                            let local_peer_id = swarm.local_peer_id().to_string();
-                            match pqc_identity.unlock_offer(&offer, &local_peer_id) {
-                                Ok((file_key, capability)) => {
-                                    offer.capability_b64 =
-                                        pqc::encode_local_secrets(&file_key, &capability);
-                                }
-                                Err(error) => {
-                                    warn!(
-                                        transfer_id = %offer.transfer_id,
-                                        local_peer_id = %local_peer_id,
-                                        %error,
-                                        "refused P2P v4 offer because no valid recipient envelope exists for this device"
-                                    );
-                                    let _ = transfer_updates.send(transfer::TransferProgress {
-                                        transfer_id: offer.transfer_id.clone(),
-                                        origin_room_id: offer.origin_room_id.clone(),
-                                        filename: offer.filename.clone(),
-                                        direction: transfer::TransferDirection::Incoming,
-                                        phase: transfer::TransferPhase::Failed,
-                                        completed_bytes: 0,
-                                        total_bytes: offer.total_bytes,
-                                        provider_count: None,
-                                        sha256: Some(offer.sha256.clone()),
-                                    });
-                                    let _ = download_updates.send(format!(
-                                        "Cannot download {}: this device has no valid hybrid PQC key envelope for the selected room.",
-                                        offer.filename
-                                    ));
-                                    continue;
-                                }
-                            }
+                        if let Err(error) = unwrap_v4_offer_for_local_device(
+                            &mut offer,
+                            pqc_identity.as_ref(),
+                            &swarm.local_peer_id().to_string(),
+                        ) {
+                            warn!(
+                                transfer_id = %offer.transfer_id,
+                                %error,
+                                "refused P2P v4 offer because no valid recipient envelope exists for this device"
+                            );
+                            let _ = transfer_updates.send(transfer::TransferProgress {
+                                transfer_id: offer.transfer_id.clone(),
+                                origin_room_id: offer.origin_room_id.clone(),
+                                filename: offer.filename.clone(),
+                                direction: transfer::TransferDirection::Incoming,
+                                phase: transfer::TransferPhase::Failed,
+                                completed_bytes: 0,
+                                total_bytes: offer.total_bytes,
+                                provider_count: None,
+                                sha256: Some(offer.sha256.clone()),
+                            });
+                            let _ = download_updates.send(format!(
+                                "Cannot download {}: this device has no valid hybrid PQC key envelope for the selected room.",
+                                offer.filename
+                            ));
+                            continue;
                         }
                         provider_peers_tx.send_modify(|snapshot| {
                             snapshot.remove(&offer.transfer_id);
