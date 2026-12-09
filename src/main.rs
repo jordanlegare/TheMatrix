@@ -11,6 +11,7 @@ mod matrix;
 pub mod peer_manager;
 mod pqc;
 mod provider_store;
+mod relay_directory;
 mod resume_store;
 mod transfer;
 mod torrent;
