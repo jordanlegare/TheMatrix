@@ -83,7 +83,7 @@ impl PqcPublicBundle {
         // Parse and validate the public key before persisting it as an authorized
         // room peer capability. This also rejects malformed encodings early.
         let encoded_key: ml_kem::kem::Key<EncapsulationKey768> =
-            ml_kem::kem::Key::try_from(ml_kem_public.as_slice())
+            ml_kem::kem::Key::<EncapsulationKey768>::try_from(ml_kem_public.as_slice())
                 .context("invalid ML-KEM-768 public-key length")?;
         let _ = EncapsulationKey768::new(&encoded_key)
             .map_err(|_| anyhow::anyhow!("invalid ML-KEM-768 public key"))?;
@@ -207,7 +207,7 @@ impl PqcIdentity {
         let kem_ciphertext_bytes = STANDARD.decode(&envelope.ml_kem_ciphertext_b64)
             .context("invalid ML-KEM-768 ciphertext encoding")?;
         let kem_ciphertext: ml_kem::Ciphertext<MlKem768> =
-            ml_kem::Ciphertext::try_from(kem_ciphertext_bytes.as_slice())
+            ml_kem::Ciphertext::<MlKem768>::try_from(kem_ciphertext_bytes.as_slice())
                 .context("ML-KEM-768 ciphertext has an invalid length")?;
         let kem_shared = self.ml_kem.decapsulate(&kem_ciphertext);
 
@@ -336,7 +336,7 @@ pub fn create_recipient_envelope(
         bail!("recipient ML-KEM-768 public key has an invalid length");
     }
     let encoded_key: ml_kem::kem::Key<EncapsulationKey768> =
-        ml_kem::kem::Key::try_from(recipient.ml_kem_public.as_slice())
+        ml_kem::kem::Key::<EncapsulationKey768>::try_from(recipient.ml_kem_public.as_slice())
             .context("recipient ML-KEM-768 public key has an invalid encoding")?;
     let kem_public = EncapsulationKey768::new(&encoded_key)
         .map_err(|_| anyhow::anyhow!("recipient ML-KEM-768 public key failed validation"))?;
@@ -585,7 +585,8 @@ mod tests {
         let envelope = create_recipient_envelope(
             &ctx, &recipient.public_bundle(), &[3_u8; 32], &[4_u8; 32],
         ).expect("create envelope");
-        let wrong_peer = context("pqc-context-bound", &libp2p::PeerId::random().to_string());
+        let wrong_peer_id = libp2p::PeerId::random().to_string();
+        let wrong_peer = context("pqc-context-bound", &wrong_peer_id);
         assert!(recipient.open_envelope(&wrong_peer, &envelope).is_err());
         let wrong_file = context("different-transfer", &peer_id);
         assert!(recipient.open_envelope(&wrong_file, &envelope).is_err());
