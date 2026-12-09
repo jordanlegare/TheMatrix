@@ -93,9 +93,12 @@ const IDENTIFY_PROTOCOL: &str = "/thematrix/1.0.0";
 const MAX_LOOKUP_RETRIES: u8 = 20;
 // Keep each wire response bounded for compatibility with existing providers.
 const MAX_BATCH_CHUNKS: u32 = 4;
-// Every discovered provider can contribute at once. Faster providers may pipeline
-// more batches, but per-provider concurrency remains bounded to protect resources.
-const MAX_PROVIDER_IN_FLIGHT_REQUESTS: usize = 8;
+// A single 96 KiB request is too small to hide normal Internet RTT. Start with
+// four batches, then add one slot after every successful batch so a low first
+// sample cannot permanently pin a fast provider at one request. The 64-request
+// ceiling bounds each provider to roughly 6 MiB of in-flight chunk payload.
+const INITIAL_PROVIDER_IN_FLIGHT_REQUESTS: usize = 4;
+const MAX_PROVIDER_IN_FLIGHT_REQUESTS: usize = 64;
 const PROVIDER_THROUGHPUT_EWMA_ALPHA: f64 = 0.35;
 const PROVIDER_TARGET_BUFFER_SECS: f64 = 0.25;
 const FILE_TRANSFER_PROTOCOL_V2: &str = "/thematrix/file-transfer/2";
@@ -6958,7 +6961,11 @@ async fn run_node(
                                             Ok(complete) => {
                                                 if let Some(state) = downloads.get_mut(&pending.transfer_id) {
                                                     let transferred_bytes = response.chunks.iter()
-                                                        .map(|chunk| chunk.ciphertext_b64.len() as u64)
+                                                        .filter_map(|chunk| {
+                                                            transfer::p2p_chunk_bounds(&state.offer, chunk.index)
+                                                                .ok()
+                                                                .map(|(_, encrypted_len, _)| encrypted_len as u64)
+                                                        })
                                                         .sum::<u64>();
                                                     record_provider_throughput(
                                                         &mut state.provider_throughput,
@@ -7444,19 +7451,30 @@ fn adaptive_provider_request_limits(
     }.max(1.0);
 
     providers.iter().map(|provider| {
-        let Some(performance) = throughput.get(provider)
-            .filter(|sample| sample.samples > 0 && sample.ewma_bytes_per_second.is_finite())
-        else {
-            return (*provider, 1);
+        let Some(performance) = throughput.get(provider) else {
+            // Do not begin at one request: that measures RTT as though it were
+            // provider capacity and can create a self-reinforcing low-rate window.
+            return (*provider, INITIAL_PROVIDER_IN_FLIGHT_REQUESTS);
         };
+
+        // Each successful batch opens one more slot. This additive ramp is
+        // deliberately independent of the per-request rate estimate: request
+        // completion time includes RTT, so using that estimate as the sole
+        // controller deadlocks a single-provider transfer at one batch in flight.
+        let ramp_window = INITIAL_PROVIDER_IN_FLIGHT_REQUESTS
+            .saturating_add(performance.samples.min(
+                (MAX_PROVIDER_IN_FLIGHT_REQUESTS - INITIAL_PROVIDER_IN_FLIGHT_REQUESTS) as u32,
+            ) as usize)
+            .min(MAX_PROVIDER_IN_FLIGHT_REQUESTS);
+
         let rate = performance.ewma_bytes_per_second.max(0.0);
-        if rate == 0.0 {
-            return (*provider, 1);
+        if rate == 0.0 || !rate.is_finite() {
+            return (*provider, ramp_window);
         }
 
-        // Relative speed rewards providers above the swarm median. The absolute
-        // bandwidth-delay target also pipelines a fast sole provider or a swarm
-        // whose providers are similarly fast.
+        // Keep the existing relative-provider and bandwidth-delay heuristics as
+        // accelerators for providers which demonstrate high throughput. They can
+        // raise the ramped window, but a low per-request sample can never lower it.
         let relative_rate = rate / median_rate;
         let relative_limit = if relative_rate < 1.5 {
             1
@@ -7469,7 +7487,10 @@ fn adaptive_provider_request_limits(
             .max(1.0) as usize;
         (
             *provider,
-            relative_limit.max(bandwidth_limit).clamp(1, MAX_PROVIDER_IN_FLIGHT_REQUESTS),
+            ramp_window
+                .max(relative_limit)
+                .max(bandwidth_limit)
+                .clamp(INITIAL_PROVIDER_IN_FLIGHT_REQUESTS, MAX_PROVIDER_IN_FLIGHT_REQUESTS),
         )
     }).collect()
 }
@@ -10362,7 +10383,7 @@ mod tests {
             .collect::<Vec<_>>();
         let active_by_provider = providers.iter()
             .take(8)
-            .map(|peer| (*peer, 1_usize))
+            .map(|peer| (*peer, INITIAL_PROVIDER_IN_FLIGHT_REQUESTS))
             .collect::<HashMap<_, _>>();
 
         // The ninth peer remains eligible even while eight other seeders are
@@ -10407,9 +10428,67 @@ mod tests {
         let fast_rate = throughput.get(&fast).expect("fast provider sample");
         assert!((fast_rate.ewma_bytes_per_second - 6_600_000.0).abs() < 1.0);
         let limits = adaptive_provider_request_limits(&providers, &throughput);
-        assert_eq!(limits.get(&fast), Some(&MAX_PROVIDER_IN_FLIGHT_REQUESTS));
-        assert_eq!(limits.get(&slow), Some(&1));
+        assert_eq!(limits.get(&fast), Some(&17));
+        // A slow-looking first sample still gets the startup window and ramps
+        // instead of being pinned to a single request by its RTT.
+        assert_eq!(limits.get(&slow), Some(&(INITIAL_PROVIDER_IN_FLIGHT_REQUESTS + 1)));
         assert!(!limits.contains_key(&libp2p::PeerId::random()));
+    }
+
+    #[test]
+    fn single_provider_request_window_ramps_past_rtt_limited_samples() {
+        let provider = libp2p::PeerId::random();
+        let providers = vec![provider];
+        let mut throughput = HashMap::new();
+
+        // A 96 KiB batch that takes 600 ms looks like only 160 KiB/s when
+        // measured in isolation, even if the link is simply waiting on RTT.
+        let one_batch = (transfer::CHUNK_SIZE * MAX_BATCH_CHUNKS as usize) as u64;
+        let request_elapsed = Duration::from_millis(600);
+
+        assert_eq!(
+            adaptive_provider_request_limits(&providers, &throughput).get(&provider),
+            Some(&INITIAL_PROVIDER_IN_FLIGHT_REQUESTS),
+        );
+
+        record_provider_throughput(
+            &mut throughput,
+            provider,
+            one_batch,
+            request_elapsed,
+        );
+        assert_eq!(
+            adaptive_provider_request_limits(&providers, &throughput).get(&provider),
+            Some(&(INITIAL_PROVIDER_IN_FLIGHT_REQUESTS + 1)),
+        );
+
+        for _ in 1..8 {
+            record_provider_throughput(
+                &mut throughput,
+                provider,
+                one_batch,
+                request_elapsed,
+            );
+        }
+        assert_eq!(
+            adaptive_provider_request_limits(&providers, &throughput).get(&provider),
+            Some(&(INITIAL_PROVIDER_IN_FLIGHT_REQUESTS + 8)),
+            "successive batches must grow the window even when isolated samples stay low",
+        );
+
+        for _ in 8..100 {
+            record_provider_throughput(
+                &mut throughput,
+                provider,
+                one_batch,
+                request_elapsed,
+            );
+        }
+        assert_eq!(
+            adaptive_provider_request_limits(&providers, &throughput).get(&provider),
+            Some(&MAX_PROVIDER_IN_FLIGHT_REQUESTS),
+            "the additive ramp must remain bounded by the per-provider safety ceiling",
+        );
     }
 
     type TestFileTransfer = request_response::json::Behaviour<FileRequest, FileResponse>;
