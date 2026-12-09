@@ -407,6 +407,7 @@ fn unix_time() -> Result<u64> {
 mod tests {
     use super::{
         create_announcement, create_announcement_with_relay_load,
+        create_announcement_with_pqc_and_relay_load,
         verify_announcement_details, AnnouncementKind, RelayLoad,
         SignedAnnouncement, ANNOUNCEMENT_PREFIX, ANNOUNCEMENT_TTL_SECS,
         STANDARD, SUPPORTED_CAPABILITIES,
@@ -414,6 +415,38 @@ mod tests {
     use base64::Engine as _;
     use libp2p::identity::Keypair;
 
+
+    #[test]
+    fn hybrid_pqc_public_keys_are_carried_by_the_existing_signed_peer_announcement() {
+        let identity = Keypair::generate_ed25519();
+        let peer_id = identity.public().to_peer_id();
+        let address = format!("/ip4/203.0.113.18/tcp/4001/p2p/{peer_id}");
+        let pqc_identity = crate::pqc::PqcIdentity::generate()
+            .expect("generate hybrid PQC identity");
+        let pqc_capability = pqc_identity.announcement_capability();
+        let announcement = create_announcement_with_pqc_and_relay_load(
+            &identity,
+            "@alice:example.org",
+            "announce",
+            vec![address],
+            false,
+            None,
+            Some(&pqc_capability),
+        ).expect("create signed hybrid PQC announcement");
+
+        let verified = verify_announcement_details(&announcement, "@alice:example.org")
+            .expect("verify signed announcement");
+        assert!(verified.capabilities.contains(&pqc_capability));
+        assert_eq!(
+            crate::pqc::PqcPublicBundle::from_announcement_capabilities(&verified.capabilities)
+                .expect("parse signed hybrid PQC bundle"),
+            pqc_identity.public_bundle(),
+        );
+        assert!(
+            verify_announcement_details(&announcement, "@mallory:example.org").is_none(),
+            "PQC public keys must remain bound to the real Matrix event sender",
+        );
+    }
 
     #[test]
     fn capability_negotiation_intersects_supported_features_and_ignores_unknowns() {
