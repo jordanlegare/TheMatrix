@@ -12,6 +12,22 @@ const VERSION: u8 = 1;
 pub const ANNOUNCEMENT_TTL_SECS: u64 = 15 * 60;
 const MAX_CLOCK_SKEW_SECS: u64 = 60;
 
+fn is_zero(value: &u64) -> bool { *value == 0 }
+
+fn unix_sequence() -> Result<u64> {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH)
+        .context("system clock is before Unix epoch")?.as_nanos();
+    u64::try_from(nanos).context("Unix epoch nanosecond sequence exceeds u64")
+}
+
+/// Extract the persistent per-announcement revision token. The signed payload
+/// authenticates this value; old v1 announcements return zero.
+pub fn announcement_sequence(body: &str) -> Option<u64> {
+    let json = body.strip_prefix(ANNOUNCEMENT_PREFIX)?;
+    let envelope: SignedAnnouncement = serde_json::from_str(json).ok()?;
+    Some(envelope.payload.sequence)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AnnouncementPayload {
     protocol: String,
@@ -24,6 +40,10 @@ struct AnnouncementPayload {
     capabilities: Vec<String>,
     issued_at: u64,
     expires_at: u64,
+    /// Durable origin-generated revision token (Unix epoch nanoseconds). Older
+    /// signed v1 announcements omit this field and deserialize as zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    sequence: u64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -198,6 +218,7 @@ pub fn create_announcement_with_pqc_and_relay_load(
         capabilities,
         issued_at: now,
         expires_at: now.saturating_add(ANNOUNCEMENT_TTL_SECS),
+        sequence: unix_sequence()?,
     };
     let bytes = serde_json::to_vec(&payload).context("could not serialize peer announcement")?;
     let signature = identity.sign(&bytes).context("could not sign peer announcement")?;
