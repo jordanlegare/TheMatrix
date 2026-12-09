@@ -825,12 +825,10 @@ impl MatrixController {
         if tracker.room_id.as_deref() != Some(room_id.as_str()) {
             bail!("PQC recipient discovery is not synchronized with the selected Matrix room");
         }
-        let own_user_id = self.client.user_id().map(|user| user.to_string());
         let mut recipients = Vec::new();
         for user_id in &tracker.joined_users {
-            if own_user_id.as_deref() == Some(user_id.as_str()) {
-                continue;
-            }
+            // A Matrix account may have multiple TheMatrix devices. Exclude
+            // only this local Peer ID, not every peer associated with our user.
             let peer_ids = tracker.peer_ids_by_user.get(user_id)
                 .filter(|peers| !peers.is_empty())
                 .with_context(|| format!(
