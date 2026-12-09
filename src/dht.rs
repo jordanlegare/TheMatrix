@@ -3528,6 +3528,12 @@ async fn run_node(
                     }
                     Command::RequestMatrixFallback { offer } => {
                         let transfer_id = offer.transfer_id.clone();
+                        if offer.protocol_version == 4 {
+                            let _ = download_updates.send(format!(
+                                "P2P v4 transfer {transfer_id} requires its hybrid PQC P2P path and cannot fall back to a shared-key Matrix transfer."
+                            ));
+                            continue;
+                        }
                         if completed_transfer_ids.contains(&transfer_id)
                             || fallback_pending_ids.contains_key(&transfer_id)
                             || !matrix.as_ref().map(|controller| controller.auto_download_enabled()).unwrap_or(offline_auto_download)
