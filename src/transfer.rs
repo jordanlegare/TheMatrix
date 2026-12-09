@@ -25,10 +25,12 @@ use crate::{
         generate_transfer_material, nonce_for, validate_size,
     },
     dht::DhtHandle,
+    pqc::{self, PqcPublicBundle},
 };
 
 pub const PACKET_PREFIX: &str = "THEMATRIX/2 ";
 pub const V3_PACKET_PREFIX: &str = "THEMATRIX/3 ";
+pub const V4_PACKET_PREFIX: &str = "THEMATRIX/4 ";
 pub const LEGACY_PACKET_PREFIX: &str = "THEMATRIX/1 ";
 pub const CHUNK_SIZE: usize = 24 * 1024;
 /// Bound resume bitmap and per-transfer metadata memory to a few MiB.
@@ -148,12 +150,16 @@ pub async fn create_downloaded_provider_snapshot(
             output.write_all(&plaintext).await
                 .context("could not write encrypted v2 provider snapshot")?;
         }
-        3 => {
-            // v3 chunks are independently authenticated, so they can be
+        3 | 4 => {
+            // v3/v4 chunks are independently authenticated, so they can be
             // reconstructed one at a time without allocating the whole file.
             let mut source = tokio::fs::File::open(plaintext_path).await
-                .context("could not open completed v3 download for seeding")?;
-            let key = decode_key(&offer.key_b64)?;
+                .context("could not open completed streaming download for seeding")?;
+            let key = if offer.protocol_version == 4 {
+                pqc::file_key_from_offer(offer)?
+            } else {
+                decode_key(&offer.key_b64)?
+            };
             let prefix_bytes = STANDARD.decode(&offer.nonce_b64)?;
             let nonce_prefix: [u8; 4] = prefix_bytes
                 .try_into()
@@ -390,6 +396,19 @@ pub enum WirePacket {
         nonce_prefix_b64: String,
         p2p: bool,
         capability_b64: String,
+    },
+    /// Protocol v4 omits the shared AES key and global capability. It carries
+    /// a separate X25519 + ML-KEM-768 encrypted envelope for each room peer.
+    ManifestV4 {
+        transfer_id: String,
+        filename: String,
+        total_bytes: u64,
+        encrypted_bytes: u64,
+        total_chunks: u32,
+        chunk_size: u32,
+        sha256: String,
+        nonce_prefix_b64: String,
+        recipient_envelopes: Vec<pqc::RecipientKeyEnvelope>,
     },
     Chunk {
         transfer_id: String,
@@ -945,6 +964,38 @@ impl PacketReceiver {
 fn default_file_offer_version() -> u8 { 2 }
 
 pub fn parse_p2p_offer(body: &str) -> Option<FileOffer> {
+    if let Some(json) = body.strip_prefix(V4_PACKET_PREFIX) {
+        let packet = serde_json::from_str::<WirePacket>(json).ok()?;
+        let offer = match packet {
+            WirePacket::ManifestV4 {
+                transfer_id,
+                filename,
+                total_bytes,
+                encrypted_bytes,
+                total_chunks,
+                chunk_size,
+                sha256,
+                nonce_prefix_b64,
+                recipient_envelopes,
+            } if chunk_size as usize == CHUNK_SIZE => FileOffer {
+                protocol_version: 4,
+                transfer_id,
+                origin_room_id: None,
+                filename,
+                total_bytes,
+                encrypted_bytes,
+                total_chunks,
+                sha256,
+                key_b64: pqc::encode_recipient_envelopes(&recipient_envelopes).ok()?,
+                nonce_b64: nonce_prefix_b64,
+                capability_b64: String::new(),
+            },
+            _ => return None,
+        };
+        validate_file_offer(&offer).ok()?;
+        return Some(offer);
+    }
+
     if let Some(json) = body.strip_prefix(V3_PACKET_PREFIX) {
         let packet = serde_json::from_str::<WirePacket>(json).ok()?;
         let offer = match packet {
@@ -998,6 +1049,12 @@ pub fn parse_p2p_offer(body: &str) -> Option<FileOffer> {
 }
 
 pub fn file_manifest(body: &str) -> Option<(String, u64)> {
+    if let Some(json) = body.strip_prefix(V4_PACKET_PREFIX)
+        && let WirePacket::ManifestV4 { filename, total_bytes, .. } =
+            serde_json::from_str::<WirePacket>(json).ok()?
+    {
+        return Some((filename, total_bytes));
+    }
     if let Some(json) = body.strip_prefix(V3_PACKET_PREFIX)
         && let WirePacket::ManifestV3 { filename, total_bytes, .. } =
             serde_json::from_str::<WirePacket>(json).ok()?
@@ -1123,21 +1180,29 @@ pub fn validate_file_offer(offer: &FileOffer) -> Result<()> {
         .context("P2P file size does not fit this platform")?;
     match offer.protocol_version {
         2 => validate_p2p_manifest(offer.total_bytes, offer.encrypted_bytes, offer.total_chunks)?,
-        3 => validate_p2p_manifest_v3(offer.total_bytes, offer.encrypted_bytes, offer.total_chunks)?,
+        3 | 4 => validate_p2p_manifest_v3(offer.total_bytes, offer.encrypted_bytes, offer.total_chunks)?,
         version => bail!("unsupported P2P transfer protocol version {version}"),
     }
     if offer.sha256.len() != 64 || !offer.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         bail!("file offer contains an invalid SHA-256 digest");
     }
-    let _ = decode_key(&offer.key_b64)?;
+    if offer.protocol_version == 4 {
+        pqc::decode_recipient_envelopes(&offer.key_b64)?;
+        let local_secrets = STANDARD.decode(&offer.capability_b64)?;
+        if !local_secrets.is_empty() && local_secrets.len() != 64 {
+            bail!("locally unwrapped P2P v4 secrets must contain exactly 64 bytes");
+        }
+    } else {
+        let _ = decode_key(&offer.key_b64)?;
+        let capability = STANDARD.decode(&offer.capability_b64)?;
+        if capability.len() != 32 {
+            bail!("P2P transfer capability must be exactly 32 bytes");
+        }
+    }
     let nonce = STANDARD.decode(&offer.nonce_b64)?;
-    let expected_nonce_len = if offer.protocol_version == 3 { 4 } else { 12 };
+    let expected_nonce_len = if offer.protocol_version == 2 { 12 } else { 4 };
     if nonce.len() != expected_nonce_len {
         bail!("P2P nonce material has an invalid length for its protocol version");
-    }
-    let capability = STANDARD.decode(&offer.capability_b64)?;
-    if capability.len() != 32 {
-        bail!("P2P transfer capability must be exactly 32 bytes");
     }
     Ok(())
 }
@@ -1168,7 +1233,7 @@ pub fn p2p_chunk_bounds(offer: &FileOffer, index: u32) -> Result<(u64, usize, us
         let encrypted_len = expected_chunk_len(offer.encrypted_bytes, index as usize)?;
         return Ok((offset, encrypted_len, encrypted_len));
     }
-    if offer.protocol_version != 3 {
+    if !matches!(offer.protocol_version, 3 | 4) {
         bail!("unsupported P2P transfer protocol version {}", offer.protocol_version);
     }
     let plain_offset = (index as u64).checked_mul(CHUNK_SIZE as u64)
@@ -1181,8 +1246,8 @@ pub fn p2p_chunk_bounds(offer: &FileOffer, index: u32) -> Result<(u64, usize, us
 }
 
 pub fn decrypt_p2p_chunk(offer: &FileOffer, index: u32, ciphertext: &[u8]) -> Result<Vec<u8>> {
-    if offer.protocol_version != 3 {
-        bail!("per-chunk decryption is only valid for P2P protocol v3");
+    if !matches!(offer.protocol_version, 3 | 4) {
+        bail!("per-chunk decryption is only valid for P2P protocol v3 or v4");
     }
     let (_, expected_encrypted, plaintext_len) = p2p_chunk_bounds(offer, index)?;
     if ciphertext.len() != expected_encrypted {
@@ -1191,7 +1256,11 @@ pub fn decrypt_p2p_chunk(offer: &FileOffer, index: u32, ciphertext: &[u8]) -> Re
     let prefix_bytes = STANDARD.decode(&offer.nonce_b64)?;
     let prefix: [u8; 4] = prefix_bytes.try_into()
         .map_err(|_| anyhow::anyhow!("P2P nonce prefix must be exactly four bytes"))?;
-    let key = decode_key(&offer.key_b64)?;
+    let key = if offer.protocol_version == 4 {
+        pqc::file_key_from_offer(offer)?
+    } else {
+        decode_key(&offer.key_b64)?
+    };
     let nonce = nonce_for(prefix, index as u64);
     let aad = aad_for_stream_chunk(
         &offer.transfer_id, offer.total_bytes, offer.total_chunks, &offer.sha256,
@@ -1381,6 +1450,7 @@ pub async fn send_file_p2p(
     file_path: &Path,
     data_dir: &Path,
     dht: &DhtHandle,
+    recipients: &[(String, PqcPublicBundle)],
     updates: &TransferUpdateHub,
 ) -> Result<String> {
     let metadata = tokio::fs::metadata(file_path).await
@@ -1429,13 +1499,36 @@ pub async fn send_file_p2p(
     }
     let digest = hex::encode(hasher.finalize());
 
+    if recipients.is_empty() || recipients.len() > pqc::MAX_RECIPIENT_ENVELOPES {
+        bail!(
+            "PQC file sharing requires between 1 and {} currently authorized recipient devices",
+            pqc::MAX_RECIPIENT_ENVELOPES,
+        );
+    }
     let (key, nonce_prefix) = generate_transfer_material()?;
     let mut capability = [0_u8; 32];
     rand::rngs::OsRng.try_fill_bytes(&mut capability)
-        .context("secure random source failed while creating P2P transfer capability")?;
+        .context("secure random source failed while creating recipient P2P capability")?;
 
+    let mut recipient_envelopes = Vec::with_capacity(recipients.len());
+    for (peer_id, public_bundle) in recipients {
+        let context = pqc::FileEnvelopeContext {
+            transfer_id: &transfer_id,
+            total_bytes,
+            total_chunks,
+            sha256: &digest,
+            recipient_peer_id: peer_id,
+        };
+        recipient_envelopes.push(pqc::create_recipient_envelope(
+            &context,
+            public_bundle,
+            &key.0,
+            &capability,
+        )?);
+    }
+    let envelope_list_b64 = pqc::encode_recipient_envelopes(&recipient_envelopes)?;
     let offer = FileOffer {
-        protocol_version: 3,
+        protocol_version: 4,
         transfer_id: transfer_id.clone(),
         origin_room_id: None,
         filename: filename.clone(),
@@ -1443,9 +1536,11 @@ pub async fn send_file_p2p(
         encrypted_bytes,
         total_chunks,
         sha256: digest.clone(),
-        key_b64: STANDARD.encode(key.0),
+        // v4 stores the public recipient-envelope list here. The AES file key
+        // and recipient capability are never put in the room-visible offer.
+        key_b64: envelope_list_b64,
         nonce_b64: STANDARD.encode(nonce_prefix),
-        capability_b64: STANDARD.encode(capability),
+        capability_b64: String::new(),
     };
     validate_file_offer(&offer)?;
 
@@ -1515,7 +1610,7 @@ pub async fn send_file_p2p(
     cleanup.disarm();
 
     register_provider_snapshot(dht, offer.clone(), &cache_path).await?;
-    let manifest = WirePacket::ManifestV3 {
+    let manifest = WirePacket::ManifestV4 {
         transfer_id: offer.transfer_id.clone(),
         filename: offer.filename.clone(),
         total_bytes: offer.total_bytes,
@@ -1523,12 +1618,10 @@ pub async fn send_file_p2p(
         total_chunks: offer.total_chunks,
         chunk_size: CHUNK_SIZE as u32,
         sha256: offer.sha256.clone(),
-        key_b64: offer.key_b64.clone(),
         nonce_prefix_b64: offer.nonce_b64.clone(),
-        p2p: true,
-        capability_b64: offer.capability_b64.clone(),
+        recipient_envelopes,
     };
-    send_packet_v3(&room, &manifest).await?;
+    send_packet_v4(&room, &manifest).await?;
     let _ = updates.send(TransferProgress {
         transfer_id: offer.transfer_id.clone(), filename: offer.filename.clone(),
         direction: TransferDirection::Outgoing, phase: TransferPhase::Offered,
@@ -1537,7 +1630,7 @@ pub async fn send_file_p2p(
         origin_room_id: None,
         sha256: None,
     });
-    info!(digest = %digest, total_bytes, encrypted_bytes, "published streaming P2P v3 manifest");
+    info!(digest = %digest, total_bytes, encrypted_bytes, recipients = recipients.len(), "published hybrid-PQC P2P v4 manifest");
     Ok(digest)
 }
 
@@ -1550,6 +1643,9 @@ pub async fn materialize_p2p_snapshot(
     snapshot: &Path,
 ) -> Result<PathBuf> {
     validate_file_offer(offer)?;
+    if offer.protocol_version == 4 {
+        bail!("P2P v4 uses recipient-specific hybrid PQC envelopes and cannot be downgraded to the shared-key Matrix fallback");
+    }
     if offer.total_bytes > MATRIX_MAX_FILE_SIZE as u64 {
         bail!("Matrix fallback supports files up to 512 MiB; this P2P offer is larger");
     }
@@ -1852,6 +1948,15 @@ async fn send_packet_v3(room: &matrix_sdk::room::Room, packet: &WirePacket) -> R
     room.send(RoomMessageEventContent::text_plain(body))
         .await
         .context("could not send encrypted Matrix P2P v3 manifest")?;
+    Ok(())
+}
+
+async fn send_packet_v4(room: &matrix_sdk::room::Room, packet: &WirePacket) -> Result<()> {
+    let json = serde_json::to_string(packet)?;
+    let body = format!("{V4_PACKET_PREFIX}{json}");
+    room.send(RoomMessageEventContent::text_plain(body))
+        .await
+        .context("could not send encrypted Matrix P2P v4 manifest")?;
     Ok(())
 }
 
