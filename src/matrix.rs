@@ -395,6 +395,7 @@ impl MatrixController {
         // first sync as well as invitations that arrive while the app is running.
         let invite_active_room = room_id.clone();
         let invite_updates = room_updates.clone();
+        let auto_join_invites = crate::config::current().matrix.auto_join_invites;
         let joining_invites = Arc::new(RwLock::new(HashSet::<String>::new()));
         let invite_joining_invites = joining_invites.clone();
         client.add_event_handler(
@@ -402,6 +403,7 @@ impl MatrixController {
                 let active_room = invite_active_room.clone();
                 let updates = invite_updates.clone();
                 let joining_invites = invite_joining_invites.clone();
+                let auto_join = auto_join_invites;
                 async move {
                     let Some(own_user_id) = client.user_id() else {
                         return;
@@ -409,6 +411,10 @@ impl MatrixController {
                     if event.state_key != own_user_id
                         || event.content.membership != MembershipState::Invite
                     {
+                        return;
+                    }
+                    if !auto_join {
+                        info!(room_id = %room.room_id(), "Matrix invitation left pending because matrix.auto_join_invites is disabled");
                         return;
                     }
 
