@@ -2068,9 +2068,10 @@ fn set_private_file_permissions(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        MemberPresence, RoomMemberInfo, RoomPeerTracker, parse_room_participant_list,
-        reconcile_room_peer_members, reconcile_room_peer_membership_event,
-        validate_room_members_authorized, record_room_peer_announcement,
+        MemberPresence, PqcPublicBundle, RoomMemberInfo, RoomPeerTracker,
+        parse_room_participant_list, reconcile_room_peer_members,
+        reconcile_room_peer_membership_event, record_room_peer_announcement,
+        select_pqc_recipients, validate_room_members_authorized,
     };
     use crate::discovery::{AnnouncementKind, VerifiedAnnouncement};
     use std::{collections::{HashMap, HashSet}, sync::{Arc, RwLock}};
