@@ -224,9 +224,11 @@ async fn run_torrent(
 ) {
     let mut completion = Box::pin(handle.wait_until_completed());
     let mut progress_tick = tokio::time::interval(TORRENT_PROGRESS_INTERVAL);
+    let cancellation = session.cancellation_token().clone();
     let completion_result = loop {
         tokio::select! {
-            result = &mut completion => break result,
+            result = &mut completion => break Some(result),
+            _ = cancellation.cancelled() => break None,
             _ = progress_tick.tick() => {
                 let stats = handle.stats();
                 update_job(&inner, &info_hash, |job| {
@@ -235,6 +237,13 @@ async fn run_torrent(
                 });
             }
         }
+    };
+    let Some(completion_result) = completion_result else {
+        update_job(&inner, &info_hash, |job| {
+            job.phase = TorrentPhase::Failed;
+            job.error = Some("BitTorrent session stopped before the download completed.".to_owned());
+        });
+        return;
     };
     if let Err(error) = completion_result {
         let _ = session.delete(TorrentIdOrHash::Id(handle.id()), false).await;
@@ -318,7 +327,7 @@ async fn collect_regular_files(root: &Path) -> Result<Vec<PathBuf>> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_torrent_file;
+    use super::{collect_regular_files, is_torrent_file};
     use std::path::Path;
 
     #[test]
@@ -327,5 +336,28 @@ mod tests {
         assert!(is_torrent_file(Path::new("EPISODE.TORRENT")));
         assert!(!is_torrent_file(Path::new("episode.torrent.txt")));
         assert!(!is_torrent_file(Path::new("episode.magnet")));
+    }
+
+    #[tokio::test]
+    async fn completed_payload_collection_recurses_and_skips_symlinks() {
+        let root = std::env::temp_dir().join(format!("thematrix-torrent-test-{}", uuid::Uuid::new_v4()));
+        let nested = root.join("season").join("episode");
+        tokio::fs::create_dir_all(&nested).await.unwrap();
+        tokio::fs::write(root.join("readme.txt"), b"torrent payload").await.unwrap();
+        tokio::fs::write(nested.join("part.mkv"), b"nested payload").await.unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(root.join("readme.txt"), root.join("linked-file")).unwrap();
+        }
+
+        let mut files = collect_regular_files(&root).await.unwrap();
+        files.sort();
+        let mut expected = vec![root.join("readme.txt"), nested.join("part.mkv")];
+        expected.sort();
+        assert_eq!(files, expected);
+
+        tokio::fs::remove_dir_all(root).await.unwrap();
     }
 }

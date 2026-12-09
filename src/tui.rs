@@ -800,12 +800,10 @@ impl TuiApp {
                 }
             }
             Action::ImportTorrent => {
-                if self.file_path.trim().is_empty() {
-                    self.begin_input(InputPurpose::TorrentFilePath, String::new());
-                    self.set_status("Enter the path to a .torrent file and press Enter to queue it.");
-                } else {
-                    self.import_torrent().await?;
-                }
+                // Never reuse file_path from the regular-share action: the user
+                // must explicitly select/type a .torrent metainfo path each time.
+                self.begin_input(InputPurpose::TorrentFilePath, String::new());
+                self.set_status("Enter the path to a .torrent file and press Enter to queue it.");
             }
             Action::SelectMember(user_id) => {
                 self.selected_member = user_id.clone();
@@ -1859,7 +1857,6 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
                 }
             }
             lines.push(Line::from(""));
-            ];
             for update in app.remote_recipient_progress.iter().rev().take(40) {
                 lines.push(Line::from(format!("Recipient {} · {} · {} / {} · {}", short_id(&update.recipient_peer_id), update.filename, format_bytes(update.completed_bytes), format_bytes(update.total_bytes), if update.complete { "COMPLETE" } else { "RECEIVING" })));
             }
