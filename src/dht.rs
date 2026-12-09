@@ -4158,7 +4158,7 @@ async fn run_node(
                         // The room-visible v4 offer contains only recipient-specific
                         // hybrid envelopes. Unwrap this device's envelope before any
                         // download work; never fall back to a legacy shared-key path.
-                        if offer.protocol_version == 4 && offer.capability_b64.is_empty() {
+                        if offer.protocol_version == 4 {
                             let local_peer_id = swarm.local_peer_id().to_string();
                             match pqc_identity.unlock_offer(&offer, &local_peer_id) {
                                 Ok((file_key, capability)) => {
