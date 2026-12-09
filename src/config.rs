@@ -83,7 +83,8 @@ pub struct RelayConfig {
     pub require_room_members: bool,
     /// Maximum simultaneous reservations on this relay. Zero disables reservations.
     pub max_reservations: usize,
-    /// Maximum reservations held by one remote Peer ID. Zero disables reservations.
+    /// Maximum active reservations held by one remote Peer ID. Must be at least 1
+    /// when max_reservations is nonzero; set max_reservations = 0 to disable all.
     pub max_reservations_per_peer: usize,
     /// Maximum simultaneous relay circuits. Zero disables circuits.
     pub max_circuits: usize,
@@ -199,8 +200,9 @@ require_room_members = true
 # reservations; default 128 (the libp2p relay behaviour default).
 max_reservations = 128
 
-# Maximum reservations held by one remote Peer ID. Zero disables reservations;
-# default 1.
+# Maximum active reservations held by one remote Peer ID; default 1.
+# Must be at least 1 when max_reservations is nonzero. Set max_reservations = 0
+# to disable all reservation serving.
 max_reservations_per_peer = 1
 
 # Maximum simultaneous relay circuits on this node. Zero disables circuits;
@@ -292,6 +294,9 @@ impl AppConfig {
         }
         if !(1..=1_000_000).contains(&self.network.max_queued_p2p_downloads) {
             bail!("network.max_queued_p2p_downloads must be between 1 and 1000000");
+        }
+        if self.relay.max_reservations > 0 && self.relay.max_reservations_per_peer == 0 {
+            bail!("relay.max_reservations_per_peer must be at least 1 when relay.max_reservations is nonzero; set relay.max_reservations = 0 to disable reservations");
         }
         if self.relay.max_circuit_seconds == 0 {
             bail!("relay.max_circuit_seconds must be at least 1");
@@ -393,6 +398,14 @@ mod tests {
         let mut invalid_topology = AppConfig::default();
         invalid_topology.relay.max_announced_relays = 5;
         assert!(invalid_topology.validate().is_err());
+
+        let mut disabled_peer_reservations = AppConfig::default();
+        disabled_peer_reservations.relay.max_reservations_per_peer = 0;
+        assert!(disabled_peer_reservations.validate().is_err());
+
+        let mut disabled_reservations = AppConfig::default();
+        disabled_reservations.relay.max_reservations = 0;
+        assert!(disabled_reservations.validate().is_ok());
 
         let mut disabled_client = AppConfig::default();
         disabled_client.relay.max_client_reservations = 0;
