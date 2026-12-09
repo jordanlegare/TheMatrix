@@ -7979,8 +7979,10 @@ async fn serve_file_request(
 
 /// Durable local outbox for verified downloads that still need a provider snapshot.
 ///
-/// These records contain the original P2P key, nonce and transfer capability.
-/// Keep the file owner-only: it is equivalent to the local provider catalogue.
+/// These records contain legacy transfer keys/capabilities or the local
+/// recipient's unwrapped v4 file key/capability, plus public envelope metadata.
+/// Keep the file owner-only; only the sanitized public v4 offer is registered
+/// in the provider catalogue.
 struct PendingDownloadSeeds {
     path: PathBuf,
     entries: HashMap<String, FileOffer>,
