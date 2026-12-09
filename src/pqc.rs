@@ -180,7 +180,7 @@ impl PqcIdentity {
         if matching.next().is_some() {
             bail!("file offer contains duplicate key envelopes for this device");
         }
-        let context = FileEnvelopeContext::from_offer(offer, local_peer_id);
+        let context = FileEnvelopeContext::from_offer(offer, local_peer_id)?;
         let (key, capability) = self.open_envelope(&context, envelope)?;
         Ok((TransferKey(key), capability))
     }
@@ -211,7 +211,7 @@ impl PqcIdentity {
         let mut ikm = [0_u8; 64];
         ikm[..32].copy_from_slice(dh.as_bytes());
         ikm[32..].copy_from_slice(kem_shared.as_slice());
-        let wrap_key = derive_wrap_key(&context_bytes, &ikm)?;
+        let mut wrap_key = derive_wrap_key(&context_bytes, &ikm)?;
         ikm.fill(0);
 
         let nonce_bytes = STANDARD.decode(&envelope.wrap_nonce_b64)
@@ -221,7 +221,9 @@ impl PqcIdentity {
         let wrapped = STANDARD.decode(&envelope.wrapped_secrets_b64)
             .context("invalid wrapped file-secret encoding")?;
         let aad = envelope_aad(&context_bytes, &ephemeral_bytes, &kem_ciphertext_bytes);
-        let cipher = Aes256Gcm::new_from_slice(&wrap_key)
+        let cipher_result = Aes256Gcm::new_from_slice(&wrap_key);
+        wrap_key.fill(0);
+        let cipher = cipher_result
             .map_err(|_| anyhow::anyhow!("invalid derived AES-256-GCM wrapping key"))?;
         let mut plaintext = cipher.decrypt(
             Nonce::from_slice(&nonce),
@@ -236,6 +238,13 @@ impl PqcIdentity {
         file_key.copy_from_slice(&plaintext[..32]);
         capability.copy_from_slice(&plaintext[32..]);
         plaintext.fill(0);
+        if envelope.capability_commitment_b64
+            != capability_commitment(&context_bytes, &capability)
+        {
+            file_key.fill(0);
+            capability.fill(0);
+            bail!("recipient-specific PQC envelope capability commitment is invalid");
+        }
         Ok((file_key, capability))
     }
 }
@@ -244,28 +253,38 @@ impl PqcIdentity {
 pub struct FileEnvelopeContext<'a> {
     pub transfer_id: &'a str,
     pub total_bytes: u64,
+    pub encrypted_bytes: u64,
     pub total_chunks: u32,
     pub sha256: &'a str,
+    pub nonce_prefix: [u8; 4],
     pub recipient_peer_id: &'a str,
 }
 
 impl<'a> FileEnvelopeContext<'a> {
-    pub fn from_offer(offer: &'a FileOffer, recipient_peer_id: &'a str) -> Self {
-        Self {
+    pub fn from_offer(offer: &'a FileOffer, recipient_peer_id: &'a str) -> Result<Self> {
+        let nonce_bytes = STANDARD.decode(&offer.nonce_b64)
+            .context("invalid P2P v4 nonce prefix in the file offer")?;
+        let nonce_prefix: [u8; 4] = nonce_bytes.try_into()
+            .map_err(|_| anyhow::anyhow!("P2P v4 nonce prefix must contain exactly four bytes"))?;
+        Ok(Self {
             transfer_id: &offer.transfer_id,
             total_bytes: offer.total_bytes,
+            encrypted_bytes: offer.encrypted_bytes,
             total_chunks: offer.total_chunks,
             sha256: &offer.sha256,
+            nonce_prefix,
             recipient_peer_id,
-        }
+        })
     }
 
     fn encode(&self) -> Vec<u8> {
-        let mut output = b"TheMatrix/PQC-file-key-envelope/v1\0".to_vec();
+        let mut output = b"TheMatrix/PQC-file-key-envelope/v1\\0".to_vec();
         push_length_prefixed(&mut output, self.transfer_id.as_bytes());
         output.extend_from_slice(&self.total_bytes.to_be_bytes());
+        output.extend_from_slice(&self.encrypted_bytes.to_be_bytes());
         output.extend_from_slice(&self.total_chunks.to_be_bytes());
         push_length_prefixed(&mut output, self.sha256.as_bytes());
+        output.extend_from_slice(&self.nonce_prefix);
         push_length_prefixed(&mut output, self.recipient_peer_id.as_bytes());
         output
     }
@@ -332,7 +351,7 @@ pub fn create_recipient_envelope(
     let mut ikm = [0_u8; 64];
     ikm[..32].copy_from_slice(dh.as_bytes());
     ikm[32..].copy_from_slice(kem_shared.as_slice());
-    let wrap_key = derive_wrap_key(&context_bytes, &ikm)?;
+    let mut wrap_key = derive_wrap_key(&context_bytes, &ikm)?;
     ikm.fill(0);
 
     let mut nonce = [0_u8; WRAP_NONCE_LEN];
@@ -346,13 +365,17 @@ pub fn create_recipient_envelope(
         ephemeral_public.as_bytes(),
         kem_ciphertext_bytes,
     );
-    let cipher = Aes256Gcm::new_from_slice(&wrap_key)
+    let cipher_result = Aes256Gcm::new_from_slice(&wrap_key);
+    wrap_key.fill(0);
+    let cipher = cipher_result
         .map_err(|_| anyhow::anyhow!("invalid derived AES-256-GCM wrapping key"))?;
-    let wrapped = cipher.encrypt(
+    let wrapped_result = cipher.encrypt(
         Nonce::from_slice(&nonce),
         Payload { msg: &plaintext, aad: &aad },
-    ).map_err(|_| anyhow::anyhow!("could not encrypt recipient-specific file-key envelope"))?;
+    );
     plaintext.fill(0);
+    let wrapped = wrapped_result
+        .map_err(|_| anyhow::anyhow!("could not encrypt recipient-specific file-key envelope"))?;
 
     Ok(RecipientKeyEnvelope {
         recipient_peer_id: context.recipient_peer_id.to_owned(),
@@ -478,7 +501,7 @@ pub fn verify_file_request_capability(
         Ok(capability) => capability,
         Err(_) => return Ok(false),
     };
-    let context = FileEnvelopeContext::from_offer(offer, recipient_peer_id);
+    let context = FileEnvelopeContext::from_offer(offer, recipient_peer_id)?;
     Ok(envelope.capability_commitment_b64 == capability_commitment(&context.encode(), &capability))
 }
 
@@ -504,8 +527,10 @@ mod tests {
         FileEnvelopeContext {
             transfer_id,
             total_bytes: 73_921,
+            encrypted_bytes: 73_985,
             total_chunks: 4,
             sha256: TEST_SHA256,
+            nonce_prefix: [9_u8; 4],
             recipient_peer_id,
         }
     }
