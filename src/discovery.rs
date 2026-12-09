@@ -169,13 +169,13 @@ pub fn create_announcement_with_pqc_and_relay_load(
     if relay_server_enabled {
         capabilities.push("relay".to_owned());
     }
-    if kind == "announce" {
-        if let Some(capability) = pqc_capability {
-            if capability.len() > 4_096 || !capability.starts_with(crate::pqc::PQC_KEY_CAPABILITY_PREFIX) {
-                bail!("hybrid PQC peer capability is malformed or exceeds its size limit");
-            }
-            capabilities.push(capability.to_owned());
+    if kind == "announce"
+        && let Some(capability) = pqc_capability
+    {
+        if capability.len() > 4_096 || !capability.starts_with(crate::pqc::PQC_KEY_CAPABILITY_PREFIX) {
+            bail!("hybrid PQC peer capability is malformed or exceeds its size limit");
         }
+        capabilities.push(capability.to_owned());
     }
     // Store advisory relay telemetry as an extensible capability, not a new
     // JSON field, so older v1 verifiers can still authenticate this payload.
