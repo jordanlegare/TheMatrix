@@ -1515,8 +1515,10 @@ pub async fn send_file_p2p(
         let context = pqc::FileEnvelopeContext {
             transfer_id: &transfer_id,
             total_bytes,
+            encrypted_bytes,
             total_chunks,
             sha256: &digest,
+            nonce_prefix,
             recipient_peer_id: peer_id,
         };
         recipient_envelopes.push(pqc::create_recipient_envelope(
