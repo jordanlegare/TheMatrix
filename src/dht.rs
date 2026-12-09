@@ -587,6 +587,18 @@ fn identify_protocols_support_relay(protocols: &[StreamProtocol]) -> bool {
     protocols.contains(&relay::HOP_PROTOCOL_NAME)
 }
 
+// A relay candidate must both speak the HOP protocol and have opted into
+// relay service in its signed Matrix announcement, unless explicitly added
+// as an operator bootstrap. HOP alone is not a reservation guarantee.
+fn identified_peer_is_relay_candidate(
+    protocols: &[StreamProtocol],
+    signed_relay_capability: bool,
+    explicit_bootstrap: bool,
+) -> bool {
+    identify_protocols_support_relay(protocols)
+        && (signed_relay_capability || explicit_bootstrap)
+}
+
 /// Select an ordered primary and standby set. Current health remains the first
 /// gate; fresh capacity pressure and locally observed path throughput then
 /// improve the choice. Missing/stale telemetry is neutral and never excludes
@@ -6057,7 +6069,23 @@ async fn run_node(
                                 protocols = ?info.protocols,
                                 "identified remote P2P peer"
                             );
-                            let remote_supports_relay = identify_protocols_support_relay(&info.protocols);
+                            let peer_id_text = peer_id.to_string();
+                            let identify_supports_relay = identify_protocols_support_relay(&info.protocols);
+                            // Identify reports protocol availability, not whether this peer
+                            // has opted into serving relay reservations. The signed room
+                            // announcement is authoritative; explicit operator bootstraps
+                            // remain eligible without a room capability.
+                            let remote_supports_relay = identified_peer_is_relay_candidate(
+                                &info.protocols,
+                                peer_directory.supports_capability(&peer_id_text, "relay"),
+                                peer_directory.is_explicit_bootstrap(&peer_id_text),
+                            );
+                            if identify_supports_relay && !remote_supports_relay {
+                                tracing::debug!(
+                                    %peer_id,
+                                    "peer supports Relay HOP but has not advertised relay service; keeping it as a direct P2P peer only"
+                                );
+                            }
                             if peer_is_allowed_in_active_overlay(
                                 &peer_id, matrix.is_some(), &active_room_peer_ids, &peer_directory,
                             ) {
@@ -9335,17 +9363,17 @@ mod tests {
             "a transient relay outage must not erase a recently verified direct route",
         );
         assert_eq!(
-            announcement_addresses_with_direct_fallback(&[relay.clone()], Some(&direct_fallback), 499),
+            announcement_addresses_with_direct_fallback(std::slice::from_ref(&relay), Some(&direct_fallback), 499),
             vec![direct.to_string(), relay.to_string()],
             "direct and relay routes should both remain available during recovery",
         );
         assert_eq!(
-            announcement_addresses_with_direct_fallback(&[relay.clone()], Some(&direct_fallback), 500),
+            announcement_addresses_with_direct_fallback(std::slice::from_ref(&relay), Some(&direct_fallback), 500),
             vec![relay.to_string()],
             "the direct fallback must expire instead of being advertised forever",
         );
         assert_eq!(
-            announcement_addresses_with_direct_fallback(&[relay.clone()], None, 499),
+            announcement_addresses_with_direct_fallback(std::slice::from_ref(&relay), None, 499),
             vec![relay.to_string()],
             "relay-only peers must retain their normal route announcement",
         );
@@ -11669,6 +11697,26 @@ mod tests {
         assert!(!identify_protocols_support_relay(&[
             StreamProtocol::new("/thematrix/file-transfer/3"),
         ]));
+    }
+
+    #[test]
+    fn relay_reservation_requires_hop_and_signed_opt_in_or_explicit_bootstrap() {
+        let hop = [relay::HOP_PROTOCOL_NAME];
+        let file_transfer = [StreamProtocol::new("/thematrix/file-transfer/3")];
+
+        assert!(
+            !identified_peer_is_relay_candidate(&hop, false, false),
+            "advertising HOP alone must not enroll an ordinary room peer as a relay"
+        );
+        assert!(
+            !identified_peer_is_relay_candidate(&file_transfer, true, false),
+            "a signed relay capability is insufficient without the live HOP protocol"
+        );
+        assert!(identified_peer_is_relay_candidate(&hop, true, false));
+        assert!(
+            identified_peer_is_relay_candidate(&hop, false, true),
+            "operator-added bootstrap relays remain eligible without a room capability"
+        );
     }
 
     #[test]
