@@ -1586,10 +1586,12 @@ impl TuiApp {
     async fn shutdown(&mut self) -> Result<()> {
         self.set_status("Shutting down torrent intake, P2P, and Matrix room sync…");
         let mut failures = Vec::new();
-        if let Some(manager) = self.torrent_manager.take() {
-            if tokio::time::timeout(Duration::from_secs(5), manager.shutdown()).await.is_err() {
-                failures.push("BitTorrent session shutdown timed out".to_owned());
-            }
+        if let Some(manager) = self.torrent_manager.take()
+            && tokio::time::timeout(Duration::from_secs(5), manager.shutdown())
+                .await
+                .is_err()
+        {
+            failures.push("BitTorrent session shutdown timed out".to_owned());
         }
         if let Some(dht) = self.dht.take() {
             match tokio::time::timeout(Duration::from_secs(8), dht.shutdown()).await {
