@@ -118,11 +118,14 @@ impl PqcIdentity {
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let identity = Self::generate()?;
-                let seed = identity.ml_kem.to_seed()
+                let mut seed = identity.ml_kem.to_seed()
                     .context("ML-KEM identity could not export its seed for persistent storage")?;
+                let mut x25519_secret = identity.x25519.to_bytes();
                 let mut bytes = Zeroizing::new(Vec::with_capacity(IDENTITY_FILE_LEN));
                 bytes.extend_from_slice(seed.as_slice());
-                bytes.extend_from_slice(identity.x25519.to_bytes().as_slice());
+                bytes.extend_from_slice(x25519_secret.as_slice());
+                seed.zeroize();
+                x25519_secret.zeroize();
                 if bytes.len() != IDENTITY_FILE_LEN {
                     bail!("internal hybrid PQC identity encoding has an unexpected length");
                 }
@@ -521,14 +524,20 @@ pub fn verify_file_request_capability(
     if matching.next().is_some() {
         return Ok(false);
     }
-    let capability_bytes = STANDARD.decode(capability_b64)
-        .context("invalid recipient P2P capability encoding")?;
-    let capability: [u8; 32] = match capability_bytes.try_into() {
-        Ok(capability) => capability,
-        Err(_) => return Ok(false),
-    };
+    let capability_bytes = Zeroizing::new(
+        STANDARD.decode(capability_b64)
+            .context("invalid recipient P2P capability encoding")?,
+    );
+    if capability_bytes.len() != 32 {
+        return Ok(false);
+    }
+    let mut capability = [0_u8; 32];
+    capability.copy_from_slice(&capability_bytes);
     let context = FileEnvelopeContext::from_offer(offer, recipient_peer_id)?;
-    Ok(envelope.capability_commitment_b64 == capability_commitment(&context.encode(), &capability))
+    let valid = envelope.capability_commitment_b64
+        == capability_commitment(&context.encode(), &capability);
+    capability.zeroize();
+    Ok(valid)
 }
 
 fn restrict_private_file_permissions(path: &Path) -> Result<()> {
