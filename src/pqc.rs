@@ -14,6 +14,7 @@ use ml_kem::{
 use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
 use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -131,8 +132,26 @@ impl PqcIdentity {
                 }
 
                 let temporary = path.with_extension(format!("key.{}.tmp", uuid::Uuid::new_v4()));
-                tokio::fs::write(&temporary, bytes.as_slice()).await
-                    .context("could not write the new hybrid PQC identity")?;
+                let mut options = tokio::fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                let mut file = options.open(&temporary).await
+                    .context("could not securely create the new hybrid PQC identity file")?;
+                if let Err(error) = file.write_all(bytes.as_slice()).await {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&temporary).await;
+                    return Err(error).context("could not write the new hybrid PQC identity");
+                }
+                if let Err(error) = file.sync_all().await {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&temporary).await;
+                    return Err(error).context("could not sync the new hybrid PQC identity");
+                }
+                drop(file);
                 if let Err(error) = restrict_private_file_permissions(&temporary) {
                     let _ = tokio::fs::remove_file(&temporary).await;
                     return Err(error).context("could not restrict hybrid PQC identity permissions");
@@ -762,6 +781,15 @@ mod tests {
         let metadata = tokio::fs::metadata(directory.join(IDENTITY_FILE)).await
             .expect("inspect identity file");
         assert_eq!(metadata.len(), IDENTITY_FILE_LEN as u64);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                metadata.permissions().mode() & 0o777,
+                0o600,
+                "PQC device identity must be owner-only from file creation",
+            );
+        }
         tokio::fs::remove_dir_all(directory).await.expect("remove test directory");
     }
 }
