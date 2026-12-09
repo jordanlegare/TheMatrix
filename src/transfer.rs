@@ -970,6 +970,9 @@ impl PacketReceiver {
 fn default_file_offer_version() -> u8 { 2 }
 
 pub fn parse_p2p_offer(body: &str) -> Option<FileOffer> {
+    if body.len() > 64 * 1024 {
+        return None;
+    }
     if let Some(json) = body.strip_prefix(V4_PACKET_PREFIX) {
         let packet = serde_json::from_str::<WirePacket>(json).ok()?;
         let offer = match packet {
