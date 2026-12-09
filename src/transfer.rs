@@ -2310,6 +2310,67 @@ mod tests {
         assert!(validate_p2p_manifest_v3(total_bytes, encrypted_bytes, total_chunks).is_err());
     }
 
+    #[test]
+    fn v4_manifest_parser_keeps_file_secrets_out_of_the_room_offer() {
+        let recipient = pqc::PqcIdentity::generate().expect("generate recipient PQC identity");
+        let recipient_peer_id = libp2p::PeerId::random().to_string();
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let total_bytes = (CHUNK_SIZE + 37) as u64;
+        let total_chunks = 2;
+        let encrypted_bytes = total_bytes + total_chunks as u64 * GCM_TAG_LEN as u64;
+        let sha256 = "c".repeat(64);
+        let nonce_prefix = [0x71_u8; 4];
+        let file_key = [0x38_u8; 32];
+        let capability = [0x93_u8; 32];
+        let context = pqc::FileEnvelopeContext {
+            transfer_id: &transfer_id,
+            total_bytes,
+            encrypted_bytes,
+            total_chunks,
+            sha256: &sha256,
+            nonce_prefix,
+            recipient_peer_id: &recipient_peer_id,
+        };
+        let envelope = pqc::create_recipient_envelope(
+            &context,
+            &recipient.public_bundle(),
+            &file_key,
+            &capability,
+        ).expect("create hybrid recipient envelope");
+        let packet = WirePacket::ManifestV4 {
+            transfer_id: transfer_id.clone(),
+            filename: "hybrid-pqc.bin".to_owned(),
+            total_bytes,
+            encrypted_bytes,
+            total_chunks,
+            chunk_size: CHUNK_SIZE as u32,
+            sha256,
+            nonce_prefix_b64: STANDARD.encode(nonce_prefix),
+            recipient_envelopes: vec![envelope],
+        };
+        let body = format!(
+            "{V4_PACKET_PREFIX}{}",
+            serde_json::to_string(&packet).expect("serialize v4 manifest"),
+        );
+        assert!(!body.contains(&STANDARD.encode(file_key)));
+        assert!(!body.contains(&STANDARD.encode(capability)));
+
+        let parsed = parse_p2p_offer(&body).expect("parse v4 manifest");
+        assert_eq!(parsed.protocol_version, 4);
+        assert_eq!(parsed.transfer_id, transfer_id);
+        assert!(parsed.capability_b64.is_empty());
+        assert_eq!(pqc::decode_recipient_envelopes(&parsed.key_b64).unwrap().len(), 1);
+        assert_eq!(file_manifest(&body), Some(("hybrid-pqc.bin".to_owned(), total_bytes)));
+        assert_eq!(
+            p2p_chunk_bounds(&parsed, 0).expect("first v4 chunk bounds"),
+            (0, CHUNK_SIZE + GCM_TAG_LEN, CHUNK_SIZE),
+        );
+        assert_eq!(
+            p2p_chunk_bounds(&parsed, 1).expect("last v4 chunk bounds"),
+            ((CHUNK_SIZE + GCM_TAG_LEN) as u64, 37 + GCM_TAG_LEN, 37),
+        );
+    }
+
     #[tokio::test]
     async fn transfer_update_snapshot_recovers_states_after_broadcast_lag() {
         let hub = TransferUpdateHub::new(2);
