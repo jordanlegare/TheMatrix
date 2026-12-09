@@ -879,6 +879,27 @@ impl MatrixController {
         self.data_dir.clone()
     }
 
+    /// Wait until this exact P2P worker has applied the current Matrix room's
+    /// authoritative peer snapshot. Registering the Matrix bridge schedules an
+    /// asynchronous history replay; without this barrier, the worker handle can
+    /// be returned while its active room is still unset.
+    pub(crate) async fn ensure_dht_room_snapshot(&self, dht: &DhtHandle) -> Result<()> {
+        let room_id = self.current_room_id()?;
+        if dht.active_room_id().as_deref() != Some(room_id.as_str()) {
+            // replay_dht_announcements waits for the DHT worker's Snapshot
+            // acknowledgement, so a successful return means room authorization
+            // and peer admission have actually been applied by this worker.
+            self.replay_dht_announcements().await
+                .context("apply the selected Matrix room authorization to the P2P worker")?;
+        }
+        if dht.active_room_id().as_deref() != Some(room_id.as_str()) {
+            anyhow::bail!(
+                "the P2P worker did not acknowledge authorization for selected Matrix room {room_id}"
+            );
+        }
+        Ok(())
+    }
+
     pub async fn start_dht(
         &self,
         listen_port: u16,
@@ -886,14 +907,17 @@ impl MatrixController {
     ) -> Result<DhtHandle> {
         let room_id = self.current_room_id()?;
         self.ensure_all_members_authorized(&room_id).await?;
-        dht::start(listen_port, self.clone(), relay_server_enabled).await
+        let handle = dht::start(listen_port, self.clone(), relay_server_enabled).await?;
+        self.ensure_dht_room_snapshot(&handle).await?;
+        Ok(handle)
     }
 
     /// Attach an authenticated room session to a previously offline P2P worker.
     pub async fn attach_dht(&self, handle: &DhtHandle) -> Result<()> {
         let room_id = self.current_room_id()?;
         self.ensure_all_members_authorized(&room_id).await?;
-        handle.attach_matrix(self.clone()).await
+        handle.attach_matrix(self.clone()).await?;
+        self.ensure_dht_room_snapshot(handle).await
     }
 
     pub async fn send_dht_announcement(&self, message: &str) -> Result<()> {
