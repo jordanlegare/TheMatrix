@@ -59,6 +59,20 @@ Signed discovery announcements advertise capabilities. The client authenticates 
 
 The Network window and exported diagnostics report the negotiated intersection. This is capability reporting/negotiation at the discovery layer; it does not yet dynamically switch every transfer behavior based on optional capabilities. The file-transfer protocol itself continues to use its explicit libp2p protocol version.
 
+## Upstream Circuit Relay reservation recovery
+
+A peer advertising Circuit Relay v2 HOP support is only a candidate; it may still
+reject a reservation because its reservation or circuit limits are full. A fresh
+signed capacity snapshot helps avoid known-full relays, but it is advisory and can
+be missing, stale, or out of date by the time the request arrives.
+
+When an upstream reservation listener closes unexpectedly, TheMatrix applies a
+per-peer exponential retry delay starting at 60 seconds and capped at 30 minutes.
+During that delay the peer is skipped by room-announcement, Identify, and periodic
+reservation paths, while other eligible relay candidates remain available. An
+accepted reservation clears that peer's retry history. This avoids rapid repeated
+requests to a saturated relay and preserves independent standby-relay selection.
+
 ## Diagnostics export
 
 The Activity log offers an explicit diagnostics export. The report contains the application version, DHT state, peer counts, peer IDs, Matrix sender IDs, advertised address, negotiated capabilities, and recent application log entries. It excludes Matrix passwords, access tokens, session files, and private libp2p keys.
