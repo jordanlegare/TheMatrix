@@ -9,6 +9,7 @@ mod dht;
 mod discovery;
 mod matrix;
 pub mod peer_manager;
+mod pqc;
 mod provider_store;
 mod resume_store;
 mod transfer;
