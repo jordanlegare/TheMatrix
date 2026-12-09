@@ -1,0 +1,595 @@
+use std::{collections::HashSet, path::{Path, PathBuf}};
+
+use aes_gcm::{
+    Aes256Gcm, Nonce,
+    aead::{Aead, KeyInit, Payload},
+};
+use anyhow::{Context, Result, bail};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use hkdf::Hkdf;
+use ml_kem::{
+    DecapsulationKey768, EncapsulationKey768, MlKem768, Seed,
+    kem::{Decapsulate, Encapsulate, Generate, KeyExport, Kem},
+};
+use rand::{RngCore, rngs::OsRng};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey, StaticSecret};
+
+use crate::{crypto::TransferKey, transfer::FileOffer};
+
+pub const PQC_KEY_CAPABILITY_PREFIX: &str = "pqc-hybrid-x25519-mlkem768-v1:";
+pub const MAX_RECIPIENT_ENVELOPES: usize = 32;
+const IDENTITY_FILE: &str = "pqc-hybrid-identity-v1.key";
+const IDENTITY_FILE_LEN: usize = 96;
+const ML_KEM_768_PUBLIC_KEY_LEN: usize = 1_184;
+const ML_KEM_768_CIPHERTEXT_LEN: usize = 1_088;
+const X25519_KEY_LEN: usize = 32;
+const WRAP_NONCE_LEN: usize = 12;
+const WRAPPED_SECRETS_LEN: usize = 80;
+const KEY_ENVELOPE_KDF_INFO: &[u8] =
+    b"TheMatrix file-key envelope v1 | X25519 + ML-KEM-768 | HKDF-SHA-256 | AES-256-GCM";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecipientKeyEnvelope {
+    pub recipient_peer_id: String,
+    pub ephemeral_x25519_public_b64: String,
+    pub ml_kem_ciphertext_b64: String,
+    pub wrap_nonce_b64: String,
+    pub wrapped_secrets_b64: String,
+    pub capability_commitment_b64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PqcPublicBundle {
+    pub x25519_public: [u8; X25519_KEY_LEN],
+    pub ml_kem_public: Vec<u8>,
+}
+
+impl PqcPublicBundle {
+    pub fn announcement_capability(&self) -> String {
+        format!(
+            "{PQC_KEY_CAPABILITY_PREFIX}{}.{}",
+            STANDARD.encode(self.x25519_public),
+            STANDARD.encode(&self.ml_kem_public),
+        )
+    }
+
+    pub fn from_announcement_capabilities(capabilities: &[String]) -> Option<Self> {
+        let mut matching = capabilities.iter()
+            .filter(|value| value.starts_with(PQC_KEY_CAPABILITY_PREFIX));
+        let capability = matching.next()?;
+        if matching.next().is_some() {
+            return None;
+        }
+        Self::from_announcement_capability(capability).ok()
+    }
+
+    pub fn from_announcement_capability(value: &str) -> Result<Self> {
+        let encoded = value.strip_prefix(PQC_KEY_CAPABILITY_PREFIX)
+            .context("peer announcement does not contain a supported PQC capability")?;
+        let (x25519_b64, ml_kem_b64) = encoded.split_once('.')
+            .context("malformed hybrid PQC public-key capability")?;
+        let x25519 = STANDARD.decode(x25519_b64)
+            .context("invalid X25519 public-key encoding in peer announcement")?;
+        let x25519_public: [u8; X25519_KEY_LEN] = x25519.try_into()
+            .map_err(|_| anyhow::anyhow!("X25519 public key must be exactly 32 bytes"))?;
+        let ml_kem_public = STANDARD.decode(ml_kem_b64)
+            .context("invalid ML-KEM-768 public-key encoding in peer announcement")?;
+        if ml_kem_public.len() != ML_KEM_768_PUBLIC_KEY_LEN {
+            bail!("ML-KEM-768 public key must be exactly {ML_KEM_768_PUBLIC_KEY_LEN} bytes");
+        }
+        // Parse and validate the public key before persisting it as an authorized
+        // room peer capability. This also rejects malformed encodings early.
+        let encoded_key: ml_kem::kem::Key<EncapsulationKey768> =
+            ml_kem::kem::Key::try_from(ml_kem_public.as_slice())
+                .context("invalid ML-KEM-768 public-key length")?;
+        let _ = EncapsulationKey768::new(&encoded_key)
+            .map_err(|_| anyhow::anyhow!("invalid ML-KEM-768 public key"))?;
+        Ok(Self { x25519_public, ml_kem_public })
+    }
+}
+
+pub struct PqcIdentity {
+    ml_kem: DecapsulationKey768,
+    x25519: StaticSecret,
+}
+
+impl PqcIdentity {
+    pub fn generate() -> Result<Self> {
+        let (ml_kem, _) = MlKem768::generate_keypair();
+        let x25519 = StaticSecret::random_from_rng(OsRng);
+        Ok(Self { ml_kem, x25519 })
+    }
+
+    /// Load a stable per-device hybrid identity, creating it on first use.
+    /// The private file contains the 64-byte ML-KEM seed and 32-byte X25519
+    /// secret and is restricted to the current user on Unix platforms.
+    pub async fn load_or_create(data_dir: &Path) -> Result<Self> {
+        tokio::fs::create_dir_all(data_dir).await
+            .context("could not create the application data directory for PQC identity")?;
+        let path = data_dir.join(IDENTITY_FILE);
+        match tokio::fs::read(&path).await {
+            Ok(bytes) => Self::from_persisted_bytes(&bytes)
+                .context("saved hybrid PQC identity is invalid; preserve this key to retain access to existing file envelopes"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let identity = Self::generate()?;
+                let mut bytes = Vec::with_capacity(IDENTITY_FILE_LEN);
+                let seed = identity.ml_kem.to_seed()
+                    .context("ML-KEM identity could not export its seed for persistent storage")?;
+                bytes.extend_from_slice(seed.as_slice());
+                bytes.extend_from_slice(identity.x25519.to_bytes().as_slice());
+                if bytes.len() != IDENTITY_FILE_LEN {
+                    bail!("internal hybrid PQC identity encoding has an unexpected length");
+                }
+
+                let temporary = path.with_extension(format!("key.{}.tmp", uuid::Uuid::new_v4()));
+                tokio::fs::write(&temporary, bytes).await
+                    .context("could not write the new hybrid PQC identity")?;
+                if let Err(error) = restrict_private_file_permissions(&temporary) {
+                    let _ = tokio::fs::remove_file(&temporary).await;
+                    return Err(error).context("could not restrict hybrid PQC identity permissions");
+                }
+                if let Err(error) = tokio::fs::rename(&temporary, &path).await {
+                    let _ = tokio::fs::remove_file(&temporary).await;
+                    return Err(error).context("could not atomically install the hybrid PQC identity");
+                }
+                Ok(identity)
+            }
+            Err(error) => Err(error).context("could not read the hybrid PQC identity"),
+        }
+    }
+
+    fn from_persisted_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != IDENTITY_FILE_LEN {
+            bail!("hybrid PQC identity file must be exactly {IDENTITY_FILE_LEN} bytes");
+        }
+        let seed = Seed::try_from(&bytes[..64])
+            .context("saved ML-KEM-768 seed has an invalid length")?;
+        let x25519_bytes: [u8; X25519_KEY_LEN] = bytes[64..]
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("saved X25519 private key has an invalid length"))?;
+        Ok(Self {
+            ml_kem: DecapsulationKey768::from_seed(seed),
+            x25519: StaticSecret::from(x25519_bytes),
+        })
+    }
+
+    pub fn public_bundle(&self) -> PqcPublicBundle {
+        let x25519_public = X25519PublicKey::from(&self.x25519).to_bytes();
+        let ml_kem_public = self.ml_kem.encapsulation_key().to_bytes();
+        PqcPublicBundle {
+            x25519_public,
+            ml_kem_public: ml_kem_public.as_slice().to_vec(),
+        }
+    }
+
+    pub fn announcement_capability(&self) -> String {
+        self.public_bundle().announcement_capability()
+    }
+
+    pub fn unlock_offer(&self, offer: &FileOffer, local_peer_id: &str) -> Result<(TransferKey, [u8; 32])> {
+        if offer.protocol_version != 4 {
+            bail!("hybrid PQC envelope unwrapping is only valid for P2P protocol v4");
+        }
+        let envelopes = decode_recipient_envelopes(&offer.key_b64)?;
+        let mut matching = envelopes.iter()
+            .filter(|envelope| envelope.recipient_peer_id == local_peer_id);
+        let envelope = matching.next()
+            .context("this device has no recipient-specific key envelope in the file offer")?;
+        if matching.next().is_some() {
+            bail!("file offer contains duplicate key envelopes for this device");
+        }
+        let context = FileEnvelopeContext::from_offer(offer, local_peer_id);
+        let (key, capability) = self.open_envelope(&context, envelope)?;
+        Ok((TransferKey(key), capability))
+    }
+
+    fn open_envelope(
+        &self,
+        context: &FileEnvelopeContext<'_>,
+        envelope: &RecipientKeyEnvelope,
+    ) -> Result<([u8; 32], [u8; 32])> {
+        let ephemeral_bytes = STANDARD.decode(&envelope.ephemeral_x25519_public_b64)
+            .context("invalid ephemeral X25519 public-key encoding")?;
+        let ephemeral_bytes: [u8; X25519_KEY_LEN] = ephemeral_bytes.try_into()
+            .map_err(|_| anyhow::anyhow!("ephemeral X25519 public key must be exactly 32 bytes"))?;
+        let ephemeral_public = X25519PublicKey::from(ephemeral_bytes);
+        let dh = self.x25519.diffie_hellman(&ephemeral_public);
+        if !dh.was_contributory() {
+            bail!("recipient envelope contains a non-contributory X25519 public key");
+        }
+
+        let kem_ciphertext_bytes = STANDARD.decode(&envelope.ml_kem_ciphertext_b64)
+            .context("invalid ML-KEM-768 ciphertext encoding")?;
+        let kem_ciphertext: ml_kem::Ciphertext<MlKem768> =
+            ml_kem::Ciphertext::try_from(kem_ciphertext_bytes.as_slice())
+                .context("ML-KEM-768 ciphertext has an invalid length")?;
+        let kem_shared = self.ml_kem.decapsulate(&kem_ciphertext);
+
+        let context_bytes = context.encode();
+        let mut ikm = [0_u8; 64];
+        ikm[..32].copy_from_slice(dh.as_bytes());
+        ikm[32..].copy_from_slice(kem_shared.as_slice());
+        let wrap_key = derive_wrap_key(&context_bytes, &ikm)?;
+        ikm.fill(0);
+
+        let nonce_bytes = STANDARD.decode(&envelope.wrap_nonce_b64)
+            .context("invalid recipient-envelope AES-GCM nonce encoding")?;
+        let nonce: [u8; WRAP_NONCE_LEN] = nonce_bytes.try_into()
+            .map_err(|_| anyhow::anyhow!("recipient-envelope AES-GCM nonce must be exactly 12 bytes"))?;
+        let wrapped = STANDARD.decode(&envelope.wrapped_secrets_b64)
+            .context("invalid wrapped file-secret encoding")?;
+        let aad = envelope_aad(&context_bytes, &ephemeral_bytes, &kem_ciphertext_bytes);
+        let cipher = Aes256Gcm::new_from_slice(&wrap_key)
+            .map_err(|_| anyhow::anyhow!("invalid derived AES-256-GCM wrapping key"))?;
+        let mut plaintext = cipher.decrypt(
+            Nonce::from_slice(&nonce),
+            Payload { msg: &wrapped, aad: &aad },
+        ).map_err(|_| anyhow::anyhow!("recipient-specific PQC file-key envelope authentication failed"))?;
+        if plaintext.len() != 64 {
+            plaintext.fill(0);
+            bail!("recipient-specific PQC envelope did not contain exactly 64 secret bytes");
+        }
+        let mut file_key = [0_u8; 32];
+        let mut capability = [0_u8; 32];
+        file_key.copy_from_slice(&plaintext[..32]);
+        capability.copy_from_slice(&plaintext[32..]);
+        plaintext.fill(0);
+        Ok((file_key, capability))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FileEnvelopeContext<'a> {
+    pub transfer_id: &'a str,
+    pub total_bytes: u64,
+    pub total_chunks: u32,
+    pub sha256: &'a str,
+    pub recipient_peer_id: &'a str,
+}
+
+impl<'a> FileEnvelopeContext<'a> {
+    pub fn from_offer(offer: &'a FileOffer, recipient_peer_id: &'a str) -> Self {
+        Self {
+            transfer_id: &offer.transfer_id,
+            total_bytes: offer.total_bytes,
+            total_chunks: offer.total_chunks,
+            sha256: &offer.sha256,
+            recipient_peer_id,
+        }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut output = b"TheMatrix/PQC-file-key-envelope/v1\0".to_vec();
+        push_length_prefixed(&mut output, self.transfer_id.as_bytes());
+        output.extend_from_slice(&self.total_bytes.to_be_bytes());
+        output.extend_from_slice(&self.total_chunks.to_be_bytes());
+        push_length_prefixed(&mut output, self.sha256.as_bytes());
+        push_length_prefixed(&mut output, self.recipient_peer_id.as_bytes());
+        output
+    }
+}
+
+fn push_length_prefixed(output: &mut Vec<u8>, value: &[u8]) {
+    output.extend_from_slice(&(value.len() as u32).to_be_bytes());
+    output.extend_from_slice(value);
+}
+
+fn derive_wrap_key(context: &[u8], ikm: &[u8; 64]) -> Result<[u8; 32]> {
+    let salt = Sha256::digest(context);
+    let hkdf = Hkdf::<Sha256>::new(Some(&salt), ikm);
+    let mut key = [0_u8; 32];
+    hkdf.expand(KEY_ENVELOPE_KDF_INFO, &mut key)
+        .map_err(|_| anyhow::anyhow!("HKDF could not derive the AES-256-GCM envelope key"))?;
+    Ok(key)
+}
+
+fn envelope_aad(context: &[u8], ephemeral_x25519: &[u8], ml_kem_ciphertext: &[u8]) -> Vec<u8> {
+    let mut aad = context.to_vec();
+    push_length_prefixed(&mut aad, ephemeral_x25519);
+    push_length_prefixed(&mut aad, ml_kem_ciphertext);
+    aad
+}
+
+fn capability_commitment(context: &[u8], capability: &[u8; 32]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"TheMatrix/PQC-file-capability-commitment/v1\0");
+    hasher.update(context);
+    hasher.update(capability);
+    STANDARD.encode(hasher.finalize())
+}
+
+pub fn create_recipient_envelope(
+    context: &FileEnvelopeContext<'_>,
+    recipient: &PqcPublicBundle,
+    file_key: &[u8; 32],
+    capability: &[u8; 32],
+) -> Result<RecipientKeyEnvelope> {
+    if context.recipient_peer_id.parse::<libp2p::PeerId>().is_err() {
+        bail!("recipient key envelope requires a valid libp2p Peer ID");
+    }
+    if recipient.ml_kem_public.len() != ML_KEM_768_PUBLIC_KEY_LEN {
+        bail!("recipient ML-KEM-768 public key has an invalid length");
+    }
+    let encoded_key: ml_kem::kem::Key<EncapsulationKey768> =
+        ml_kem::kem::Key::try_from(recipient.ml_kem_public.as_slice())
+            .context("recipient ML-KEM-768 public key has an invalid encoding")?;
+    let kem_public = EncapsulationKey768::new(&encoded_key)
+        .map_err(|_| anyhow::anyhow!("recipient ML-KEM-768 public key failed validation"))?;
+
+    let ephemeral = EphemeralSecret::random_from_rng(OsRng);
+    let ephemeral_public = X25519PublicKey::from(&ephemeral);
+    let recipient_x25519 = X25519PublicKey::from(recipient.x25519_public);
+    let dh = ephemeral.diffie_hellman(&recipient_x25519);
+    if !dh.was_contributory() {
+        bail!("recipient X25519 public key is non-contributory");
+    }
+
+    let (kem_ciphertext, kem_shared) = kem_public.encapsulate();
+    let kem_ciphertext_bytes = kem_ciphertext.as_slice();
+    let context_bytes = context.encode();
+    let mut ikm = [0_u8; 64];
+    ikm[..32].copy_from_slice(dh.as_bytes());
+    ikm[32..].copy_from_slice(kem_shared.as_slice());
+    let wrap_key = derive_wrap_key(&context_bytes, &ikm)?;
+    ikm.fill(0);
+
+    let mut nonce = [0_u8; WRAP_NONCE_LEN];
+    OsRng.try_fill_bytes(&mut nonce)
+        .context("secure random source failed while creating a PQC envelope nonce")?;
+    let mut plaintext = [0_u8; 64];
+    plaintext[..32].copy_from_slice(file_key);
+    plaintext[32..].copy_from_slice(capability);
+    let aad = envelope_aad(
+        &context_bytes,
+        ephemeral_public.as_bytes(),
+        kem_ciphertext_bytes,
+    );
+    let cipher = Aes256Gcm::new_from_slice(&wrap_key)
+        .map_err(|_| anyhow::anyhow!("invalid derived AES-256-GCM wrapping key"))?;
+    let wrapped = cipher.encrypt(
+        Nonce::from_slice(&nonce),
+        Payload { msg: &plaintext, aad: &aad },
+    ).map_err(|_| anyhow::anyhow!("could not encrypt recipient-specific file-key envelope"))?;
+    plaintext.fill(0);
+
+    Ok(RecipientKeyEnvelope {
+        recipient_peer_id: context.recipient_peer_id.to_owned(),
+        ephemeral_x25519_public_b64: STANDARD.encode(ephemeral_public.as_bytes()),
+        ml_kem_ciphertext_b64: STANDARD.encode(kem_ciphertext_bytes),
+        wrap_nonce_b64: STANDARD.encode(nonce),
+        wrapped_secrets_b64: STANDARD.encode(wrapped),
+        capability_commitment_b64: capability_commitment(&context_bytes, capability),
+    })
+}
+
+pub fn encode_recipient_envelopes(envelopes: &[RecipientKeyEnvelope]) -> Result<String> {
+    validate_recipient_envelopes(envelopes)?;
+    let bytes = serde_json::to_vec(envelopes)
+        .context("could not serialize recipient-specific PQC key envelopes")?;
+    Ok(STANDARD.encode(bytes))
+}
+
+pub fn decode_recipient_envelopes(encoded: &str) -> Result<Vec<RecipientKeyEnvelope>> {
+    let bytes = STANDARD.decode(encoded)
+        .context("invalid recipient-specific PQC envelope-list encoding")?;
+    let envelopes: Vec<RecipientKeyEnvelope> = serde_json::from_slice(&bytes)
+        .context("invalid recipient-specific PQC envelope-list JSON")?;
+    validate_recipient_envelopes(&envelopes)?;
+    Ok(envelopes)
+}
+
+pub fn validate_recipient_envelopes(envelopes: &[RecipientKeyEnvelope]) -> Result<()> {
+    if envelopes.is_empty() || envelopes.len() > MAX_RECIPIENT_ENVELOPES {
+        bail!("P2P v4 offer must contain between 1 and {MAX_RECIPIENT_ENVELOPES} recipient key envelopes");
+    }
+    let mut recipients = HashSet::with_capacity(envelopes.len());
+    for envelope in envelopes {
+        if envelope.recipient_peer_id.parse::<libp2p::PeerId>().is_err()
+            || !recipients.insert(envelope.recipient_peer_id.as_str())
+        {
+            bail!("P2P v4 offer contains an invalid or duplicate recipient Peer ID");
+        }
+        let x25519 = STANDARD.decode(&envelope.ephemeral_x25519_public_b64)
+            .context("invalid ephemeral X25519 public key in recipient envelope")?;
+        let kem_ciphertext = STANDARD.decode(&envelope.ml_kem_ciphertext_b64)
+            .context("invalid ML-KEM-768 ciphertext in recipient envelope")?;
+        let nonce = STANDARD.decode(&envelope.wrap_nonce_b64)
+            .context("invalid AES-GCM nonce in recipient envelope")?;
+        let wrapped = STANDARD.decode(&envelope.wrapped_secrets_b64)
+            .context("invalid wrapped secrets in recipient envelope")?;
+        let commitment = STANDARD.decode(&envelope.capability_commitment_b64)
+            .context("invalid capability commitment in recipient envelope")?;
+        if x25519.len() != X25519_KEY_LEN
+            || kem_ciphertext.len() != ML_KEM_768_CIPHERTEXT_LEN
+            || nonce.len() != WRAP_NONCE_LEN
+            || wrapped.len() != WRAPPED_SECRETS_LEN
+            || commitment.len() != 32
+        {
+            bail!("P2P v4 recipient envelope contains a field with an invalid cryptographic length");
+        }
+    }
+    Ok(())
+}
+
+pub fn encode_local_secrets(file_key: &TransferKey, capability: &[u8; 32]) -> String {
+    let mut bytes = [0_u8; 64];
+    bytes[..32].copy_from_slice(&file_key.0);
+    bytes[32..].copy_from_slice(capability);
+    let encoded = STANDARD.encode(bytes);
+    bytes.fill(0);
+    encoded
+}
+
+fn decode_local_secrets(encoded: &str) -> Result<([u8; 32], [u8; 32])> {
+    let mut bytes = STANDARD.decode(encoded)
+        .context("invalid locally unwrapped PQC file-secret encoding")?;
+    if bytes.len() != 64 {
+        bytes.fill(0);
+        bail!("locally unwrapped PQC secrets must contain exactly 64 bytes");
+    }
+    let mut file_key = [0_u8; 32];
+    let mut capability = [0_u8; 32];
+    file_key.copy_from_slice(&bytes[..32]);
+    capability.copy_from_slice(&bytes[32..]);
+    bytes.fill(0);
+    Ok((file_key, capability))
+}
+
+pub fn file_key_from_offer(offer: &FileOffer) -> Result<TransferKey> {
+    if offer.protocol_version == 4 {
+        let (key, _) = decode_local_secrets(&offer.capability_b64)?;
+        Ok(TransferKey(key))
+    } else {
+        crate::crypto::decode_key(&offer.key_b64)
+    }
+}
+
+pub fn capability_for_file_request(offer: &FileOffer) -> Result<String> {
+    if offer.protocol_version == 4 {
+        let (_, capability) = decode_local_secrets(&offer.capability_b64)?;
+        Ok(STANDARD.encode(capability))
+    } else {
+        Ok(offer.capability_b64.clone())
+    }
+}
+
+pub fn verify_file_request_capability(
+    offer: &FileOffer,
+    recipient_peer_id: &str,
+    capability_b64: &str,
+) -> Result<bool> {
+    if offer.protocol_version != 4 {
+        return Ok(capability_b64 == offer.capability_b64);
+    }
+    let envelopes = decode_recipient_envelopes(&offer.key_b64)?;
+    let mut matching = envelopes.iter()
+        .filter(|envelope| envelope.recipient_peer_id == recipient_peer_id);
+    let Some(envelope) = matching.next() else {
+        return Ok(false);
+    };
+    if matching.next().is_some() {
+        return Ok(false);
+    }
+    let capability_bytes = STANDARD.decode(capability_b64)
+        .context("invalid recipient P2P capability encoding")?;
+    let capability: [u8; 32] = match capability_bytes.try_into() {
+        Ok(capability) => capability,
+        Err(_) => return Ok(false),
+    };
+    let context = FileEnvelopeContext::from_offer(offer, recipient_peer_id);
+    Ok(envelope.capability_commitment_b64 == capability_commitment(&context.encode(), &capability))
+}
+
+fn restrict_private_file_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("could not restrict permissions on {}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context<'a>(transfer_id: &'a str, recipient_peer_id: &'a str) -> FileEnvelopeContext<'a> {
+        FileEnvelopeContext {
+            transfer_id,
+            total_bytes: 73_921,
+            total_chunks: 4,
+            sha256: "a".repeat(64).leak(),
+            recipient_peer_id,
+        }
+    }
+
+    #[test]
+    fn hybrid_envelope_round_trips_file_key_and_recipient_capability() {
+        let sender = PqcIdentity::generate().expect("generate sender identity");
+        let recipient = PqcIdentity::generate().expect("generate recipient identity");
+        let peer_id = libp2p::PeerId::random().to_string();
+        let ctx = context("pqc-envelope-round-trip", &peer_id);
+        let file_key = [0x31_u8; 32];
+        let capability = [0x92_u8; 32];
+        let envelope = create_recipient_envelope(
+            &ctx, &recipient.public_bundle(), &file_key, &capability,
+        ).expect("create hybrid envelope");
+        let (received_key, received_capability) = recipient
+            .open_envelope(&ctx, &envelope)
+            .expect("open hybrid envelope");
+        assert_eq!(received_key, file_key);
+        assert_eq!(received_capability, capability);
+        assert_ne!(sender.public_bundle(), recipient.public_bundle());
+    }
+
+    #[test]
+    fn envelope_is_bound_to_recipient_and_transfer_context() {
+        let recipient = PqcIdentity::generate().expect("generate recipient identity");
+        let peer_id = libp2p::PeerId::random().to_string();
+        let ctx = context("pqc-context-bound", &peer_id);
+        let envelope = create_recipient_envelope(
+            &ctx, &recipient.public_bundle(), &[3_u8; 32], &[4_u8; 32],
+        ).expect("create envelope");
+        let wrong_peer = context("pqc-context-bound", &libp2p::PeerId::random().to_string());
+        assert!(recipient.open_envelope(&wrong_peer, &envelope).is_err());
+        let wrong_file = context("different-transfer", &peer_id);
+        assert!(recipient.open_envelope(&wrong_file, &envelope).is_err());
+    }
+
+    #[test]
+    fn envelope_list_rejects_duplicates_and_oversized_lists() {
+        let recipient = PqcIdentity::generate().expect("generate recipient identity");
+        let peer_id = libp2p::PeerId::random().to_string();
+        let ctx = context("pqc-envelope-list", &peer_id);
+        let envelope = create_recipient_envelope(
+            &ctx, &recipient.public_bundle(), &[5_u8; 32], &[6_u8; 32],
+        ).expect("create envelope");
+        assert!(validate_recipient_envelopes(&[envelope.clone(), envelope]).is_err());
+        let excessive = (0..=MAX_RECIPIENT_ENVELOPES)
+            .map(|i| {
+                let mut value = RecipientKeyEnvelope {
+                    recipient_peer_id: libp2p::PeerId::random().to_string(),
+                    ephemeral_x25519_public_b64: STANDARD.encode([1_u8; 32]),
+                    ml_kem_ciphertext_b64: STANDARD.encode(vec![2_u8; ML_KEM_768_CIPHERTEXT_LEN]),
+                    wrap_nonce_b64: STANDARD.encode([3_u8; 12]),
+                    wrapped_secrets_b64: STANDARD.encode([4_u8; WRAPPED_SECRETS_LEN]),
+                    capability_commitment_b64: STANDARD.encode([5_u8; 32]),
+                };
+                if i == 0 {
+                    value.recipient_peer_id = peer_id.clone();
+                }
+                value
+            }).collect::<Vec<_>>();
+        assert!(validate_recipient_envelopes(&excessive).is_err());
+    }
+
+    #[test]
+    fn public_capability_round_trips_and_rejects_tampering() {
+        let identity = PqcIdentity::generate().expect("generate identity");
+        let capability = identity.announcement_capability();
+        let parsed = PqcPublicBundle::from_announcement_capability(&capability)
+            .expect("parse signed public capability");
+        assert_eq!(parsed, identity.public_bundle());
+        let malformed = format!("{PQC_KEY_CAPABILITY_PREFIX}{}.{}", STANDARD.encode([0_u8; 32]), STANDARD.encode([0_u8; 9]));
+        assert!(PqcPublicBundle::from_announcement_capability(&malformed).is_err());
+    }
+
+    #[tokio::test]
+    async fn hybrid_identity_survives_restart() {
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-pqc-identity-{}", uuid::Uuid::new_v4()));
+        let first = PqcIdentity::load_or_create(&directory).await.expect("create identity");
+        let public = first.public_bundle();
+        let second = PqcIdentity::load_or_create(&directory).await.expect("reload identity");
+        assert_eq!(public, second.public_bundle());
+        let metadata = tokio::fs::metadata(directory.join(IDENTITY_FILE)).await
+            .expect("inspect identity file");
+        assert_eq!(metadata.len(), IDENTITY_FILE_LEN as u64);
+        tokio::fs::remove_dir_all(directory).await.expect("remove test directory");
+    }
+}
