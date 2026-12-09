@@ -694,8 +694,8 @@ impl PacketReceiver {
                         let _ = self.transfer_updates.send(update);
                     }
                 }
-                WirePacket::ManifestV3 { .. } => {
-                    // P2P v3 manifests are dispatched by the DHT worker, not
+                WirePacket::ManifestV3 { .. } | WirePacket::ManifestV4 { .. } => {
+                    // P2P v3/v4 manifests are dispatched by the DHT worker, not
                     // by the Matrix-message transfer receiver.
                     return Ok(());
                 }
