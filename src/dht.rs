@@ -6702,8 +6702,13 @@ async fn run_node(
                                         if cursor == 0 {
                                             entries.clear();
                                         }
+                                        let local_peer_id = swarm.local_peer_id().to_string();
                                         for offer in response.offers {
-                                            if transfer::validate_file_offer(&offer).is_ok() {
+                                            let valid_for_this_device =
+                                                transfer::validate_file_offer(&offer).is_ok()
+                                                    && pqc::offer_has_recipient(&offer, &local_peer_id)
+                                                        .unwrap_or(false);
+                                            if valid_for_this_device {
                                                 entries.insert(offer.transfer_id.clone(), offer);
                                             }
                                         }
