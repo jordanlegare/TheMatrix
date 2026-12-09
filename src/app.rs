@@ -1768,10 +1768,12 @@ fn shutdown_task(matrix: Option<MatrixController>, dht: Option<DhtHandle>, torre
     Task::perform(
         async move {
             let mut failures = Vec::new();
-            if let Some(manager) = torrents {
-                if tokio::time::timeout(Duration::from_secs(5), manager.shutdown()).await.is_err() {
-                    failures.push("BitTorrent session shutdown timed out".to_owned());
-                }
+            if let Some(manager) = torrents
+                && tokio::time::timeout(Duration::from_secs(5), manager.shutdown())
+                    .await
+                    .is_err()
+            {
+                failures.push("BitTorrent session shutdown timed out".to_owned());
             }
             if let Some(dht) = dht {
                 match tokio::time::timeout(Duration::from_secs(8), dht.shutdown()).await {
