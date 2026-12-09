@@ -10478,6 +10478,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn v4_provider_serves_only_to_the_enveloped_peer_with_its_capability() -> Result<()> {
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-v4-provider-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await?;
+        let plaintext = (0..(transfer::CHUNK_SIZE + 37))
+            .map(|index| (index % 239) as u8)
+            .collect::<Vec<_>>();
+        let total_bytes = plaintext.len() as u64;
+        let total_chunks = 2_u32;
+        let encrypted_bytes = total_bytes
+            + u64::from(total_chunks) * crate::crypto::GCM_TAG_LEN as u64;
+        let digest = hex::encode(sha2::Sha256::digest(&plaintext));
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let (file_key, nonce_prefix) = crate::crypto::generate_transfer_material()?;
+        let capability = [0x73_u8; 32];
+        let recipient = pqc::PqcIdentity::generate()?;
+        let recipient_peer_id = libp2p::PeerId::random();
+        let recipient_peer_id_text = recipient_peer_id.to_string();
+        let context = pqc::FileEnvelopeContext {
+            transfer_id: &transfer_id,
+            total_bytes,
+            encrypted_bytes,
+            total_chunks,
+            sha256: &digest,
+            nonce_prefix,
+            recipient_peer_id: &recipient_peer_id_text,
+        };
+        let envelope = pqc::create_recipient_envelope(
+            &context,
+            &recipient.public_bundle(),
+            &file_key.0,
+            &capability,
+        )?;
+        let offer = FileOffer {
+            protocol_version: 4,
+            transfer_id: transfer_id.clone(),
+            origin_room_id: None,
+            filename: "hybrid-provider.bin".to_owned(),
+            total_bytes,
+            encrypted_bytes,
+            total_chunks,
+            sha256: digest.clone(),
+            key_b64: pqc::encode_recipient_envelopes(&[envelope])?,
+            nonce_b64: STANDARD.encode(nonce_prefix),
+            capability_b64: String::new(),
+        };
+        transfer::validate_file_offer(&offer)?;
+
+        let mut encrypted_snapshot = Vec::with_capacity(encrypted_bytes as usize);
+        for (index, chunk) in plaintext.chunks(transfer::CHUNK_SIZE).enumerate() {
+            let aad = crate::crypto::aad_for_stream_chunk(
+                &transfer_id,
+                total_bytes,
+                total_chunks,
+                &digest,
+                index as u32,
+                chunk.len(),
+            );
+            let nonce = crate::crypto::nonce_for(nonce_prefix, index as u64);
+            encrypted_snapshot.extend(crate::crypto::encrypt_chunk(
+                &file_key,
+                &nonce,
+                &aad,
+                chunk,
+            )?);
+        }
+        assert_eq!(encrypted_snapshot.len() as u64, encrypted_bytes);
+        let snapshot_path = directory.join("hybrid-provider.enc");
+        tokio::fs::write(&snapshot_path, &encrypted_snapshot).await?;
+        let files = HashMap::from([(
+            transfer_id.clone(),
+            SharedFile {
+                offer: offer.clone(),
+                path: snapshot_path,
+                download_path: None,
+            },
+        )]);
+
+        let (recipient_file_key, recipient_capability) =
+            recipient.unlock_offer(&offer, &recipient_peer_id_text)?;
+        let local_offer = FileOffer {
+            capability_b64: pqc::encode_local_secrets(
+                &recipient_file_key,
+                &recipient_capability,
+            ),
+            ..offer.clone()
+        };
+        let request_capability = pqc::capability_for_file_request(&local_offer)?;
+        let request = FileRequest {
+            protocol_version: 4,
+            sha256: digest,
+            transfer_id: transfer_id.clone(),
+            capability_b64: request_capability.clone(),
+            recipient_peer_id: recipient_peer_id_text.clone(),
+            first_chunk: 0,
+            chunk_count: total_chunks,
+        };
+
+        let response = serve_file_request(&files, recipient_peer_id, request.clone()).await;
+        assert!(response.error.is_none(), "valid v4 recipient was rejected: {:?}", response.error);
+        assert_eq!(response.chunks.len(), total_chunks as usize);
+        let mut reconstructed = Vec::new();
+        for chunk in response.chunks {
+            let ciphertext = transfer::validate_offer_chunk(&local_offer, &chunk)?;
+            reconstructed.extend(transfer::decrypt_p2p_chunk(
+                &local_offer,
+                chunk.index,
+                &ciphertext,
+            )?);
+        }
+        assert_eq!(reconstructed, plaintext);
+
+        let wrong_peer = libp2p::PeerId::random();
+        let wrong_peer_response = serve_file_request(&files, wrong_peer, request.clone()).await;
+        assert!(wrong_peer_response.error.is_some(), "another libp2p identity must not reuse the recipient's capability");
+
+        let wrong_capability_request = FileRequest {
+            capability_b64: STANDARD.encode([0x11_u8; 32]),
+            ..request
+        };
+        let wrong_capability_response =
+            serve_file_request(&files, recipient_peer_id, wrong_capability_request).await;
+        assert!(wrong_capability_response.error.is_some(), "an invalid recipient capability must be rejected");
+
+        tokio::fs::remove_dir_all(directory).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn three_node_tcp_test_downloads_authenticated_chunks_from_two_providers() {
         let directory = std::env::temp_dir()
             .join(format!("thematrix-three-node-{}", uuid::Uuid::new_v4()));
