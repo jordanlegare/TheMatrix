@@ -536,6 +536,15 @@ fn relay_candidate_score(
     )
 }
 
+fn relay_can_accept_reservation(
+    peer_id: &libp2p::PeerId,
+    relay_load_by_peer: &HashMap<libp2p::PeerId, discovery::RelayLoad>,
+    now: u64,
+) -> bool {
+    relay_load_by_peer.get(peer_id)
+        .is_none_or(|load| load.can_accept_reservation(now))
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct RelayReservationRetry {
     consecutive_failures: u8,
