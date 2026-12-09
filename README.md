@@ -196,14 +196,26 @@ The configuration file is stored beside the executable. Application state is sto
 - macOS: typically `~/Library/Application Support/thematrix`
 - Windows: the current user's local application-data directory
 
-Application data can include the Matrix session and cryptographic store, local authorization preferences, persistent libp2p identity, peer directory, encrypted file-serving snapshots, provider catalogue, and partial-download resume state. Protect this directory as you would other account credentials and cryptographic material. Back it up securely if you need to preserve the same device identity and recover existing state.
+Application data can include the Matrix session and cryptographic store, local authorization preferences, persistent libp2p and PQC identities, peer directory, encrypted file-serving snapshots, provider catalogue, pending-seed journal, and partial-download resume state. The `pending-download-seeds.json` outbox can temporarily contain legacy transfer secrets or this device's unwrapped v4 file key and capability while a completed download is waiting to become a provider. It is created with owner-only permissions on Unix. Protect the entire application-data directory as you would other account credentials and cryptographic material; do not sync or share its files independently. Back it up securely if you need to preserve the same device identity and recover existing state.
 
 The libp2p identity is device-specific. Losing `libp2p-identity.key` creates a new Peer ID; do not copy the same identity key to multiple devices. Diagnostic exports may contain Matrix IDs, Peer IDs, IP addresses, room identifiers, and recent log messages. Review a report before sharing it.
+
+## Hybrid post-quantum P2P file transfer (protocol v4)
+
+New P2P file shares use protocol v4. Each room peer advertises a device-specific X25519 public key and an ML-KEM-768 (NIST FIPS 203) public key in the existing peer-identity-signed Matrix announcement. The sender creates a separate key envelope for each eligible device. Each envelope combines ephemeral X25519 and ML-KEM-768 shared secrets, derives an AES-256-GCM wrapping key with HKDF-SHA-256, and encrypts that recipient's copy of the file key and P2P capability. The v4 room manifest carries the encrypted envelope list, not the raw file key or capability.
+
+File contents remain encrypted as independently authenticated 24 KiB AES-256-GCM chunks. The existing streaming, integrity-check, provider, resume, and seeding paths are reused. A v4 recipient must unwrap the envelope addressed to its own libp2p Peer ID before downloading; providers verify the recipient Peer ID and its envelope-specific capability commitment before serving chunks. V4 does not silently fall back to a shared-key or Matrix-media transfer.
+
+For message-size and provider-inventory bounds, one v4 share currently supports up to 16 recipient devices. Every joined remote room member must be running a compatible version and have announced a supported PQC key bundle before a new v4 share can be sent. A member who joins after an offer was created is not retroactively added to that offer; share the file again to create a new transfer with an envelope for the new device. Existing v2/v3 offers remain readable for compatibility, but those legacy offers use their original room-visible key material and do not gain post-quantum protection retroactively.
+
+This is a post-quantum **file-key establishment** upgrade, not a complete post-quantum application migration. The existing Ed25519 peer-identity signature authenticates the announced public keys; ML-DSA signatures are not included in this stage. Matrix room E2EE and the libp2p Noise transport handshake are unchanged, so chat encryption and connection handshakes are not post-quantum as a result of protocol v4. The per-device ML-KEM decapsulation key is persistent local key material stored in the application data directory with restrictive Unix file permissions; this stage does not implement prekey rotation or post-compromise forward secrecy.
+
+The RustCrypto `ml-kem` crate implements the FIPS 203 algorithm, but it has not received an independent security audit. Using it does not make TheMatrix a FIPS 140-3 validated cryptographic module. PR A has not received an independent protocol or implementation audit.
 
 ## Security and network limitations
 
 - Matrix end-to-end encryption protects room events from the homeserver, but not from room members or devices that can decrypt the room.
-- File-transfer keys and capabilities are included in manifests sent inside the encrypted room. Eligible room devices that can read a manifest can obtain the key; file keys are not separately wrapped for each recipient.
+- New v4 P2P manifests use recipient-specific hybrid X25519 + ML-KEM-768 envelopes; legacy v2/v3 manifests still carry the original shared file key and capability inside the encrypted room event.
 - Membership is a major trust boundary. Incoming Matrix invitations are automatically joined, and joined members are added to the local sender authorization list. Review your Matrix account's room-invitation exposure.
 - Automatic downloads are **off by default**. Enable them only in rooms where you trust the senders and devices. Automatic downloading is a local preference, not a per-file approval prompt.
 - NAT traversal, direct connectivity, and relay use are best-effort. Host firewalls, double NAT, CGNAT, ISP filtering, and router-specific behavior can prevent direct P2P connections.
@@ -216,7 +228,7 @@ The libp2p identity is device-specific. Losing `libp2p-identity.key` creates a n
 
 **The Swarm list is empty.** The Swarm view shows files currently registered with authorized peers' live libp2p file-serving workers, not every file ever mentioned in chat. Ask a room participant to keep TheMatrix running and confirm the file is registered as a seed. Check that you are viewing the same selected room and that a P2P route to the seeder can be established. Kademlia publication helps wider provider discovery but is not required for a directly connected room peer to report its live inventory.
 
-**A download is waiting or fails.** Check the provider's availability and the Network view. Try the download again after connectivity returns. P2P v3 can retain authenticated chunks from durable checkpoints, but data written after the last checkpoint may need to be fetched again.
+**A download is waiting or fails.** Check the provider's availability and the Network view. Try the download again after connectivity returns. P2P v3 and v4 can retain authenticated chunks from durable checkpoints, but data written after the last checkpoint may need to be fetched again.
 
 **A Matrix file does not download automatically.** Automatic downloads are off by default. The sender must also be authorized by this installation. You can still review offers and start a manual download where supported.
 

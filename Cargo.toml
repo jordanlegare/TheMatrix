@@ -19,8 +19,11 @@ base64 = "0.22"
 dirs = "6"
 futures = "0.3"
 hex = "0.4"
+hkdf = "0.12"
 iced = { version = "0.14", features = ["tokio"], optional = true }
 igd-next = { version = "0.18.0", default-features = false, features = ["aio_tokio"] }
+ml-kem = { version = "0.3.7", features = ["getrandom", "zeroize"] }
+x25519-dalek = { version = "2.0.1", features = ["static_secrets", "zeroize"] }
 libp2p = { version = "0.56.0", features = ["tokio", "tcp", "quic", "noise", "yamux", "kad", "ed25519", "request-response", "json", "macros", "autonat", "identify", "relay", "dcutr", "ping"] }
 matrix-sdk = { version = "0.20", features = ["e2e-encryption", "sqlite", "bundled-sqlite"] }
 rand = "0.8"
@@ -38,6 +41,7 @@ url = "2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 toml = "0.8"
 uuid = { version = "1", features = ["v4"] }
+zeroize = "1.8.1"
 
 # Keep release builds usable on ordinary desktop machines. Matrix SDK crypto is
 # a large crate; whole-program LTO and a single codegen unit can exhaust RAM.

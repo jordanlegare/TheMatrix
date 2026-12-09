@@ -31,6 +31,7 @@ use tracing::{error, info, warn};
 use crate::{
     dht::{self, DhtHandle},
     discovery,
+    pqc::PqcPublicBundle,
     transfer::{self, PacketReceiver},
 };
 
@@ -142,6 +143,9 @@ struct RoomPeerTracker {
     room_id: Option<String>,
     joined_users: HashSet<String>,
     peer_ids_by_user: HashMap<String, HashSet<String>>,
+    /// Recipient keys are accepted only from the same signed, room-authorized
+    /// announcements that establish this peer's libp2p identity.
+    pqc_public_keys_by_peer: HashMap<String, PqcPublicBundle>,
     // Retain signed ordering tombstones as well as active routes. Matrix sync
     // callbacks can be scheduled out of timeline order.
     latest_announcement_issued_at_by_user: HashMap<String, HashMap<String, u64>>,
@@ -811,37 +815,58 @@ impl MatrixController {
         Ok(summary)
     }
 
+    fn pqc_recipients_for_room(
+        &self,
+        room_id: &RoomId,
+        local_peer_id: &str,
+    ) -> Result<Vec<(String, PqcPublicBundle)>> {
+        let tracker = self.room_peer_tracker.read()
+            .map_err(|_| anyhow::anyhow!("room peer tracker lock poisoned"))?;
+        if tracker.room_id.as_deref() != Some(room_id.as_str()) {
+            bail!("PQC recipient discovery is not synchronized with the selected Matrix room");
+        }
+        let own_user_id = self.client.user_id().map(ToString::to_string);
+        select_pqc_recipients(
+            &tracker.joined_users,
+            own_user_id.as_deref(),
+            &tracker.peer_ids_by_user,
+            &tracker.pqc_public_keys_by_peer,
+            local_peer_id,
+        )
+    }
+
     pub async fn share_file(&self, file_path: &Path, dht: Option<&DhtHandle>) -> Result<String> {
         let room_id = self.current_room_id()?;
-        // File sharing is gated on the current local room-member allow-list.
         self.ensure_all_members_authorized(&room_id).await?;
         if let Some(dht) = dht.filter(|handle| handle.is_connected_to_network()) {
+            let recipients = self.pqc_recipients_for_room(&room_id, dht.local_peer_id())?;
             transfer::send_file_p2p(
                 &self.client,
                 &room_id,
                 file_path,
                 &self.data_dir,
                 dht,
+                &recipients,
                 &self.transfer_updates,
-            )
-            .await
+            ).await
         } else {
             transfer::send_file(&self.client, &room_id, file_path, &self.transfer_updates).await
         }
     }
 
-    /// Share a completed torrent payload through the room-authorized P2P protocol.
-    /// Unlike the regular share action, this never falls back to Matrix media upload:
-    /// torrent intake must finish by creating a real libp2p seed for room members.
+    /// Share a completed torrent payload through the room-authorized, hybrid-PQC
+    /// P2P protocol. This path never falls back to Matrix media upload.
     pub async fn share_file_p2p(&self, file_path: &Path, dht: &DhtHandle) -> Result<String> {
         let room_id = self.current_room_id()?;
         self.ensure_all_members_authorized(&room_id).await?;
+        let recipients = self.pqc_recipients_for_room(&room_id, dht.local_peer_id())?;
         transfer::send_file_p2p(
             &self.client,
             &room_id,
             file_path,
             &self.data_dir,
             dht,
+            &recipients,
             &self.transfer_updates,
         ).await
     }
@@ -1445,6 +1470,12 @@ impl MatrixController {
             tracker.room_id = Some(room_id.to_string());
             tracker.joined_users = joined_users;
             tracker.peer_ids_by_user = peer_ids_by_user;
+            tracker.pqc_public_keys_by_peer = announcements.iter()
+                .filter_map(|announcement| {
+                    PqcPublicBundle::from_announcement_capabilities(&announcement.capabilities)
+                        .map(|bundle| (announcement.peer_id.clone(), bundle))
+                })
+                .collect();
             tracker.latest_announcement_issued_at_by_user =
                 latest_announcement_issued_at_by_user;
         }
@@ -1561,6 +1592,52 @@ impl MatrixController {
     }
 }
 
+fn select_pqc_recipients(
+    joined_users: &HashSet<String>,
+    own_user_id: Option<&str>,
+    peer_ids_by_user: &HashMap<String, HashSet<String>>,
+    pqc_public_keys_by_peer: &HashMap<String, PqcPublicBundle>,
+    local_peer_id: &str,
+) -> Result<Vec<(String, PqcPublicBundle)>> {
+    let mut recipients = Vec::new();
+    for user_id in joined_users {
+        // A local Matrix session may not yet have echoed its own announcement.
+        // Skip only that missing self-entry; when secondary local devices have
+        // announced, they remain valid recipients just like any other device.
+        let Some(peer_ids) = peer_ids_by_user.get(user_id).filter(|peers| !peers.is_empty()) else {
+            if own_user_id == Some(user_id.as_str()) {
+                continue;
+            }
+            bail!(
+                "Matrix room member {user_id} has not announced an active TheMatrix peer; PQC file sharing is blocked rather than exposing a room-wide key"
+            );
+        };
+        for peer_id in peer_ids {
+            if peer_id == local_peer_id {
+                continue;
+            }
+            let public_bundle = pqc_public_keys_by_peer.get(peer_id)
+                .with_context(|| format!(
+                    "room peer {peer_id} has not published a signed ML-KEM-768/X25519 key bundle; ask that peer to update TheMatrix before sharing"
+                ))?;
+            recipients.push((peer_id.clone(), public_bundle.clone()));
+        }
+    }
+    recipients.sort_by(|left, right| left.0.cmp(&right.0));
+    recipients.dedup_by(|left, right| left.0 == right.0);
+    if recipients.is_empty() {
+        bail!("no other joined Matrix room peers with signed hybrid PQC keys are available to receive this file");
+    }
+    if recipients.len() > crate::pqc::MAX_RECIPIENT_ENVELOPES {
+        bail!(
+            "this room currently has {} recipient devices; hybrid PQC manifests support at most {} devices per file in this protocol version",
+            recipients.len(),
+            crate::pqc::MAX_RECIPIENT_ENVELOPES,
+        );
+    }
+    Ok(recipients)
+}
+
 fn validate_room_members_authorized(
     members: &[RoomMemberInfo],
     own_user: Option<&str>,
@@ -1608,6 +1685,7 @@ fn reconcile_room_peer_members(
 
     if tracker.room_id.as_deref() != Some(room_id) {
         tracker.latest_announcement_issued_at_by_user.clear();
+        tracker.pqc_public_keys_by_peer.clear();
         for (user_id, peer_ids) in tracker.peer_ids_by_user.drain() {
             withdrawn.extend(peer_ids.into_iter().map(|peer_id| {
                 discovery::VerifiedAnnouncement::membership_withdrawal(
@@ -1624,6 +1702,9 @@ fn reconcile_room_peer_members(
         for user_id in departed_users {
             tracker.latest_announcement_issued_at_by_user.remove(&user_id);
             if let Some(peer_ids) = tracker.peer_ids_by_user.remove(&user_id) {
+                for peer_id in &peer_ids {
+                    tracker.pqc_public_keys_by_peer.remove(peer_id);
+                }
                 withdrawn.extend(peer_ids.into_iter().map(|peer_id| {
                     discovery::VerifiedAnnouncement::membership_withdrawal(
                         user_id.clone(),
@@ -1660,10 +1741,11 @@ fn reconcile_room_peer_membership_event(
 
     tracker.joined_users.remove(user_id);
     tracker.latest_announcement_issued_at_by_user.remove(user_id);
-    tracker.peer_ids_by_user
-        .remove(user_id)
-        .unwrap_or_default()
-        .into_iter()
+    let departed_peer_ids = tracker.peer_ids_by_user.remove(user_id).unwrap_or_default();
+    for peer_id in &departed_peer_ids {
+        tracker.pqc_public_keys_by_peer.remove(peer_id);
+    }
+    departed_peer_ids.into_iter()
         .map(|peer_id| {
             discovery::VerifiedAnnouncement::membership_withdrawal(
                 user_id.to_owned(),
@@ -1711,8 +1793,14 @@ fn record_room_peer_announcement(
                 .entry(announcement.matrix_user_id.clone())
                 .or_default()
                 .insert(announcement.peer_id.clone());
+            if let Some(bundle) = PqcPublicBundle::from_announcement_capabilities(&announcement.capabilities) {
+                tracker.pqc_public_keys_by_peer.insert(announcement.peer_id.clone(), bundle);
+            } else {
+                tracker.pqc_public_keys_by_peer.remove(&announcement.peer_id);
+            }
         }
         discovery::AnnouncementKind::Withdraw => {
+            tracker.pqc_public_keys_by_peer.remove(&announcement.peer_id);
             if synthetic_membership_withdrawal {
                 if let Some(peers) = tracker.latest_announcement_issued_at_by_user
                     .get_mut(&announcement.matrix_user_id)
@@ -1980,9 +2068,10 @@ fn set_private_file_permissions(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        MemberPresence, RoomMemberInfo, RoomPeerTracker, parse_room_participant_list,
-        reconcile_room_peer_members, reconcile_room_peer_membership_event,
-        validate_room_members_authorized, record_room_peer_announcement,
+        MemberPresence, PqcPublicBundle, RoomMemberInfo, RoomPeerTracker,
+        parse_room_participant_list, reconcile_room_peer_members,
+        reconcile_room_peer_membership_event, record_room_peer_announcement,
+        select_pqc_recipients, validate_room_members_authorized,
     };
     use crate::discovery::{AnnouncementKind, VerifiedAnnouncement};
     use std::{collections::{HashMap, HashSet}, sync::{Arc, RwLock}};
@@ -2078,10 +2167,93 @@ mod tests {
     }
 
     #[test]
+    fn pqc_recipient_selection_skips_missing_local_echo_but_keeps_secondary_local_devices() {
+        let own_user = "@alice:example.org".to_owned();
+        let remote_user = "@bob:example.org".to_owned();
+        let local_peer = libp2p::PeerId::random().to_string();
+        let secondary_local_peer = libp2p::PeerId::random().to_string();
+        let remote_peer = libp2p::PeerId::random().to_string();
+        let bundle = PqcPublicBundle {
+            x25519_public: [7_u8; 32],
+            ml_kem_public: vec![8_u8; 1_184],
+        };
+        let joined = HashSet::from([own_user.clone(), remote_user.clone()]);
+        let peer_ids = HashMap::from([
+            (own_user.clone(), HashSet::from([
+                local_peer.clone(),
+                secondary_local_peer.clone(),
+            ])),
+            (remote_user.clone(), HashSet::from([remote_peer.clone()])),
+        ]);
+        let keys = HashMap::from([
+            (secondary_local_peer.clone(), bundle.clone()),
+            (remote_peer.clone(), bundle.clone()),
+        ]);
+
+        let recipients = select_pqc_recipients(
+            &joined,
+            Some(&own_user),
+            &peer_ids,
+            &keys,
+            &local_peer,
+        ).expect("select remote and secondary local devices");
+
+        assert_eq!(recipients.len(), 2);
+        assert!(recipients.iter().any(|(peer, _)| peer == &secondary_local_peer));
+        assert!(recipients.iter().any(|(peer, _)| peer == &remote_peer));
+        assert!(!recipients.iter().any(|(peer, _)| peer == &local_peer));
+    }
+
+    #[test]
+    fn pqc_recipient_selection_skips_only_a_missing_self_announcement() {
+        let own_user = "@alice:example.org".to_owned();
+        let remote_user = "@bob:example.org".to_owned();
+        let remote_peer = libp2p::PeerId::random().to_string();
+        let bundle = PqcPublicBundle {
+            x25519_public: [3_u8; 32],
+            ml_kem_public: vec![4_u8; 1_184],
+        };
+        let joined = HashSet::from([own_user.clone(), remote_user.clone()]);
+        let peer_ids = HashMap::from([
+            (remote_user.clone(), HashSet::from([remote_peer.clone()])),
+        ]);
+        let keys = HashMap::from([(remote_peer.clone(), bundle)]);
+
+        let recipients = select_pqc_recipients(
+            &joined,
+            Some(&own_user),
+            &peer_ids,
+            &keys,
+            "local-peer-not-yet-echoed",
+        ).expect("skip missing own Matrix announcement");
+
+        assert_eq!(recipients.len(), 1);
+        assert_eq!(recipients[0].0, remote_peer);
+    }
+
+    #[test]
+    fn pqc_recipient_selection_never_skips_a_missing_remote_room_member() {
+        let own_user = "@alice:example.org".to_owned();
+        let remote_user = "@bob:example.org".to_owned();
+        let joined = HashSet::from([own_user.clone(), remote_user]);
+        assert!(
+            select_pqc_recipients(
+                &joined,
+                Some(&own_user),
+                &HashMap::new(),
+                &HashMap::new(),
+                "local-peer",
+            ).is_err(),
+            "a remote joined member without an announcement must still fail closed",
+        );
+    }
+
+    #[test]
     fn room_membership_revocation_withdraws_all_peer_ids_for_departed_user() {
         let tracker = Arc::new(RwLock::new(RoomPeerTracker {
             room_id: Some("!room:example.org".to_owned()),
             joined_users: HashSet::from(["@alice:example.org".to_owned(), "@bob:example.org".to_owned()]),
+            pqc_public_keys_by_peer: HashMap::new(),
             peer_ids_by_user: HashMap::from([
                 ("@alice:example.org".to_owned(), HashSet::from(["peer-a".to_owned(), "peer-b".to_owned()])),
                 ("@bob:example.org".to_owned(), HashSet::from(["peer-c".to_owned()])),
@@ -2110,6 +2282,7 @@ mod tests {
                 "@alice:example.org".to_owned(),
                 "@bob:example.org".to_owned(),
             ]),
+            pqc_public_keys_by_peer: HashMap::new(),
             peer_ids_by_user: HashMap::from([
                 ("@alice:example.org".to_owned(), HashSet::from(["peer-a".to_owned()])),
                 ("@bob:example.org".to_owned(), HashSet::from(["peer-b".to_owned()])),
@@ -2146,6 +2319,7 @@ mod tests {
         let tracker = Arc::new(RwLock::new(RoomPeerTracker {
             room_id: Some("!room:example.org".to_owned()),
             joined_users: HashSet::from(["@alice:example.org".to_owned()]),
+            pqc_public_keys_by_peer: HashMap::new(),
             peer_ids_by_user: HashMap::from([
                 ("@alice:example.org".to_owned(), HashSet::from(["peer-a".to_owned()])),
             ]),
@@ -2171,6 +2345,7 @@ mod tests {
         let tracker = Arc::new(RwLock::new(RoomPeerTracker {
             room_id: Some("!current:example.org".to_owned()),
             joined_users: HashSet::from(["@alice:example.org".to_owned()]),
+            pqc_public_keys_by_peer: HashMap::new(),
             peer_ids_by_user: HashMap::from([
                 ("@alice:example.org".to_owned(), HashSet::from(["peer-a".to_owned()])),
             ]),
@@ -2195,6 +2370,7 @@ mod tests {
         let tracker = Arc::new(RwLock::new(RoomPeerTracker {
             room_id: Some("!old:example.org".to_owned()),
             joined_users: HashSet::from(["@alice:example.org".to_owned()]),
+            pqc_public_keys_by_peer: HashMap::new(),
             peer_ids_by_user: HashMap::from([
                 ("@alice:example.org".to_owned(), HashSet::from(["peer-a".to_owned(), "peer-b".to_owned()])),
             ]),
@@ -2218,6 +2394,7 @@ mod tests {
         let tracker = Arc::new(RwLock::new(RoomPeerTracker {
             room_id: Some("!room:example.org".to_owned()),
             joined_users: HashSet::from(["@alice:example.org".to_owned()]),
+            pqc_public_keys_by_peer: HashMap::new(),
             peer_ids_by_user: HashMap::new(),
             latest_announcement_issued_at_by_user: HashMap::new(),
         }));
@@ -2238,6 +2415,7 @@ mod tests {
         let tracker = Arc::new(RwLock::new(RoomPeerTracker {
             room_id: Some("!room:example.org".to_owned()),
             joined_users: HashSet::from(["@alice:example.org".to_owned()]),
+            pqc_public_keys_by_peer: HashMap::new(),
             peer_ids_by_user: HashMap::from([
                 ("@alice:example.org".to_owned(), HashSet::from(["peer-a".to_owned()])),
             ]),
@@ -2268,6 +2446,7 @@ mod tests {
         let tracker = Arc::new(RwLock::new(RoomPeerTracker {
             room_id: Some("!room:example.org".to_owned()),
             joined_users: HashSet::from(["@alice:example.org".to_owned()]),
+            pqc_public_keys_by_peer: HashMap::new(),
             peer_ids_by_user: HashMap::from([
                 ("@alice:example.org".to_owned(), HashSet::from(["peer-a".to_owned()])),
             ]),
@@ -2302,6 +2481,7 @@ mod tests {
         let tracker = Arc::new(RwLock::new(RoomPeerTracker {
             room_id: Some("!room:example.org".to_owned()),
             joined_users: HashSet::from(["@alice:example.org".to_owned()]),
+            pqc_public_keys_by_peer: HashMap::new(),
             peer_ids_by_user: HashMap::from([
                 ("@alice:example.org".to_owned(), HashSet::from(["peer-a".to_owned()])),
             ]),
@@ -2328,6 +2508,7 @@ mod tests {
         let tracker = Arc::new(RwLock::new(RoomPeerTracker {
             room_id: Some("!room:example.org".to_owned()),
             joined_users: HashSet::from(["@alice:example.org".to_owned()]),
+            pqc_public_keys_by_peer: HashMap::new(),
             peer_ids_by_user: HashMap::from([
                 ("@alice:example.org".to_owned(), HashSet::from(["peer-a".to_owned(), "peer-b".to_owned()])),
             ]),

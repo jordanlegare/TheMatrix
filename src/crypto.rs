@@ -4,6 +4,7 @@ use aes_gcm::{
 };
 use anyhow::{Context, Result, bail};
 use rand::{RngCore, rngs::OsRng};
+use zeroize::Zeroize;
 
 pub const KEY_LEN: usize = 32;
 pub const NONCE_PREFIX_LEN: usize = 4;
@@ -12,6 +13,12 @@ pub const GCM_TAG_LEN: usize = 16;
 
 #[derive(Clone)]
 pub struct TransferKey(pub [u8; KEY_LEN]);
+
+impl Drop for TransferKey {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
 
 pub fn generate_transfer_material() -> Result<(TransferKey, [u8; NONCE_PREFIX_LEN])> {
     let mut key = [0_u8; KEY_LEN];

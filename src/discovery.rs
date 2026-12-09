@@ -1,7 +1,7 @@
 //! Signed, versioned peer announcements carried by an encrypted Matrix room.
 use std::{str::FromStr, time::{SystemTime, UNIX_EPOCH}};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use libp2p::{Multiaddr, PeerId, identity::{Keypair, PublicKey}, multiaddr::Protocol};
 use serde::{Deserialize, Serialize};
@@ -140,6 +140,24 @@ pub fn create_announcement_with_relay_load(
     relay_server_enabled: bool,
     relay_load: Option<RelayLoad>,
 ) -> Result<String> {
+    create_announcement_with_pqc_and_relay_load(
+        identity, matrix_user_id, kind, addresses, relay_server_enabled, relay_load, None,
+    )
+}
+
+/// Build the existing signed v1 peer announcement with an optional hybrid PQC
+/// public-key capability. Encoding it in the extensible capabilities array keeps
+/// the signed JSON schema unchanged, so older v1 readers can still verify the
+/// announcement while ignoring the unknown capability.
+pub fn create_announcement_with_pqc_and_relay_load(
+    identity: &Keypair,
+    matrix_user_id: &str,
+    kind: &str,
+    addresses: Vec<String>,
+    relay_server_enabled: bool,
+    relay_load: Option<RelayLoad>,
+    pqc_capability: Option<&str>,
+) -> Result<String> {
     let now = unix_time()?;
     let public_key = identity.public();
     let peer_id = public_key.to_peer_id();
@@ -151,13 +169,23 @@ pub fn create_announcement_with_relay_load(
     if relay_server_enabled {
         capabilities.push("relay".to_owned());
     }
-    // Store the snapshot as an extensible capability, not as a new JSON field.
-    // Legacy v1 verifiers sign/verify the original payload shape and ignore
-    // unknown capabilities, so they can still authenticate these announcements.
+    if kind == "announce"
+        && let Some(capability) = pqc_capability
+    {
+        if capability.len() > 4_096 || !capability.starts_with(crate::pqc::PQC_KEY_CAPABILITY_PREFIX) {
+            bail!("hybrid PQC peer capability is malformed or exceeds its size limit");
+        }
+        capabilities.push(capability.to_owned());
+    }
+    // Store advisory relay telemetry as an extensible capability, not a new
+    // JSON field, so older v1 verifiers can still authenticate this payload.
     if relay_server_enabled && kind == "announce"
         && let Some(load) = relay_load
     {
         capabilities.push(load.as_capability());
+    }
+    if capabilities.len() > 16 {
+        bail!("peer announcement exceeds the supported capability count");
     }
     let payload = AnnouncementPayload {
         protocol: PROTOCOL.to_owned(),
@@ -379,6 +407,7 @@ fn unix_time() -> Result<u64> {
 mod tests {
     use super::{
         create_announcement, create_announcement_with_relay_load,
+        create_announcement_with_pqc_and_relay_load,
         verify_announcement_details, AnnouncementKind, RelayLoad,
         SignedAnnouncement, ANNOUNCEMENT_PREFIX, ANNOUNCEMENT_TTL_SECS,
         STANDARD, SUPPORTED_CAPABILITIES,
@@ -386,6 +415,38 @@ mod tests {
     use base64::Engine as _;
     use libp2p::identity::Keypair;
 
+
+    #[test]
+    fn hybrid_pqc_public_keys_are_carried_by_the_existing_signed_peer_announcement() {
+        let identity = Keypair::generate_ed25519();
+        let peer_id = identity.public().to_peer_id();
+        let address = format!("/ip4/203.0.113.18/tcp/4001/p2p/{peer_id}");
+        let pqc_identity = crate::pqc::PqcIdentity::generate()
+            .expect("generate hybrid PQC identity");
+        let pqc_capability = pqc_identity.announcement_capability();
+        let announcement = create_announcement_with_pqc_and_relay_load(
+            &identity,
+            "@alice:example.org",
+            "announce",
+            vec![address],
+            false,
+            None,
+            Some(&pqc_capability),
+        ).expect("create signed hybrid PQC announcement");
+
+        let verified = verify_announcement_details(&announcement, "@alice:example.org")
+            .expect("verify signed announcement");
+        assert!(verified.capabilities.contains(&pqc_capability));
+        assert_eq!(
+            crate::pqc::PqcPublicBundle::from_announcement_capabilities(&verified.capabilities)
+                .expect("parse signed hybrid PQC bundle"),
+            pqc_identity.public_bundle(),
+        );
+        assert!(
+            verify_announcement_details(&announcement, "@mallory:example.org").is_none(),
+            "PQC public keys must remain bound to the real Matrix event sender",
+        );
+    }
 
     #[test]
     fn capability_negotiation_intersects_supported_features_and_ignores_unknowns() {

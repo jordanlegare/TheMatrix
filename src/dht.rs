@@ -35,6 +35,7 @@ use crate::{
     provider_store::ProviderCatalog,
     resume_store::{self, ResumeFiles},
     matrix::MatrixController,
+    pqc::{self, PqcIdentity},
     transfer::{self, EncryptedChunk, FileOffer},
 };
 
@@ -94,6 +95,7 @@ const PROVIDER_THROUGHPUT_EWMA_ALPHA: f64 = 0.35;
 const PROVIDER_TARGET_BUFFER_SECS: f64 = 0.25;
 const FILE_TRANSFER_PROTOCOL_V2: &str = "/thematrix/file-transfer/2";
 const FILE_TRANSFER_PROTOCOL_V3: &str = "/thematrix/file-transfer/3";
+const FILE_TRANSFER_PROTOCOL_V4: &str = "/thematrix/file-transfer/4";
 const RECIPIENT_PROGRESS_PROTOCOL: &str = "/thematrix/transfer-progress/1.0.0";
 const RECIPIENT_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 const SEED_INVENTORY_PROTOCOL: &str = "/thematrix/seed-inventory/1.0.0";
@@ -135,6 +137,8 @@ struct FileRequest {
     sha256: String,
     transfer_id: String,
     capability_b64: String,
+    #[serde(default)]
+    recipient_peer_id: String,
     first_chunk: u32,
     chunk_count: u32,
 }
@@ -910,6 +914,7 @@ async fn start_worker(
     restrict_data_directory_permissions(&data_dir)?;
     let local_peer_id = load_or_create_identity(&data_dir).await?
         .public().to_peer_id().to_string();
+    let pqc_identity = Arc::new(PqcIdentity::load_or_create(&data_dir).await?);
 
     let (tx, rx) = mpsc::channel::<Command>(64);
     let relay_server_enabled_state = Arc::new(AtomicBool::new(relay_server_enabled));
@@ -956,6 +961,7 @@ async fn start_worker(
     let worker_remote_recipient_updates = remote_recipient_updates.clone();
     let worker_command_sender = tx.clone();
     let worker_matrix = matrix.clone();
+    let worker_pqc_identity = pqc_identity.clone();
     let worker_relay_server_enabled_state = relay_server_enabled_state.clone();
     let handle_downloads_dir = downloads_dir.clone();
     tokio::spawn(async move {
@@ -968,6 +974,7 @@ async fn start_worker(
             rx,
             WorkerChannels {
                 relay_server_enabled: worker_relay_server_enabled_state,
+                pqc_identity: worker_pqc_identity,
                 command_sender: worker_command_sender,
                 bootstrap_address_tx: bootstrap_tx,
                 network_available_tx: network_tx,
@@ -1241,6 +1248,15 @@ fn schedule_fallback_ack_retry(
         tokio::time::sleep(FALLBACK_ACK_RETRY_DELAY).await;
         let _ = commands.send(Command::RetryFallbackAcknowledgement { transfer_id }).await;
     });
+}
+
+fn unwrap_v4_offer_for_local_device(
+    offer: &mut FileOffer,
+    identity: &PqcIdentity,
+    local_peer_id: &str,
+) -> Result<()> {
+    pqc::unwrap_offer_for_device(offer, identity, local_peer_id)
+        .context("could not unwrap this device's hybrid PQC file-key envelope")
 }
 
 fn should_defer_to_matrix_fallback(
@@ -1967,6 +1983,7 @@ async fn discover_upnp_port_mappings(
 
 struct WorkerChannels {
     relay_server_enabled: Arc<AtomicBool>,
+    pqc_identity: Arc<PqcIdentity>,
     command_sender: mpsc::Sender<Command>,
     bootstrap_address_tx: watch::Sender<Option<String>>,
     network_available_tx: watch::Sender<bool>,
@@ -2417,6 +2434,7 @@ async fn run_node(
         transfer_updates,
         remote_recipient_updates,
         relay_server_enabled: relay_server_enabled_state,
+        pqc_identity,
     } = channels;
     let mut relay_server_enabled = relay_server_enabled_state.load(Ordering::Acquire);
     let retry_context = RetryProviderContext {
@@ -2569,6 +2587,10 @@ async fn run_node(
                 ),
                 file_transfer: request_response::json::Behaviour::<FileRequest, FileResponse>::new(
                     [
+                        (
+                            StreamProtocol::new(FILE_TRANSFER_PROTOCOL_V4),
+                            request_response::ProtocolSupport::Full,
+                        ),
                         (
                             StreamProtocol::new(FILE_TRANSFER_PROTOCOL_V3),
                             request_response::ProtocolSupport::Full,
@@ -2876,6 +2898,7 @@ async fn run_node(
         if let Err(error) = publish_peer_announcement_if_online(
      matrix.as_ref(),
      &identity,
+            pqc_identity.as_ref(),
      "announce",
      current_announcement_addresses.clone(),
      relay_server_enabled,
@@ -3000,6 +3023,7 @@ async fn run_node(
                         nat_is_public,
                         matrix: matrix.as_ref(),
                         identity: &identity,
+                        pqc_identity: pqc_identity.as_ref(),
                         relay_server_enabled,
                     },
                     RelayTopologyState {
@@ -3309,6 +3333,7 @@ async fn run_node(
                 match publish_peer_announcement_if_online(
      matrix.as_ref(),
      &identity,
+            pqc_identity.as_ref(),
      "announce",
      current_announcement_addresses.clone(),
      relay_server_enabled,
@@ -3497,6 +3522,12 @@ async fn run_node(
                     }
                     Command::RequestMatrixFallback { offer } => {
                         let transfer_id = offer.transfer_id.clone();
+                        if offer.protocol_version == 4 {
+                            let _ = download_updates.send(format!(
+                                "P2P v4 transfer {transfer_id} requires its hybrid PQC P2P path and cannot fall back to a shared-key Matrix transfer."
+                            ));
+                            continue;
+                        }
                         if completed_transfer_ids.contains(&transfer_id)
                             || fallback_pending_ids.contains_key(&transfer_id)
                             || !matrix.as_ref().map(|controller| controller.auto_download_enabled()).unwrap_or(offline_auto_download)
@@ -3976,7 +4007,15 @@ async fn run_node(
                             },
                         );
                     }
-                    Command::DiscoverProviders { offer } => {
+                    Command::DiscoverProviders { mut offer } => {
+                        if let Err(error) = unwrap_v4_offer_for_local_device(
+                            &mut offer,
+                            pqc_identity.as_ref(),
+                            &swarm.local_peer_id().to_string(),
+                        ).context("refused PQC provider discovery for a device without a valid recipient envelope") {
+                            warn!(%error, transfer_id = %offer.transfer_id, "cannot use this v4 offer on the local device");
+                            continue;
+                        }
                         provider_peers_tx.send_modify(|snapshot| {
                             snapshot.remove(&offer.transfer_id);
                         });
@@ -4006,11 +4045,13 @@ async fn run_node(
                             });
                             continue;
                         }
-                        if should_defer_to_matrix_fallback(
-                            &offer.transfer_id,
-                            &fallback_pending_ids,
-                            false,
-                        ) {
+                        if offer.protocol_version != 4
+                            && should_defer_to_matrix_fallback(
+                                &offer.transfer_id,
+                                &fallback_pending_ids,
+                                false,
+                            )
+                        {
                             let _ = transfer_updates.send(transfer::TransferProgress {
                                 transfer_id: offer.transfer_id.clone(),
                                 origin_room_id: offer.origin_room_id.clone(),
@@ -4115,7 +4156,7 @@ async fn run_node(
                         };
                         let _ = completed.send(result);
                     }
-                    Command::DownloadOffer { offer, attempt, manual } => {
+                    Command::DownloadOffer { mut offer, attempt, manual } => {
                         if cancelled_download_ids.contains(&offer.transfer_id) {
                             if manual {
                                 cancelled_download_ids.retain(|id| id != &offer.transfer_id);
@@ -4126,6 +4167,36 @@ async fn run_node(
                         if !manual
                             && !matrix.as_ref().map(|controller| controller.auto_download_enabled()).unwrap_or(offline_auto_download)
                         {
+                            continue;
+                        }
+                        // The room-visible v4 offer contains only recipient-specific
+                        // hybrid envelopes. Unwrap this device's envelope before any
+                        // download work; never fall back to a legacy shared-key path.
+                        if let Err(error) = unwrap_v4_offer_for_local_device(
+                            &mut offer,
+                            pqc_identity.as_ref(),
+                            &swarm.local_peer_id().to_string(),
+                        ) {
+                            warn!(
+                                transfer_id = %offer.transfer_id,
+                                %error,
+                                "refused P2P v4 offer because no valid recipient envelope exists for this device"
+                            );
+                            let _ = transfer_updates.send(transfer::TransferProgress {
+                                transfer_id: offer.transfer_id.clone(),
+                                origin_room_id: offer.origin_room_id.clone(),
+                                filename: offer.filename.clone(),
+                                direction: transfer::TransferDirection::Incoming,
+                                phase: transfer::TransferPhase::Failed,
+                                completed_bytes: 0,
+                                total_bytes: offer.total_bytes,
+                                provider_count: None,
+                                sha256: Some(offer.sha256.clone()),
+                            });
+                            let _ = download_updates.send(format!(
+                                "Cannot download {}: this device has no valid hybrid PQC key envelope for the selected room.",
+                                offer.filename
+                            ));
                             continue;
                         }
                         provider_peers_tx.send_modify(|snapshot| {
@@ -4212,11 +4283,13 @@ async fn run_node(
                                 }
                             }
                         }
-                        if should_defer_to_matrix_fallback(
-                            &offer.transfer_id,
-                            &fallback_pending_ids,
-                            manual,
-                        ) {
+                        if offer.protocol_version != 4
+                            && should_defer_to_matrix_fallback(
+                                &offer.transfer_id,
+                                &fallback_pending_ids,
+                                manual,
+                            )
+                        {
                             pending_fallback_offers.insert(offer.transfer_id.clone(), offer.clone());
                             let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
@@ -4369,7 +4442,7 @@ async fn run_node(
                         // but before renaming the partial file. Finalize that fully
                         // received transfer directly on replay without requiring a
                         // fresh provider response.
-                        if offer.protocol_version == 3 {
+                        if matches!(offer.protocol_version, 3 | 4) {
                             match resume_store::prepare(&downloads_dir, &offer).await {
                                 Ok(mut files) if files.received_chunks.iter().all(|received| *received) => {
                                     match resume_store::finalize(&downloads_dir, &offer, &mut files).await {
@@ -4490,7 +4563,7 @@ async fn run_node(
                                 })
                                 .collect::<HashSet<_>>();
                             if !direct_providers.is_empty() {
-                                let resume_files = if offer.protocol_version == 3 {
+                                let resume_files = if matches!(offer.protocol_version, 3 | 4) {
                                     match resume_store::prepare(&downloads_dir, &offer).await {
                                         Ok(files) => Some(files),
                                         Err(error) => {
@@ -4505,7 +4578,7 @@ async fn run_node(
                                 } else {
                                     None
                                 };
-                                if offer.protocol_version != 3 || resume_files.is_some() {
+                                if !matches!(offer.protocol_version, 3 | 4) || resume_files.is_some() {
                                     let received_chunks = resume_files.as_ref()
                                         .map(|files| files.received_chunks.clone())
                                         .unwrap_or_else(|| vec![false; offer.total_chunks as usize]);
@@ -5456,6 +5529,7 @@ async fn run_node(
                                 publish_peer_announcement(
                                     &controller,
                                     &identity,
+            pqc_identity.as_ref(),
                                     "announce",
                                     addresses.clone(),
                                     relay_server_enabled,
@@ -5568,6 +5642,7 @@ async fn run_node(
                             publish_peer_announcement(
                                 controller,
                                 &identity,
+            pqc_identity.as_ref(),
                                 "announce",
                                 current_announcement_addresses.clone(),
                                 relay_server_enabled,
@@ -5590,6 +5665,7 @@ async fn run_node(
                             && let Err(error) = publish_peer_announcement_if_online(
      matrix.as_ref(),
      &identity,
+            pqc_identity.as_ref(),
      "withdraw",
      Vec::new(),
      relay_server_enabled,
@@ -5995,6 +6071,7 @@ async fn run_node(
                                 match publish_peer_announcement_if_online(
      matrix.as_ref(),
      &identity,
+            pqc_identity.as_ref(),
      "announce",
      current_announcement_addresses.clone(),
      relay_server_enabled,
@@ -6034,6 +6111,7 @@ async fn run_node(
                                             nat_is_public: false,
                                             matrix: matrix.as_ref(),
                                             identity: &identity,
+                                            pqc_identity: pqc_identity.as_ref(),
                                             relay_server_enabled,
                                         },
                                         RelayTopologyState {
@@ -6104,6 +6182,7 @@ async fn run_node(
                                     nat_is_public,
                                     matrix: matrix.as_ref(),
                                     identity: &identity,
+                                    pqc_identity: pqc_identity.as_ref(),
                                     relay_server_enabled,
                                 },
                                 RelayTopologyState {
@@ -6147,6 +6226,7 @@ async fn run_node(
                                     nat_is_public,
                                     matrix: matrix.as_ref(),
                                     identity: &identity,
+                                    pqc_identity: pqc_identity.as_ref(),
                                     relay_server_enabled,
                                 },
                                 RelayTopologyState {
@@ -6180,6 +6260,7 @@ async fn run_node(
                                     nat_is_public,
                                     matrix: matrix.as_ref(),
                                     identity: &identity,
+                                    pqc_identity: pqc_identity.as_ref(),
                                     relay_server_enabled,
                                 },
                                 RelayTopologyState {
@@ -6314,7 +6395,7 @@ async fn run_node(
                                 .map(|record| (record.provider, record.addresses))
                                 .collect();
                             if !downloads.contains_key(&offer.transfer_id) {
-                                let resume_files = if offer.protocol_version == 3 {
+                                let resume_files = if matches!(offer.protocol_version, 3 | 4) {
                                     match resume_store::prepare(&downloads_dir, offer).await {
                                         Ok(files) => Some(files),
                                         Err(error) => {
@@ -6621,8 +6702,13 @@ async fn run_node(
                                         if cursor == 0 {
                                             entries.clear();
                                         }
+                                        let local_peer_id = swarm.local_peer_id().to_string();
                                         for offer in response.offers {
-                                            if transfer::validate_file_offer(&offer).is_ok() {
+                                            let valid_for_this_device =
+                                                transfer::validate_file_offer(&offer).is_ok()
+                                                    && pqc::offer_has_recipient(&offer, &local_peer_id)
+                                                        .unwrap_or(false);
+                                            if valid_for_this_device {
                                                 entries.insert(offer.transfer_id.clone(), offer);
                                             }
                                         }
@@ -6836,7 +6922,7 @@ async fn run_node(
                                                                 },
                                                             );
                                                         }
-                                                        let result = if finished.offer.protocol_version == 3 {
+                                                        let result = if matches!(finished.offer.protocol_version, 3 | 4) {
                                                             match finished.resume_files.as_mut() {
                                                                 Some(files) => resume_store::finalize(&downloads_dir, &finished.offer, files).await,
                                                                 None => Err(anyhow::anyhow!("streaming download has no resume metadata")),
@@ -7016,6 +7102,7 @@ struct RelayTopologyContext<'a> {
     nat_is_public: bool,
     matrix: Option<&'a MatrixController>,
     identity: &'a Keypair,
+    pqc_identity: &'a PqcIdentity,
     relay_server_enabled: bool,
 }
 
@@ -7047,6 +7134,7 @@ async fn refresh_relay_topology(
         nat_is_public,
         matrix,
         identity,
+        pqc_identity,
         relay_server_enabled,
     } = context;
     let RelayTopologyState {
@@ -7086,6 +7174,7 @@ async fn refresh_relay_topology(
             publish_peer_announcement_if_online(
                 matrix,
                 identity,
+                pqc_identity,
                 "announce",
                 next_announcement_addresses.clone(),
                 relay_server_enabled,
@@ -7118,6 +7207,7 @@ async fn refresh_relay_topology(
 async fn publish_peer_announcement_if_online(
     matrix: Option<&MatrixController>,
     identity: &Keypair,
+    pqc_identity: &PqcIdentity,
     kind: &str,
     addresses: Vec<String>,
     relay_server_enabled: bool,
@@ -7127,6 +7217,7 @@ async fn publish_peer_announcement_if_online(
         Some(matrix) => publish_peer_announcement(
             matrix,
             identity,
+            pqc_identity,
             kind,
             addresses,
             relay_server_enabled,
@@ -7139,18 +7230,21 @@ async fn publish_peer_announcement_if_online(
 async fn publish_peer_announcement(
     matrix: &MatrixController,
     identity: &Keypair,
+    pqc_identity: &PqcIdentity,
     kind: &str,
     addresses: Vec<String>,
     relay_server_enabled: bool,
     relay_load: Option<discovery::RelayLoad>,
 ) -> Result<()> {
-    let message = discovery::create_announcement_with_relay_load(
+    let pqc_capability = (kind == "announce").then(|| pqc_identity.announcement_capability());
+    let message = discovery::create_announcement_with_pqc_and_relay_load(
         identity,
         &matrix.user_id(),
         kind,
         addresses,
         relay_server_enabled,
         relay_load,
+        pqc_capability.as_deref(),
     )?;
     matrix.send_dht_announcement(&message).await
 }
@@ -7347,11 +7441,27 @@ fn start_next_batch(
             break;
         }
 
+        let capability_b64 = match pqc::capability_for_file_request(&state.offer) {
+            Ok(capability) => capability,
+            Err(error) => {
+                warn!(
+                    transfer_id = %state.offer.transfer_id,
+                    %error,
+                    "could not prepare recipient-specific P2P file request authorization"
+                );
+                return;
+            }
+        };
         let request = FileRequest {
             protocol_version: state.offer.protocol_version,
             sha256: state.offer.sha256.clone(),
             transfer_id: state.offer.transfer_id.clone(),
-            capability_b64: state.offer.capability_b64.clone(),
+            capability_b64,
+            recipient_peer_id: if state.offer.protocol_version == 4 {
+                swarm.local_peer_id().to_string()
+            } else {
+                String::new()
+            },
             first_chunk,
             chunk_count,
         };
@@ -7404,7 +7514,7 @@ async fn accept_download_batch(
             let index = chunk.index as usize;
             let ciphertext = transfer::validate_offer_chunk(&state.offer, chunk)?;
 
-            if state.offer.protocol_version == 3 {
+            if matches!(state.offer.protocol_version, 3 | 4) {
                 let plaintext = transfer::decrypt_p2p_chunk(&state.offer, chunk.index, &ciphertext)?;
                 let plaintext_len = plaintext.len() as u64;
                 let plaintext_offset = (chunk.index as u64)
@@ -7813,9 +7923,19 @@ async fn serve_file_request(
     let Some(shared) = files.get(&request.transfer_id) else {
         return fail("transfer is not available on this provider".to_owned());
     };
+    let capability_is_valid = if request.protocol_version == 4 {
+        request.recipient_peer_id == peer.to_string()
+            && pqc::verify_file_request_capability(
+                &shared.offer,
+                &request.recipient_peer_id,
+                &request.capability_b64,
+            ).unwrap_or(false)
+    } else {
+        request.capability_b64 == shared.offer.capability_b64
+    };
     if request.protocol_version != shared.offer.protocol_version
         || request.sha256 != shared.offer.sha256
-        || request.capability_b64 != shared.offer.capability_b64
+        || !capability_is_valid
         || request.chunk_count == 0
         || request.chunk_count > MAX_BATCH_CHUNKS
         || request.first_chunk >= shared.offer.total_chunks
@@ -7858,8 +7978,10 @@ async fn serve_file_request(
 
 /// Durable local outbox for verified downloads that still need a provider snapshot.
 ///
-/// These records contain the original P2P key, nonce and transfer capability.
-/// Keep the file owner-only: it is equivalent to the local provider catalogue.
+/// These records contain legacy transfer keys/capabilities or the local
+/// recipient's unwrapped v4 file key/capability, plus public envelope metadata.
+/// Keep the file owner-only; only the sanitized public v4 offer is registered
+/// in the provider catalogue.
 struct PendingDownloadSeeds {
     path: PathBuf,
     entries: HashMap<String, FileOffer>,
@@ -8078,8 +8200,14 @@ fn spawn_completed_download_seeding(
             }
             Ok(snapshot) => {
                 let (completed, result) = oneshot::channel();
+                let mut provider_offer = offer.clone();
+                if provider_offer.protocol_version == 4 {
+                    // Provider catalogue entries and seed inventories need the
+                    // public envelope list, not this recipient's unwrapped secrets.
+                    provider_offer.capability_b64.clear();
+                }
                 match command_sender.send(Command::ProvideFile {
-                    offer: offer.clone(),
+                    offer: provider_offer,
                     path: snapshot.clone(),
                     download_path: Some(downloaded_path.clone()),
                     completed,
@@ -10330,6 +10458,7 @@ mod tests {
                 sha256: digest,
                 transfer_id: transfer_id.clone(),
                 capability_b64: offer.capability_b64.clone(),
+                recipient_peer_id: String::new(),
                 first_chunk: 0,
                 chunk_count: total_chunks,
             },
@@ -10344,6 +10473,135 @@ mod tests {
         }
         assert_eq!(reconstructed, plaintext);
         tokio::fs::remove_dir_all(&directory).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn v4_provider_serves_only_to_the_enveloped_peer_with_its_capability() -> Result<()> {
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-v4-provider-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await?;
+        let plaintext = (0..(transfer::CHUNK_SIZE + 37))
+            .map(|index| (index % 239) as u8)
+            .collect::<Vec<_>>();
+        let total_bytes = plaintext.len() as u64;
+        let total_chunks = 2_u32;
+        let encrypted_bytes = total_bytes
+            + u64::from(total_chunks) * crate::crypto::GCM_TAG_LEN as u64;
+        let digest = hex::encode(sha2::Sha256::digest(&plaintext));
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let (file_key, nonce_prefix) = crate::crypto::generate_transfer_material()?;
+        let capability = [0x73_u8; 32];
+        let recipient = pqc::PqcIdentity::generate()?;
+        let recipient_peer_id = libp2p::PeerId::random();
+        let recipient_peer_id_text = recipient_peer_id.to_string();
+        let context = pqc::FileEnvelopeContext {
+            transfer_id: &transfer_id,
+            total_bytes,
+            encrypted_bytes,
+            total_chunks,
+            sha256: &digest,
+            nonce_prefix,
+            recipient_peer_id: &recipient_peer_id_text,
+        };
+        let envelope = pqc::create_recipient_envelope(
+            &context,
+            &recipient.public_bundle(),
+            &file_key.0,
+            &capability,
+        )?;
+        let offer = FileOffer {
+            protocol_version: 4,
+            transfer_id: transfer_id.clone(),
+            origin_room_id: None,
+            filename: "hybrid-provider.bin".to_owned(),
+            total_bytes,
+            encrypted_bytes,
+            total_chunks,
+            sha256: digest.clone(),
+            key_b64: pqc::encode_recipient_envelopes(&[envelope])?,
+            nonce_b64: STANDARD.encode(nonce_prefix),
+            capability_b64: String::new(),
+        };
+        transfer::validate_file_offer(&offer)?;
+
+        let mut encrypted_snapshot = Vec::with_capacity(encrypted_bytes as usize);
+        for (index, chunk) in plaintext.chunks(transfer::CHUNK_SIZE).enumerate() {
+            let aad = crate::crypto::aad_for_stream_chunk(
+                &transfer_id,
+                total_bytes,
+                total_chunks,
+                &digest,
+                index as u32,
+                chunk.len(),
+            );
+            let nonce = crate::crypto::nonce_for(nonce_prefix, index as u64);
+            encrypted_snapshot.extend(crate::crypto::encrypt_chunk(
+                &file_key,
+                &nonce,
+                &aad,
+                chunk,
+            )?);
+        }
+        assert_eq!(encrypted_snapshot.len() as u64, encrypted_bytes);
+        let snapshot_path = directory.join("hybrid-provider.enc");
+        tokio::fs::write(&snapshot_path, &encrypted_snapshot).await?;
+        let files = HashMap::from([(
+            transfer_id.clone(),
+            SharedFile {
+                offer: offer.clone(),
+                path: snapshot_path,
+                download_path: None,
+            },
+        )]);
+
+        let (recipient_file_key, recipient_capability) =
+            recipient.unlock_offer(&offer, &recipient_peer_id_text)?;
+        let local_offer = FileOffer {
+            capability_b64: pqc::encode_local_secrets(
+                &recipient_file_key,
+                &recipient_capability,
+            ),
+            ..offer.clone()
+        };
+        let request_capability = pqc::capability_for_file_request(&local_offer)?;
+        let request = FileRequest {
+            protocol_version: 4,
+            sha256: digest,
+            transfer_id: transfer_id.clone(),
+            capability_b64: request_capability.clone(),
+            recipient_peer_id: recipient_peer_id_text.clone(),
+            first_chunk: 0,
+            chunk_count: total_chunks,
+        };
+
+        let response = serve_file_request(&files, recipient_peer_id, request.clone()).await;
+        assert!(response.error.is_none(), "valid v4 recipient was rejected: {:?}", response.error);
+        assert_eq!(response.chunks.len(), total_chunks as usize);
+        let mut reconstructed = Vec::new();
+        for chunk in response.chunks {
+            let ciphertext = transfer::validate_offer_chunk(&local_offer, &chunk)?;
+            reconstructed.extend(transfer::decrypt_p2p_chunk(
+                &local_offer,
+                chunk.index,
+                &ciphertext,
+            )?);
+        }
+        assert_eq!(reconstructed, plaintext);
+
+        let wrong_peer = libp2p::PeerId::random();
+        let wrong_peer_response = serve_file_request(&files, wrong_peer, request.clone()).await;
+        assert!(wrong_peer_response.error.is_some(), "another libp2p identity must not reuse the recipient's capability");
+
+        let wrong_capability_request = FileRequest {
+            capability_b64: STANDARD.encode([0x11_u8; 32]),
+            ..request
+        };
+        let wrong_capability_response =
+            serve_file_request(&files, recipient_peer_id, wrong_capability_request).await;
+        assert!(wrong_capability_response.error.is_some(), "an invalid recipient capability must be rejected");
+
+        tokio::fs::remove_dir_all(directory).await?;
         Ok(())
     }
 
@@ -10415,6 +10673,7 @@ mod tests {
             sha256: digest.clone(),
             transfer_id: transfer_id.clone(),
             capability_b64: offer.capability_b64.clone(),
+            recipient_peer_id: String::new(),
             first_chunk: 0,
             chunk_count: 1,
         };
@@ -10423,6 +10682,7 @@ mod tests {
             sha256: digest,
             transfer_id,
             capability_b64: offer.capability_b64.clone(),
+            recipient_peer_id: String::new(),
             first_chunk: 1,
             chunk_count: 1,
         };
