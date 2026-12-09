@@ -243,8 +243,14 @@ pub struct FileOffer {
     pub encrypted_bytes: u64,
     pub total_chunks: u32,
     pub sha256: String,
+    /// Version 2/3: Base64 file AES key. Version 4: Base64-encoded public
+    /// recipient-envelope list; it never contains the v4 plaintext file key.
     pub key_b64: String,
+    /// Version 2: 12-byte file nonce. Versions 3/4: 4-byte chunk nonce prefix.
     pub nonce_b64: String,
+    /// Versions 2/3: public transfer capability in the room manifest.
+    /// Version 4 public offer: empty. A recipient fills this in memory with
+    /// Base64([file AES key || recipient capability]) only after envelope unwrap.
     pub capability_b64: String,
 }
 
