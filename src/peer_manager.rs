@@ -23,6 +23,7 @@ pub struct PeerRecord {
  #[serde(default)] pub room_issued_at:u64,
  #[serde(default)] pub room_expires_at:u64,
  #[serde(default)] pub capabilities:Vec<String>,
+ #[serde(default)] pub signed_announcement:String,
 }
 impl PeerRecord {
  pub fn is_expired(&self,now:u64)->bool{self.expires_at<=now}
@@ -79,9 +80,24 @@ impl PeerDirectory {
  pub fn set_room_authorization(
   &mut self,id:&str,room_id:&str,matrix_user_id:&str,issued_at:u64,expires_at:u64,capabilities:&[String],
  )->bool{
+  self.set_room_authorization_with_signed_announcement(
+   id,room_id,matrix_user_id,issued_at,expires_at,capabilities,"",
+  )
+ }
+ /// Store the exact signed Matrix discovery event after its sender binding and
+ /// signature have been verified. Keeping the origin envelope allows offline
+ /// directory snapshots to forward the same authenticated record verbatim.
+ // This mirrors the verified announcement fields stored as one atomic authorization update.
+ #[allow(clippy::too_many_arguments)]
+ pub fn set_room_authorization_with_signed_announcement(
+  &mut self,id:&str,room_id:&str,matrix_user_id:&str,issued_at:u64,expires_at:u64,
+  capabilities:&[String],signed_announcement:&str,
+ )->bool{
   if room_id.trim().is_empty()||room_id.len()>255||matrix_user_id.trim().is_empty()
    ||matrix_user_id.len()>255||capabilities.len()>16||expires_at<=issued_at
-   ||expires_at.saturating_sub(issued_at)>900{return false;}
+   ||expires_at.saturating_sub(issued_at)>900
+   ||signed_announcement.len()>16*1024
+   ||(!signed_announcement.is_empty()&&!signed_announcement.starts_with("THEMATRIX_DISCOVERY/1 ")){return false;}
   let Some(record)=self.records.get_mut(id) else{return false;};
   if record.trust==TrustLevel::Blocked{return false;}
   record.room_id=Some(room_id.to_owned());
@@ -89,6 +105,7 @@ impl PeerDirectory {
   record.room_issued_at=issued_at;
   record.room_expires_at=expires_at;
   record.capabilities=capabilities.iter().take(16).cloned().collect();
+  record.signed_announcement=signed_announcement.to_owned();
   true
  }
  /// Whether the last Matrix-verified room announcement advertised a capability.
@@ -139,7 +156,7 @@ impl PeerDirectory {
   let Some(id)=peer_id_from_address(address) else{return false;};
   if self.is_blocked(&id){return false;}
   let now=unix_time();
-  let r=self.records.entry(id.clone()).or_insert_with(||PeerRecord{peer_id:id,addresses:vec![],first_seen:now,last_seen:now,expires_at:now.saturating_add(ttl),trust:TrustLevel::Unknown,explicit_bootstrap:false,last_connected:None,last_latency_ms:None,consecutive_failures:0,retry_after:None,room_id:None,matrix_user_id:None,room_issued_at:0,room_expires_at:0,capabilities:Vec::new()});
+  let r=self.records.entry(id.clone()).or_insert_with(||PeerRecord{peer_id:id,addresses:vec![],first_seen:now,last_seen:now,expires_at:now.saturating_add(ttl),trust:TrustLevel::Unknown,explicit_bootstrap:false,last_connected:None,last_latency_ms:None,consecutive_failures:0,retry_after:None,room_id:None,matrix_user_id:None,room_issued_at:0,room_expires_at:0,capabilities:Vec::new(),signed_announcement:String::new()});
   r.last_seen=now;r.expires_at=now.saturating_add(ttl);if !r.addresses.iter().any(|a|a==address){if r.addresses.len()==MAX_ADDRESSES{r.addresses.remove(0);}r.addresses.push(address.to_owned());}true
  }
  pub fn replace_addresses(&mut self,id:&str,addresses:&[String],ttl:u64)->bool{
@@ -151,7 +168,7 @@ impl PeerDirectory {
    peer_id:id.to_owned(),addresses:Vec::new(),first_seen:now,last_seen:now,
    expires_at:now.saturating_add(ttl),trust:TrustLevel::Unknown,explicit_bootstrap:false,last_connected:None,
    last_latency_ms:None,consecutive_failures:0,retry_after:None,
-   room_id:None,matrix_user_id:None,room_issued_at:0,room_expires_at:0,capabilities:Vec::new()
+   room_id:None,matrix_user_id:None,room_issued_at:0,room_expires_at:0,capabilities:Vec::new(),signed_announcement:String::new()
   });
   let mut unique=Vec::new();
   for address in addresses{
@@ -192,7 +209,7 @@ impl PeerDirectory {
  pub fn remember_block(&mut self,id:&str)->bool{
   if id.parse::<libp2p::PeerId>().is_err(){return false;}
   let now=unix_time();
-  let r=self.records.entry(id.to_owned()).or_insert_with(||PeerRecord{peer_id:id.to_owned(),addresses:vec![],first_seen:now,last_seen:now,expires_at:now,trust:TrustLevel::Blocked,explicit_bootstrap:false,last_connected:None,last_latency_ms:None,consecutive_failures:0,retry_after:None,room_id:None,matrix_user_id:None,room_issued_at:0,room_expires_at:0,capabilities:Vec::new()});
+  let r=self.records.entry(id.to_owned()).or_insert_with(||PeerRecord{peer_id:id.to_owned(),addresses:vec![],first_seen:now,last_seen:now,expires_at:now,trust:TrustLevel::Blocked,explicit_bootstrap:false,last_connected:None,last_latency_ms:None,consecutive_failures:0,retry_after:None,room_id:None,matrix_user_id:None,room_issued_at:0,room_expires_at:0,capabilities:Vec::new(),signed_announcement:String::new()});
   // Preserve an existing room lease (and addresses) while blocked. The block
   // itself is retained independently by TrustLevel::Blocked.
   r.trust=TrustLevel::Blocked;r.retry_after=None;true
@@ -431,7 +448,7 @@ pub fn retry_delay(failures:u32)->Duration{let e=failures.saturating_sub(1).min(
   peer_id:key.clone(),addresses:vec![address.clone()],first_seen:now,last_seen:now,
   expires_at:u64::MAX,trust:TrustLevel::Trusted,explicit_bootstrap:false,
   last_connected:None,last_latency_ms:None,consecutive_failures:0,retry_after:None,
-  room_id:None,matrix_user_id:None,room_issued_at:0,room_expires_at:0,capabilities:Vec::new(),
+  room_id:None,matrix_user_id:None,room_issued_at:0,room_expires_at:0,capabilities:Vec::new(),signed_announcement:String::new(),
  });
  directory.save().await.expect("write legacy-style peer cache");
  let loaded=PeerDirectory::load(&dir).await.expect("load migrated peer cache");

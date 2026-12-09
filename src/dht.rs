@@ -37,6 +37,7 @@ use crate::{
     matrix::MatrixController,
     pqc::{self, PqcIdentity},
     transfer::{self, EncryptedChunk, FileOffer},
+    relay_directory::{self, HttpCodec, RelayDirectorySnapshot},
 };
 
 #[cfg(test)]
@@ -112,6 +113,8 @@ const RECIPIENT_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 const SEED_INVENTORY_PROTOCOL: &str = "/thematrix/seed-inventory/1.0.0";
 const SEED_INVENTORY_PAGE_SIZE: usize = 64;
 const SEED_INVENTORY_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+const RELAY_DIRECTORY_SYNC_INTERVAL: Duration = Duration::from_secs(60);
+const MAX_PENDING_RELAY_DIRECTORY_REQUESTS: usize = 32;
 // Inventory discovery walks the signed room peer directory in small batches,
 // without turning the room overlay into an all-to-all connection mesh.
 const MAX_CONCURRENT_ROOM_INVENTORY_PROBES: usize = 4;
@@ -215,6 +218,7 @@ struct Behaviour {
     file_transfer: request_response::json::Behaviour<FileRequest, FileResponse>,
     recipient_progress: request_response::json::Behaviour<RecipientProgressRequest, RecipientProgressResponse>,
     seed_inventory: request_response::json::Behaviour<SeedInventoryRequest, SeedInventoryResponse>,
+    relay_directory: request_response::Behaviour<HttpCodec>,
     autonat: autonat::Behaviour,
     dcutr: dcutr::Behaviour,
     identify: identify::Behaviour,
@@ -230,6 +234,7 @@ enum BehaviourEvent {
     FileTransfer(request_response::Event<FileRequest, FileResponse>),
     RecipientProgress(request_response::Event<RecipientProgressRequest, RecipientProgressResponse>),
     SeedInventory(request_response::Event<SeedInventoryRequest, SeedInventoryResponse>),
+    RelayDirectory(request_response::Event<String, String>),
     Autonat(autonat::Event),
     Dcutr(dcutr::Event),
     Identify(Box<identify::Event>),
@@ -260,6 +265,12 @@ impl From<request_response::Event<RecipientProgressRequest, RecipientProgressRes
 impl From<request_response::Event<SeedInventoryRequest, SeedInventoryResponse>> for BehaviourEvent {
     fn from(event: request_response::Event<SeedInventoryRequest, SeedInventoryResponse>) -> Self {
         Self::SeedInventory(event)
+    }
+}
+
+impl From<request_response::Event<String, String>> for BehaviourEvent {
+    fn from(event: request_response::Event<String, String>) -> Self {
+        Self::RelayDirectory(event)
     }
 }
 
@@ -324,6 +335,7 @@ pub struct DhtHandle {
     seeded_files: watch::Receiver<HashMap<String, SeededFile>>,
     provider_peers: watch::Receiver<HashMap<String, Vec<String>>>,
     room_seed_inventory: watch::Receiver<Vec<RoomSeededFile>>,
+    relay_directory_records: watch::Receiver<Vec<relay_directory::RelayDirectoryRecord>>,
     downloads_dir: PathBuf,
 }
 
@@ -659,6 +671,24 @@ fn announcement_addresses_with_direct_fallback(
     addresses
 }
 
+fn request_relay_directory_sync(
+    swarm: &mut libp2p::Swarm<Behaviour>,
+    peer: libp2p::PeerId,
+    pending: &mut HashMap<request_response::OutboundRequestId, libp2p::PeerId>,
+    last_sync: &mut HashMap<libp2p::PeerId, Instant>,
+) {
+    if pending.len() >= MAX_PENDING_RELAY_DIRECTORY_REQUESTS
+        || pending.values().any(|candidate| *candidate == peer)
+        || last_sync.get(&peer).is_some_and(|last| last.elapsed() < RELAY_DIRECTORY_SYNC_INTERVAL)
+    {
+        return;
+    }
+    let request = relay_directory::build_http_request("GET", "/v1/relay-directory", "");
+    let request_id = swarm.behaviour_mut().relay_directory.send_request(&peer, request);
+    pending.insert(request_id, peer);
+    last_sync.insert(peer, Instant::now());
+}
+
 fn relay_client_reservation_limit() -> usize {
     crate::config::current().relay.max_client_reservations
 }
@@ -791,6 +821,12 @@ impl DhtHandle {
     /// Current live seed inventory reported directly by authorized room peers over libp2p.
     pub fn room_seed_inventory(&self) -> Vec<RoomSeededFile> {
         self.room_seed_inventory.borrow().clone()
+    }
+
+    /// Return the current set of verified, live relay announcements learned
+    /// from the selected room and its authenticated P2P directory exchanges.
+    pub fn relay_directory_records(&self) -> Vec<relay_directory::RelayDirectoryRecord> {
+        self.relay_directory_records.borrow().clone()
     }
 
     /// Ask currently connected peers in the active Matrix room to refresh their live seed catalogue.
@@ -1013,6 +1049,8 @@ async fn start_worker(
     let (seeded_files_tx, seeded_files_rx) = watch::channel(HashMap::<String, SeededFile>::new());
     let (provider_peers_tx, provider_peers_rx) = watch::channel(HashMap::<String, Vec<String>>::new());
     let (room_seed_inventory_tx, room_seed_inventory_rx) = watch::channel(Vec::<RoomSeededFile>::new());
+    let (relay_directory_records_tx, relay_directory_records_rx) =
+        watch::channel(Vec::<relay_directory::RelayDirectoryRecord>::new());
     let (download_updates, _) = broadcast::channel::<String>(128);
     let transfer_updates = transfer::TransferUpdateHub::new(128);
     let (remote_recipient_updates, _) = broadcast::channel::<RemoteRecipientProgress>(256);
@@ -1059,6 +1097,7 @@ async fn start_worker(
                 seeded_files_tx,
                 provider_peers_tx: provider_peers_tx.clone(),
                 room_seed_inventory_tx: room_seed_inventory_tx.clone(),
+                relay_directory_records_tx: relay_directory_records_tx.clone(),
                 download_updates: worker_updates.clone(),
                 transfer_updates: worker_transfer_updates.clone(),
                 remote_recipient_updates: worker_remote_recipient_updates.clone(),
@@ -1077,6 +1116,7 @@ async fn start_worker(
             &worker_bootstrap_address,
         );
         let _ = worker_provider_peers.send(HashMap::new());
+        let _ = relay_directory_records_tx.send(Vec::new());
         if let Err(error) = result {
             let message = format!("{error:#}");
             let _ = worker_errors.send(Some(message.clone()));
@@ -1103,6 +1143,7 @@ async fn start_worker(
         seeded_files: seeded_files_rx,
         provider_peers: provider_peers_rx,
         room_seed_inventory: room_seed_inventory_rx,
+        relay_directory_records: relay_directory_records_rx,
         downloads_dir: handle_downloads_dir,
     })
 }
@@ -2068,6 +2109,7 @@ struct WorkerChannels {
     seeded_files_tx: watch::Sender<HashMap<String, SeededFile>>,
     provider_peers_tx: watch::Sender<HashMap<String, Vec<String>>>,
     room_seed_inventory_tx: watch::Sender<Vec<RoomSeededFile>>,
+    relay_directory_records_tx: watch::Sender<Vec<relay_directory::RelayDirectoryRecord>>,
     download_updates: broadcast::Sender<String>,
     transfer_updates: transfer::TransferUpdateHub,
     remote_recipient_updates: broadcast::Sender<RemoteRecipientProgress>,
@@ -2234,13 +2276,14 @@ impl BootstrapRouting<'_> {
         // the selected room. Record trust locally without creating a permanent
         // operator-added bootstrap exception.
         if !self.peer_directory.mark_room_trusted(&announcement.peer_id)
-            || !self.peer_directory.set_room_authorization(
+            || !self.peer_directory.set_room_authorization_with_signed_announcement(
                 &announcement.peer_id,
                 room_id,
                 &announcement.matrix_user_id,
                 announcement.issued_at,
                 announcement.expires_at,
                 &announcement.capabilities,
+                &announcement.signed_announcement,
             )
         {
             return Ok(None);
@@ -2520,6 +2563,7 @@ async fn run_node(
         seeded_files_tx,
         provider_peers_tx,
         room_seed_inventory_tx,
+        relay_directory_records_tx,
         download_updates,
         transfer_updates,
         remote_recipient_updates,
@@ -2675,6 +2719,16 @@ async fn run_node(
                     )],
                     request_response::Config::default(),
                 ),
+                relay_directory: request_response::Behaviour::with_codec(
+                    HttpCodec,
+                    [(
+                        StreamProtocol::new(relay_directory::PROTOCOL),
+                        request_response::ProtocolSupport::Full,
+                    )],
+                    request_response::Config::default()
+                        .with_request_timeout(Duration::from_secs(20))
+                        .with_max_concurrent_streams(8),
+                ),
                 file_transfer: request_response::json::Behaviour::<FileRequest, FileResponse>::new(
                     [
                         (
@@ -2767,6 +2821,7 @@ async fn run_node(
                 issued_at: record.room_issued_at,
                 expires_at: record.room_expires_at,
                 relay_load: None,
+                signed_announcement: record.signed_announcement.clone(),
             },
         )))
         .collect::<HashMap<_, _>>();
@@ -3033,6 +3088,11 @@ async fn run_node(
     identify_push_timer.tick().await;
     let mut seed_inventory_timer = tokio::time::interval(SEED_INVENTORY_REFRESH_INTERVAL);
     seed_inventory_timer.tick().await;
+    let mut relay_directory_sync_timer = tokio::time::interval(RELAY_DIRECTORY_SYNC_INTERVAL);
+    relay_directory_sync_timer.tick().await;
+    let mut pending_relay_directory_requests =
+        HashMap::<request_response::OutboundRequestId, libp2p::PeerId>::new();
+    let mut last_relay_directory_sync = HashMap::<libp2p::PeerId, Instant>::new();
     // Periodic reconciliation is a safety net for state changes caused by
     // commands (room replacement, block/unblock, shutdown) as well as swarm
     // events. The Swarm's established-peer iterator is the source of truth.
@@ -3169,7 +3229,34 @@ async fn run_node(
                     }
                 }
             }
+            _ = relay_directory_sync_timer.tick() => {
+                if pending_relay_directory_requests.len() < MAX_PENDING_RELAY_DIRECTORY_REQUESTS {
+                    let mut peers = active_room_peer_ids.iter()
+                        .filter(|peer_id| swarm.is_connected(peer_id))
+                        .copied()
+                        .collect::<Vec<_>>();
+                    peers.sort();
+                    for peer_id in peers {
+                        request_relay_directory_sync(
+                            &mut swarm,
+                            peer_id,
+                            &mut pending_relay_directory_requests,
+                            &mut last_relay_directory_sync,
+                        );
+                    }
+                }
+            }
             _ = connection_snapshot_timer.tick() => {
+                let relay_records = active_room_id.as_deref()
+                    .map(|room_id| relay_directory::snapshot_for_room(
+                        room_id,
+                        &active_room_announcements,
+                        unix_time(),
+                    ).records)
+                    .unwrap_or_default();
+                if *relay_directory_records_tx.borrow() != relay_records {
+                    let _ = relay_directory_records_tx.send(relay_records);
+                }
                 refresh_connection_watch_state(
                     swarm.connected_peers().cloned(),
                     matrix.is_some(),
@@ -5879,6 +5966,12 @@ async fn run_node(
                                 &mut pending_seed_inventory_requests,
                                 &mut refreshing_seed_inventory_peers,
                             );
+                            request_relay_directory_sync(
+                                &mut swarm,
+                                peer_id,
+                                &mut pending_relay_directory_requests,
+                                &mut last_relay_directory_sync,
+                            );
                         }
                         if bootstrap_ids.contains(&peer_id) {
                             connected_to_bootstrap = true;
@@ -5934,6 +6027,8 @@ async fn run_node(
                         // does not identify which side initiated it); Some(cause)
                         // identifies an error. Keep this detail in the Activity log.
                         relay_by_connection.remove(&(peer_id, connection_id));
+                        pending_relay_directory_requests.retain(|_, pending_peer| *pending_peer != peer_id);
+                        last_relay_directory_sync.remove(&peer_id);
                         tracing::info!(
                             %peer_id,
                             %connection_id,
@@ -6829,6 +6924,182 @@ async fn run_node(
                         }
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::RecipientProgress(_)) => {}
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::RelayDirectory(
+                        request_response::Event::Message { peer, message, .. }
+                    )) => {
+                        match message {
+                            request_response::Message::Request { request, channel, .. } => {
+                                // Directory HTTP is available only to an authenticated peer
+                                // whose identity is authorized in the selected room.
+                                let authorized = peer_has_current_room_authorization(
+                                    &peer,
+                                    &active_room_peer_ids,
+                                    &peer_directory,
+                                    matrix.is_none(),
+                                );
+                                let snapshot = active_room_id.as_deref().map(|room_id| {
+                                    relay_directory::snapshot_for_room(
+                                        room_id,
+                                        &active_room_announcements,
+                                        unix_time(),
+                                    )
+                                });
+                                let response = relay_directory::handle_http_request(
+                                    &request,
+                                    authorized,
+                                    snapshot,
+                                );
+                                let _ = swarm.behaviour_mut().relay_directory.send_response(channel, response);
+                            }
+                            request_response::Message::Response { request_id, response } => {
+                                let expected_peer = pending_relay_directory_requests.remove(&request_id);
+                                if expected_peer != Some(peer)
+                                    || !peer_has_current_room_authorization(
+                                        &peer,
+                                        &active_room_peer_ids,
+                                        &peer_directory,
+                                        matrix.is_none(),
+                                    )
+                                {
+                                    continue;
+                                }
+
+                                let parsed = match relay_directory::parse_http_response(&response) {
+                                    Ok(parsed) if parsed.status == 200 => parsed,
+                                    Ok(parsed) => {
+                                        tracing::debug!(
+                                            %peer,
+                                            status = parsed.status,
+                                            "remote relay-directory endpoint returned a non-success status"
+                                        );
+                                        continue;
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(%peer, %error, "remote relay-directory response was malformed");
+                                        continue;
+                                    }
+                                };
+                                let snapshot: RelayDirectorySnapshot = match serde_json::from_str(&parsed.body) {
+                                    Ok(snapshot) => snapshot,
+                                    Err(error) => {
+                                        tracing::warn!(%peer, %error, "remote relay-directory JSON could not be decoded");
+                                        continue;
+                                    }
+                                };
+                                let Some(room_id) = active_room_id.as_deref() else {
+                                    continue;
+                                };
+                                if snapshot.api_version != relay_directory::API_VERSION
+                                    || snapshot.room_id != room_id
+                                    || snapshot.records.len() > relay_directory::MAX_DIRECTORY_RECORDS
+                                {
+                                    tracing::warn!(
+                                        %peer,
+                                        remote_room = %snapshot.room_id,
+                                        local_room = %room_id,
+                                        record_count = snapshot.records.len(),
+                                        "discarded relay-directory snapshot with incompatible version, room, or size"
+                                    );
+                                    continue;
+                                }
+
+                                let now = unix_time();
+                                let mut applied = 0usize;
+                                let mut rejected = 0usize;
+                                for record in snapshot.records {
+                                    if record.signed_announcement.len() > relay_directory::MAX_SIGNED_ANNOUNCEMENT_BYTES {
+                                        rejected += 1;
+                                        continue;
+                                    }
+                                    let Some(announcement) = discovery::verify_announcement_details(
+                                        &record.signed_announcement,
+                                        &record.matrix_user_id,
+                                    ) else {
+                                        rejected += 1;
+                                        continue;
+                                    };
+                                    let Ok(origin_peer_id) = announcement.peer_id.parse::<libp2p::PeerId>() else {
+                                        rejected += 1;
+                                        continue;
+                                    };
+                                    // The origin signature authenticates the forwarded record.
+                                    // This node's own Matrix snapshot must additionally bind the
+                                    // same Peer ID to the same Matrix user in this selected room.
+                                    let origin_id = announcement.peer_id.as_str();
+                                    let locally_authorized_origin = active_room_peer_ids.contains(&origin_peer_id)
+                                        && active_room_peer_owners.get(&origin_peer_id)
+                                            .is_some_and(|user_id| user_id == &announcement.matrix_user_id)
+                                        && !peer_directory.is_blocked(origin_id);
+                                    let exact_record_match = announcement.kind == discovery::AnnouncementKind::Announce
+                                        && announcement.capabilities.iter().any(|capability| capability == "relay")
+                                        && announcement.peer_id == record.peer_id
+                                        && announcement.matrix_user_id == record.matrix_user_id
+                                        && announcement.issued_at == record.issued_at
+                                        && announcement.expires_at == record.expires_at
+                                        && announcement.addresses == record.addresses;
+                                    if !locally_authorized_origin
+                                        || !exact_record_match
+                                        || (matrix.is_some() && announcement.expires_at <= now)
+                                    {
+                                        rejected += 1;
+                                        continue;
+                                    }
+                                    let is_newer = active_room_announcements.get(&origin_peer_id)
+                                        .is_none_or(|current| announcement.issued_at > current.issued_at);
+                                    if !is_newer {
+                                        continue;
+                                    }
+                                    let result = (BootstrapRouting {
+                                        swarm: &mut swarm,
+                                        peer_directory: &mut peer_directory,
+                                        bootstrap_ids: &mut bootstrap_ids,
+                                        dialing_peer_ids: &mut dialing_peer_ids,
+                                        bootstrap_addresses: &mut bootstrap_addresses,
+                                        relay_addresses: &mut relay_addresses,
+                                        relay_load_by_peer: &mut relay_load_by_peer,
+                                        relay_reservation_backoff: &mut relay_reservation_backoff,
+                                        relay_reservations: &mut relay_reservations,
+                                        accepted_relay_reservations: &mut accepted_relay_reservations,
+                                        active_relay_peer: &mut active_relay_peer,
+                                        active_relay_address: &mut active_relay_address,
+                                        relay_reservation_listeners: &mut relay_reservation_listeners,
+                                    }).replace_room_announcement(&announcement, room_id, now);
+                                    match result {
+                                        Ok(Some(_)) => {
+                                            active_room_announcements.insert(origin_peer_id, announcement);
+                                            applied += 1;
+                                        }
+                                        Ok(None) => { rejected += 1; }
+                                        Err(error) => {
+                                            rejected += 1;
+                                            tracing::debug!(%origin_peer_id, %error, "could not apply a signed relay-directory update");
+                                        }
+                                    }
+                                }
+                                if applied > 0
+                                    && let Err(error) = peer_directory.save().await
+                                {
+                                    warn!(%error, %peer, "could not persist relay-directory peer updates");
+                                }
+                                if applied > 0 || rejected > 0 {
+                                    let _ = download_updates.send(format!(
+                                        "Relay directory sync from {peer}: applied {applied} newer signed relay records; rejected {rejected}."
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::RelayDirectory(
+                        request_response::Event::OutboundFailure { peer, request_id, error, .. }
+                    )) => {
+                        pending_relay_directory_requests.remove(&request_id);
+                        tracing::debug!(%peer, %error, "relay-directory request failed");
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::RelayDirectory(
+                        request_response::Event::InboundFailure { peer, error, .. }
+                    )) => {
+                        tracing::debug!(%peer, %error, "inbound relay-directory stream failed");
+                    }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(request_response::Event::Message { peer, message, .. })) => {
                         match message {
                             request_response::Message::Request { request, channel, .. } => {
@@ -10444,6 +10715,7 @@ mod tests {
             issued_at: 1,
             expires_at: u64::MAX,
             relay_load: None,
+            signed_announcement: String::new(),
         };
         let mut owners = HashMap::new();
         let mut announcements = HashMap::new();

@@ -1,9 +1,12 @@
 #![allow(unreachable_code)]
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    future::Future,
+    io,
     net::IpAddr,
     path::Path,
+    pin::Pin,
     process::Stdio,
     time::Duration,
 };
@@ -15,7 +18,15 @@ use aes_gcm::{
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
-use futures::StreamExt;
+use futures::{
+    StreamExt,
+    io::{
+        AsyncRead as FuturesAsyncRead,
+        AsyncReadExt as FuturesAsyncReadExt,
+        AsyncWrite as FuturesAsyncWrite,
+        AsyncWriteExt as FuturesAsyncWriteExt,
+    },
+};
 use libp2p::{
     Multiaddr, StreamProtocol, SwarmBuilder, autonat, dcutr, identify, identity::Keypair, noise,
     relay, request_response, tcp, yamux, multiaddr::Protocol,
@@ -117,6 +128,101 @@ struct ProbeFileResponse {
     error: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct TestHttpCodec;
+
+impl request_response::Codec for TestHttpCodec {
+    type Protocol = StreamProtocol;
+    type Request = String;
+    type Response = String;
+
+    fn read_request<'a, 'b, 'c, 'async_trait, T>(
+        &'a mut self,
+        _protocol: &'b Self::Protocol,
+        io: &'c mut T,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Self::Request>> + Send + 'async_trait>>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        'c: 'async_trait,
+        T: FuturesAsyncRead + Unpin + Send + 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let mut bytes = Vec::new();
+            let mut limited = FuturesAsyncReadExt::take(io, 32 * 1024 + 1);
+            FuturesAsyncReadExt::read_to_end(&mut limited, &mut bytes).await?;
+            if bytes.len() > 32 * 1024 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "test HTTP request too large"));
+            }
+            String::from_utf8(bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        })
+    }
+
+    fn read_response<'a, 'b, 'c, 'async_trait, T>(
+        &'a mut self,
+        _protocol: &'b Self::Protocol,
+        io: &'c mut T,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Self::Response>> + Send + 'async_trait>>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        'c: 'async_trait,
+        T: FuturesAsyncRead + Unpin + Send + 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let mut bytes = Vec::new();
+            let mut limited = FuturesAsyncReadExt::take(io, 32 * 1024 + 1);
+            FuturesAsyncReadExt::read_to_end(&mut limited, &mut bytes).await?;
+            if bytes.len() > 32 * 1024 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "test HTTP response too large"));
+            }
+            String::from_utf8(bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        })
+    }
+
+    fn write_request<'a, 'b, 'c, 'async_trait, T>(
+        &'a mut self,
+        _protocol: &'b Self::Protocol,
+        io: &'c mut T,
+        request: Self::Request,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'async_trait>>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        'c: 'async_trait,
+        T: FuturesAsyncWrite + Unpin + Send + 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            FuturesAsyncWriteExt::write_all(io, request.as_bytes()).await?;
+            FuturesAsyncWriteExt::close(io).await
+        })
+    }
+
+    fn write_response<'a, 'b, 'c, 'async_trait, T>(
+        &'a mut self,
+        _protocol: &'b Self::Protocol,
+        io: &'c mut T,
+        response: Self::Response,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'async_trait>>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        'c: 'async_trait,
+        T: FuturesAsyncWrite + Unpin + Send + 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            FuturesAsyncWriteExt::write_all(io, response.as_bytes()).await?;
+            FuturesAsyncWriteExt::close(io).await
+        })
+    }
+}
+
 #[allow(unreachable_code)]
 #[derive(NetworkBehaviour)]
 struct ProcessBehaviour {
@@ -124,6 +230,7 @@ struct ProcessBehaviour {
     dcutr: dcutr::Behaviour,
     identify: identify::Behaviour,
     file_transfer: request_response::json::Behaviour<ProbeFileRequest, ProbeFileResponse>,
+    relay_directory: request_response::Behaviour<TestHttpCodec>,
     kademlia: kad::Behaviour<MemoryStore>,
     relay_client: relay::client::Behaviour,
     relay_server: relay::Behaviour,
@@ -557,6 +664,16 @@ async fn run_peer_process() -> Result<()> {
                     )],
                     request_response::Config::default(),
                 ),
+                relay_directory: request_response::Behaviour::with_codec(
+                    TestHttpCodec,
+                    [(
+                        StreamProtocol::new("/thematrix/relay-directory-http/1.0.0"),
+                        request_response::ProtocolSupport::Full,
+                    )],
+                    request_response::Config::default()
+                        .with_request_timeout(Duration::from_secs(20))
+                        .with_max_concurrent_streams(8),
+                ),
                 kademlia: {
                     let mut behaviour = kad::Behaviour::new(id, MemoryStore::new(id));
                     behaviour.set_mode(Some(kad::Mode::Server));
@@ -601,6 +718,7 @@ async fn run_peer_process() -> Result<()> {
     swarm.listen_on(tcp_listener.parse()?)?;
     swarm.listen_on(quic_listener.parse()?)?;
 
+    let mut relay_directory_authorized_peers = HashSet::<libp2p::PeerId>::new();
     let mut relay_reservation_listeners = HashMap::<libp2p::core::transport::ListenerId, libp2p::PeerId>::new();
     if let Ok(relay_address) = std::env::var("THEMATRIX_P2P_TEST_RESERVE_AT") {
         let relay_multiaddr = relay_address.parse::<Multiaddr>()?;
@@ -671,6 +789,22 @@ async fn run_peer_process() -> Result<()> {
                         let admission = swarm.behaviour_mut().peer_admission.as_mut()
                             .context("allow_peer is supported only by restricted-relay child processes")?;
                         admission.allow_peer(peer);
+                    }
+                    "api_allow_peer" => {
+                        let peer = command["peer_id"].as_str()
+                            .context("api_allow_peer command has no Peer ID")?
+                            .parse::<libp2p::PeerId>()
+                            .context("api_allow_peer command contains an invalid Peer ID")?;
+                        relay_directory_authorized_peers.insert(peer);
+                        emit(json!({"type":"relay_directory_peer_authorized","peer_id":peer.to_string()}));
+                    }
+                    "relay_directory_get" => {
+                        let remote = command["peer_id"].as_str()
+                            .context("relay_directory_get command has no Peer ID")?
+                            .parse::<libp2p::PeerId>()
+                            .context("relay_directory_get command contains an invalid Peer ID")?;
+                        let request = "GET /v1/relay-directory HTTP/1.1\r\nHost: thematrix-p2p\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_owned();
+                        swarm.behaviour_mut().relay_directory.send_request(&remote, request);
                     }
                     "request" | "request_many" => {
                         let remote = command["peer_id"].as_str()
@@ -862,6 +996,48 @@ async fn run_peer_process() -> Result<()> {
                             "peer_id":remote.to_string(),
                             "cause":format!("{cause:?}")
                         }));
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(
+                        ProcessBehaviourEvent::RelayDirectory(request_response::Event::Message {
+                            peer,
+                            message,
+                            ..
+                        })
+                    ) => {
+                        match message {
+                            request_response::Message::Request { request, channel, .. } => {
+                                let authorized = relay_directory_authorized_peers.contains(&peer);
+                                let (status, body) = if authorized {
+                                    (200, json!({"peer_id":peer_id.to_string(),"authorized":true}).to_string())
+                                } else {
+                                    (403, json!({"error":"not authorized"}).to_string())
+                                };
+                                let reason = if status == 200 { "OK" } else { "Forbidden" };
+                                let response = format!(
+                                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = swarm.behaviour_mut().relay_directory.send_response(channel, response);
+                                emit(json!({
+                                    "type":"relay_directory_request",
+                                    "peer_id":peer.to_string(),
+                                    "authorized":authorized,
+                                    "request":request
+                                }));
+                            }
+                            request_response::Message::Response { response, .. } => {
+                                emit(json!({
+                                    "type":"relay_directory_response",
+                                    "peer_id":peer.to_string(),
+                                    "response":response
+                                }));
+                            }
+                        }
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(
+                        ProcessBehaviourEvent::RelayDirectory(request_response::Event::OutboundFailure { peer, error, .. })
+                    ) => {
+                        emit(json!({"type":"relay_directory_failure","peer_id":peer.to_string(),"error":format!("{error:?}")}));
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(
                         ProcessBehaviourEvent::FileTransfer(request_response::Event::Message {
@@ -2314,5 +2490,56 @@ async fn separate_processes_reserve_relay_and_transfer_files_over_a_circuit() ->
     assert_eq!(response["chunk_index"], 0);
     assert_eq!(response["ciphertext_b64"], "cHJvYmUtY2lwaGVydGV4dA==");
 
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn independent_processes_exchange_authenticated_http_relay_directory_over_yamux() -> Result<()> {
+    let mut directory_server = PeerProcess::spawn("peer", None).await?;
+    let server_ready = directory_server.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+    let server_address = server_ready["tcp_address"].as_str()
+        .context("relay directory server TCP address missing")?.to_owned();
+
+    let mut client = PeerProcess::spawn("peer", None).await?;
+    let client_ready = client.wait_for(Duration::from_secs(15), |event| event["type"] == "ready").await?;
+    client.send(json!({"command":"dial","address":server_address})).await?;
+    client.wait_for(Duration::from_secs(15), |event| {
+        event["type"] == "connection_established"
+            && event["peer_id"] == server_ready["peer_id"]
+    }).await.context("independent processes did not establish the TCP/Noise/Yamux connection")?;
+
+    client.send(json!({
+        "command":"relay_directory_get",
+        "peer_id":server_ready["peer_id"]
+    })).await?;
+    let denied = client.wait_for(Duration::from_secs(15), |event| {
+        event["type"] == "relay_directory_response"
+            && event["response"].as_str().is_some_and(|raw| raw.starts_with("HTTP/1.1 403"))
+    }).await.context("relay-directory API should reject an unapproved peer")?;
+    assert!(denied["response"].as_str().unwrap_or_default().contains("not authorized"));
+
+    directory_server.send(json!({
+        "command":"api_allow_peer",
+        "peer_id":client_ready["peer_id"]
+    })).await?;
+    directory_server.wait_for(Duration::from_secs(5), |event| {
+        event["type"] == "relay_directory_peer_authorized"
+            && event["peer_id"] == client_ready["peer_id"]
+    }).await.context("server did not install the local authorization decision")?;
+    client.send(json!({
+        "command":"relay_directory_get",
+        "peer_id":server_ready["peer_id"]
+    })).await?;
+    let accepted = client.wait_for(Duration::from_secs(15), |event| {
+        event["type"] == "relay_directory_response"
+            && event["response"].as_str().is_some_and(|raw| raw.starts_with("HTTP/1.1 200"))
+    }).await.context("authorized peer should receive relay-directory HTTP response")?;
+    assert!(accepted["response"].as_str().unwrap_or_default().contains(
+        server_ready["peer_id"].as_str().context("server Peer ID missing")?
+    ));
+
+    client.send(json!({"command":"stop"})).await?;
+    directory_server.send(json!({"command":"stop"})).await?;
     Ok(())
 }

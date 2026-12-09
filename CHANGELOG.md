@@ -2,6 +2,16 @@
 
 All notable changes to TheMatrix are documented here. Versions follow the repository's Cargo package version.
 
+## [Unreleased]
+
+### Distributed relay directory API
+
+- Add a bounded REST/HTTP 1.1 relay-directory API transported over dedicated libp2p request-response substreams. TCP streams use the existing Noise + Yamux connection; QUIC uses native multiplexed streams.
+- Exchange selected-room relay snapshots with connected authorized peers and periodically synchronize updates.
+- Forward original signed Matrix discovery announcements verbatim; verify each origin signature and bind it to the receiver's own current room-member-to-Matrix-user mapping before updating relay routes or capacity telemetry.
+- Add relay list, per-peer record, route, health, full-directory, incremental-directory, and sync endpoints without opening another listener.
+- Bound request/response sizes, record counts, stream concurrency, and request timeouts; reject blocked, unauthorized, expired, malformed, or mismatched-room records.
+
 ## [1.0.1] — 2026-12-09
 
 Production patch release following v1.0.0.

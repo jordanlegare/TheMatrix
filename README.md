@@ -212,6 +212,39 @@ This is a post-quantum **file-key establishment** upgrade, not a complete post-q
 
 The RustCrypto `ml-kem` crate implements the FIPS 203 algorithm, but it has not received an independent security audit. Using it does not make TheMatrix a FIPS 140-3 validated cryptographic module. PR A has not received an independent protocol or implementation audit.
 
+## Distributed relay directory API
+
+TheMatrix exposes a REST-style HTTP/1.1 API over its existing authenticated libp2p connections. The dedicated `/thematrix/relay-directory-http/1.0.0` request-response protocol opens independent multiplexed substreams: TCP transports carry those streams through Noise + Yamux, while QUIC uses its native stream multiplexing. The API does **not** open an additional TCP/HTTP listener.
+
+The API is available only to peers that pass the selected-room authorization and local block-list checks. Directory entries carry the original peer's signed Matrix discovery announcement verbatim. A receiving node verifies that signature and additionally requires the origin Peer ID and Matrix user ID to match its own selected-room membership snapshot before applying an update. A forwarding peer cannot authorize a new room member or re-sign someone else's relay identity.
+
+Endpoints are scoped to the server's currently selected room:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/v1/relays` | List the currently valid signed relay records |
+| `GET` | `/v1/relays/{peer_id}` | Retrieve one relay record |
+| `GET` | `/v1/relays/{peer_id}/routes` | Separate direct and Circuit Relay routes |
+| `GET` | `/v1/relays/{peer_id}/health` | Inspect record validity and signed capacity freshness |
+| `GET` | `/v1/relay-directory` | Retrieve the room-scoped directory snapshot |
+| `GET` | `/v1/relay-directory?since={revision}` | Retrieve records newer than a known revision |
+| `POST` | `/v1/relay-directory/sync` | Request a room-scoped incremental snapshot with JSON `room_id` and optional `since` |
+
+The client automatically requests directory snapshots from connected authorized room peers and repeats synchronization periodically. Only newer, cryptographically verified announcements from peers already present in the local Matrix membership snapshot can update routes or signed capacity telemetry. Health measurements remain local observations and are not trusted merely because a forwarding peer reports them.
+
+Directory snapshots are bounded to 256 records; HTTP request and response sizes, stream concurrency, and request timeouts are bounded. Expired records are not re-advertised. Offline mode can use the existing locally cached room authorization, but it does not turn stale cached announcements into fresh signed directory entries. Matrix reconnect reconciles the cache against current membership.
+
+Example HTTP request message sent inside a libp2p stream:
+
+```http
+GET /v1/relay-directory HTTP/1.1
+Host: thematrix-p2p
+Connection: close
+Content-Length: 0
+```
+
+This is HTTP/1.1 carried inside a private libp2p protocol, not a conventional browser-facing HTTP service. Applications that need a local management endpoint should use a separately authenticated localhost adapter rather than exposing the peer transport.
+
 ## Security and network limitations
 
 - Matrix end-to-end encryption protects room events from the homeserver, but not from room members or devices that can decrypt the room.
