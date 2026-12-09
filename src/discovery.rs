@@ -140,6 +140,24 @@ pub fn create_announcement_with_relay_load(
     relay_server_enabled: bool,
     relay_load: Option<RelayLoad>,
 ) -> Result<String> {
+    create_announcement_with_pqc_and_relay_load(
+        identity, matrix_user_id, kind, addresses, relay_server_enabled, relay_load, None,
+    )
+}
+
+/// Build the existing signed v1 peer announcement with an optional hybrid PQC
+/// public-key capability. Encoding it in the extensible capabilities array keeps
+/// the signed JSON schema unchanged, so older v1 readers can still verify the
+/// announcement while ignoring the unknown capability.
+pub fn create_announcement_with_pqc_and_relay_load(
+    identity: &Keypair,
+    matrix_user_id: &str,
+    kind: &str,
+    addresses: Vec<String>,
+    relay_server_enabled: bool,
+    relay_load: Option<RelayLoad>,
+    pqc_capability: Option<&str>,
+) -> Result<String> {
     let now = unix_time()?;
     let public_key = identity.public();
     let peer_id = public_key.to_peer_id();
@@ -151,13 +169,23 @@ pub fn create_announcement_with_relay_load(
     if relay_server_enabled {
         capabilities.push("relay".to_owned());
     }
-    // Store the snapshot as an extensible capability, not as a new JSON field.
-    // Legacy v1 verifiers sign/verify the original payload shape and ignore
-    // unknown capabilities, so they can still authenticate these announcements.
+    if kind == "announce" {
+        if let Some(capability) = pqc_capability {
+            if capability.len() > 4_096 || !capability.starts_with(crate::pqc::PQC_KEY_CAPABILITY_PREFIX) {
+                bail!("hybrid PQC peer capability is malformed or exceeds its size limit");
+            }
+            capabilities.push(capability.to_owned());
+        }
+    }
+    // Store advisory relay telemetry as an extensible capability, not a new
+    // JSON field, so older v1 verifiers can still authenticate this payload.
     if relay_server_enabled && kind == "announce"
         && let Some(load) = relay_load
     {
         capabilities.push(load.as_capability());
+    }
+    if capabilities.len() > 16 {
+        bail!("peer announcement exceeds the supported capability count");
     }
     let payload = AnnouncementPayload {
         protocol: PROTOCOL.to_owned(),
