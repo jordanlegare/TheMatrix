@@ -2377,6 +2377,14 @@ fn relay_room_admission_required(relay_server_enabled: bool) -> bool {
 /// does not enforce Matrix room membership, so the caller installs the peer
 /// admission policy and this function keeps resource limits bounded. Relay-client
 /// behavior remains available whether or not local relay serving is enabled.
+/// libp2p's current relay behaviour rejects a new reservation only when the
+/// existing active count is strictly greater than this threshold. Translate
+/// the user-facing maximum into that threshold so configured N means N active
+/// reservations, not N + 1.
+fn libp2p_reservation_peer_threshold(configured_max: usize) -> usize {
+    configured_max.saturating_sub(1)
+}
+
 fn relay_server_config(
     relay_capacity_enabled: bool,
     relay_server_runtime_enabled: Arc<AtomicBool>,
@@ -2391,10 +2399,12 @@ fn relay_server_config(
     let max_circuit_bytes = settings.max_circuit_bytes;
     let reservations_per_minute = settings.reservations_per_minute;
     let circuits_per_minute = settings.circuits_per_minute;
+    let reservations_enabled = enabled && max_reservations > 0;
 
     info!(
         enabled,
         max_reservations,
+        max_reservations_per_peer,
         max_circuits,
         max_circuit_seconds,
         max_circuit_bytes,
@@ -2404,8 +2414,12 @@ fn relay_server_config(
     );
 
     let config = relay::Config {
-        max_reservations: if enabled { max_reservations } else { 0 },
-        max_reservations_per_peer: if enabled { max_reservations_per_peer } else { 0 },
+        max_reservations: if reservations_enabled { max_reservations } else { 0 },
+        max_reservations_per_peer: if reservations_enabled {
+            libp2p_reservation_peer_threshold(max_reservations_per_peer)
+        } else {
+            0
+        },
         max_circuits: if enabled { max_circuits } else { 0 },
         max_circuits_per_peer: if enabled { max_circuits_per_peer } else { 0 },
         max_circuit_duration: Duration::from_secs(max_circuit_seconds.max(1)),
@@ -9226,6 +9240,13 @@ mod tests {
         assert!(relay_can_accept_reservation(&available, &loads, 1_000));
         assert!(relay_can_accept_reservation(&stale, &loads, 1_000));
         assert!(relay_can_accept_reservation(&libp2p::PeerId::random(), &loads, 1_000));
+    }
+
+    #[test]
+    fn configured_reservation_per_peer_limit_matches_effective_libp2p_limit() {
+        assert_eq!(libp2p_reservation_peer_threshold(1), 0);
+        assert_eq!(libp2p_reservation_peer_threshold(2), 1);
+        assert_eq!(libp2p_reservation_peer_threshold(8), 7);
     }
 
     #[test]
