@@ -111,16 +111,16 @@ impl Default for RelayConfig {
             server_enabled: false,
             offline_server_enabled: true,
             require_room_members: true,
-            max_reservations: 32,
+            max_reservations: 128,
             max_reservations_per_peer: 1,
-            max_circuits: 8,
-            max_circuits_per_peer: 2,
+            max_circuits: 32,
+            max_circuits_per_peer: 4,
             max_circuit_seconds: 3600,
             max_circuit_bytes: 64 * 1024 * 1024 * 1024,
-            reservations_per_minute: 4,
+            reservations_per_minute: 30,
             max_client_reservations: 4,
             max_announced_relays: 3,
-            circuits_per_minute: 12,
+            circuits_per_minute: 30,
         }
     }
 }
@@ -196,20 +196,20 @@ offline_server_enabled = true
 require_room_members = true
 
 # Maximum simultaneous reservations on this relay node. Zero disables relay
-# reservations; default 32.
-max_reservations = 32
+# reservations; default 128 (the libp2p relay behaviour default).
+max_reservations = 128
 
 # Maximum reservations held by one remote Peer ID. Zero disables reservations;
 # default 1.
 max_reservations_per_peer = 1
 
 # Maximum simultaneous relay circuits on this node. Zero disables circuits;
-# default 8.
-max_circuits = 8
+# default 32, aligned with the default idle room-peer working-set size.
+max_circuits = 32
 
 # Maximum simultaneous circuits sourced by one remote Peer ID. Zero disables
-# circuits for that peer; default 2.
-max_circuits_per_peer = 2
+# circuits for that peer; default 4.
+max_circuits_per_peer = 4
 
 # Maximum circuit lifetime in seconds. Minimum 1; default 3600 (one hour).
 max_circuit_seconds = 3600
@@ -219,9 +219,11 @@ max_circuit_seconds = 3600
 # Default 68719476736 bytes (64 GiB) per circuit.
 max_circuit_bytes = 68719476736
 
-# Per-remote-Peer-ID reservation creation rate in a rolling 60-second policy
-# window. Minimum 1; default 4 reservations per minute.
-reservations_per_minute = 4
+# Additional per-remote-Peer-ID reservation rate guard in a rolling 60-second
+# window. libp2p also applies its built-in peer and IP rate limits; this default
+# does not impose a tighter cap than the library's built-in 30-per-2-minute peer
+# limiter. Minimum 1; default 30 reservations per minute.
+reservations_per_minute = 30
 
 # Maximum upstream Circuit Relay v2 reservations maintained by this client.
 # Each reservation is held through a different authorized room peer. Higher
@@ -235,9 +237,10 @@ max_client_reservations = 4
 # Default 3. Zero keeps reservations local and does not advertise relay routes.
 max_announced_relays = 3
 
-# Per-remote-Peer-ID circuit sourcing rate in a rolling 60-second policy
-# window. Minimum 1; default 12 circuits per minute.
-circuits_per_minute = 12
+# Additional per-remote-Peer-ID circuit sourcing rate guard in a rolling
+# 60-second window. libp2p also applies its built-in peer and IP rate limits.
+# Minimum 1; default 30 circuit requests per minute.
+circuits_per_minute = 30
 "#;
 
 impl AppConfig {
@@ -358,7 +361,11 @@ mod tests {
         assert_eq!(config.network.max_queued_p2p_downloads, 256);
         assert!(!config.relay.server_enabled);
         assert!(config.relay.offline_server_enabled);
-        assert_eq!(config.relay.max_reservations, 32);
+        assert_eq!(config.relay.max_reservations, 128);
+        assert_eq!(config.relay.max_circuits, 32);
+        assert_eq!(config.relay.max_circuits_per_peer, 4);
+        assert_eq!(config.relay.reservations_per_minute, 30);
+        assert_eq!(config.relay.circuits_per_minute, 30);
         assert_eq!(config.relay.max_circuit_bytes, 64 * 1024 * 1024 * 1024);
         assert_eq!(config.relay.max_client_reservations, 4);
         assert_eq!(config.relay.max_announced_relays, 3);
@@ -371,7 +378,7 @@ mod tests {
             .expect("partial config should inherit defaults");
         assert_eq!(config.network.listen_port, 4500);
         assert_eq!(config.network.max_idle_room_peer_connections, 32);
-        assert_eq!(config.relay.max_circuits, 8);
+        assert_eq!(config.relay.max_circuits, 32);
         assert!(config.relay.offline_server_enabled);
         assert_eq!(config.relay.max_client_reservations, 4);
         assert_eq!(config.relay.max_announced_relays, 3);
