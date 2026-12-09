@@ -607,6 +607,77 @@ mod tests {
         assert!(PqcPublicBundle::from_announcement_capability(&malformed).is_err());
     }
 
+    #[test]
+    fn recipient_capability_is_bound_to_device_manifest_and_envelope() {
+        let recipient = PqcIdentity::generate().expect("generate recipient identity");
+        let recipient_peer_id = libp2p::PeerId::random().to_string();
+        let context = context("pqc-provider-authorization", &recipient_peer_id);
+        let file_key = [0x27_u8; 32];
+        let capability = [0x84_u8; 32];
+        let envelope = create_recipient_envelope(
+            &context,
+            &recipient.public_bundle(),
+            &file_key,
+            &capability,
+        ).expect("create recipient envelope");
+        let offer = FileOffer {
+            protocol_version: 4,
+            transfer_id: context.transfer_id.to_owned(),
+            origin_room_id: None,
+            filename: "pqc.bin".to_owned(),
+            total_bytes: context.total_bytes,
+            encrypted_bytes: context.encrypted_bytes,
+            total_chunks: context.total_chunks,
+            sha256: context.sha256.to_owned(),
+            key_b64: encode_recipient_envelopes(&[envelope.clone()])
+                .expect("encode public envelope"),
+            nonce_b64: STANDARD.encode(context.nonce_prefix),
+            capability_b64: String::new(),
+        };
+        crate::transfer::validate_file_offer(&offer).expect("validate public v4 offer");
+
+        let (unwrapped_key, unwrapped_capability) = recipient
+            .unlock_offer(&offer, &recipient_peer_id)
+            .expect("recipient unwraps only its own envelope");
+        assert_eq!(unwrapped_key.0, file_key);
+        assert_eq!(unwrapped_capability, capability);
+
+        let mut local_offer = offer.clone();
+        local_offer.capability_b64 = encode_local_secrets(&unwrapped_key, &unwrapped_capability);
+        let request_capability = capability_for_file_request(&local_offer)
+            .expect("derive requester capability");
+        assert!(verify_file_request_capability(
+            &offer,
+            &recipient_peer_id,
+            &request_capability,
+        ).expect("verify recipient capability"));
+        assert!(!verify_file_request_capability(
+            &offer,
+            &libp2p::PeerId::random().to_string(),
+            &request_capability,
+        ).expect("reject a different device"));
+        assert!(!verify_file_request_capability(
+            &offer,
+            &recipient_peer_id,
+            &STANDARD.encode([0x55_u8; 32]),
+        ).expect("reject an unrelated token"));
+
+        let altered_manifest = FileOffer {
+            sha256: "b".repeat(64),
+            ..offer.clone()
+        };
+        assert!(recipient.unlock_offer(&altered_manifest, &recipient_peer_id).is_err());
+
+        let mut altered_envelope = envelope;
+        altered_envelope.capability_commitment_b64 = STANDARD.encode([0_u8; 32]);
+        let altered_envelope_offer = FileOffer {
+            key_b64: encode_recipient_envelopes(&[altered_envelope])
+                .expect("encode altered envelope"),
+            ..offer
+        };
+        assert!(recipient.unlock_offer(&altered_envelope_offer, &recipient_peer_id).is_err());
+    }
+
     #[tokio::test]
     async fn hybrid_identity_survives_restart() {
         let directory = std::env::temp_dir()
