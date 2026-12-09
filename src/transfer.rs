@@ -1058,6 +1058,9 @@ pub fn parse_p2p_offer(body: &str) -> Option<FileOffer> {
 }
 
 pub fn file_manifest(body: &str) -> Option<(String, u64)> {
+    if body.len() > 64 * 1024 {
+        return None;
+    }
     if let Some(json) = body.strip_prefix(V4_PACKET_PREFIX)
         && let WirePacket::ManifestV4 { filename, total_bytes, .. } =
             serde_json::from_str::<WirePacket>(json).ok()?
