@@ -1,0 +1,592 @@
+//! Bounded REST/HTTP directory API carried over authenticated libp2p substreams.
+//!
+//! The HTTP/1.1 messages are transported by a dedicated request-response protocol.
+//! TCP connections multiplex the stream with Yamux; QUIC uses its native streams.
+//! There is no additional TCP listener or unauthenticated public HTTP service.
+
+use std::{
+    collections::HashMap,
+    future::Future,
+    io,
+    pin::Pin,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use futures::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use libp2p::{PeerId, StreamProtocol, request_response};
+use serde::{Deserialize, Serialize};
+
+use crate::discovery::{AnnouncementKind, RelayLoad, VerifiedAnnouncement};
+
+pub const PROTOCOL: &str = "/thematrix/relay-directory-http/1.0.0";
+pub const API_VERSION: u8 = 1;
+pub const MAX_DIRECTORY_RECORDS: usize = 256;
+pub const MAX_SIGNED_ANNOUNCEMENT_BYTES: usize = 16 * 1024;
+const MAX_HTTP_REQUEST_BYTES: usize = 32 * 1024;
+const MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, Default)]
+pub struct HttpCodec;
+
+impl request_response::Codec for HttpCodec {
+    type Protocol = StreamProtocol;
+    type Request = String;
+    type Response = String;
+
+    fn read_request<'a, 'b, 'c, 'async_trait, T>(
+        &'a mut self,
+        _protocol: &'b Self::Protocol,
+        io: &'c mut T,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Self::Request>> + Send + 'async_trait>>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        'c: 'async_trait,
+        T: AsyncRead + Unpin + Send + 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let mut bytes = Vec::new();
+            let mut limited = io.take((MAX_HTTP_REQUEST_BYTES + 1) as u64);
+            limited.read_to_end(&mut bytes).await?;
+            if bytes.len() > MAX_HTTP_REQUEST_BYTES {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "relay-directory HTTP request exceeds its size limit"));
+            }
+            String::from_utf8(bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        })
+    }
+
+    fn read_response<'a, 'b, 'c, 'async_trait, T>(
+        &'a mut self,
+        _protocol: &'b Self::Protocol,
+        io: &'c mut T,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Self::Response>> + Send + 'async_trait>>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        'c: 'async_trait,
+        T: AsyncRead + Unpin + Send + 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let mut bytes = Vec::new();
+            let mut limited = io.take((MAX_HTTP_RESPONSE_BYTES + 1) as u64);
+            limited.read_to_end(&mut bytes).await?;
+            if bytes.len() > MAX_HTTP_RESPONSE_BYTES {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "relay-directory HTTP response exceeds its size limit"));
+            }
+            String::from_utf8(bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        })
+    }
+
+    fn write_request<'a, 'b, 'c, 'async_trait, T>(
+        &'a mut self,
+        _protocol: &'b Self::Protocol,
+        io: &'c mut T,
+        request: Self::Request,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'async_trait>>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        'c: 'async_trait,
+        T: AsyncWrite + Unpin + Send + 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            if request.len() > MAX_HTTP_REQUEST_BYTES {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "relay-directory HTTP request exceeds its size limit"));
+            }
+            io.write_all(request.as_bytes()).await?;
+            io.close().await
+        })
+    }
+
+    fn write_response<'a, 'b, 'c, 'async_trait, T>(
+        &'a mut self,
+        _protocol: &'b Self::Protocol,
+        io: &'c mut T,
+        response: Self::Response,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'async_trait>>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        'c: 'async_trait,
+        T: AsyncWrite + Unpin + Send + 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            if response.len() > MAX_HTTP_RESPONSE_BYTES {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "relay-directory HTTP response exceeds its size limit"));
+            }
+            io.write_all(response.as_bytes()).await?;
+            io.close().await
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpRequest {
+    pub method: String,
+    pub path: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelayDirectoryRecord {
+    pub peer_id: String,
+    pub matrix_user_id: String,
+    /// Original signed Matrix discovery envelope. Forwarders never re-sign it.
+    pub signed_announcement: String,
+    pub issued_at: u64,
+    pub expires_at: u64,
+    pub addresses: Vec<String>,
+    pub relay_load: Option<RelayLoad>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelayDirectorySnapshot {
+    pub api_version: u8,
+    pub room_id: String,
+    /// Highest signed announcement issue time in this snapshot.
+    pub revision: u64,
+    pub generated_at: u64,
+    pub records: Vec<RelayDirectoryRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SyncRequest {
+    room_id: String,
+    #[serde(default)]
+    since: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ErrorBody {
+    error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RelayRoutes {
+    peer_id: String,
+    direct: Vec<String>,
+    circuits: Vec<String>,
+    expires_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RelayHealth {
+    peer_id: String,
+    record_valid: bool,
+    capacity_fresh: bool,
+    relay_load: Option<RelayLoad>,
+    expires_at: u64,
+}
+
+impl RelayDirectorySnapshot {
+    pub fn empty(room_id: impl Into<String>, now: u64) -> Self {
+        Self {
+            api_version: API_VERSION,
+            room_id: room_id.into(),
+            revision: 0,
+            generated_at: now,
+            records: Vec::new(),
+        }
+    }
+}
+
+/// Build a room-scoped directory from announcements that this node has already
+/// verified against Matrix. Withdrawals, expired records, records without relay
+/// opt-in, and old cached entries without the original signature are not gossiped.
+pub fn snapshot_for_room(
+    room_id: &str,
+    announcements: &HashMap<PeerId, VerifiedAnnouncement>,
+    now: u64,
+) -> RelayDirectorySnapshot {
+    let mut records = announcements.values()
+        .filter(|announcement| {
+            announcement.kind == AnnouncementKind::Announce
+                && announcement.expires_at > now
+                && announcement.capabilities.iter().any(|capability| capability == "relay")
+                && !announcement.signed_announcement.is_empty()
+                && announcement.signed_announcement.len() <= MAX_SIGNED_ANNOUNCEMENT_BYTES
+                && announcement.addresses.len() <= 16
+        })
+        .map(|announcement| RelayDirectoryRecord {
+            peer_id: announcement.peer_id.clone(),
+            matrix_user_id: announcement.matrix_user_id.clone(),
+            signed_announcement: announcement.signed_announcement.clone(),
+            issued_at: announcement.issued_at,
+            expires_at: announcement.expires_at,
+            addresses: announcement.addresses.clone(),
+            relay_load: announcement.relay_load,
+        })
+        .collect::<Vec<_>>();
+    records.sort_by(|left, right| left.peer_id.cmp(&right.peer_id));
+    records.truncate(MAX_DIRECTORY_RECORDS);
+    let revision = records.iter().map(|record| record.issued_at).max().unwrap_or(0);
+    RelayDirectorySnapshot {
+        api_version: API_VERSION,
+        room_id: room_id.to_owned(),
+        revision,
+        generated_at: now,
+        records,
+    }
+}
+
+pub fn build_http_request(method: &str, path: &str, body: &str) -> String {
+    format!(
+        "{method} {path} HTTP/1.1\r\nHost: thematrix-p2p\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+pub fn parse_http_request(raw: &str) -> io::Result<HttpRequest> {
+    let (start_line, _headers, body) = split_http_message(raw, MAX_HTTP_REQUEST_BYTES)?;
+    let mut parts = start_line.split_whitespace();
+    let method = parts.next().unwrap_or_default();
+    let path = parts.next().unwrap_or_default();
+    let version = parts.next().unwrap_or_default();
+    if parts.next().is_some()
+        || !matches!(method, "GET" | "POST")
+        || version != "HTTP/1.1"
+        || !path.starts_with('/')
+        || path.starts_with("//")
+        || path.contains('#')
+        || path.bytes().any(|byte| byte.is_ascii_control() || byte == b' ')
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid relay-directory HTTP request line"));
+    }
+    Ok(HttpRequest { method: method.to_owned(), path: path.to_owned(), body })
+}
+
+pub fn parse_http_response(raw: &str) -> io::Result<HttpResponse> {
+    let (start_line, _headers, body) = split_http_message(raw, MAX_HTTP_RESPONSE_BYTES)?;
+    let mut parts = start_line.split_whitespace();
+    if parts.next() != Some("HTTP/1.1") {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid relay-directory HTTP status line"));
+    }
+    let status = parts.next().and_then(|value| value.parse::<u16>().ok())
+        .filter(|status| (100..=599).contains(status))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid relay-directory HTTP status"))?;
+    Ok(HttpResponse { status, body })
+}
+
+fn split_http_message(raw: &str, maximum: usize) -> io::Result<(String, HashMap<String, String>, String)> {
+    if raw.len() > maximum {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP message exceeds its size limit"));
+    }
+    let separator = raw.find("\r\n\r\n")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "HTTP message has no header terminator"))?;
+    let header = &raw[..separator];
+    let body = &raw[separator + 4..];
+    let mut lines = header.split("\r\n");
+    let start_line = lines.next().unwrap_or_default();
+    if start_line.is_empty() || start_line.len() > 2048 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP start line"));
+    }
+    let mut headers = HashMap::new();
+    for line in lines {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "folded HTTP headers are not supported"));
+        }
+        let (name, value) = line.split_once(':')
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP header"))?;
+        if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP header name"));
+        }
+        let key = name.to_ascii_lowercase();
+        if headers.insert(key, value.trim().to_owned()).is_some() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "duplicate HTTP headers are not supported"));
+        }
+    }
+    if headers.get("transfer-encoding").is_some() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "chunked transfer encoding is not supported"));
+    }
+    let expected_body_len = headers.get("content-length")
+        .map(|value| value.parse::<usize>())
+        .transpose()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP Content-Length"))?
+        .unwrap_or(0);
+    if expected_body_len != body.len() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP Content-Length does not match the received body"));
+    }
+    Ok((start_line.to_owned(), headers, body.to_owned()))
+}
+
+pub fn http_response(status: u16, body: &str) -> String {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Content Too Large",
+        503 => "Service Unavailable",
+        _ => "Internal Server Error",
+    };
+    format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn json_response<T: Serialize>(status: u16, value: &T) -> String {
+    match serde_json::to_string(value) {
+        Ok(body) if body.len() <= MAX_HTTP_RESPONSE_BYTES => http_response(status, &body),
+        _ => error_response(413, "relay directory response exceeds its size limit"),
+    }
+}
+
+fn error_response(status: u16, message: &str) -> String {
+    json_response_without_fallback(status, &ErrorBody { error: message.to_owned() })
+}
+
+fn json_response_without_fallback<T: Serialize>(status: u16, value: &T) -> String {
+    let body = serde_json::to_string(value).unwrap_or_else(|_| "{\"error\":\"serialization failure\"}".to_owned());
+    http_response(status, &body)
+}
+
+fn query_u64(path: &str, key: &str) -> Option<u64> {
+    path.split_once('?')?.1.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (name == key).then(|| value.parse::<u64>().ok()).flatten()
+    })
+}
+
+/// Serve one REST request. The caller must perform authenticated selected-room
+/// membership and block-list checks before invoking this function.
+pub fn handle_http_request(
+    raw_request: &str,
+    authorized_peer: bool,
+    snapshot: Option<RelayDirectorySnapshot>,
+) -> String {
+    if !authorized_peer {
+        return error_response(403, "requesting peer is not authorized in the selected room");
+    }
+    let request = match parse_http_request(raw_request) {
+        Ok(request) => request,
+        Err(error) => return error_response(400, &error.to_string()),
+    };
+    let Some(mut snapshot) = snapshot else {
+        return error_response(503, "no selected room is available for relay discovery");
+    };
+    if snapshot.records.len() > MAX_DIRECTORY_RECORDS {
+        snapshot.records.truncate(MAX_DIRECTORY_RECORDS);
+    }
+
+    let route = request.path.split('?').next().unwrap_or_default();
+    if request.method == "GET" && request.body.is_empty()
+        && matches!(route, "/v1/relays" | "/v1/relay-directory")
+    {
+        if let Some(since) = query_u64(&request.path, "since") {
+            snapshot.records.retain(|record| record.issued_at > since);
+        }
+        return json_response(200, &snapshot);
+    }
+
+    if request.method == "POST" && route == "/v1/relay-directory/sync" {
+        let sync: SyncRequest = match serde_json::from_str(&request.body) {
+            Ok(sync) => sync,
+            Err(_) => return error_response(400, "sync body must contain a valid JSON room_id and optional since revision"),
+        };
+        if sync.room_id != snapshot.room_id {
+            return error_response(409, "requested room does not match the server's selected room");
+        }
+        snapshot.records.retain(|record| record.issued_at > sync.since);
+        return json_response(200, &snapshot);
+    }
+
+    if request.method == "GET" && request.body.is_empty() {
+        let suffix = route.strip_prefix("/v1/relays/").unwrap_or_default();
+        let parts = suffix.split('/').collect::<Vec<_>>();
+        if (parts.len() == 1 || parts.len() == 2)
+            && !parts[0].is_empty()
+            && parts[0].parse::<PeerId>().is_ok()
+        {
+            let record = snapshot.records.iter().find(|record| record.peer_id == parts[0]);
+            let Some(record) = record else {
+                return error_response(404, "relay peer is not present in the selected-room directory");
+            };
+            if parts.len() == 1 {
+                return json_response(200, record);
+            }
+            return match parts[1] {
+                "routes" => {
+                    let direct = record.addresses.iter()
+                        .filter(|address| !address.contains("/p2p-circuit/"))
+                        .cloned().collect();
+                    let circuits = record.addresses.iter()
+                        .filter(|address| address.contains("/p2p-circuit/"))
+                        .cloned().collect();
+                    json_response(200, &RelayRoutes {
+                        peer_id: record.peer_id.clone(),
+                        direct,
+                        circuits,
+                        expires_at: record.expires_at,
+                    })
+                }
+                "health" => {
+                    let now = unix_time_secs();
+                    json_response(200, &RelayHealth {
+                        peer_id: record.peer_id.clone(),
+                        record_valid: record.expires_at > now,
+                        capacity_fresh: record.relay_load.is_some_and(|load| load.is_fresh(now)),
+                        relay_load: record.relay_load,
+                        expires_at: record.expires_at,
+                    })
+                }
+                _ => error_response(404, "unknown relay resource"),
+            };
+        }
+    }
+
+    if request.method != "GET" && request.method != "POST" {
+        return error_response(405, "only GET and POST are supported");
+    }
+    error_response(404, "unknown relay-directory endpoint")
+}
+
+fn unix_time_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|duration| duration.as_secs()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::discovery::{AnnouncementKind, VerifiedAnnouncement};
+    use libp2p::PeerId;
+
+    fn fixture_snapshot() -> RelayDirectorySnapshot {
+        let peer = PeerId::random();
+        let address = format!("/ip4/192.0.2.10/tcp/4001/p2p/{peer}");
+        RelayDirectorySnapshot {
+            api_version: API_VERSION,
+            room_id: "!room:example.org".to_owned(),
+            revision: 42,
+            generated_at: 42,
+            records: vec![RelayDirectoryRecord {
+                peer_id: peer.to_string(),
+                matrix_user_id: "@relay:example.org".to_owned(),
+                signed_announcement: "THEMATRIX_DISCOVERY/1 signed-fixture".to_owned(),
+                issued_at: 42,
+                expires_at: 900,
+                addresses: vec![address],
+                relay_load: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn http_request_round_trips_and_rejects_malformed_lengths() {
+        let raw = build_http_request("GET", "/v1/relay-directory?since=10", "");
+        let parsed = parse_http_request(&raw).expect("parse valid HTTP request");
+        assert_eq!(parsed.method, "GET");
+        assert_eq!(parsed.path, "/v1/relay-directory?since=10");
+        assert!(parse_http_request(
+            "POST /v1/relay-directory/sync HTTP/1.1\r\nContent-Length: 5\r\n\r\n{}"
+        ).is_err());
+        assert!(parse_http_request(
+            "GET /v1/relay-directory HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        ).is_err());
+    }
+
+    #[test]
+    fn unauthorized_requests_are_rejected_before_directory_serialization() {
+        let response = handle_http_request(
+            &build_http_request("GET", "/v1/relays", ""),
+            false,
+            Some(fixture_snapshot()),
+        );
+        let parsed = parse_http_response(&response).expect("parse forbidden response");
+        assert_eq!(parsed.status, 403);
+        assert!(parsed.body.contains("not authorized"));
+    }
+
+    #[test]
+    fn rest_routes_return_snapshot_record_routes_and_health() {
+        let snapshot = fixture_snapshot();
+        let peer = snapshot.records[0].peer_id.clone();
+        let list = handle_http_request(
+            &build_http_request("GET", "/v1/relays", ""),
+            true,
+            Some(snapshot.clone()),
+        );
+        let list = parse_http_response(&list).expect("parse relay list response");
+        assert_eq!(list.status, 200);
+        let decoded: RelayDirectorySnapshot = serde_json::from_str(&list.body).expect("decode relay list");
+        assert_eq!(decoded.records.len(), 1);
+
+        let routes = handle_http_request(
+            &build_http_request("GET", &format!("/v1/relays/{peer}/routes"), ""),
+            true,
+            Some(snapshot.clone()),
+        );
+        let routes = parse_http_response(&routes).expect("parse relay routes");
+        assert_eq!(routes.status, 200);
+        assert!(routes.body.contains("/ip4/192.0.2.10/tcp/4001"));
+
+        let health = handle_http_request(
+            &build_http_request("GET", &format!("/v1/relays/{peer}/health"), ""),
+            true,
+            Some(snapshot),
+        );
+        assert_eq!(parse_http_response(&health).expect("parse health").status, 200);
+    }
+
+    #[test]
+    fn sync_requires_the_selected_room_and_filters_newer_records() {
+        let snapshot = fixture_snapshot();
+        let mismatch = handle_http_request(
+            &build_http_request("POST", "/v1/relay-directory/sync", r#"{"room_id":"!other:example.org"}"#),
+            true,
+            Some(snapshot.clone()),
+        );
+        assert_eq!(parse_http_response(&mismatch).expect("parse room conflict").status, 409);
+
+        let since = handle_http_request(
+            &build_http_request("GET", "/v1/relay-directory?since=42", ""),
+            true,
+            Some(snapshot),
+        );
+        let parsed = parse_http_response(&since).expect("parse incremental sync");
+        let decoded: RelayDirectorySnapshot = serde_json::from_str(&parsed.body).expect("decode delta");
+        assert_eq!(parsed.status, 200);
+        assert!(decoded.records.is_empty());
+        assert_eq!(decoded.revision, 42);
+    }
+
+    #[test]
+    fn snapshots_only_export_live_signed_room_relay_announcements() {
+        let peer = PeerId::random();
+        let room_id = "!room:example.org";
+        let now = unix_time_secs();
+        let eligible = VerifiedAnnouncement {
+            matrix_user_id: "@relay:example.org".to_owned(),
+            peer_id: peer.to_string(),
+            kind: AnnouncementKind::Announce,
+            addresses: vec![format!("/ip4/192.0.2.10/tcp/4001/p2p/{peer}")],
+            capabilities: vec!["kad".to_owned(), "relay".to_owned()],
+            issued_at: now,
+            expires_at: now + 300,
+            relay_load: None,
+            signed_announcement: "signed-original".to_owned(),
+        };
+        let mut announcements = HashMap::new();
+        announcements.insert(peer, eligible);
+        let snapshot = snapshot_for_room(room_id, &announcements, now);
+        assert_eq!(snapshot.records.len(), 1);
+        assert_eq!(snapshot.records[0].signed_announcement, "signed-original");
+
+        announcements.values_mut().next().expect("announcement").signed_announcement.clear();
+        assert!(snapshot_for_room(room_id, &announcements, now).records.is_empty());
+    }
+}
