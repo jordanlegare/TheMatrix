@@ -295,7 +295,7 @@ fn split_http_message(raw: &str, maximum: usize) -> io::Result<(String, HashMap<
             return Err(io::Error::new(io::ErrorKind::InvalidData, "duplicate HTTP headers are not supported"));
         }
     }
-    if headers.get("transfer-encoding").is_some() {
+    if headers.contains_key("transfer-encoding") {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "chunked transfer encoding is not supported"));
     }
     let expected_body_len = headers.get("content-length")
