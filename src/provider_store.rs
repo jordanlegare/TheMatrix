@@ -27,8 +27,10 @@ struct ProviderCatalogFile {
     entries: Vec<ProviderEntry>,
 }
 
-/// Durable index of encrypted P2P snapshots. The file itself contains transfer
-/// capabilities and encryption keys, so it is written with owner-only access.
+/// Durable index of encrypted P2P snapshots. Legacy v2/v3 entries contain
+/// their original shared-key material; v4 entries contain only public recipient
+/// envelopes because the local unwrapped secrets are removed before registration.
+/// The catalogue is written with owner-only access.
 pub struct ProviderCatalog {
     catalog_path: PathBuf,
     shared_dir: PathBuf,
