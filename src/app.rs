@@ -2168,15 +2168,23 @@ fn chat_view(state: &App) -> Element<'_, Message> {
         ComposerPopup::Invite => invite_popup,
     };
 
-    let composer_bar = row![
+    // Keep the message editor and Send action together on the first row.
+    // Room actions live on a separate row below so they do not squeeze the
+    // available width of the message input on narrower chat windows.
+    let composer_input = row![
         text_input("Write a message to this room…", &state.chat_draft)
             .on_input(Message::ChatDraftChanged)
             .on_submit(Message::SendChat)
             .width(Length::Fill),
-        button("📎").on_press(Message::ToggleFilePopup),
-        button("✉").on_press(Message::ToggleInvitePopup),
         button("Send")
             .on_press_maybe((!state.busy && !state.chat_draft.trim().is_empty()).then_some(Message::SendChat)),
+    ]
+    .spacing(8)
+    .align_y(iced::Alignment::Center);
+
+    let composer_actions = row![
+        button("📎").on_press(Message::ToggleFilePopup),
+        button("✉").on_press(Message::ToggleInvitePopup),
         button("Downloads").on_press(Message::OpenDownloads),
         button("Network").on_press(Message::OpenNetwork),
         button(if state.dht_offline {
@@ -2191,7 +2199,10 @@ fn chat_view(state: &App) -> Element<'_, Message> {
         ),
         button("!").on_press(Message::OpenLog),
     ]
-    .spacing(8);
+    .spacing(8)
+    .align_y(iced::Alignment::Center);
+
+    let composer_bar = column![composer_input, composer_actions].spacing(8);
 
     let active_transfers = state.transfer_queue.iter().filter(|item| {
         matches!(item.phase, TransferPhase::Preparing | TransferPhase::Transferring)

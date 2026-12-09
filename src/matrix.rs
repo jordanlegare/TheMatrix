@@ -879,6 +879,43 @@ impl MatrixController {
         self.data_dir.clone()
     }
 
+    /// Wait until this exact P2P worker has applied the current Matrix room's
+    /// authoritative peer snapshot. Registering the Matrix bridge schedules an
+    /// asynchronous history replay; without this barrier, the worker handle can
+    /// be returned while its active room is still unset.
+    pub(crate) async fn ensure_dht_room_snapshot(&self, dht: &DhtHandle) -> Result<()> {
+        let room_id = self.current_room_id()?;
+        let bridge_attached = self.dht_announcement_targets
+            .read()
+            .map_err(|_| anyhow::anyhow!("DHT announcement target lock poisoned"))?
+            .is_some();
+        if !bridge_attached {
+            anyhow::bail!("the Matrix room authorization bridge is not attached to the P2P worker");
+        }
+        let snapshot_applied = self.dht_snapshot_room_id
+            .read()
+            .map_err(|_| anyhow::anyhow!("DHT applied-room lock poisoned"))?
+            .as_deref() == Some(room_id.as_str());
+        if !snapshot_applied || dht.active_room_id().as_deref() != Some(room_id.as_str()) {
+            // Checking only active_room_id is insufficient after offline-to-online
+            // attachment: that worker may expose the cached room ID before Matrix
+            // has reconciled current membership. Require the Matrix-side snapshot
+            // acknowledgement as well as the DHT worker's room selection.
+            self.replay_dht_announcements().await
+                .context("apply the selected Matrix room authorization to the P2P worker")?;
+        }
+        let snapshot_applied = self.dht_snapshot_room_id
+            .read()
+            .map_err(|_| anyhow::anyhow!("DHT applied-room lock poisoned"))?
+            .as_deref() == Some(room_id.as_str());
+        if !snapshot_applied || dht.active_room_id().as_deref() != Some(room_id.as_str()) {
+            anyhow::bail!(
+                "the P2P worker did not acknowledge the current Matrix room snapshot for {room_id}"
+            );
+        }
+        Ok(())
+    }
+
     pub async fn start_dht(
         &self,
         listen_port: u16,
@@ -886,14 +923,28 @@ impl MatrixController {
     ) -> Result<DhtHandle> {
         let room_id = self.current_room_id()?;
         self.ensure_all_members_authorized(&room_id).await?;
-        dht::start(listen_port, self.clone(), relay_server_enabled).await
+        let handle = dht::start(listen_port, self.clone(), relay_server_enabled).await?;
+        if let Err(error) = self.ensure_dht_room_snapshot(&handle).await {
+            if let Err(shutdown_error) = handle.shutdown().await {
+                warn!(%shutdown_error, "could not stop P2P worker after initial room authorization failed");
+            }
+            return Err(error).context("initialize the P2P worker with the selected Matrix room");
+        }
+        Ok(handle)
     }
 
     /// Attach an authenticated room session to a previously offline P2P worker.
     pub async fn attach_dht(&self, handle: &DhtHandle) -> Result<()> {
         let room_id = self.current_room_id()?;
         self.ensure_all_members_authorized(&room_id).await?;
-        handle.attach_matrix(self.clone()).await
+        handle.attach_matrix(self.clone()).await?;
+        if let Err(error) = self.ensure_dht_room_snapshot(handle).await {
+            if let Err(detach_error) = handle.detach_matrix().await {
+                warn!(%detach_error, "could not restore offline P2P mode after room authorization failed");
+            }
+            return Err(error).context("attach the selected Matrix room to the P2P worker");
+        }
+        Ok(())
     }
 
     pub async fn send_dht_announcement(&self, message: &str) -> Result<()> {
