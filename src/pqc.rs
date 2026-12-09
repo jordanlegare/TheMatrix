@@ -19,7 +19,7 @@ use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey, StaticSecret};
 use crate::{crypto::TransferKey, transfer::FileOffer};
 
 pub const PQC_KEY_CAPABILITY_PREFIX: &str = "pqc-hybrid-x25519-mlkem768-v1:";
-pub const MAX_RECIPIENT_ENVELOPES: usize = 32;
+pub const MAX_RECIPIENT_ENVELOPES: usize = 16;
 const IDENTITY_FILE: &str = "pqc-hybrid-identity-v1.key";
 const IDENTITY_FILE_LEN: usize = 96;
 const ML_KEM_768_PUBLIC_KEY_LEN: usize = 1_184;
@@ -498,12 +498,14 @@ fn restrict_private_file_permissions(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    const TEST_SHA256: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
     fn context<'a>(transfer_id: &'a str, recipient_peer_id: &'a str) -> FileEnvelopeContext<'a> {
         FileEnvelopeContext {
             transfer_id,
             total_bytes: 73_921,
             total_chunks: 4,
-            sha256: "a".repeat(64).leak(),
+            sha256: TEST_SHA256,
             recipient_peer_id,
         }
     }
