@@ -802,7 +802,7 @@ async fn run_peer_process() -> Result<()> {
                             .context("relay_directory_get command has no Peer ID")?
                             .parse::<libp2p::PeerId>()
                             .context("relay_directory_get command contains an invalid Peer ID")?;
-                        let request = "GET /v1/relay-directory HTTP/1.1\\r\\nHost: thematrix-p2p\\r\\nConnection: close\\r\\nContent-Length: 0\\r\\n\\r\\n".to_owned();
+                        let request = "GET /v1/relay-directory HTTP/1.1\r\nHost: thematrix-p2p\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_owned();
                         swarm.behaviour_mut().relay_directory.send_request(&remote, request);
                     }
                     "request" | "request_many" => {
@@ -1013,7 +1013,7 @@ async fn run_peer_process() -> Result<()> {
                                 };
                                 let reason = if status == 200 { "OK" } else { "Forbidden" };
                                 let response = format!(
-                                    "HTTP/1.1 {status} {reason}\\r\\nContent-Type: application/json\\r\\nConnection: close\\r\\nContent-Length: {}\\r\\n\\r\\n{body}",
+                                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
                                     body.len()
                                 );
                                 let _ = swarm.behaviour_mut().relay_directory.send_response(channel, response);
