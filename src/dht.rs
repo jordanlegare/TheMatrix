@@ -95,6 +95,7 @@ const PROVIDER_THROUGHPUT_EWMA_ALPHA: f64 = 0.35;
 const PROVIDER_TARGET_BUFFER_SECS: f64 = 0.25;
 const FILE_TRANSFER_PROTOCOL_V2: &str = "/thematrix/file-transfer/2";
 const FILE_TRANSFER_PROTOCOL_V3: &str = "/thematrix/file-transfer/3";
+const FILE_TRANSFER_PROTOCOL_V4: &str = "/thematrix/file-transfer/4";
 const RECIPIENT_PROGRESS_PROTOCOL: &str = "/thematrix/transfer-progress/1.0.0";
 const RECIPIENT_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 const SEED_INVENTORY_PROTOCOL: &str = "/thematrix/seed-inventory/1.0.0";
@@ -136,6 +137,8 @@ struct FileRequest {
     sha256: String,
     transfer_id: String,
     capability_b64: String,
+    #[serde(default)]
+    recipient_peer_id: String,
     first_chunk: u32,
     chunk_count: u32,
 }
@@ -1444,6 +1447,7 @@ fn merge_provider_results(
 struct PendingFileRequest {
     transfer_id: String,
     provider: libp2p::PeerId,
+    recipient_peer_id: String::new(),
     first_chunk: u32,
     chunk_count: u32,
     started_at: Instant,
@@ -1682,6 +1686,7 @@ fn pending_requests_for_peer(
             .map(|request| PendingFileRequest {
                 transfer_id: transfer_id.clone(),
                 provider: peer_id,
+                recipient_peer_id: String::new(),
                 first_chunk: request.first_chunk,
                 chunk_count: request.chunk_count,
                 started_at: request.started_at,
@@ -1689,6 +1694,7 @@ fn pending_requests_for_peer(
             .unwrap_or(PendingFileRequest {
                 transfer_id,
                 provider: peer_id,
+                recipient_peer_id: String::new(),
                 first_chunk: 0,
                 chunk_count: 0,
                 started_at: Instant::now(),
@@ -2581,6 +2587,10 @@ async fn run_node(
                 ),
                 file_transfer: request_response::json::Behaviour::<FileRequest, FileResponse>::new(
                     [
+                        (
+                            StreamProtocol::new(FILE_TRANSFER_PROTOCOL_V4),
+                            request_response::ProtocolSupport::Full,
+                        ),
                         (
                             StreamProtocol::new(FILE_TRANSFER_PROTOCOL_V3),
                             request_response::ProtocolSupport::Full,
@@ -4021,11 +4031,13 @@ async fn run_node(
                             });
                             continue;
                         }
-                        if should_defer_to_matrix_fallback(
-                            &offer.transfer_id,
-                            &fallback_pending_ids,
-                            false,
-                        ) {
+                        if offer.protocol_version != 4
+                            && should_defer_to_matrix_fallback(
+                                &offer.transfer_id,
+                                &fallback_pending_ids,
+                                false,
+                            )
+                        {
                             let _ = transfer_updates.send(transfer::TransferProgress {
                                 transfer_id: offer.transfer_id.clone(),
                                 origin_room_id: offer.origin_room_id.clone(),
@@ -4130,7 +4142,7 @@ async fn run_node(
                         };
                         let _ = completed.send(result);
                     }
-                    Command::DownloadOffer { offer, attempt, manual } => {
+                    Command::DownloadOffer { mut offer, attempt, manual } => {
                         if cancelled_download_ids.contains(&offer.transfer_id) {
                             if manual {
                                 cancelled_download_ids.retain(|id| id != &offer.transfer_id);
@@ -4142,6 +4154,42 @@ async fn run_node(
                             && !matrix.as_ref().map(|controller| controller.auto_download_enabled()).unwrap_or(offline_auto_download)
                         {
                             continue;
+                        }
+                        // The room-visible v4 offer contains only recipient-specific
+                        // hybrid envelopes. Unwrap this device's envelope before any
+                        // download work; never fall back to a legacy shared-key path.
+                        if offer.protocol_version == 4 && offer.capability_b64.is_empty() {
+                            let local_peer_id = swarm.local_peer_id().to_string();
+                            match pqc_identity.unlock_offer(&offer, &local_peer_id) {
+                                Ok((file_key, capability)) => {
+                                    offer.capability_b64 =
+                                        pqc::encode_local_secrets(&file_key, &capability);
+                                }
+                                Err(error) => {
+                                    warn!(
+                                        transfer_id = %offer.transfer_id,
+                                        local_peer_id = %local_peer_id,
+                                        %error,
+                                        "refused P2P v4 offer because no valid recipient envelope exists for this device"
+                                    );
+                                    let _ = transfer_updates.send(transfer::TransferProgress {
+                                        transfer_id: offer.transfer_id.clone(),
+                                        origin_room_id: offer.origin_room_id.clone(),
+                                        filename: offer.filename.clone(),
+                                        direction: transfer::TransferDirection::Incoming,
+                                        phase: transfer::TransferPhase::Failed,
+                                        completed_bytes: 0,
+                                        total_bytes: offer.total_bytes,
+                                        provider_count: None,
+                                        sha256: Some(offer.sha256.clone()),
+                                    });
+                                    let _ = download_updates.send(format!(
+                                        "Cannot download {}: this device has no valid hybrid PQC key envelope for the selected room.",
+                                        offer.filename
+                                    ));
+                                    continue;
+                                }
+                            }
                         }
                         provider_peers_tx.send_modify(|snapshot| {
                             snapshot.remove(&offer.transfer_id);
@@ -4227,11 +4275,13 @@ async fn run_node(
                                 }
                             }
                         }
-                        if should_defer_to_matrix_fallback(
-                            &offer.transfer_id,
-                            &fallback_pending_ids,
-                            manual,
-                        ) {
+                        if offer.protocol_version != 4
+                            && should_defer_to_matrix_fallback(
+                                &offer.transfer_id,
+                                &fallback_pending_ids,
+                                manual,
+                            )
+                        {
                             pending_fallback_offers.insert(offer.transfer_id.clone(), offer.clone());
                             let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
@@ -4384,7 +4434,7 @@ async fn run_node(
                         // but before renaming the partial file. Finalize that fully
                         // received transfer directly on replay without requiring a
                         // fresh provider response.
-                        if offer.protocol_version == 3 {
+                        if matches!(offer.protocol_version, 3 | 4) {
                             match resume_store::prepare(&downloads_dir, &offer).await {
                                 Ok(mut files) if files.received_chunks.iter().all(|received| *received) => {
                                     match resume_store::finalize(&downloads_dir, &offer, &mut files).await {
@@ -4505,7 +4555,7 @@ async fn run_node(
                                 })
                                 .collect::<HashSet<_>>();
                             if !direct_providers.is_empty() {
-                                let resume_files = if offer.protocol_version == 3 {
+                                let resume_files = if matches!(offer.protocol_version, 3 | 4) {
                                     match resume_store::prepare(&downloads_dir, &offer).await {
                                         Ok(files) => Some(files),
                                         Err(error) => {
@@ -4520,7 +4570,7 @@ async fn run_node(
                                 } else {
                                     None
                                 };
-                                if offer.protocol_version != 3 || resume_files.is_some() {
+                                if !matches!(offer.protocol_version, 3 | 4) || resume_files.is_some() {
                                     let received_chunks = resume_files.as_ref()
                                         .map(|files| files.received_chunks.clone())
                                         .unwrap_or_else(|| vec![false; offer.total_chunks as usize]);
@@ -5308,6 +5358,7 @@ async fn run_node(
                                         .map(|request| PendingFileRequest {
                                             transfer_id: transfer_id.clone(),
                                             provider: peer_id,
+                                            recipient_peer_id: String::new(),
                                             first_chunk: request.first_chunk,
                                             chunk_count: request.chunk_count,
                                             started_at: request.started_at,
@@ -5315,6 +5366,7 @@ async fn run_node(
                                         .unwrap_or(PendingFileRequest {
                                             transfer_id,
                                             provider: peer_id,
+                                            recipient_peer_id: String::new(),
                                             first_chunk: 0,
                                             chunk_count: 0,
                                             started_at: Instant::now(),
@@ -6337,7 +6389,7 @@ async fn run_node(
                                 .map(|record| (record.provider, record.addresses))
                                 .collect();
                             if !downloads.contains_key(&offer.transfer_id) {
-                                let resume_files = if offer.protocol_version == 3 {
+                                let resume_files = if matches!(offer.protocol_version, 3 | 4) {
                                     match resume_store::prepare(&downloads_dir, offer).await {
                                         Ok(files) => Some(files),
                                         Err(error) => {
@@ -6859,7 +6911,7 @@ async fn run_node(
                                                                 },
                                                             );
                                                         }
-                                                        let result = if finished.offer.protocol_version == 3 {
+                                                        let result = if matches!(finished.offer.protocol_version, 3 | 4) {
                                                             match finished.resume_files.as_mut() {
                                                                 Some(files) => resume_store::finalize(&downloads_dir, &finished.offer, files).await,
                                                                 None => Err(anyhow::anyhow!("streaming download has no resume metadata")),
@@ -7378,11 +7430,27 @@ fn start_next_batch(
             break;
         }
 
+        let capability_b64 = match pqc::capability_for_file_request(&state.offer) {
+            Ok(capability) => capability,
+            Err(error) => {
+                warn!(
+                    transfer_id = %state.offer.transfer_id,
+                    %error,
+                    "could not prepare recipient-specific P2P file request authorization"
+                );
+                return;
+            }
+        };
         let request = FileRequest {
             protocol_version: state.offer.protocol_version,
             sha256: state.offer.sha256.clone(),
             transfer_id: state.offer.transfer_id.clone(),
-            capability_b64: state.offer.capability_b64.clone(),
+            capability_b64,
+            recipient_peer_id: if state.offer.protocol_version == 4 {
+                swarm.local_peer_id().to_string()
+            } else {
+                String::new()
+            },
             first_chunk,
             chunk_count,
         };
@@ -7435,7 +7503,7 @@ async fn accept_download_batch(
             let index = chunk.index as usize;
             let ciphertext = transfer::validate_offer_chunk(&state.offer, chunk)?;
 
-            if state.offer.protocol_version == 3 {
+            if matches!(state.offer.protocol_version, 3 | 4) {
                 let plaintext = transfer::decrypt_p2p_chunk(&state.offer, chunk.index, &ciphertext)?;
                 let plaintext_len = plaintext.len() as u64;
                 let plaintext_offset = (chunk.index as u64)
@@ -7696,6 +7764,7 @@ fn stalled_provider_requests_are_deduplicated_by_transfer_and_provider() {
         PendingFileRequest {
             transfer_id: "transfer-a".to_owned(),
             provider: slow_peer,
+            recipient_peer_id: String::new(),
             first_chunk: 4,
             chunk_count: 4,
             started_at: now - Duration::from_secs(60),
@@ -7703,6 +7772,7 @@ fn stalled_provider_requests_are_deduplicated_by_transfer_and_provider() {
         PendingFileRequest {
             transfer_id: "transfer-a".to_owned(),
             provider: other_peer,
+            recipient_peer_id: String::new(),
             first_chunk: 8,
             chunk_count: 4,
             started_at: now - Duration::from_secs(10),
@@ -7710,6 +7780,7 @@ fn stalled_provider_requests_are_deduplicated_by_transfer_and_provider() {
         PendingFileRequest {
             transfer_id: "transfer-b".to_owned(),
             provider: slow_peer,
+            recipient_peer_id: String::new(),
             first_chunk: 0,
             chunk_count: 4,
             started_at: now - Duration::from_secs(60),
@@ -7763,6 +7834,7 @@ fn failed_provider_releases_in_flight_chunks_without_discarding_verified_chunks(
         PendingFileRequest {
             transfer_id: state.offer.transfer_id.clone(),
             provider: alternate,
+            recipient_peer_id: String::new(),
             first_chunk: 2,
             chunk_count: 1,
             started_at: Instant::now(),
@@ -7844,9 +7916,19 @@ async fn serve_file_request(
     let Some(shared) = files.get(&request.transfer_id) else {
         return fail("transfer is not available on this provider".to_owned());
     };
+    let capability_is_valid = if request.protocol_version == 4 {
+        request.recipient_peer_id == peer.to_string()
+            && pqc::verify_file_request_capability(
+                &shared.offer,
+                &request.recipient_peer_id,
+                &request.capability_b64,
+            ).unwrap_or(false)
+    } else {
+        request.capability_b64 == shared.offer.capability_b64
+    };
     if request.protocol_version != shared.offer.protocol_version
         || request.sha256 != shared.offer.sha256
-        || request.capability_b64 != shared.offer.capability_b64
+        || !capability_is_valid
         || request.chunk_count == 0
         || request.chunk_count > MAX_BATCH_CHUNKS
         || request.first_chunk >= shared.offer.total_chunks
@@ -8109,8 +8191,14 @@ fn spawn_completed_download_seeding(
             }
             Ok(snapshot) => {
                 let (completed, result) = oneshot::channel();
+                let mut provider_offer = offer.clone();
+                if provider_offer.protocol_version == 4 {
+                    // Provider catalogue entries and seed inventories need the
+                    // public envelope list, not this recipient's unwrapped secrets.
+                    provider_offer.capability_b64.clear();
+                }
                 match command_sender.send(Command::ProvideFile {
-                    offer: offer.clone(),
+                    offer: provider_offer,
                     path: snapshot.clone(),
                     download_path: Some(downloaded_path.clone()),
                     completed,
@@ -10271,6 +10359,7 @@ mod tests {
         let pending = PendingFileRequest {
             transfer_id: transfer_id.clone(),
             provider,
+            recipient_peer_id: String::new(),
             first_chunk: 0,
             chunk_count: 2,
             started_at: Instant::now(),
@@ -10361,6 +10450,7 @@ mod tests {
                 sha256: digest,
                 transfer_id: transfer_id.clone(),
                 capability_b64: offer.capability_b64.clone(),
+                recipient_peer_id: String::new(),
                 first_chunk: 0,
                 chunk_count: total_chunks,
             },
@@ -10446,6 +10536,7 @@ mod tests {
             sha256: digest.clone(),
             transfer_id: transfer_id.clone(),
             capability_b64: offer.capability_b64.clone(),
+            recipient_peer_id: String::new(),
             first_chunk: 0,
             chunk_count: 1,
         };
@@ -10454,6 +10545,7 @@ mod tests {
             sha256: digest,
             transfer_id,
             capability_b64: offer.capability_b64.clone(),
+            recipient_peer_id: String::new(),
             first_chunk: 1,
             chunk_count: 1,
         };
