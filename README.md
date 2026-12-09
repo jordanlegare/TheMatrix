@@ -173,16 +173,16 @@ The main settings are:
 | `relay` | `server_enabled` | `false` | Whether this device offers Circuit Relay v2 service in Matrix-connected sessions |
 | `relay` | `offline_server_enabled` | `true` | Whether offline P2P starts a local Circuit Relay v2 server automatically |
 | `relay` | `require_room_members` | `true` | Require cached selected-room trust or explicit bootstrap trust when restoring the offline relay allow-list |
-| `relay` | `max_reservations` | `32` | Total relay reservations |
+| `relay` | `max_reservations` | `128` | Total relay reservations |
 | `relay` | `max_reservations_per_peer` | `1` | Reservations held by one peer |
-| `relay` | `max_circuits` | `8` | Total simultaneous relay circuits |
-| `relay` | `max_circuits_per_peer` | `2` | Circuits sourced by one peer |
+| `relay` | `max_circuits` | `32` | Total simultaneous relay circuits |
+| `relay` | `max_circuits_per_peer` | `4` | Circuits sourced by one peer |
 | `relay` | `max_circuit_seconds` | `3600` | Maximum lifetime of one circuit |
 | `relay` | `max_circuit_bytes` | `68719476736` | Maximum bytes per circuit (64 GiB) |
-| `relay` | `reservations_per_minute` | `4` | Reservation requests per peer per minute |
+| `relay` | `reservations_per_minute` | `30` | Additional reservation-rate guard per peer per minute (libp2p also applies its built-in limits) |
 | `relay` | `max_client_reservations` | `4` | Upstream relay reservations maintained by this client |
 | `relay` | `max_announced_relays` | `3` | Upstream relay routes published in the signed room announcement |
-| `relay` | `circuits_per_minute` | `12` | Circuit requests per peer per minute |
+| `relay` | `circuits_per_minute` | `30` | Additional circuit-rate guard per peer per minute (libp2p also applies its built-in limits) |
 
 The generated `config.toml` is the authoritative reference for accepted values and inline operational notes. Changes take effect after restart; values are validated at startup, and unknown keys are rejected. Increasing concurrency or relay limits consumes sockets, CPU, memory, disk I/O, or bandwidth, so tune them against the hardware and network you operate.
 

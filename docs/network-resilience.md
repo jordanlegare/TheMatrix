@@ -59,6 +59,20 @@ Signed discovery announcements advertise capabilities. The client authenticates 
 
 The Network window and exported diagnostics report the negotiated intersection. This is capability reporting/negotiation at the discovery layer; it does not yet dynamically switch every transfer behavior based on optional capabilities. The file-transfer protocol itself continues to use its explicit libp2p protocol version.
 
+## Upstream Circuit Relay reservation recovery
+
+A peer advertising Circuit Relay v2 HOP support is only a candidate; it may still
+reject a reservation because its reservation or circuit limits are full. A fresh
+signed capacity snapshot helps avoid known-full relays, but it is advisory and can
+be missing, stale, or out of date by the time the request arrives.
+
+When an upstream reservation listener closes unexpectedly, TheMatrix applies a
+per-peer exponential retry delay starting at 60 seconds and capped at 30 minutes.
+During that delay the peer is skipped by room-announcement, Identify, and periodic
+reservation paths, while other eligible relay candidates remain available. An
+accepted reservation clears that peer's retry history. This avoids rapid repeated
+requests to a saturated relay and preserves independent standby-relay selection.
+
 ## Diagnostics export
 
 The Activity log offers an explicit diagnostics export. The report contains the application version, DHT state, peer counts, peer IDs, Matrix sender IDs, advertised address, negotiated capabilities, and recent application log entries. It excludes Matrix passwords, access tokens, session files, and private libp2p keys.
@@ -96,9 +110,11 @@ offline_server_enabled = true
 require_room_members = true
 ```
 
-The `server_enabled` setting controls whether relay requests are accepted during Matrix-connected P2P sessions; `offline_server_enabled` pre-arms bounded Relay v2 capacity so an existing worker can transition offline without rebuilding its Swarm or dropping established connections. A runtime admission gate refuses reservation and circuit requests while Matrix is attached if `server_enabled` is false, then enables the pre-armed behaviour after the offline transition. The same `[relay]` table controls reservations, circuits, duration, byte budgets, and per-peer request rates. Its generated comments document each field and default. Current defaults are 32 reservations total, one reservation per peer, eight simultaneous circuits total, two circuits per peer, a one-hour maximum circuit duration, a 64 GiB per-circuit byte budget, four reservation requests per peer per minute, and twelve circuit requests per peer per minute. A zero reservation/circuit count disables that capacity; a zero `max_circuit_bytes` disables the per-circuit byte counter. The application validates the configuration at startup.
+The `server_enabled` setting controls whether relay requests are accepted during Matrix-connected P2P sessions; `offline_server_enabled` pre-arms bounded Relay v2 capacity so an existing worker can transition offline without rebuilding its Swarm or dropping established connections. A runtime admission gate refuses reservation and circuit requests while Matrix is attached if `server_enabled` is false, then enables the pre-armed behaviour after the offline transition. The same `[relay]` table controls reservations, circuits, duration, byte budgets, and per-peer request rates. Its generated comments document each field and default. Current defaults are 128 reservations total, one reservation per peer, 32 simultaneous circuits total, four circuits per peer, a one-hour maximum circuit duration, a 64 GiB per-circuit byte budget, and 30-per-minute application reservation and circuit rate guards. The application rate guards are layered on top of libp2p's built-in peer/IP limiters; the 30-per-minute defaults do not tighten the library's built-in 30-per-two-minutes peer ceiling. A zero reservation/circuit count disables that capacity; a zero `max_circuit_bytes` disables the per-circuit byte counter. The application validates the configuration at startup.
 
 Circuit Relay v2 still has no Matrix-specific per-reservation authorization callback, so an allow-list connection behaviour is installed for the lifetime of the Swarm. In Matrix-connected mode it is reconciled from the freshly verified selected-room membership snapshot and explicit locally added bootstrap peers. In offline mode it reuses explicit bootstraps and previously verified members of the cached selected room even after their signed announcement leases expire. This override preserves availability but cannot detect a member who left while the node was offline; the next Matrix snapshot reconciles that state. Local blocks remain authoritative in both modes.
+
+A local `ReservationReqDenied { status: ResourceLimitExceeded }` event is generated when libp2p rejects an inbound reservation because the per-peer reservation threshold, global reservation count, or a reservation rate limiter is exceeded. The event does not identify which of those limits fired. TheMatrix now logs the configured limits and observed active-reservation count beside this event to make that distinction easier to investigate. A remote `Reservation(ResourceLimitExceeded)` listener close is the upstream server refusing this node's reservation; the client applies per-relay exponential backoff rather than rapidly retrying it.
 
 ## Offline P2P transition and service operation
 
