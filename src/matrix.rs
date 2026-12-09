@@ -825,39 +825,14 @@ impl MatrixController {
         if tracker.room_id.as_deref() != Some(room_id.as_str()) {
             bail!("PQC recipient discovery is not synchronized with the selected Matrix room");
         }
-        let mut recipients = Vec::new();
-        for user_id in &tracker.joined_users {
-            // A Matrix account may have multiple TheMatrix devices. Exclude
-            // only this local Peer ID, not every peer associated with our user.
-            let peer_ids = tracker.peer_ids_by_user.get(user_id)
-                .filter(|peers| !peers.is_empty())
-                .with_context(|| format!(
-                    "Matrix room member {user_id} has not announced an active TheMatrix peer; PQC file sharing is blocked rather than exposing a room-wide key"
-                ))?;
-            for peer_id in peer_ids {
-                if peer_id == local_peer_id {
-                    continue;
-                }
-                let public_bundle = tracker.pqc_public_keys_by_peer.get(peer_id)
-                    .with_context(|| format!(
-                        "room peer {peer_id} has not published a signed ML-KEM-768/X25519 key bundle; ask that peer to update TheMatrix before sharing"
-                    ))?;
-                recipients.push((peer_id.clone(), public_bundle.clone()));
-            }
-        }
-        recipients.sort_by(|left, right| left.0.cmp(&right.0));
-        recipients.dedup_by(|left, right| left.0 == right.0);
-        if recipients.is_empty() {
-            bail!("no other joined Matrix room peers with signed hybrid PQC keys are available to receive this file");
-        }
-        if recipients.len() > crate::pqc::MAX_RECIPIENT_ENVELOPES {
-            bail!(
-                "this room currently has {} recipient devices; hybrid PQC manifests support at most {} devices per file in this protocol version",
-                recipients.len(),
-                crate::pqc::MAX_RECIPIENT_ENVELOPES,
-            );
-        }
-        Ok(recipients)
+        let own_user_id = self.client.user_id().map(ToString::to_string);
+        select_pqc_recipients(
+            &tracker.joined_users,
+            own_user_id.as_deref(),
+            &tracker.peer_ids_by_user,
+            &tracker.pqc_public_keys_by_peer,
+            local_peer_id,
+        )
     }
 
     pub async fn share_file(&self, file_path: &Path, dht: Option<&DhtHandle>) -> Result<String> {
@@ -1617,6 +1592,52 @@ impl MatrixController {
     }
 }
 
+fn select_pqc_recipients(
+    joined_users: &HashSet<String>,
+    own_user_id: Option<&str>,
+    peer_ids_by_user: &HashMap<String, HashSet<String>>,
+    pqc_public_keys_by_peer: &HashMap<String, PqcPublicBundle>,
+    local_peer_id: &str,
+) -> Result<Vec<(String, PqcPublicBundle)>> {
+    let mut recipients = Vec::new();
+    for user_id in joined_users {
+        // A local Matrix session may not yet have echoed its own announcement.
+        // Skip only that missing self-entry; when secondary local devices have
+        // announced, they remain valid recipients just like any other device.
+        let Some(peer_ids) = peer_ids_by_user.get(user_id).filter(|peers| !peers.is_empty()) else {
+            if own_user_id == Some(user_id.as_str()) {
+                continue;
+            }
+            bail!(
+                "Matrix room member {user_id} has not announced an active TheMatrix peer; PQC file sharing is blocked rather than exposing a room-wide key"
+            );
+        };
+        for peer_id in peer_ids {
+            if peer_id == local_peer_id {
+                continue;
+            }
+            let public_bundle = pqc_public_keys_by_peer.get(peer_id)
+                .with_context(|| format!(
+                    "room peer {peer_id} has not published a signed ML-KEM-768/X25519 key bundle; ask that peer to update TheMatrix before sharing"
+                ))?;
+            recipients.push((peer_id.clone(), public_bundle.clone()));
+        }
+    }
+    recipients.sort_by(|left, right| left.0.cmp(&right.0));
+    recipients.dedup_by(|left, right| left.0 == right.0);
+    if recipients.is_empty() {
+        bail!("no other joined Matrix room peers with signed hybrid PQC keys are available to receive this file");
+    }
+    if recipients.len() > crate::pqc::MAX_RECIPIENT_ENVELOPES {
+        bail!(
+            "this room currently has {} recipient devices; hybrid PQC manifests support at most {} devices per file in this protocol version",
+            recipients.len(),
+            crate::pqc::MAX_RECIPIENT_ENVELOPES,
+        );
+    }
+    Ok(recipients)
+}
+
 fn validate_room_members_authorized(
     members: &[RoomMemberInfo],
     own_user: Option<&str>,
@@ -2142,6 +2163,88 @@ mod tests {
         assert_eq!(MemberPresence::from_matrix_state("unavailable"), MemberPresence::Unavailable);
         assert_eq!(MemberPresence::from_matrix_state("offline"), MemberPresence::Offline);
         assert_eq!(MemberPresence::from_matrix_state("new-custom-state"), MemberPresence::Unknown);
+    }
+
+    #[test]
+    fn pqc_recipient_selection_skips_missing_local_echo_but_keeps_secondary_local_devices() {
+        let own_user = "@alice:example.org".to_owned();
+        let remote_user = "@bob:example.org".to_owned();
+        let local_peer = libp2p::PeerId::random().to_string();
+        let secondary_local_peer = libp2p::PeerId::random().to_string();
+        let remote_peer = libp2p::PeerId::random().to_string();
+        let bundle = PqcPublicBundle {
+            x25519_public: [7_u8; 32],
+            ml_kem_public: vec![8_u8; 1_184],
+        };
+        let joined = HashSet::from([own_user.clone(), remote_user.clone()]);
+        let peer_ids = HashMap::from([
+            (own_user.clone(), HashSet::from([
+                local_peer.clone(),
+                secondary_local_peer.clone(),
+            ])),
+            (remote_user.clone(), HashSet::from([remote_peer.clone()])),
+        ]);
+        let keys = HashMap::from([
+            (secondary_local_peer.clone(), bundle.clone()),
+            (remote_peer.clone(), bundle.clone()),
+        ]);
+
+        let recipients = select_pqc_recipients(
+            &joined,
+            Some(&own_user),
+            &peer_ids,
+            &keys,
+            &local_peer,
+        ).expect("select remote and secondary local devices");
+
+        assert_eq!(recipients.len(), 2);
+        assert!(recipients.iter().any(|(peer, _)| peer == &secondary_local_peer));
+        assert!(recipients.iter().any(|(peer, _)| peer == &remote_peer));
+        assert!(!recipients.iter().any(|(peer, _)| peer == &local_peer));
+    }
+
+    #[test]
+    fn pqc_recipient_selection_skips_only_a_missing_self_announcement() {
+        let own_user = "@alice:example.org".to_owned();
+        let remote_user = "@bob:example.org".to_owned();
+        let remote_peer = libp2p::PeerId::random().to_string();
+        let bundle = PqcPublicBundle {
+            x25519_public: [3_u8; 32],
+            ml_kem_public: vec![4_u8; 1_184],
+        };
+        let joined = HashSet::from([own_user.clone(), remote_user.clone()]);
+        let peer_ids = HashMap::from([
+            (remote_user.clone(), HashSet::from([remote_peer.clone()])),
+        ]);
+        let keys = HashMap::from([(remote_peer.clone(), bundle)]);
+
+        let recipients = select_pqc_recipients(
+            &joined,
+            Some(&own_user),
+            &peer_ids,
+            &keys,
+            "local-peer-not-yet-echoed",
+        ).expect("skip missing own Matrix announcement");
+
+        assert_eq!(recipients.len(), 1);
+        assert_eq!(recipients[0].0, remote_peer);
+    }
+
+    #[test]
+    fn pqc_recipient_selection_never_skips_a_missing_remote_room_member() {
+        let own_user = "@alice:example.org".to_owned();
+        let remote_user = "@bob:example.org".to_owned();
+        let joined = HashSet::from([own_user.clone(), remote_user]);
+        assert!(
+            select_pqc_recipients(
+                &joined,
+                Some(&own_user),
+                &HashMap::new(),
+                &HashMap::new(),
+                "local-peer",
+            ).is_err(),
+            "a remote joined member without an announcement must still fail closed",
+        );
     }
 
     #[test]
