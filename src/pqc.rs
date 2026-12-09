@@ -15,7 +15,7 @@ use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey, StaticSecret};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{crypto::TransferKey, transfer::FileOffer};
 
@@ -111,13 +111,16 @@ impl PqcIdentity {
             .context("could not create the application data directory for PQC identity")?;
         let path = data_dir.join(IDENTITY_FILE);
         match tokio::fs::read(&path).await {
-            Ok(bytes) => Self::from_persisted_bytes(&bytes)
-                .context("saved hybrid PQC identity is invalid; preserve this key to retain access to existing file envelopes"),
+            Ok(bytes) => {
+                let bytes = Zeroizing::new(bytes);
+                Self::from_persisted_bytes(&bytes)
+                    .context("saved hybrid PQC identity is invalid; preserve this key to retain access to existing file envelopes")
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let identity = Self::generate()?;
-                let mut bytes = Vec::with_capacity(IDENTITY_FILE_LEN);
                 let seed = identity.ml_kem.to_seed()
                     .context("ML-KEM identity could not export its seed for persistent storage")?;
+                let mut bytes = Zeroizing::new(Vec::with_capacity(IDENTITY_FILE_LEN));
                 bytes.extend_from_slice(seed.as_slice());
                 bytes.extend_from_slice(identity.x25519.to_bytes().as_slice());
                 if bytes.len() != IDENTITY_FILE_LEN {
@@ -125,7 +128,7 @@ impl PqcIdentity {
                 }
 
                 let temporary = path.with_extension(format!("key.{}.tmp", uuid::Uuid::new_v4()));
-                tokio::fs::write(&temporary, bytes).await
+                tokio::fs::write(&temporary, bytes.as_slice()).await
                     .context("could not write the new hybrid PQC identity")?;
                 if let Err(error) = restrict_private_file_permissions(&temporary) {
                     let _ = tokio::fs::remove_file(&temporary).await;
@@ -437,6 +440,23 @@ pub fn validate_recipient_envelopes(envelopes: &[RecipientKeyEnvelope]) -> Resul
     Ok(())
 }
 
+/// Unwrap this device's v4 envelope and attach only the local secret copy to
+/// the in-memory offer state. Callers must not persist or publish that mutated
+/// offer; provider catalogues and room inventories retain only public envelopes.
+pub fn unwrap_offer_for_device(
+    offer: &mut FileOffer,
+    identity: &PqcIdentity,
+    local_peer_id: &str,
+) -> Result<()> {
+    if offer.protocol_version != 4 {
+        return Ok(());
+    }
+    let (file_key, mut capability) = identity.unlock_offer(offer, local_peer_id)?;
+    offer.capability_b64 = encode_local_secrets(&file_key, &capability);
+    capability.zeroize();
+    Ok(())
+}
+
 pub fn encode_local_secrets(file_key: &TransferKey, capability: &[u8; 32]) -> String {
     let mut bytes = [0_u8; 64];
     bytes[..32].copy_from_slice(&file_key.0);
@@ -472,8 +492,10 @@ pub fn file_key_from_offer(offer: &FileOffer) -> Result<TransferKey> {
 
 pub fn capability_for_file_request(offer: &FileOffer) -> Result<String> {
     if offer.protocol_version == 4 {
-        let (_, capability) = decode_local_secrets(&offer.capability_b64)?;
-        Ok(STANDARD.encode(capability))
+        let (_, mut capability) = decode_local_secrets(&offer.capability_b64)?;
+        let encoded = STANDARD.encode(capability);
+        capability.zeroize();
+        Ok(encoded)
     } else {
         Ok(offer.capability_b64.clone())
     }
