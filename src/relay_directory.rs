@@ -20,7 +20,8 @@ use crate::discovery::{AnnouncementKind, RelayLoad, VerifiedAnnouncement};
 
 pub const PROTOCOL: &str = "/thematrix/relay-directory-http/1.0.0";
 pub const API_VERSION: u8 = 1;
-pub const MAX_DIRECTORY_RECORDS: usize = 256;
+pub const MAX_DIRECTORY_RECORDS: usize = 16_384;
+pub const MAX_DIRECTORY_PAGE_SIZE: usize = 64;
 pub const MAX_SIGNED_ANNOUNCEMENT_BYTES: usize = 16 * 1024;
 const MAX_HTTP_REQUEST_BYTES: usize = 32 * 1024;
 const MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -147,6 +148,8 @@ pub struct RelayDirectoryRecord {
     pub signed_announcement: String,
     pub issued_at: u64,
     pub expires_at: u64,
+    /// Origin-signed epoch-nanosecond revision; zero denotes a legacy v1 announcement.
+    pub sequence: u64,
     pub addresses: Vec<String>,
     pub relay_load: Option<RelayLoad>,
 }
@@ -155,10 +158,27 @@ pub struct RelayDirectoryRecord {
 pub struct RelayDirectorySnapshot {
     pub api_version: u8,
     pub room_id: String,
-    /// Highest signed announcement issue time in this snapshot.
+    /// Highest durable origin revision included in this snapshot.
     pub revision: u64,
     pub generated_at: u64,
+    pub total_records: usize,
+    pub total_tombstones: usize,
+    pub next_cursor: Option<usize>,
+    pub next_tombstone_cursor: Option<usize>,
     pub records: Vec<RelayDirectoryRecord>,
+    pub tombstones: Vec<RelayDirectoryTombstone>,
+}
+
+/// A signed origin withdrawal retained after the live route is removed. Tombstones
+/// are room-scoped and expire with the original signed announcement lease.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelayDirectoryTombstone {
+    pub room_id: String,
+    pub peer_id: String,
+    pub matrix_user_id: String,
+    pub issued_at: u64,
+    pub sequence: u64,
+    pub signed_announcement: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -198,6 +218,15 @@ pub fn snapshot_for_room(
     announcements: &HashMap<PeerId, VerifiedAnnouncement>,
     now: u64,
 ) -> RelayDirectorySnapshot {
+    snapshot_for_room_with_tombstones(room_id, announcements, &[], now)
+}
+
+pub fn snapshot_for_room_with_tombstones(
+    room_id: &str,
+    announcements: &HashMap<PeerId, VerifiedAnnouncement>,
+    tombstones: &[RelayDirectoryTombstone],
+    now: u64,
+) -> RelayDirectorySnapshot {
     let mut records = announcements.values()
         .filter(|announcement| {
             announcement.kind == AnnouncementKind::Announce
@@ -213,19 +242,40 @@ pub fn snapshot_for_room(
             signed_announcement: announcement.signed_announcement.clone(),
             issued_at: announcement.issued_at,
             expires_at: announcement.expires_at,
+            sequence: crate::discovery::announcement_sequence(&announcement.signed_announcement)
+                .filter(|sequence| *sequence > 0)
+                .unwrap_or_else(|| announcement.issued_at.saturating_mul(1_000_000_000)),
             addresses: announcement.addresses.clone(),
             relay_load: announcement.relay_load,
         })
         .collect::<Vec<_>>();
     records.sort_by(|left, right| left.peer_id.cmp(&right.peer_id));
     records.truncate(MAX_DIRECTORY_RECORDS);
-    let revision = records.iter().map(|record| record.issued_at).max().unwrap_or(0);
+
+    let mut tombstones = tombstones.iter()
+        .filter(|tombstone| tombstone.room_id == room_id
+            && tombstone.signed_announcement.len() <= MAX_SIGNED_ANNOUNCEMENT_BYTES)
+        .cloned()
+        .collect::<Vec<_>>();
+    tombstones.sort_by(|left, right| left.peer_id.cmp(&right.peer_id));
+    if tombstones.len() > MAX_DIRECTORY_RECORDS {
+        tombstones.drain(..tombstones.len() - MAX_DIRECTORY_RECORDS);
+    }
+
+    let revision = records.iter().map(|record| record.sequence)
+        .chain(tombstones.iter().map(|tombstone| tombstone.sequence))
+        .max().unwrap_or(0);
     RelayDirectorySnapshot {
         api_version: API_VERSION,
         room_id: room_id.to_owned(),
         revision,
         generated_at: now,
+        total_records: records.len(),
+        total_tombstones: tombstones.len(),
+        next_cursor: None,
+        next_tombstone_cursor: None,
         records,
+        tombstones,
     }
 }
 
@@ -350,6 +400,31 @@ fn query_u64(path: &str, key: &str) -> Option<u64> {
     })
 }
 
+fn query_usize(path: &str, key: &str) -> Option<usize> {
+    path.split_once('?')?.1.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (name == key).then(|| value.parse::<usize>().ok()).flatten()
+    })
+}
+
+fn page_snapshot(mut snapshot: RelayDirectorySnapshot, path: &str) -> RelayDirectorySnapshot {
+    let record_start = query_usize(path, "cursor").unwrap_or(0).min(snapshot.records.len());
+    let tombstone_start = query_usize(path, "tombstone_cursor").unwrap_or(0).min(snapshot.tombstones.len());
+    let requested = query_usize(path, "limit").unwrap_or(MAX_DIRECTORY_PAGE_SIZE);
+    let limit = requested.clamp(1, MAX_DIRECTORY_PAGE_SIZE);
+    let record_end = record_start.saturating_add(limit).min(snapshot.records.len());
+    let tombstone_end = tombstone_start.saturating_add(limit).min(snapshot.tombstones.len());
+    let all_records = std::mem::take(&mut snapshot.records);
+    let all_tombstones = std::mem::take(&mut snapshot.tombstones);
+    snapshot.total_records = all_records.len();
+    snapshot.total_tombstones = all_tombstones.len();
+    snapshot.next_cursor = (record_end < all_records.len()).then_some(record_end);
+    snapshot.next_tombstone_cursor = (tombstone_end < all_tombstones.len()).then_some(tombstone_end);
+    snapshot.records = all_records[record_start..record_end].to_vec();
+    snapshot.tombstones = all_tombstones[tombstone_start..tombstone_end].to_vec();
+    snapshot
+}
+
 /// Serve one REST request. The caller must perform authenticated selected-room
 /// membership and block-list checks before invoking this function.
 pub fn handle_http_request(
@@ -367,18 +442,15 @@ pub fn handle_http_request(
     let Some(mut snapshot) = snapshot else {
         return error_response(503, "no selected room is available for relay discovery");
     };
-    if snapshot.records.len() > MAX_DIRECTORY_RECORDS {
-        snapshot.records.truncate(MAX_DIRECTORY_RECORDS);
-    }
-
     let route = request.path.split('?').next().unwrap_or_default();
     if request.method == "GET" && request.body.is_empty()
         && matches!(route, "/v1/relays" | "/v1/relay-directory")
     {
         if let Some(since) = query_u64(&request.path, "since") {
-            snapshot.records.retain(|record| record.issued_at > since);
+            snapshot.records.retain(|record| record.sequence > since);
+            snapshot.tombstones.retain(|tombstone| tombstone.sequence > since);
         }
-        return json_response(200, &snapshot);
+        return json_response(200, &page_snapshot(snapshot, &request.path));
     }
 
     if request.method == "POST" && route == "/v1/relay-directory/sync" {
@@ -389,8 +461,9 @@ pub fn handle_http_request(
         if sync.room_id != snapshot.room_id {
             return error_response(409, "requested room does not match the server's selected room");
         }
-        snapshot.records.retain(|record| record.issued_at > sync.since);
-        return json_response(200, &snapshot);
+        snapshot.records.retain(|record| record.sequence > sync.since);
+        snapshot.tombstones.retain(|tombstone| tombstone.sequence > sync.since);
+        return json_response(200, &page_snapshot(snapshot, &request.path));
     }
 
     if request.method == "GET" && request.body.is_empty() {
