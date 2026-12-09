@@ -885,16 +885,32 @@ impl MatrixController {
     /// be returned while its active room is still unset.
     pub(crate) async fn ensure_dht_room_snapshot(&self, dht: &DhtHandle) -> Result<()> {
         let room_id = self.current_room_id()?;
-        if dht.active_room_id().as_deref() != Some(room_id.as_str()) {
-            // replay_dht_announcements waits for the DHT worker's Snapshot
-            // acknowledgement, so a successful return means room authorization
-            // and peer admission have actually been applied by this worker.
+        let bridge_attached = self.dht_announcement_targets
+            .read()
+            .map_err(|_| anyhow::anyhow!("DHT announcement target lock poisoned"))?
+            .is_some();
+        if !bridge_attached {
+            anyhow::bail!("the Matrix room authorization bridge is not attached to the P2P worker");
+        }
+        let snapshot_applied = self.dht_snapshot_room_id
+            .read()
+            .map_err(|_| anyhow::anyhow!("DHT applied-room lock poisoned"))?
+            .as_deref() == Some(room_id.as_str());
+        if !snapshot_applied || dht.active_room_id().as_deref() != Some(room_id.as_str()) {
+            // Checking only active_room_id is insufficient after offline-to-online
+            // attachment: that worker may expose the cached room ID before Matrix
+            // has reconciled current membership. Require the Matrix-side snapshot
+            // acknowledgement as well as the DHT worker's room selection.
             self.replay_dht_announcements().await
                 .context("apply the selected Matrix room authorization to the P2P worker")?;
         }
-        if dht.active_room_id().as_deref() != Some(room_id.as_str()) {
+        let snapshot_applied = self.dht_snapshot_room_id
+            .read()
+            .map_err(|_| anyhow::anyhow!("DHT applied-room lock poisoned"))?
+            .as_deref() == Some(room_id.as_str());
+        if !snapshot_applied || dht.active_room_id().as_deref() != Some(room_id.as_str()) {
             anyhow::bail!(
-                "the P2P worker did not acknowledge authorization for selected Matrix room {room_id}"
+                "the P2P worker did not acknowledge the current Matrix room snapshot for {room_id}"
             );
         }
         Ok(())
