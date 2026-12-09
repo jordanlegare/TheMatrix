@@ -7076,10 +7076,10 @@ async fn run_node(
                                         }
                                     }
                                 }
-                                if applied > 0 {
-                                    if let Err(error) = peer_directory.save().await {
-                                        warn!(%error, %peer, "could not persist relay-directory peer updates");
-                                    }
+                                if applied > 0
+                                    && let Err(error) = peer_directory.save().await
+                                {
+                                    warn!(%error, %peer, "could not persist relay-directory peer updates");
                                 }
                                 if applied > 0 || rejected > 0 {
                                     let _ = download_updates.send(format!(
