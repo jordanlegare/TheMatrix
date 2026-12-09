@@ -1,0 +1,57 @@
+# Changelog
+
+All notable changes to TheMatrix are documented here. Versions follow the repository's Cargo package version.
+
+## [1.0.1] — 2026-12-09
+
+Production patch release following v1.0.0.
+
+### Networking and relay reliability
+
+- Preserve the last AutoNAT-verified direct address during a transient `Public` to `Private` status change, with a five-minute recovery grace period.
+- Continue advertising the verified direct route alongside accepted Circuit Relay v2 routes while relay topology recovers; expire the direct fallback after the grace period.
+- Require both live Circuit Relay v2 HOP protocol support and explicit relay opt-in in the peer's signed Matrix announcement, unless the peer was explicitly added as an operator bootstrap. HOP support alone no longer enrolls an ordinary peer as an upstream relay.
+- Keep direct P2P peer connectivity independent from upstream relay-reservation failures and their per-relay backoff.
+- Improve relay reservation recovery and raise the documented default relay capacity limits, with reservation-denial diagnostics and per-peer exponential retry backoff.
+
+### P2P transfer performance and continuity
+
+- Increase the initial per-provider in-flight download window and ramp it progressively, preventing round-trip latency from trapping downloads at a single request.
+- Measure encrypted binary chunk sizes rather than Base64-expanded response lengths when sampling provider throughput.
+- Preserve verified direct routes and relay alternatives during transient NAT and relay recovery.
+
+### BitTorrent intake
+
+- Add local `.torrent` import in the Iced Downloads window and Ratatui Transfers tab.
+- Download torrent payloads locally, then leave the BitTorrent session on completion and share completed files through the selected encrypted Matrix room using TheMatrix's P2P transfer protocol.
+- Validate room authorization before torrent payloads are shared; skip symlinks and special files during multi-file payload collection.
+
+### Hybrid post-quantum file-transfer protocol
+
+- Add P2P protocol v4 using a hybrid ML-KEM-768 (FIPS 203) and ephemeral X25519 key-establishment flow.
+- Wrap each file's AES-256-GCM key and P2P capability in recipient-specific envelopes derived with HKDF-SHA-256.
+- Bind v4 requests to the recipient libp2p Peer ID and the recipient's envelope capability.
+- Preserve compatibility with existing v2/v3 P2P offers; v4 transfers require a valid recipient envelope and do not silently downgrade.
+
+### Room authorization and user interface
+
+- Synchronize the selected Matrix room's authorization snapshot before exposing the P2P worker to operations such as torrent import.
+- Ensure a failed room synchronization cleans up a newly created worker or restores the existing worker to offline mode.
+- Reorganize the Iced chat composer so the message input and Send action occupy their own row, with secondary actions beneath it.
+
+### Packaging and release artifacts
+
+- Publish native x86-64 Linux (`.tar.gz`) and Windows (`.zip`) packages from the release workflow.
+- Include this changelog, the README, license, and platform documentation with each package.
+- Generate a `SHA256SUMS.txt` manifest for downloaded archives.
+
+### Security and compatibility notes
+
+- The ML-KEM implementation provides a hybrid key-establishment feature; it does not make TheMatrix a FIPS 140-3 validated cryptographic module.
+- The project has not received an independent security audit.
+- Existing P2P v2/v3 offers remain readable. New v4 manifests require recipients to have a matching per-device envelope.
+- Room membership checks and signed peer-announcement verification remain authoritative for room-scoped P2P sharing and live swarm inventory.
+
+## [1.0.0] — 2026-12-08
+
+- First stable production release. See the [v1.0.0 release notes](https://github.com/jordanlegare/TheMatrix/releases/tag/v1.0.0) for the original production release contents.
