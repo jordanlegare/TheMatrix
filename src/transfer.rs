@@ -1950,15 +1950,6 @@ async fn send_packet(room: &matrix_sdk::room::Room, packet: &WirePacket) -> Resu
 }
 
 
-async fn send_packet_v3(room: &matrix_sdk::room::Room, packet: &WirePacket) -> Result<()> {
-    let json = serde_json::to_string(packet)?;
-    let body = format!("{V3_PACKET_PREFIX}{json}");
-    room.send(RoomMessageEventContent::text_plain(body))
-        .await
-        .context("could not send encrypted Matrix P2P v3 manifest")?;
-    Ok(())
-}
-
 async fn send_packet_v4(room: &matrix_sdk::room::Room, packet: &WirePacket) -> Result<()> {
     let json = serde_json::to_string(packet)?;
     let body = format!("{V4_PACKET_PREFIX}{json}");
