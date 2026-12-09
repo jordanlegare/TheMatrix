@@ -229,6 +229,9 @@ pub struct VerifiedAnnouncement {
     pub issued_at: u64,
     pub expires_at: u64,
     pub relay_load: Option<RelayLoad>,
+    /// Original Matrix event body, including the origin peer's signature.
+    /// This is forwarded verbatim by the relay directory and never re-signed.
+    pub signed_announcement: String,
 }
 
 /// Matrix is the authoritative source for the active room's peer set. A
@@ -280,6 +283,7 @@ impl VerifiedAnnouncement {
             issued_at: self.issued_at,
             expires_at: self.expires_at,
             relay_load: None,
+            signed_announcement: self.signed_announcement.clone(),
         }
     }
 
@@ -296,6 +300,7 @@ impl VerifiedAnnouncement {
             issued_at: 0,
             expires_at: 0,
             relay_load: None,
+            signed_announcement: String::new(),
         }
     }
 }
@@ -390,6 +395,7 @@ pub fn verify_announcement_details(
         issued_at: payload.issued_at,
         expires_at: payload.expires_at,
         relay_load,
+        signed_announcement: body.to_owned(),
     })
 }
 
