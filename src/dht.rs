@@ -2263,13 +2263,14 @@ impl BootstrapRouting<'_> {
         // the selected room. Record trust locally without creating a permanent
         // operator-added bootstrap exception.
         if !self.peer_directory.mark_room_trusted(&announcement.peer_id)
-            || !self.peer_directory.set_room_authorization(
+            || !self.peer_directory.set_room_authorization_with_signed_announcement(
                 &announcement.peer_id,
                 room_id,
                 &announcement.matrix_user_id,
                 announcement.issued_at,
                 announcement.expires_at,
                 &announcement.capabilities,
+                &announcement.signed_announcement,
             )
         {
             return Ok(None);
@@ -2806,6 +2807,7 @@ async fn run_node(
                 issued_at: record.room_issued_at,
                 expires_at: record.room_expires_at,
                 relay_load: None,
+                signed_announcement: record.signed_announcement.clone(),
             },
         )))
         .collect::<HashMap<_, _>>();
@@ -10684,6 +10686,7 @@ mod tests {
             issued_at: 1,
             expires_at: u64::MAX,
             relay_load: None,
+            signed_announcement: String::new(),
         };
         let mut owners = HashMap::new();
         let mut announcements = HashMap::new();
