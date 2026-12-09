@@ -3110,7 +3110,7 @@ async fn run_node(
                     },
                     RelayTopologyState {
                         current_announcement_addresses: &mut current_announcement_addresses,
-                                        last_public_direct_address: last_public_direct_address.as_ref(),
+                            last_public_direct_address: last_public_direct_address.as_ref(),
                         active_relay_peer: &mut active_relay_peer,
                         active_relay_address: &mut active_relay_address,
                         bootstrap_address_tx: &bootstrap_address_tx,
@@ -6171,7 +6171,7 @@ async fn run_node(
                                 current_announcement_addresses = vec![advertised_direct.clone()];
                                 last_public_direct_address = Some((
                                     advertised_direct,
-                                    unix_time().saturating_add(DIRECT_ROUTE_FALLBACK_GRACE_SECS),
+                                    u64::MAX,
                                 ));
                                 match publish_peer_announcement_if_online(
      matrix.as_ref(),
@@ -6202,6 +6202,10 @@ async fn run_node(
                                 if public_address_announced || candidate_address_announced {
                                     public_address_announced = false;
                                     candidate_address_announced = false;
+                                    if let Some((_, expires_at)) = last_public_direct_address.as_mut() {
+                                        *expires_at = unix_time()
+                                            .saturating_add(DIRECT_ROUTE_FALLBACK_GRACE_SECS);
+                                    }
                                     match refresh_relay_topology(
                                         RelayTopologyContext {
                                             accepted: &accepted_relay_reservations,
@@ -6221,7 +6225,7 @@ async fn run_node(
                                         },
                                         RelayTopologyState {
                                             current_announcement_addresses: &mut current_announcement_addresses,
-                                        last_public_direct_address: last_public_direct_address.as_ref(),
+                                                last_public_direct_address: last_public_direct_address.as_ref(),
                                             active_relay_peer: &mut active_relay_peer,
                                             active_relay_address: &mut active_relay_address,
                                             bootstrap_address_tx: &bootstrap_address_tx,
