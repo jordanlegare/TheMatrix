@@ -141,10 +141,7 @@ impl PqcIdentity {
                 let mut options = tokio::fs::OpenOptions::new();
                 options.write(true).create_new(true);
                 #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
+                options.mode(0o600);
                 let mut file = options.open(&temporary).await
                     .context("could not securely create the new hybrid PQC identity file")?;
                 if let Err(error) = file.write_all(bytes.as_slice()).await {
