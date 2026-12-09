@@ -1497,6 +1497,12 @@ impl MatrixController {
             tracker.room_id = Some(room_id.to_string());
             tracker.joined_users = joined_users;
             tracker.peer_ids_by_user = peer_ids_by_user;
+            tracker.pqc_public_keys_by_peer = announcements.iter()
+                .filter_map(|announcement| {
+                    PqcPublicBundle::from_announcement_capabilities(&announcement.capabilities)
+                        .map(|bundle| (announcement.peer_id.clone(), bundle))
+                })
+                .collect();
             tracker.latest_announcement_issued_at_by_user =
                 latest_announcement_issued_at_by_user;
         }
