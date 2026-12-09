@@ -119,8 +119,14 @@ impl TorrentManager {
 
         let room_id = controller.active_room_id()
             .context("select an encrypted Matrix room before importing a torrent")?;
+        // Startup and offline-to-online attachment both install the Matrix
+        // announcement bridge before its initial room replay has necessarily
+        // completed. Force/await the authoritative snapshot here as a final
+        // safety barrier instead of rejecting a valid import during that race.
+        controller.ensure_dht_room_snapshot(&dht).await
+            .context("authorize the running P2P worker for torrent import")?;
         if dht.active_room_id().as_deref() != Some(room_id.as_str()) {
-            bail!("the running P2P worker is not authorized for the currently selected Matrix room");
+            bail!("the running P2P worker did not retain authorization for the currently selected Matrix room");
         }
 
         let bytes = tokio::fs::read(torrent_path).await
