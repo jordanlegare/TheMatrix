@@ -638,8 +638,8 @@ impl PacketReceiver {
         if !self.auto_download_enabled() {
             return Ok(());
         }
-        if body.len() > 64 * 1024 {
-            bail!("TheMatrix packet exceeds the 64 KiB message limit");
+        if body.len() > 1024 * 1024 {
+            bail!("TheMatrix packet exceeds the 1 MiB message limit");
         }
 
         if let Some(json) = body.strip_prefix(PACKET_PREFIX) {
@@ -970,7 +970,7 @@ impl PacketReceiver {
 fn default_file_offer_version() -> u8 { 2 }
 
 pub fn parse_p2p_offer(body: &str) -> Option<FileOffer> {
-    if body.len() > 64 * 1024 {
+    if body.len() > 1024 * 1024 {
         return None;
     }
     if let Some(json) = body.strip_prefix(V4_PACKET_PREFIX) {
