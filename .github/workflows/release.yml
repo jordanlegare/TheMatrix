@@ -6,10 +6,12 @@ on:
     paths:
       - "Cargo.toml"
       - ".github/workflows/release.yml"
+      - "CHANGELOG.md"
   pull_request:
     paths:
       - "Cargo.toml"
       - ".github/workflows/release.yml"
+      - "CHANGELOG.md"
   workflow_dispatch:
 
 permissions:
@@ -93,7 +95,7 @@ jobs:
           package="thematrix-$VERSION-$PLATFORM"
           mkdir -p "dist/$package/docs"
           install -m 0755 target/release/thematrix "dist/$package/thematrix"
-          install -m 0644 README.md LICENSE "dist/$package/"
+          install -m 0644 README.md LICENSE CHANGELOG.md "dist/$package/"
           cp docs/terminal-ui.md docs/matrix-peer-discovery.md docs/network-resilience.md "dist/$package/docs/"
           tar -C dist -czf "dist/$package.tar.gz" "$package"
           rm -rf "dist/$package"
@@ -108,7 +110,7 @@ jobs:
           $packageDir = Join-Path "dist" $package
           New-Item -ItemType Directory -Force -Path (Join-Path $packageDir "docs") | Out-Null
           Copy-Item "target/release/thematrix.exe" (Join-Path $packageDir "thematrix.exe")
-          Copy-Item "README.md","LICENSE" $packageDir
+          Copy-Item "README.md","LICENSE","CHANGELOG.md" $packageDir
           Copy-Item "docs/terminal-ui.md","docs/matrix-peer-discovery.md","docs/network-resilience.md" (Join-Path $packageDir "docs")
           Compress-Archive -Path $packageDir -DestinationPath "dist/$package.zip" -CompressionLevel Optimal
           Remove-Item -Recurse -Force $packageDir
@@ -160,6 +162,8 @@ jobs:
             - **Windows x86-64:** thematrix-${{ needs.release-metadata.outputs.version }}-windows-x86_64.zip
 
             `SHA256SUMS.txt` contains checksums for verifying the downloaded archives.
+
+            The release archives also include `CHANGELOG.md` with the changes in this version.
 
             Read the included README for installation, configuration, offline-P2P operation, and security limitations. TheMatrix has not received an independent security audit; keep independent backups of important files.
           files: |
