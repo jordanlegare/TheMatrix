@@ -796,6 +796,7 @@ async fn run_peer_process() -> Result<()> {
                             .parse::<libp2p::PeerId>()
                             .context("api_allow_peer command contains an invalid Peer ID")?;
                         relay_directory_authorized_peers.insert(peer);
+                        emit(json!({"type":"relay_directory_peer_authorized","peer_id":peer.to_string()}));
                     }
                     "relay_directory_get" => {
                         let remote = command["peer_id"].as_str()
@@ -2522,6 +2523,10 @@ async fn independent_processes_exchange_authenticated_http_relay_directory_over_
         "command":"api_allow_peer",
         "peer_id":client_ready["peer_id"]
     })).await?;
+    directory_server.wait_for(Duration::from_secs(5), |event| {
+        event["type"] == "relay_directory_peer_authorized"
+            && event["peer_id"] == client_ready["peer_id"]
+    }).await.context("server did not install the local authorization decision")?;
     client.send(json!({
         "command":"relay_directory_get",
         "peer_id":server_ready["peer_id"]
