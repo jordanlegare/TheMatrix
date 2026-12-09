@@ -908,7 +908,12 @@ impl MatrixController {
         let room_id = self.current_room_id()?;
         self.ensure_all_members_authorized(&room_id).await?;
         let handle = dht::start(listen_port, self.clone(), relay_server_enabled).await?;
-        self.ensure_dht_room_snapshot(&handle).await?;
+        if let Err(error) = self.ensure_dht_room_snapshot(&handle).await {
+            if let Err(shutdown_error) = handle.shutdown().await {
+                warn!(%shutdown_error, "could not stop P2P worker after initial room authorization failed");
+            }
+            return Err(error).context("initialize the P2P worker with the selected Matrix room");
+        }
         Ok(handle)
     }
 
@@ -917,7 +922,13 @@ impl MatrixController {
         let room_id = self.current_room_id()?;
         self.ensure_all_members_authorized(&room_id).await?;
         handle.attach_matrix(self.clone()).await?;
-        self.ensure_dht_room_snapshot(handle).await
+        if let Err(error) = self.ensure_dht_room_snapshot(handle).await {
+            if let Err(detach_error) = handle.detach_matrix().await {
+                warn!(%detach_error, "could not restore offline P2P mode after room authorization failed");
+            }
+            return Err(error).context("attach the selected Matrix room to the P2P worker");
+        }
+        Ok(())
     }
 
     pub async fn send_dht_announcement(&self, message: &str) -> Result<()> {
