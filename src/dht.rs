@@ -335,6 +335,7 @@ pub struct DhtHandle {
     seeded_files: watch::Receiver<HashMap<String, SeededFile>>,
     provider_peers: watch::Receiver<HashMap<String, Vec<String>>>,
     room_seed_inventory: watch::Receiver<Vec<RoomSeededFile>>,
+    relay_directory_records: watch::Receiver<Vec<relay_directory::RelayDirectoryRecord>>,
     downloads_dir: PathBuf,
 }
 
@@ -822,6 +823,12 @@ impl DhtHandle {
         self.room_seed_inventory.borrow().clone()
     }
 
+    /// Return the current set of verified, live relay announcements learned
+    /// from the selected room and its authenticated P2P directory exchanges.
+    pub fn relay_directory_records(&self) -> Vec<relay_directory::RelayDirectoryRecord> {
+        self.relay_directory_records.borrow().clone()
+    }
+
     /// Ask currently connected peers in the active Matrix room to refresh their live seed catalogue.
     pub async fn refresh_room_seed_inventory(&self) -> Result<()> {
         self.commands.send(Command::RefreshRoomSeedInventory).await
@@ -1042,6 +1049,8 @@ async fn start_worker(
     let (seeded_files_tx, seeded_files_rx) = watch::channel(HashMap::<String, SeededFile>::new());
     let (provider_peers_tx, provider_peers_rx) = watch::channel(HashMap::<String, Vec<String>>::new());
     let (room_seed_inventory_tx, room_seed_inventory_rx) = watch::channel(Vec::<RoomSeededFile>::new());
+    let (relay_directory_records_tx, relay_directory_records_rx) =
+        watch::channel(Vec::<relay_directory::RelayDirectoryRecord>::new());
     let (download_updates, _) = broadcast::channel::<String>(128);
     let transfer_updates = transfer::TransferUpdateHub::new(128);
     let (remote_recipient_updates, _) = broadcast::channel::<RemoteRecipientProgress>(256);
@@ -1088,6 +1097,7 @@ async fn start_worker(
                 seeded_files_tx,
                 provider_peers_tx: provider_peers_tx.clone(),
                 room_seed_inventory_tx: room_seed_inventory_tx.clone(),
+                relay_directory_records_tx: relay_directory_records_tx.clone(),
                 download_updates: worker_updates.clone(),
                 transfer_updates: worker_transfer_updates.clone(),
                 remote_recipient_updates: worker_remote_recipient_updates.clone(),
@@ -1106,6 +1116,7 @@ async fn start_worker(
             &worker_bootstrap_address,
         );
         let _ = worker_provider_peers.send(HashMap::new());
+        let _ = relay_directory_records_tx.send(Vec::new());
         if let Err(error) = result {
             let message = format!("{error:#}");
             let _ = worker_errors.send(Some(message.clone()));
@@ -1132,6 +1143,7 @@ async fn start_worker(
         seeded_files: seeded_files_rx,
         provider_peers: provider_peers_rx,
         room_seed_inventory: room_seed_inventory_rx,
+        relay_directory_records: relay_directory_records_rx,
         downloads_dir: handle_downloads_dir,
     })
 }
@@ -2097,6 +2109,7 @@ struct WorkerChannels {
     seeded_files_tx: watch::Sender<HashMap<String, SeededFile>>,
     provider_peers_tx: watch::Sender<HashMap<String, Vec<String>>>,
     room_seed_inventory_tx: watch::Sender<Vec<RoomSeededFile>>,
+    relay_directory_records_tx: watch::Sender<Vec<relay_directory::RelayDirectoryRecord>>,
     download_updates: broadcast::Sender<String>,
     transfer_updates: transfer::TransferUpdateHub,
     remote_recipient_updates: broadcast::Sender<RemoteRecipientProgress>,
@@ -2550,6 +2563,7 @@ async fn run_node(
         seeded_files_tx,
         provider_peers_tx,
         room_seed_inventory_tx,
+        relay_directory_records_tx,
         download_updates,
         transfer_updates,
         remote_recipient_updates,
@@ -3233,6 +3247,16 @@ async fn run_node(
                 }
             }
             _ = connection_snapshot_timer.tick() => {
+                let relay_records = active_room_id.as_deref()
+                    .map(|room_id| relay_directory::snapshot_for_room(
+                        room_id,
+                        &active_room_announcements,
+                        unix_time(),
+                    ).records)
+                    .unwrap_or_default();
+                if *relay_directory_records_tx.borrow() != relay_records {
+                    let _ = relay_directory_records_tx.send(relay_records);
+                }
                 refresh_connection_watch_state(
                     swarm.connected_peers().cloned(),
                     matrix.is_some(),
