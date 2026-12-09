@@ -35,6 +35,7 @@ use crate::{
     provider_store::ProviderCatalog,
     resume_store::{self, ResumeFiles},
     matrix::MatrixController,
+    pqc::{self, PqcIdentity},
     transfer::{self, EncryptedChunk, FileOffer},
 };
 
@@ -294,6 +295,7 @@ impl From<std::convert::Infallible> for BehaviourEvent {
 pub struct DhtHandle {
     commands: mpsc::Sender<Command>,
     local_peer_id: String,
+    pqc_identity: Arc<PqcIdentity>,
     relay_server_enabled: Arc<AtomicBool>,
     errors: watch::Receiver<Option<String>>,
     bootstrap_address: watch::Receiver<Option<String>>,
@@ -657,6 +659,11 @@ impl DhtHandle {
         &self.local_peer_id
     }
 
+    /// Stable hybrid X25519 + ML-KEM-768 device identity used for file-key envelopes.
+    pub fn pqc_identity(&self) -> &PqcIdentity {
+        self.pqc_identity.as_ref()
+    }
+
     /// Exact directory where verified plaintext downloads are installed.
     pub fn downloads_dir(&self) -> &Path {
         &self.downloads_dir
@@ -910,6 +917,7 @@ async fn start_worker(
     restrict_data_directory_permissions(&data_dir)?;
     let local_peer_id = load_or_create_identity(&data_dir).await?
         .public().to_peer_id().to_string();
+    let pqc_identity = Arc::new(PqcIdentity::load_or_create(&data_dir).await?);
 
     let (tx, rx) = mpsc::channel::<Command>(64);
     let relay_server_enabled_state = Arc::new(AtomicBool::new(relay_server_enabled));
@@ -956,6 +964,7 @@ async fn start_worker(
     let worker_remote_recipient_updates = remote_recipient_updates.clone();
     let worker_command_sender = tx.clone();
     let worker_matrix = matrix.clone();
+    let worker_pqc_identity = pqc_identity.clone();
     let worker_relay_server_enabled_state = relay_server_enabled_state.clone();
     let handle_downloads_dir = downloads_dir.clone();
     tokio::spawn(async move {
@@ -965,6 +974,7 @@ async fn start_worker(
             data_dir,
             downloads_dir,
             offline_auto_download,
+            worker_pqc_identity,
             rx,
             WorkerChannels {
                 relay_server_enabled: worker_relay_server_enabled_state,
@@ -1008,6 +1018,7 @@ async fn start_worker(
     Ok(DhtHandle {
         commands: tx,
         local_peer_id,
+        pqc_identity,
         relay_server_enabled: relay_server_enabled_state,
         errors: errors_rx,
         bootstrap_address: bootstrap_rx,
@@ -2398,6 +2409,7 @@ async fn run_node(
     data_dir: PathBuf,
     downloads_dir: PathBuf,
     offline_auto_download: bool,
+    pqc_identity: Arc<PqcIdentity>,
     mut commands: mpsc::Receiver<Command>,
     channels: WorkerChannels,
 ) -> Result<()> {
@@ -2875,7 +2887,7 @@ async fn run_node(
         let _ = bootstrap_address_tx.send(Some(advertised.to_string()));
         if let Err(error) = publish_peer_announcement_if_online(
      matrix.as_ref(),
-     &identity,
+     &identity,\n            pqc_identity.as_ref(),
      "announce",
      current_announcement_addresses.clone(),
      relay_server_enabled,
@@ -3308,7 +3320,7 @@ async fn run_node(
             _ = announcement_timer.tick(), if matrix.is_some() && (!current_announcement_addresses.is_empty() || announced_any_address) => {
                 match publish_peer_announcement_if_online(
      matrix.as_ref(),
-     &identity,
+     &identity,\n            pqc_identity.as_ref(),
      "announce",
      current_announcement_addresses.clone(),
      relay_server_enabled,
@@ -5455,7 +5467,7 @@ async fn run_node(
                                 // this worker fully offline and safe to retry.
                                 publish_peer_announcement(
                                     &controller,
-                                    &identity,
+                                    &identity,\n            pqc_identity.as_ref(),
                                     "announce",
                                     addresses.clone(),
                                     relay_server_enabled,
@@ -5567,7 +5579,7 @@ async fn run_node(
                             }
                             publish_peer_announcement(
                                 controller,
-                                &identity,
+                                &identity,\n            pqc_identity.as_ref(),
                                 "announce",
                                 current_announcement_addresses.clone(),
                                 relay_server_enabled,
@@ -5589,7 +5601,7 @@ async fn run_node(
                         if announced_any_address
                             && let Err(error) = publish_peer_announcement_if_online(
      matrix.as_ref(),
-     &identity,
+     &identity,\n            pqc_identity.as_ref(),
      "withdraw",
      Vec::new(),
      relay_server_enabled,
@@ -5994,7 +6006,7 @@ async fn run_node(
                                 current_announcement_addresses = vec![advertised.to_string()];
                                 match publish_peer_announcement_if_online(
      matrix.as_ref(),
-     &identity,
+     &identity,\n            pqc_identity.as_ref(),
      "announce",
      current_announcement_addresses.clone(),
      relay_server_enabled,
@@ -7118,6 +7130,7 @@ async fn refresh_relay_topology(
 async fn publish_peer_announcement_if_online(
     matrix: Option<&MatrixController>,
     identity: &Keypair,
+    pqc_identity: &PqcIdentity,
     kind: &str,
     addresses: Vec<String>,
     relay_server_enabled: bool,
@@ -7127,6 +7140,7 @@ async fn publish_peer_announcement_if_online(
         Some(matrix) => publish_peer_announcement(
             matrix,
             identity,
+            pqc_identity,
             kind,
             addresses,
             relay_server_enabled,
@@ -7139,18 +7153,21 @@ async fn publish_peer_announcement_if_online(
 async fn publish_peer_announcement(
     matrix: &MatrixController,
     identity: &Keypair,
+    pqc_identity: &PqcIdentity,
     kind: &str,
     addresses: Vec<String>,
     relay_server_enabled: bool,
     relay_load: Option<discovery::RelayLoad>,
 ) -> Result<()> {
-    let message = discovery::create_announcement_with_relay_load(
+    let pqc_capability = (kind == "announce").then(|| pqc_identity.announcement_capability());
+    let message = discovery::create_announcement_with_pqc_and_relay_load(
         identity,
         &matrix.user_id(),
         kind,
         addresses,
         relay_server_enabled,
         relay_load,
+        pqc_capability.as_deref(),
     )?;
     matrix.send_dht_announcement(&message).await
 }
