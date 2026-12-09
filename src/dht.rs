@@ -1262,13 +1262,8 @@ fn unwrap_v4_offer_for_local_device(
     identity: &PqcIdentity,
     local_peer_id: &str,
 ) -> Result<()> {
-    if offer.protocol_version != 4 {
-        return Ok(());
-    }
-    let (file_key, capability) = identity.unlock_offer(offer, local_peer_id)
-        .context("could not unwrap this device's hybrid PQC file-key envelope")?;
-    offer.capability_b64 = pqc::encode_local_secrets(&file_key, &capability);
-    Ok(())
+    pqc::unwrap_offer_for_device(offer, identity, local_peer_id)
+        .context("could not unwrap this device's hybrid PQC file-key envelope")
 }
 
 fn should_defer_to_matrix_fallback(
