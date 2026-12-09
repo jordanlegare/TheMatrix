@@ -7110,7 +7110,9 @@ async fn run_node(
                                     // libp2p connections. Kademlia publication is an additional
                                     // discovery path, not a prerequisite for a room peer to see
                                     // a file that this worker is already serving.
-                                    let offers = live_seed_offers(&provided_files);
+                                    let offers = live_seed_offers(&provided_files).into_iter()
+                                        .filter_map(|offer| pqc::filter_offer_for_recipient(&offer, &peer.to_string()).ok().flatten())
+                                        .collect::<Vec<_>>();
                                     let (start, end, next_cursor) = seed_inventory_page_bounds(
                                         offers.len(), request.cursor,
                                     );
