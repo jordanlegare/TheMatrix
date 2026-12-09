@@ -1456,7 +1456,6 @@ fn merge_provider_results(
 struct PendingFileRequest {
     transfer_id: String,
     provider: libp2p::PeerId,
-    recipient_peer_id: String::new(),
     first_chunk: u32,
     chunk_count: u32,
     started_at: Instant,
