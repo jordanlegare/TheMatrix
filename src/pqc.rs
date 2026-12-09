@@ -9,7 +9,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hkdf::Hkdf;
 use ml_kem::{
     DecapsulationKey768, EncapsulationKey768, MlKem768, Seed,
-    kem::{Decapsulate, Encapsulate, Generate, KeyExport, Kem},
+    kem::{Decapsulate, Encapsulate, KeyExport, Kem},
 };
 use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
