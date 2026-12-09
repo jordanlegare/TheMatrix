@@ -3110,7 +3110,7 @@ async fn run_node(
                     },
                     RelayTopologyState {
                         current_announcement_addresses: &mut current_announcement_addresses,
-                            last_public_direct_address: last_public_direct_address.as_ref(),
+                        last_public_direct_address: last_public_direct_address.as_ref(),
                         active_relay_peer: &mut active_relay_peer,
                         active_relay_address: &mut active_relay_address,
                         bootstrap_address_tx: &bootstrap_address_tx,
@@ -6225,7 +6225,7 @@ async fn run_node(
                                         },
                                         RelayTopologyState {
                                             current_announcement_addresses: &mut current_announcement_addresses,
-                                                last_public_direct_address: last_public_direct_address.as_ref(),
+                                            last_public_direct_address: last_public_direct_address.as_ref(),
                                             active_relay_peer: &mut active_relay_peer,
                                             active_relay_address: &mut active_relay_address,
                                             bootstrap_address_tx: &bootstrap_address_tx,
@@ -6298,7 +6298,7 @@ async fn run_node(
                                 },
                                 RelayTopologyState {
                                     current_announcement_addresses: &mut current_announcement_addresses,
-                                        last_public_direct_address: last_public_direct_address.as_ref(),
+                                    last_public_direct_address: last_public_direct_address.as_ref(),
                                     active_relay_peer: &mut active_relay_peer,
                                     active_relay_address: &mut active_relay_address,
                                     bootstrap_address_tx: &bootstrap_address_tx,
@@ -6343,7 +6343,7 @@ async fn run_node(
                                 },
                                 RelayTopologyState {
                                     current_announcement_addresses: &mut current_announcement_addresses,
-                                        last_public_direct_address: last_public_direct_address.as_ref(),
+                                    last_public_direct_address: last_public_direct_address.as_ref(),
                                     active_relay_peer: &mut active_relay_peer,
                                     active_relay_address: &mut active_relay_address,
                                     bootstrap_address_tx: &bootstrap_address_tx,
@@ -6389,7 +6389,7 @@ async fn run_node(
                                 },
                                 RelayTopologyState {
                                     current_announcement_addresses: &mut current_announcement_addresses,
-                                        last_public_direct_address: last_public_direct_address.as_ref(),
+                                    last_public_direct_address: last_public_direct_address.as_ref(),
                                     active_relay_peer: &mut active_relay_peer,
                                     active_relay_address: &mut active_relay_address,
                                     bootstrap_address_tx: &bootstrap_address_tx,
