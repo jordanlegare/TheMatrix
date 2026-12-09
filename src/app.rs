@@ -2528,6 +2528,20 @@ fn member_presence_rank(presence: MemberPresence) -> u8 {
 }
 
 fn network_view(state: &App) -> Element<'_, Message> {
+    let relay_directory_records = state.dht.as_ref()
+        .map(DhtHandle::relay_directory_records)
+        .unwrap_or_default();
+    let relay_directory_rows = relay_directory_records.iter().fold(column![], |list, record| {
+        let direct = record.addresses.iter()
+            .filter(|address| !address.contains("/p2p-circuit/"))
+            .count();
+        let circuits = record.addresses.len().saturating_sub(direct);
+        let short_peer = record.peer_id.chars().take(14).collect::<String>();
+        list.push(container(column![
+            text(format!("{short_peer} · {}", record.matrix_user_id)).size(10),
+            text(format!("Direct routes: {direct} · Circuit routes: {circuits} · Signed lease expires: {}", record.expires_at)).size(10),
+        ].spacing(3)).padding(7).width(Length::Fill).style(container::rounded_box))
+    });
     let mut peers = state.peer_ids_by_user.iter()
         .flat_map(|(user_id, peer_ids)| peer_ids.iter().map(move |peer_id| (user_id.clone(), peer_id.clone())))
         .collect::<Vec<_>>();
@@ -2604,6 +2618,8 @@ fn network_view(state: &App) -> Element<'_, Message> {
             state.peer_health.values().filter(|health| health.status == PeerHealthStatus::Degraded).count(),
             state.blocked_peer_ids.len())).size(12),
         text("Select a peer ID below to copy it. Blocking persists locally and suppresses future dials.").size(11),
+        text(format!("Verified distributed relay directory · {} relay peer(s)", relay_directory_records.len())).size(12),
+        scrollable(relay_directory_rows).height(Length::Fixed(150.0)),
         text_input("Selected Peer ID · select and copy", &state.selected_peer_id)
             .on_input(Message::SelectPeer),
         scrollable(rows).height(Length::Fill),
