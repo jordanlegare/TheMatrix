@@ -209,12 +209,13 @@ impl PqcIdentity {
         let kem_ciphertext: ml_kem::Ciphertext<MlKem768> =
             ml_kem::Ciphertext::<MlKem768>::try_from(kem_ciphertext_bytes.as_slice())
                 .context("ML-KEM-768 ciphertext has an invalid length")?;
-        let kem_shared = self.ml_kem.decapsulate(&kem_ciphertext);
+        let mut kem_shared = self.ml_kem.decapsulate(&kem_ciphertext);
 
         let context_bytes = context.encode();
         let mut ikm = [0_u8; 64];
         ikm[..32].copy_from_slice(dh.as_bytes());
         ikm[32..].copy_from_slice(kem_shared.as_slice());
+        kem_shared.as_mut_slice().zeroize();
         let mut wrap_key = derive_wrap_key(&context_bytes, &ikm)?;
         ikm.zeroize();
 
@@ -349,12 +350,13 @@ pub fn create_recipient_envelope(
         bail!("recipient X25519 public key is non-contributory");
     }
 
-    let (kem_ciphertext, kem_shared) = kem_public.encapsulate();
+    let (kem_ciphertext, mut kem_shared) = kem_public.encapsulate();
     let kem_ciphertext_bytes = kem_ciphertext.as_slice();
     let context_bytes = context.encode();
     let mut ikm = [0_u8; 64];
     ikm[..32].copy_from_slice(dh.as_bytes());
     ikm[32..].copy_from_slice(kem_shared.as_slice());
+    kem_shared.as_mut_slice().zeroize();
     let mut wrap_key = derive_wrap_key(&context_bytes, &ikm)?;
     ikm.zeroize();
 
