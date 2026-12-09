@@ -68,8 +68,9 @@ require_room_members = true
 # reservations; default 128 (the libp2p relay behaviour default).
 max_reservations = 128
 
-# Maximum reservations held by one remote Peer ID. Zero disables reservations;
-# default 1.
+# Maximum active reservations held by one remote Peer ID; default 1.
+# Must be at least 1 when max_reservations is nonzero. Set max_reservations = 0
+# to disable all reservation serving.
 max_reservations_per_peer = 1
 
 # Maximum simultaneous relay circuits on this node. Zero disables circuits;
