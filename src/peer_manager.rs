@@ -87,6 +87,8 @@ impl PeerDirectory {
  /// Store the exact signed Matrix discovery event after its sender binding and
  /// signature have been verified. Keeping the origin envelope allows offline
  /// directory snapshots to forward the same authenticated record verbatim.
+ // This mirrors the verified announcement fields stored as one atomic authorization update.
+ #[allow(clippy::too_many_arguments)]
  pub fn set_room_authorization_with_signed_announcement(
   &mut self,id:&str,room_id:&str,matrix_user_id:&str,issued_at:u64,expires_at:u64,
   capabilities:&[String],signed_announcement:&str,
