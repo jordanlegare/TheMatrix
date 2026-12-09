@@ -298,7 +298,6 @@ impl From<std::convert::Infallible> for BehaviourEvent {
 pub struct DhtHandle {
     commands: mpsc::Sender<Command>,
     local_peer_id: String,
-    pqc_identity: Arc<PqcIdentity>,
     relay_server_enabled: Arc<AtomicBool>,
     errors: watch::Receiver<Option<String>>,
     bootstrap_address: watch::Receiver<Option<String>>,
@@ -662,11 +661,6 @@ impl DhtHandle {
         &self.local_peer_id
     }
 
-    /// Stable hybrid X25519 + ML-KEM-768 device identity used for file-key envelopes.
-    pub fn pqc_identity(&self) -> &PqcIdentity {
-        self.pqc_identity.as_ref()
-    }
-
     /// Exact directory where verified plaintext downloads are installed.
     pub fn downloads_dir(&self) -> &Path {
         &self.downloads_dir
@@ -977,10 +971,10 @@ async fn start_worker(
             data_dir,
             downloads_dir,
             offline_auto_download,
-            worker_pqc_identity,
             rx,
             WorkerChannels {
                 relay_server_enabled: worker_relay_server_enabled_state,
+                pqc_identity: worker_pqc_identity,
                 command_sender: worker_command_sender,
                 bootstrap_address_tx: bootstrap_tx,
                 network_available_tx: network_tx,
@@ -1021,7 +1015,6 @@ async fn start_worker(
     Ok(DhtHandle {
         commands: tx,
         local_peer_id,
-        pqc_identity,
         relay_server_enabled: relay_server_enabled_state,
         errors: errors_rx,
         bootstrap_address: bootstrap_rx,
@@ -1990,6 +1983,7 @@ async fn discover_upnp_port_mappings(
 
 struct WorkerChannels {
     relay_server_enabled: Arc<AtomicBool>,
+    pqc_identity: Arc<PqcIdentity>,
     command_sender: mpsc::Sender<Command>,
     bootstrap_address_tx: watch::Sender<Option<String>>,
     network_available_tx: watch::Sender<bool>,
@@ -2421,7 +2415,6 @@ async fn run_node(
     data_dir: PathBuf,
     downloads_dir: PathBuf,
     offline_auto_download: bool,
-    pqc_identity: Arc<PqcIdentity>,
     mut commands: mpsc::Receiver<Command>,
     channels: WorkerChannels,
 ) -> Result<()> {
@@ -2441,6 +2434,7 @@ async fn run_node(
         transfer_updates,
         remote_recipient_updates,
         relay_server_enabled: relay_server_enabled_state,
+        pqc_identity,
     } = channels;
     let mut relay_server_enabled = relay_server_enabled_state.load(Ordering::Acquire);
     let retry_context = RetryProviderContext {
