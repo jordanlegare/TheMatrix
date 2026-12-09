@@ -2887,7 +2887,8 @@ async fn run_node(
         let _ = bootstrap_address_tx.send(Some(advertised.to_string()));
         if let Err(error) = publish_peer_announcement_if_online(
      matrix.as_ref(),
-     &identity,\n            pqc_identity.as_ref(),
+     &identity,
+            pqc_identity.as_ref(),
      "announce",
      current_announcement_addresses.clone(),
      relay_server_enabled,
@@ -3320,7 +3321,8 @@ async fn run_node(
             _ = announcement_timer.tick(), if matrix.is_some() && (!current_announcement_addresses.is_empty() || announced_any_address) => {
                 match publish_peer_announcement_if_online(
      matrix.as_ref(),
-     &identity,\n            pqc_identity.as_ref(),
+     &identity,
+            pqc_identity.as_ref(),
      "announce",
      current_announcement_addresses.clone(),
      relay_server_enabled,
@@ -5467,7 +5469,8 @@ async fn run_node(
                                 // this worker fully offline and safe to retry.
                                 publish_peer_announcement(
                                     &controller,
-                                    &identity,\n            pqc_identity.as_ref(),
+                                    &identity,
+            pqc_identity.as_ref(),
                                     "announce",
                                     addresses.clone(),
                                     relay_server_enabled,
@@ -5579,7 +5582,8 @@ async fn run_node(
                             }
                             publish_peer_announcement(
                                 controller,
-                                &identity,\n            pqc_identity.as_ref(),
+                                &identity,
+            pqc_identity.as_ref(),
                                 "announce",
                                 current_announcement_addresses.clone(),
                                 relay_server_enabled,
@@ -5601,7 +5605,8 @@ async fn run_node(
                         if announced_any_address
                             && let Err(error) = publish_peer_announcement_if_online(
      matrix.as_ref(),
-     &identity,\n            pqc_identity.as_ref(),
+     &identity,
+            pqc_identity.as_ref(),
      "withdraw",
      Vec::new(),
      relay_server_enabled,
@@ -6006,7 +6011,8 @@ async fn run_node(
                                 current_announcement_addresses = vec![advertised.to_string()];
                                 match publish_peer_announcement_if_online(
      matrix.as_ref(),
-     &identity,\n            pqc_identity.as_ref(),
+     &identity,
+            pqc_identity.as_ref(),
      "announce",
      current_announcement_addresses.clone(),
      relay_server_enabled,
@@ -7028,6 +7034,7 @@ struct RelayTopologyContext<'a> {
     nat_is_public: bool,
     matrix: Option<&'a MatrixController>,
     identity: &'a Keypair,
+    pqc_identity: &'a PqcIdentity,
     relay_server_enabled: bool,
 }
 
@@ -7059,6 +7066,7 @@ async fn refresh_relay_topology(
         nat_is_public,
         matrix,
         identity,
+        pqc_identity,
         relay_server_enabled,
     } = context;
     let RelayTopologyState {
@@ -7098,6 +7106,7 @@ async fn refresh_relay_topology(
             publish_peer_announcement_if_online(
                 matrix,
                 identity,
+                pqc_identity,
                 "announce",
                 next_announcement_addresses.clone(),
                 relay_server_enabled,
