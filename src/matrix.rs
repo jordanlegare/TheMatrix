@@ -2171,6 +2171,7 @@ mod tests {
             issued_at: 1,
             expires_at: 901,
             relay_load: None,
+            signed_announcement: String::new(),
         }
     }
 
