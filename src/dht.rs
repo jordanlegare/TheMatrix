@@ -73,6 +73,9 @@ const MAX_REPORTED_PING_FAILURES: u8 = 2;
 // Identify Push or room-announcement refresh.
 const RELAY_RESERVATION_RETRY_BASE_SECS: u64 = 60;
 const RELAY_RESERVATION_RETRY_MAX_SECS: u64 = 30 * 60;
+// Keep a recently AutoNAT-verified direct route in signed room announcements
+// briefly after a transient Private result, while relay reservations recover.
+const DIRECT_ROUTE_FALLBACK_GRACE_SECS: u64 = 5 * 60;
 
 /// Resolve the listener port from the immutable startup configuration.
 pub fn configured_listen_port() -> u16 {
@@ -624,6 +627,24 @@ fn relay_circuit_addresses(
     routes.iter()
         .map(|(_, relay_base)| relay_circuit_address(relay_base, local_peer_id))
         .collect()
+}
+
+/// Keep the last AutoNAT-confirmed direct address ahead of relay routes during
+/// a short NAT-status transition grace period. A stale address is never kept
+/// indefinitely, and relay circuits remain available as alternate routes.
+fn announcement_addresses_with_direct_fallback(
+    circuit_addresses: &[Multiaddr],
+    direct_fallback: Option<&(String, u64)>,
+    now: u64,
+) -> Vec<String> {
+    let mut addresses = Vec::with_capacity(circuit_addresses.len() + 1);
+    if let Some((direct_address, expires_at)) = direct_fallback
+        && now < *expires_at
+    {
+        addresses.push(direct_address.clone());
+    }
+    addresses.extend(circuit_addresses.iter().map(ToString::to_string));
+    addresses
 }
 
 fn relay_client_reservation_limit() -> usize {
@@ -2756,6 +2777,9 @@ async fn run_node(
     let mut public_address_announced = false;
     let mut candidate_address_announced = false;
     let mut announced_any_address = false;
+    // This address was previously verified by AutoNAT. Keep it as a short-lived
+    // direct fallback if reconnecting causes a transient Private classification.
+    let mut last_public_direct_address: Option<(String, u64)> = None;
     let test_assume_public = {
         #[cfg(test)]
         { TEST_ASSUME_PUBLIC_NETWORK.load(std::sync::atomic::Ordering::Relaxed) }
@@ -3086,6 +3110,7 @@ async fn run_node(
                     },
                     RelayTopologyState {
                         current_announcement_addresses: &mut current_announcement_addresses,
+                                        last_public_direct_address: last_public_direct_address.as_ref(),
                         active_relay_peer: &mut active_relay_peer,
                         active_relay_address: &mut active_relay_address,
                         bootstrap_address_tx: &bootstrap_address_tx,
@@ -6142,7 +6167,12 @@ async fn run_node(
                                 {
                                     advertised.push(Protocol::P2p(*swarm.local_peer_id()));
                                 }
-                                current_announcement_addresses = vec![advertised.to_string()];
+                                let advertised_direct = advertised.to_string();
+                                current_announcement_addresses = vec![advertised_direct.clone()];
+                                last_public_direct_address = Some((
+                                    advertised_direct,
+                                    unix_time().saturating_add(DIRECT_ROUTE_FALLBACK_GRACE_SECS),
+                                ));
                                 match publish_peer_announcement_if_online(
      matrix.as_ref(),
      &identity,
@@ -6191,6 +6221,7 @@ async fn run_node(
                                         },
                                         RelayTopologyState {
                                             current_announcement_addresses: &mut current_announcement_addresses,
+                                        last_public_direct_address: last_public_direct_address.as_ref(),
                                             active_relay_peer: &mut active_relay_peer,
                                             active_relay_address: &mut active_relay_address,
                                             bootstrap_address_tx: &bootstrap_address_tx,
@@ -6263,6 +6294,7 @@ async fn run_node(
                                 },
                                 RelayTopologyState {
                                     current_announcement_addresses: &mut current_announcement_addresses,
+                                        last_public_direct_address: last_public_direct_address.as_ref(),
                                     active_relay_peer: &mut active_relay_peer,
                                     active_relay_address: &mut active_relay_address,
                                     bootstrap_address_tx: &bootstrap_address_tx,
@@ -6307,6 +6339,7 @@ async fn run_node(
                                 },
                                 RelayTopologyState {
                                     current_announcement_addresses: &mut current_announcement_addresses,
+                                        last_public_direct_address: last_public_direct_address.as_ref(),
                                     active_relay_peer: &mut active_relay_peer,
                                     active_relay_address: &mut active_relay_address,
                                     bootstrap_address_tx: &bootstrap_address_tx,
@@ -6352,6 +6385,7 @@ async fn run_node(
                                 },
                                 RelayTopologyState {
                                     current_announcement_addresses: &mut current_announcement_addresses,
+                                        last_public_direct_address: last_public_direct_address.as_ref(),
                                     active_relay_peer: &mut active_relay_peer,
                                     active_relay_address: &mut active_relay_address,
                                     bootstrap_address_tx: &bootstrap_address_tx,
@@ -7213,6 +7247,7 @@ struct RelayTopologyContext<'a> {
 
 struct RelayTopologyState<'a> {
     current_announcement_addresses: &'a mut Vec<String>,
+    last_public_direct_address: Option<&'a (String, u64)>,
     active_relay_peer: &'a mut Option<libp2p::PeerId>,
     active_relay_address: &'a mut Option<Multiaddr>,
     bootstrap_address_tx: &'a watch::Sender<Option<String>>,
@@ -7244,6 +7279,7 @@ async fn refresh_relay_topology(
     } = context;
     let RelayTopologyState {
         current_announcement_addresses,
+        last_public_direct_address,
         active_relay_peer,
         active_relay_address,
         bootstrap_address_tx,
@@ -7269,9 +7305,11 @@ async fn refresh_relay_topology(
 
     let mut announcement_changed = false;
     if !nat_is_public {
-        let next_announcement_addresses = circuit_addresses.iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>();
+        let next_announcement_addresses = announcement_addresses_with_direct_fallback(
+            &circuit_addresses,
+            last_public_direct_address,
+            now,
+        );
         let should_publish = matrix.is_some()
             && (*current_announcement_addresses != next_announcement_addresses
                 || !*announced_any_address);
@@ -7291,7 +7329,10 @@ async fn refresh_relay_topology(
             announcement_changed = true;
         }
         let _ = bootstrap_address_tx.send(
-            circuit_addresses.first().map(ToString::to_string),
+            circuit_addresses.first().map(ToString::to_string)
+                .or_else(|| last_public_direct_address
+                    .filter(|(_, expires_at)| now < *expires_at)
+                    .map(|(address, _)| address.clone())),
         );
     }
 
@@ -9268,6 +9309,42 @@ mod tests {
         assert_eq!(libp2p_reservation_peer_threshold(1), 0);
         assert_eq!(libp2p_reservation_peer_threshold(2), 1);
         assert_eq!(libp2p_reservation_peer_threshold(8), 7);
+    }
+
+    #[test]
+    fn direct_announcement_fallback_survives_transient_private_nat_status() {
+        let local_peer = libp2p::PeerId::random();
+        let relay_peer = libp2p::PeerId::random();
+        let direct: Multiaddr = format!("/ip4/203.0.113.10/tcp/4001/p2p/{local_peer}")
+            .parse()
+            .expect("valid direct address");
+        let relay: Multiaddr = format!(
+            "/ip4/203.0.113.20/tcp/4001/p2p/{relay_peer}/p2p-circuit/p2p/{local_peer}"
+        )
+        .parse()
+        .expect("valid relay circuit address");
+        let direct_fallback = (direct.to_string(), 500);
+
+        assert_eq!(
+            announcement_addresses_with_direct_fallback(&[], Some(&direct_fallback), 499),
+            vec![direct.to_string()],
+            "a transient relay outage must not erase a recently verified direct route",
+        );
+        assert_eq!(
+            announcement_addresses_with_direct_fallback(&[relay.clone()], Some(&direct_fallback), 499),
+            vec![direct.to_string(), relay.to_string()],
+            "direct and relay routes should both remain available during recovery",
+        );
+        assert_eq!(
+            announcement_addresses_with_direct_fallback(&[relay.clone()], Some(&direct_fallback), 500),
+            vec![relay.to_string()],
+            "the direct fallback must expire instead of being advertised forever",
+        );
+        assert_eq!(
+            announcement_addresses_with_direct_fallback(&[relay.clone()], None, 499),
+            vec![relay.to_string()],
+            "relay-only peers must retain their normal route announcement",
+        );
     }
 
     #[test]
