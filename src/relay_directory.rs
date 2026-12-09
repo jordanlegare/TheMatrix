@@ -190,18 +190,6 @@ struct RelayHealth {
     expires_at: u64,
 }
 
-impl RelayDirectorySnapshot {
-    pub fn empty(room_id: impl Into<String>, now: u64) -> Self {
-        Self {
-            api_version: API_VERSION,
-            room_id: room_id.into(),
-            revision: 0,
-            generated_at: now,
-            records: Vec::new(),
-        }
-    }
-}
-
 /// Build a room-scoped directory from announcements that this node has already
 /// verified against Matrix. Withdrawals, expired records, records without relay
 /// opt-in, and old cached entries without the original signature are not gossiped.
