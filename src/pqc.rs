@@ -492,8 +492,9 @@ pub fn file_key_from_offer(offer: &FileOffer) -> Result<TransferKey> {
 
 pub fn capability_for_file_request(offer: &FileOffer) -> Result<String> {
     if offer.protocol_version == 4 {
-        let (_, mut capability) = decode_local_secrets(&offer.capability_b64)?;
+        let (mut file_key, mut capability) = decode_local_secrets(&offer.capability_b64)?;
         let encoded = STANDARD.encode(capability);
+        file_key.zeroize();
         capability.zeroize();
         Ok(encoded)
     } else {
