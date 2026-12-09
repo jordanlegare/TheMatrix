@@ -495,6 +495,18 @@ pub fn file_key_from_offer(offer: &FileOffer) -> Result<TransferKey> {
     }
 }
 
+/// Return whether a public v4 manifest contains exactly one envelope for
+/// this device. This is used to avoid listing stale room seeds that the local
+/// device could never decrypt; full envelope authentication still occurs on
+/// download before any data request is sent.
+pub fn offer_has_recipient(offer: &FileOffer, recipient_peer_id: &str) -> Result<bool> {
+    if offer.protocol_version != 4 {
+        return Ok(true);
+    }
+    let envelopes = decode_recipient_envelopes(&offer.key_b64)?;
+    Ok(envelopes.iter().any(|envelope| envelope.recipient_peer_id == recipient_peer_id))
+}
+
 pub fn capability_for_file_request(offer: &FileOffer) -> Result<String> {
     if offer.protocol_version == 4 {
         let (mut file_key, mut capability) = decode_local_secrets(&offer.capability_b64)?;
@@ -640,6 +652,32 @@ mod tests {
         assert_eq!(parsed, identity.public_bundle());
         let malformed = format!("{PQC_KEY_CAPABILITY_PREFIX}{}.{}", STANDARD.encode([0_u8; 32]), STANDARD.encode([0_u8; 9]));
         assert!(PqcPublicBundle::from_announcement_capability(&malformed).is_err());
+    }
+
+    #[test]
+    fn v4_inventory_recipient_filter_hides_offers_for_other_devices() {
+        let recipient = PqcIdentity::generate().expect("generate recipient");
+        let recipient_peer = libp2p::PeerId::random().to_string();
+        let other_peer = libp2p::PeerId::random().to_string();
+        let ctx = context("pqc-inventory-recipient-filter", &recipient_peer);
+        let envelope = create_recipient_envelope(
+            &ctx, &recipient.public_bundle(), &[8_u8; 32], &[9_u8; 32],
+        ).expect("create recipient envelope");
+        let offer = FileOffer {
+            protocol_version: 4,
+            transfer_id: ctx.transfer_id.to_owned(),
+            origin_room_id: None,
+            filename: "visible-to-one-device.bin".to_owned(),
+            total_bytes: ctx.total_bytes,
+            encrypted_bytes: ctx.encrypted_bytes,
+            total_chunks: ctx.total_chunks,
+            sha256: ctx.sha256.to_owned(),
+            key_b64: encode_recipient_envelopes(&[envelope]).expect("encode envelope"),
+            nonce_b64: STANDARD.encode(ctx.nonce_prefix),
+            capability_b64: String::new(),
+        };
+        assert!(offer_has_recipient(&offer, &recipient_peer).expect("check intended recipient"));
+        assert!(!offer_has_recipient(&offer, &other_peer).expect("check unrelated device"));
     }
 
     #[test]
