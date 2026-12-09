@@ -12,6 +12,7 @@ pub mod peer_manager;
 mod provider_store;
 mod resume_store;
 mod transfer;
+mod torrent;
 #[cfg(feature = "tui")]
 mod tui;
 

@@ -23,6 +23,7 @@ use crate::{
         RoomMemberInfo, RoomPeerInfo, RoomSnapshot, RoomTimelineContent, RoomTimelineEntry,
         RoomUpdate, parse_room_participant_list,
     },
+    torrent::{TorrentJob, TorrentManager},
     transfer::{FileOffer, TransferDirection, TransferPhase, TransferProgress},
 };
 
@@ -138,6 +139,8 @@ pub enum Message {
     ConfirmInvite,
     InviteFinished(Result<String, String>),
     PickFile,
+    ImportTorrent,
+    TorrentImported(Result<TorrentJob, String>),
     ShareClicked,
     ConfirmShare,
     ShareFinished(Result<String, String>),
@@ -181,6 +184,8 @@ pub struct App {
     remote_recipient_updates: Option<broadcast::Receiver<RemoteRecipientProgress>>,
     remote_recipient_progress: Vec<RemoteRecipientProgress>,
     transfer_queue: Vec<TransferProgress>,
+    torrent_manager: Option<TorrentManager>,
+    torrent_jobs: Vec<TorrentJob>,
     stopping_seed_ids: HashSet<String>,
     drag_drop_hovered: bool,
     dht_error_reported: bool,
@@ -247,6 +252,8 @@ impl Default for App {
             remote_recipient_updates: None,
             remote_recipient_progress: Vec::new(),
             transfer_queue: Vec::new(),
+            torrent_manager: None,
+            torrent_jobs: Vec::new(),
             stopping_seed_ids: HashSet::new(),
             drag_drop_hovered: false,
             dht_error_reported: false,
@@ -1023,7 +1030,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             state.busy = false;
             state.room_transition_pending = false;
             if state.shutting_down {
-                return shutdown_task(state.matrix.clone(), state.dht.clone());
+                return shutdown_task(state.matrix.clone(), state.dht.clone(), state.torrent_manager.clone());
             }
             match result {
                 Ok(room_id) => {
@@ -1066,7 +1073,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             state.busy = false;
             state.room_transition_pending = false;
             if state.shutting_down {
-                return shutdown_task(state.matrix.clone(), state.dht.clone());
+                return shutdown_task(state.matrix.clone(), state.dht.clone(), state.torrent_manager.clone());
             }
             match result {
                 Ok(()) => {
@@ -1176,7 +1183,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                         None
                     }
                 };
-                return shutdown_task(state.matrix.clone(), dht);
+                return shutdown_task(state.matrix.clone(), dht, state.torrent_manager.clone());
             }
             match result {
                 Ok(handle) => {
@@ -1294,6 +1301,9 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::PollRoomUpdates => {
+            if let Some(manager) = state.torrent_manager.as_ref() {
+                state.torrent_jobs = manager.snapshot();
+            }
             let mut updates = Vec::new();
             let mut auto_discover_offers = Vec::new();
             let mut auto_discovered_ids = HashSet::new();
@@ -1662,6 +1672,42 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 state.composer_popup = ComposerPopup::File;
             }
         }
+        Message::ImportTorrent => {
+            let Some(controller) = state.matrix.clone() else {
+                state.set_status("Connect to Matrix and select an encrypted room before importing a torrent.".to_owned());
+                return Task::none();
+            };
+            let Some(dht) = state.dht.clone() else {
+                state.set_status("Start the P2P worker before importing a torrent for room seeding.".to_owned());
+                return Task::none();
+            };
+            let Some(path) = rfd::FileDialog::new()
+                .add_filter("BitTorrent metainfo", &["torrent"])
+                .pick_file()
+            else {
+                return Task::none();
+            };
+            let manager = state.torrent_manager.get_or_insert_with(|| {
+                TorrentManager::new(controller.downloads_dir())
+            }).clone();
+            state.set_status(format!("Adding {} to the BitTorrent download queue…", path.display()));
+            return Task::perform(
+                async move {
+                    manager.add_torrent(&path, controller, dht).await
+                        .map_err(|error| format!("{error:#}"))
+                },
+                Message::TorrentImported,
+            );
+        }
+        Message::TorrentImported(result) => match result {
+            Ok(job) => {
+                if let Some(manager) = state.torrent_manager.as_ref() {
+                    state.torrent_jobs = manager.snapshot();
+                }
+                state.set_status(format!("Torrent queued: {} · {}", job.name, job.info_hash));
+            }
+            Err(error) => return show_alert(state, "Could not import torrent", &error),
+        },
         Message::ShareClicked => state.modal = Modal::ConfirmShare,
         Message::ConfirmShare => {
             state.modal = Modal::None;
@@ -1718,10 +1764,17 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
     Task::none()
 }
 
-fn shutdown_task(matrix: Option<MatrixController>, dht: Option<DhtHandle>) -> Task<Message> {
+fn shutdown_task(matrix: Option<MatrixController>, dht: Option<DhtHandle>, torrents: Option<TorrentManager>) -> Task<Message> {
     Task::perform(
         async move {
             let mut failures = Vec::new();
+            if let Some(manager) = torrents
+                && tokio::time::timeout(Duration::from_secs(5), manager.shutdown())
+                    .await
+                    .is_err()
+            {
+                failures.push("BitTorrent session shutdown timed out".to_owned());
+            }
             if let Some(dht) = dht {
                 match tokio::time::timeout(Duration::from_secs(8), dht.shutdown()).await {
                     Ok(Ok(())) => {}
@@ -1765,7 +1818,7 @@ fn begin_shutdown(state: &mut App) -> Task<Message> {
         return Task::none();
     }
 
-    shutdown_task(state.matrix.clone(), state.dht.clone())
+    shutdown_task(state.matrix.clone(), state.dht.clone(), state.torrent_manager.clone())
 }
 
 fn load_room_snapshot(state: &App) -> Task<Message> {
@@ -3193,6 +3246,36 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
         completed_rows.into()
     };
 
+    let torrent_rows = state.torrent_jobs.iter().rev().fold(column![], |list, job| {
+        let ratio = if job.total_bytes == 0 { 0.0 } else {
+            (job.completed_bytes as f64 / job.total_bytes as f64).clamp(0.0, 1.0) as f32
+        };
+        let error: Element<'_, Message> = job.error.as_ref()
+            .map(|message| text(message.clone()).size(10).into())
+            .unwrap_or_else(|| space().height(Length::Fixed(0.0)).into());
+        list.push(
+            container(column![
+                row![
+                    column![
+                        text(job.name.clone()).size(13),
+                        text(format!("{} · {} file(s) shared to this room", job.phase.label(), job.shared_files)).size(10),
+                    ].spacing(3).width(Length::Fill),
+                    text(format!("{:.0}%", ratio * 100.0)).size(10),
+                ].align_y(iced::Alignment::Center),
+                progress_bar(0.0..=1.0, ratio),
+                error,
+            ].spacing(6).width(Length::Fill))
+            .padding(11)
+            .width(Length::Fill)
+            .style(container::rounded_box),
+        )
+    });
+    let torrent_content: Element<'_, Message> = if state.torrent_jobs.is_empty() {
+        empty_state("No torrent jobs", "Import a .torrent file to download it, disconnect from BitTorrent when complete, then seed its files to this encrypted room.")
+    } else {
+        torrent_rows.into()
+    };
+
     let seeding_rows = seeded_files.iter().fold(column![], |list, seeded| {
         let action: Element<'_, Message> = if state.stopping_seed_ids.contains(&seeded.transfer_id) {
             text("Stopping…").size(10).into()
@@ -3251,6 +3334,7 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                     row![
                         button("Refresh peers").on_press(Message::OpenDownloads),
                         button("Browse swarm").on_press(Message::OpenSwarm),
+                        button("Import .torrent").on_press(Message::ImportTorrent),
                         button(if state.downloads_fullscreen { "Exit full screen" } else { "Full screen" })
                             .on_press(Message::ToggleDownloadsFullscreen),
                     ]
@@ -3303,6 +3387,8 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                 column![
                     section_title("In progress", active_count),
                     active_content,
+                    section_title("Torrent intake · tracker download → room seed", state.torrent_jobs.len()),
+                    torrent_content,
                     section_title("Remote recipients", state.remote_recipient_progress.len()),
                     remote_recipient_progress_view(&state.remote_recipient_progress),
                     section_title("Seeding", seeded_files.len()),
