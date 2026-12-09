@@ -1,22 +1,22 @@
 # TheMatrix
 
-**Version 1.0.0 — Production release**
+**Version 1.0.1 — Production patch release**
 
 [![Rust CI](https://github.com/jordanlegare/TheMatrix/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jordanlegare/TheMatrix/actions/workflows/ci.yml)
-![Version](https://img.shields.io/badge/version-1.0.0-brightgreen?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.0.1-brightgreen?style=flat-square)
 [![License](https://img.shields.io/github/license/jordanlegare/TheMatrix?style=flat-square)](LICENSE)
 [![Top language](https://img.shields.io/github/languages/top/jordanlegare/TheMatrix?style=flat-square)](https://github.com/jordanlegare/TheMatrix)
 [![Last commit](https://img.shields.io/github/last-commit/jordanlegare/TheMatrix/main?style=flat-square)](https://github.com/jordanlegare/TheMatrix/commits/main)
 [![Stars](https://img.shields.io/github/stars/jordanlegare/TheMatrix?style=flat-square)](https://github.com/jordanlegare/TheMatrix/stargazers)
 [![Contributors](https://img.shields.io/github/contributors/jordanlegare/TheMatrix?style=flat-square)](https://github.com/jordanlegare/TheMatrix/graphs/contributors)
 
-When the versioned change is merged to `main`, the release workflow builds native x86-64 Linux and Windows packages and publishes them on the [GitHub Releases page](https://github.com/jordanlegare/TheMatrix/releases). Each release includes a `SHA256SUMS.txt` file for archive verification. Until the v1.0.0 release is published, build from source using the steps below.
+The [GitHub Releases page](https://github.com/jordanlegare/TheMatrix/releases) provides native x86-64 Linux and Windows packages. Each release includes a `SHA256SUMS.txt` file for archive verification and the matching `CHANGELOG.md`. The v1.0.1 release is built from this repository version; build from source using the steps below if you prefer.
 
 TheMatrix is a file-sharing application built around **end-to-end encrypted Matrix rooms** and **peer-to-peer (P2P) file transfers**. Matrix provides the account, encrypted room, chat, and membership context. libp2p carries encrypted file chunks between peers over direct connections when possible and Circuit Relay routes when direct connectivity is unavailable.
 
 Use the Iced desktop application for a graphical workspace, or start the Ratatui terminal interface with `--tui`. Both modes use the same account session, selected room, peer identity, transfer engine, and local configuration.
 
-> **Production release notice:** v1.0.0 is the first stable production release, but it is not an independent security certification. The project has not received an external security audit, and automated network tests cannot establish compatibility with every home router, carrier-grade NAT, firewall, or ISP. Keep independent backups and do not use TheMatrix as the sole copy of important data.
+> **Production release notice:** v1.0.1 is a production patch release following v1.0.0. It is not an independent security certification. The project has not received an external security audit, and automated network tests cannot establish compatibility with every home router, carrier-grade NAT, firewall, or ISP. Keep independent backups and do not use TheMatrix as the sole copy of important data.
 
 ## What you can do
 
