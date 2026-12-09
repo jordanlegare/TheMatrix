@@ -1,7 +1,7 @@
 //! Signed, versioned peer announcements carried by an encrypted Matrix room.
 use std::{str::FromStr, time::{SystemTime, UNIX_EPOCH}};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use libp2p::{Multiaddr, PeerId, identity::{Keypair, PublicKey}, multiaddr::Protocol};
 use serde::{Deserialize, Serialize};
