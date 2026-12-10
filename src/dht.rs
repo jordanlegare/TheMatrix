@@ -152,6 +152,10 @@ const RECIPIENT_PROGRESS_PROTOCOL: &str = "/thematrix/transfer-progress/1.0.0";
 const RECIPIENT_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 const SEED_INVENTORY_PROTOCOL: &str = "/thematrix/seed-inventory/1.0.0";
 const SEED_INVENTORY_PAGE_SIZE: usize = 64;
+// Inventory is exchanged with many authorized room peers concurrently. The
+// libp2p request-response default is 100 streams for the whole behaviour;
+// allow a bounded 512 streams so large rooms do not starve late peer requests.
+const SEED_INVENTORY_MAX_CONCURRENT_STREAMS: usize = 512;
 // Large rooms can have many inventory streams in flight at once. Keep enough
 // time for the request and response to be scheduled under a loaded swarm, and
 // give stress retries a margin beyond the wire timeout before superseding it.
@@ -3432,7 +3436,8 @@ async fn run_node(
                         request_response::ProtocolSupport::Full,
                     )],
                     request_response::Config::default()
-                        .with_request_timeout(SEED_INVENTORY_REQUEST_TIMEOUT),
+                        .with_request_timeout(SEED_INVENTORY_REQUEST_TIMEOUT)
+                        .with_max_concurrent_streams(SEED_INVENTORY_MAX_CONCURRENT_STREAMS),
                 ),
                 relay_directory: request_response::Behaviour::with_codec(
                     HttpCodec,
