@@ -172,7 +172,9 @@ const DEFAULT_CONFIG_TOML: &str = r#"# TheMatrix runtime configuration
 # It is the authoritative source for runtime settings; environment variables such
 # as THEMATRIX_LISTEN_PORT and RUST_LOG are no longer read by the desktop app.
 #
-# Edit values in this file and restart TheMatrix for changes to take effect.
+# Edit startup values in this file and restart TheMatrix for changes to take effect.
+# relay.only_mode can also be changed live from the Iced Network panel; that
+# control persists the selected value back into this file immediately.
 # Values omitted from an older config file use the defaults documented below.
 # Unknown keys, invalid TOML, invalid values, and invalid logging filters are
 # reported at startup; the program does not silently overwrite a broken config.
