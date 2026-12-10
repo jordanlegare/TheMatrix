@@ -5119,7 +5119,7 @@ async fn run_node(
                             &mut pending_seed_inventory_requests,
                             &mut refreshing_seed_inventory_peers,
                             &mut last_seed_inventory_refresh,
-                            false,
+                            true,
                             &mut RoomSeedInventoryProbeQueue {
                                 queue: &mut queued_seed_inventory_peers,
                                 queued: &mut queued_seed_inventory_peer_ids,
@@ -5170,7 +5170,7 @@ async fn run_node(
                                     &mut pending_seed_inventory_requests,
                                     &mut refreshing_seed_inventory_peers,
                                     &mut last_seed_inventory_refresh,
-                                    false,
+                                    true,
                                 );
                             } else {
                                 // A direct overlay connection can disappear while
