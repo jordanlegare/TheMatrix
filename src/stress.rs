@@ -938,9 +938,58 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
     result
 }
 
+fn repeated_cycle_diagnostics(
+    nodes: &[StressNode],
+    consumers: &[usize],
+    transfer_id: &str,
+    provider_id: &str,
+) -> String {
+    let mut entries = Vec::with_capacity(consumers.len());
+    for index in consumers {
+        let node = &nodes[*index];
+        let progress = node.handle.stress_transfer_progress(transfer_id);
+        let counts = node.handle.stress_resource_counts();
+        let connected = node.handle.connected_peer_ids().contains(provider_id);
+        let providers = node.handle.provider_peers()
+            .get(transfer_id).cloned().unwrap_or_default();
+        let phase = progress.as_ref().map(|item| format!("{:?}", item.phase))
+            .unwrap_or_else(|| "no-status".to_owned());
+        let bytes = progress.as_ref()
+            .map(|item| format!("{}/{}", item.completed_bytes, item.total_bytes))
+            .unwrap_or_else(|| "n/a".to_owned());
+        let provider_count = progress.as_ref().and_then(|item| item.provider_count)
+            .map(|count| count.to_string()).unwrap_or_else(|| "unknown".to_owned());
+        entries.push(format!(
+            "peer={index} phase={phase} bytes={bytes} provider_count={provider_count} connected_to_source={connected} provider_rows={providers:?} active_downloads={} pending_requests={} pending_offer_queries={} queued_offers={} room_offers={} room_discoveries={} worker_error={:?}",
+            counts.private_worker_state.active_downloads,
+            counts.private_worker_state.pending_file_requests,
+            counts.private_worker_state.pending_offer_queries,
+            counts.private_worker_state.queued_download_offers,
+            counts.private_worker_state.pending_room_offers,
+            counts.private_worker_state.pending_room_discoveries,
+            node.handle.worker_error(),
+        ));
+    }
+    let source_counts = nodes[0].handle.stress_resource_counts();
+    let source_has_seed = nodes[0].handle.seeded_files().iter()
+        .any(|seed| seed.transfer_id == transfer_id);
+    format!(
+        "source seeded={source_has_seed} local_seed_records={} published_provider_records={} pending_provider_queries={} connected_consumers={:?}; consumers=[{}]",
+        source_counts.private_worker_state.local_seed_records,
+        source_counts.private_worker_state.published_provider_records,
+        source_counts.private_worker_state.pending_provider_queries,
+        consumers.iter().filter(|index| {
+            nodes[**index].handle.connected_peer_ids().contains(provider_id)
+        }).copied().collect::<Vec<_>>(),
+        entries.join("; "),
+    )
+}
+
 /// Repeatedly exercises the real provider registration -> room-authorized
 /// download -> verification -> automatic-seed handoff -> StopSeeding lifecycle.
 /// One cycle deliberately cancels and manually retries one client transfer.
+/// The cancellation checkpoint is reached only after at least one verified
+/// chunk has arrived while further requests remain in flight.
 async fn run_repeated_transfer_cycle(
     nodes: &mut [StressNode],
     settings: &Settings,
@@ -962,6 +1011,34 @@ async fn run_repeated_transfer_cycle(
         .context("register repeated-cycle source as a live provider")?;
     let provider_id = nodes[0].handle.local_peer_id().to_owned();
     let consumers = (1..=settings.transfer_clients).collect::<Vec<_>>();
+
+    // Do not start a repeat cycle against a seed that has not reached the
+    // production worker's live seed registry, or clients that have lost their
+    // sparse direct source route during the idle soak interval.
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let source_seeded = nodes[0].handle.seeded_files().iter()
+                .any(|seed| seed.transfer_id == transfer_id);
+            let missing_connections = consumers.iter().copied().filter(|index| {
+                !nodes[*index].handle.connected_peer_ids().contains(&provider_id)
+            }).collect::<Vec<_>>();
+            if source_seeded && missing_connections.is_empty() {
+                return Ok(());
+            }
+            if let Some(error) = nodes[0].handle.worker_error() {
+                bail!("source worker stopped while registering repeated-cycle seed: {error}");
+            }
+            for index in &consumers {
+                if let Some(error) = nodes[*index].handle.worker_error() {
+                    bail!("consumer {index} worker stopped before repeated-cycle download: {error}");
+                }
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    }).await.with_context(|| format!(
+        "cycle {cycle}: source seed or direct room-peer links were not ready; {}",
+        repeated_cycle_diagnostics(nodes, &consumers, &transfer_id, &provider_id),
+    ))??;
 
     // One cycle explicitly exercises the standalone Kademlia availability-query
     // API before the room-seed download command. This distinguishes provider
@@ -1006,19 +1083,44 @@ async fn run_repeated_transfer_cycle(
     // is intentionally submitted with the same transfer ID so the suppression
     // marker and authenticated resume state are both tested.
     if cycle == 0 {
-        timeout(Duration::from_secs(30), async {
+        let cancel_checkpoint = timeout(Duration::from_secs(90), async {
             loop {
-                if nodes[consumers[0]].handle.stress_transfer_phase(&transfer_id)
-                    == Some(TransferPhase::Transferring)
+                let progress = nodes[consumers[0]].handle.stress_transfer_progress(&transfer_id);
+                let state = nodes[consumers[0]].handle.stress_resource_counts().private_worker_state;
+                if let Some(progress) = progress.as_ref()
+                    && progress.phase == TransferPhase::Transferring
+                    && progress.completed_bytes > 0
+                    && progress.completed_bytes < progress.total_bytes
+                    && state.pending_file_requests > 0
                 {
-                    return Ok(());
+                    return Ok(progress.completed_bytes);
+                }
+                if let Some(progress) = progress
+                    && matches!(
+                        progress.phase,
+                        TransferPhase::Failed | TransferPhase::DiscoveryFailed | TransferPhase::Unavailable
+                    )
+                {
+                    bail!(
+                        "consumer {} failed before the partial-progress cancellation checkpoint: phase={:?} bytes={}/{}",
+                        consumers[0], progress.phase, progress.completed_bytes, progress.total_bytes,
+                    );
                 }
                 if let Some(error) = nodes[consumers[0]].handle.worker_error() {
                     bail!("consumer worker stopped before cancellation test: {error}");
                 }
                 sleep(Duration::from_millis(25)).await;
             }
-        }).await.context("first repeated transfer never entered Transferring before cancellation")??;
+        }).await.with_context(|| format!(
+            "cycle {cycle}: first repeated transfer never reached partial verified progress with requests still in flight; {}",
+            repeated_cycle_diagnostics(nodes, &consumers, &transfer_id, &provider_id),
+        ))??;
+        tracing::info!(
+            cycle,
+            consumer = consumers[0],
+            verified_bytes_before_cancel = cancel_checkpoint,
+            "cancelling a genuinely active repeated transfer after partial progress"
+        );
         let cancelled = nodes[consumers[0]].handle.cancel_download(transfer_id.clone()).await
             .context("cancel first repeated-cycle transfer")?;
         if !cancelled {
@@ -1039,27 +1141,53 @@ async fn run_repeated_transfer_cycle(
             STRESS_ROOM_ID.to_owned(),
             vec![provider_id.clone()],
         ).await.context("manually retry cancelled transfer")?;
+        timeout(Duration::from_secs(30), async {
+            loop {
+                match nodes[consumers[0]].handle.stress_transfer_phase(&transfer_id) {
+                    Some(TransferPhase::Cancelled) | None => {}
+                    Some(TransferPhase::Failed | TransferPhase::DiscoveryFailed | TransferPhase::Unavailable) => {
+                        bail!(
+                            "manual retry remained terminal after cancellation: {:?}",
+                            nodes[consumers[0]].handle.stress_transfer_phase(&transfer_id)
+                        );
+                    }
+                    Some(_) => return Ok(()),
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+        }).await.with_context(|| format!(
+            "cycle {cycle}: manual retry did not replace the cancelled status; {}",
+            repeated_cycle_diagnostics(nodes, &consumers, &transfer_id, &provider_id),
+        ))??;
     }
 
-    timeout(Duration::from_secs(300), async {
+    let completion = timeout(Duration::from_secs(300), async {
         loop {
-            let mut all_terminal = true;
+            let mut all_complete = true;
             for index in &consumers {
                 match nodes[*index].handle.stress_transfer_phase(&transfer_id) {
                     Some(TransferPhase::Complete) => {}
                     Some(TransferPhase::Failed | TransferPhase::DiscoveryFailed | TransferPhase::Unavailable) => {
                         bail!(
-                            "cycle {cycle}: consumer {index} entered terminal failure phase {:?}",
-                            nodes[*index].handle.stress_transfer_phase(&transfer_id)
+                            "cycle {cycle}: consumer {index} entered terminal failure phase {:?}; {}",
+                            nodes[*index].handle.stress_transfer_phase(&transfer_id),
+                            repeated_cycle_diagnostics(nodes, &consumers, &transfer_id, &provider_id),
                         );
                     }
-                    _ => all_terminal = false,
+                    _ => all_complete = false,
                 }
             }
-            if all_terminal { return Ok(()); }
+            if all_complete { return Ok(()); }
             sleep(Duration::from_millis(100)).await;
         }
-    }).await.with_context(|| format!("cycle {cycle}: encrypted transfers did not complete"))??;
+    }).await;
+    match completion {
+        Ok(result) => result?,
+        Err(_) => bail!(
+            "cycle {cycle}: encrypted transfers did not complete within 300s; {}",
+            repeated_cycle_diagnostics(nodes, &consumers, &transfer_id, &provider_id),
+        ),
+    }
 
     for index in &consumers {
         let installed = crate::download_store::find_verified_existing_file(
