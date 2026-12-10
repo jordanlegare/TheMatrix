@@ -8,35 +8,29 @@ Production patch release following v1.0.1.
 
 ### Large-room discovery, relay directory, and PQC scale
 
-- Increase hybrid PQC recipient-envelope capacity from 16 to 256 devices. Live seed-inventory replies return only the requesting device's envelope rather than the complete recipient envelope set.
-- Paginate room-scoped relay directories in bounded 64-record pages up to a 16,384-record room limit. Signed per-origin revision tokens, snapshot IDs, and durable expiring withdrawal tombstones prevent stale pages, replayed withdrawals, and partial directory updates from silently replacing newer state.
-- Persist each device's discovery sequence before publishing signed announcements, while retaining the existing extensible announcement capability format for v1 signature compatibility.
-- Refresh known Kademlia routing tables periodically, bound the in-memory provider-key store, and make live inventory probe concurrency configurable.
-- Keep incoming Matrix invitations pending by default; automatic joining is an explicit `config.toml` setting.
-- Support P2P v4 Matrix recovery by relaying the original recipient-encrypted manifest and authenticated ciphertext in bounded batches without downgrading to shared room keys.
+- Raised hybrid PQC recipient-envelope capacity from 16 to 256 devices. Live seed-inventory replies now return only the requesting device's envelope rather than the complete recipient envelope set.
+- Paginated room-scoped relay directories in bounded 64-record pages up to a 16,384-record room limit. Signed per-origin revision tokens, snapshot IDs, and durable expiring withdrawal tombstones protect against stale pages, replayed withdrawals, and partial directory updates.
+- Persisted each device's discovery sequence before publishing signed announcements, while retaining the existing extensible announcement capability format for v1 signature compatibility.
+- Added periodic Kademlia routing-table refresh, a bounded in-memory provider-key store, and configurable live inventory probe concurrency.
+- Kept incoming Matrix invitations pending by default; automatic joining is an explicit `config.toml` setting.
+- Added P2P v4 Matrix recovery that relays the original recipient-encrypted manifest and authenticated ciphertext in bounded batches without downgrading to shared room keys.
 
 ### Fair scheduling and peer-cache persistence
 
-- Schedule room-peer seed-inventory refreshes oldest-first: never-refreshed peers and the stalest inventories receive bounded probe slots before recently serviced peers.
-- Schedule relay-directory synchronization by oldest last-sync time so peers beyond one in-flight batch do not remain starved.
-- Add validated `config.toml` controls for reconnect batch size, in-flight relay-directory requests, seed-inventory refresh interval, relay-directory sync interval, and peer-directory snapshot coalescing.
-- Coalesce non-critical peer-directory writes while preserving immediate persistence for selected-room changes and trust/block decisions; flush pending cache mutations during worker shutdown.
-- Exercise fairness across 10,000 virtual peer IDs without turning the production overlay into an all-to-all mesh.
+- Changed room-peer seed-inventory refresh scheduling to oldest-first: never-refreshed peers and the stalest inventories receive bounded probe slots before recently serviced peers.
+- Changed relay-directory synchronization to oldest-last-sync-first so peers beyond one in-flight batch do not remain starved.
+- Added validated `config.toml` controls for reconnect batch size, in-flight relay-directory requests, seed-inventory refresh interval, relay-directory sync interval, and peer-directory snapshot coalescing.
+- Coalesced non-critical peer-directory writes while preserving immediate persistence for selected-room changes and trust/block decisions; pending cache mutations are flushed during worker shutdown.
+- Added fairness regression coverage across 10,000 virtual peer IDs without turning the production overlay into an all-to-all mesh.
 
 ### Live large-swarm test reliability
 
-- Add the opt-in `swarm-stress` runner with 10, 100, 1,000, and 10,000 **virtual** room-peer milestones, complete bounded directory-page traversal, sparse-topology checks, and resource reporting.
-- Keep the separate live stage configurable up to 256 real libp2p workers in one process. It verifies signed room snapshots, actual live seed inventory, encrypted transfer bytes, identity-preserving restart recovery, and configurable overnight sampling/restarts.
-- Start live workers in batches of eight, skip WAN address discovery and UPnP for loopback-only workers, probe readiness concurrently, and report worker indexes when startup fails.
-- Make explicit seed-inventory refreshes supersede stale in-flight requests and retry missing direct-neighbor inventory after restart.
-- Make the stress relay worker honor the configured offline relay policy instead of hardcoding relay serving off.
-- Reserve matching IPv4 TCP and UDP listener ports during worker initialization, then release them immediately before libp2p binds; report the exact address on bind failures.
-
-### Linux and Windows release packaging
-
-- Build native x86-64 Linux (`.tar.gz`) and Windows (`.zip`) release packages from the version in `Cargo.toml`.
-- Include the executable, README, changelog, license, and platform documentation in each package, and publish a `SHA256SUMS.txt` manifest for archive verification.
-- Validate both platform builds on pull requests; publish or update the versioned GitHub Release only from `main` or an explicit workflow dispatch.
+- Added the opt-in `swarm-stress` runner with 10, 100, 1,000, and 10,000 **virtual** room-peer milestones, complete bounded directory-page traversal, sparse-topology checks, and resource reporting.
+- Added a separate live stage configurable up to 256 real libp2p workers in one process. It verifies signed room snapshots, actual live seed inventory, encrypted transfer bytes, identity-preserving restart recovery, and configurable overnight sampling/restarts.
+- Started live workers in batches of eight, skipped WAN address discovery and UPnP for loopback-only workers, probed readiness concurrently, and improved worker-index diagnostics on startup failure.
+- Made explicit seed-inventory refreshes supersede stale in-flight requests and retry missing direct-neighbor inventory after restart.
+- Aligned stress-worker relay behavior with the configured offline relay policy instead of hardcoding relay serving off.
+- Reserved matching IPv4 TCP and UDP listener ports during worker initialization, then released them immediately before libp2p binds; bind failures now report the exact address.
 
 ### Security, compatibility, and scale notes
 
@@ -44,29 +38,6 @@ Production patch release following v1.0.1.
 - The 10,000-peer stress milestone measures virtual directory/topology behavior, not 10,000 simultaneous machines or libp2p sockets. The separate live test supports up to 256 in-process workers.
 - The multi-hour live soak is opt-in and is not run by normal CI. Loopback results are not an Internet, CGNAT, or arbitrary-home-router performance guarantee.
 - ML-KEM-768 provides hybrid file-key establishment; it does not make TheMatrix a FIPS 140-3 validated cryptographic module. The project has not received an independent security audit.
-
-
-### Large-room discovery and PQC scale
-
-- Raise hybrid PQC recipient capacity from 16 to 256 devices and send only the requesting device's envelope in live seed-inventory replies.
-- Paginate room-scoped relay directories in bounded 64-record pages up to a 16,384-record room limit; carry signed monotonic origin revisions and durable, expiring withdrawal tombstones.
-- Persist a per-device discovery-sequence journal before publishing each signed announcement, using the existing extensible capabilities array to preserve v1 signature compatibility.
-- Add periodic Kademlia routing-table refresh, configurable live inventory probe concurrency, and a bounded local provider-key MemoryStore.
-- Leave incoming Matrix invitations pending by default; automatic joining is opt-in in config.toml.
-- Support P2P v4 Matrix recovery by relaying the original recipient-encrypted manifest and authenticated ciphertext in bounded batches without downgrading to shared room keys.
-
-### Large-swarm validation
-
-- Add an opt-in stress feature excluded from normal CI compilation, with 10, 100, 1,000, and 10,000 virtual-room peer milestones, complete directory-page traversal, resource metrics, and a human-readable final report.
-- Add a configurable live libp2p stage for signed room snapshots, real provider inventory, encrypted transfer verification, identity-preserving restart recovery, and overnight resource/connection sampling with controlled peer restarts.
-
-### Distributed relay directory API
-
-- Add a bounded REST/HTTP 1.1 relay-directory API transported over dedicated libp2p request-response substreams. TCP streams use the existing Noise + Yamux connection; QUIC uses native multiplexed streams.
-- Exchange selected-room relay snapshots with connected authorized peers and periodically synchronize updates.
-- Forward original signed Matrix discovery announcements verbatim; verify each origin signature and bind it to the receiver's own current room-member-to-Matrix-user mapping before updating relay routes or capacity telemetry.
-- Add relay list, per-peer record, route, health, full-directory, incremental-directory, and sync endpoints without opening another listener.
-- Bound request/response sizes, record counts, stream concurrency, and request timeouts; reject blocked, unauthorized, expired, malformed, or mismatched-room records.
 
 ## [1.0.1] — 2026-12-09
 
