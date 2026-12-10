@@ -1208,10 +1208,12 @@ impl MatrixController {
     /// Invalidate callbacks and queued bridge targets after the DHT worker stops.
     /// Matrix sync is independent and must not continue publishing to a stale worker.
     pub(crate) fn clear_dht_announcement_targets(&self) {
-        self.dht_subscription_generation.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut targets) = self.dht_announcement_targets.write() {
             *targets = None;
         }
+        // Clear the target before advancing the generation so a callback that
+        // races shutdown cannot observe a new generation with an old sender.
+        self.dht_subscription_generation.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut applied_room) = self.dht_snapshot_room_id.write() {
             *applied_room = None;
         }
@@ -1224,20 +1226,25 @@ impl MatrixController {
         fallback_requests: mpsc::Sender<(String, String, String)>,
         fallback_completions: mpsc::Sender<(String, String, String)>,
     ) {
-        self.dht_subscription_generation.fetch_add(1, Ordering::AcqRel);
         let targets = DhtAnnouncementTargets {
             peers,
             offers,
             fallback_requests,
             fallback_completions,
         };
+        if let Ok(mut stored) = self.dht_announcement_targets.write() {
+            *stored = None;
+        }
+        // Invalidate any callback that already cloned the old targets before
+        // publishing the replacement worker's channels.
+        self.dht_subscription_generation.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut stored) = self.dht_announcement_targets.write() {
+            *stored = Some(targets);
+        }
         if let Ok(mut applied_room) = self.dht_snapshot_room_id.write() {
             // A newly attached or restarted worker has not installed a room
             // snapshot yet, even if the Matrix-side cache already has one.
             *applied_room = None;
-        }
-        if let Ok(mut stored) = self.dht_announcement_targets.write() {
-            *stored = Some(targets);
         }
 
         // Matrix SDK event handlers live for the lifetime of the Client and do
