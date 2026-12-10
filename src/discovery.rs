@@ -192,6 +192,9 @@ pub fn create_announcement_with_pqc_and_relay_load(
 /// sequence. Production uses the sequence journal beside the device identity;
 /// the convenience wrappers above use a high-resolution timestamp for tests
 /// and legacy callers that do not own a persistent application data directory.
+// Keep the signed announcement's explicit fields visible at call sites; this
+// mirrors the payload fields and avoids hiding signature inputs in a mutable builder.
+#[allow(clippy::too_many_arguments)]
 pub fn create_announcement_with_pqc_and_relay_load_sequence(
     identity: &Keypair,
     matrix_user_id: &str,
