@@ -451,6 +451,23 @@ pub struct StressSeedInventoryPeerState {
     pub last_refresh_age_ms: Option<u64>,
 }
 
+#[cfg(feature = "swarm-stress")]
+#[derive(Debug, Clone, Default)]
+pub struct StressPeerDialAddressState {
+    pub forced: bool,
+    /// Complete addresses including the destination /p2p/<peer-id> component.
+    pub effective_addresses: Vec<String>,
+    pub rejected_identify_addresses: usize,
+}
+
+#[cfg(feature = "swarm-stress")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StressRelayReservationState {
+    pub address_known: bool,
+    pub request_pending: bool,
+    pub accepted: bool,
+}
+
 const RELAY_THROUGHPUT_MAX_AGE_SECS: u64 = 5 * 60;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -856,6 +873,22 @@ enum Command {
         peer_id: libp2p::PeerId,
         completed: oneshot::Sender<StressSeedInventoryPeerState>,
     },
+    #[cfg(feature = "swarm-stress")]
+    StressSetPeerDialAddresses {
+        peer_id: libp2p::PeerId,
+        addresses: Option<Vec<Multiaddr>>,
+        completed: oneshot::Sender<Result<()>>,
+    },
+    #[cfg(feature = "swarm-stress")]
+    StressPeerDialAddressState {
+        peer_id: libp2p::PeerId,
+        completed: oneshot::Sender<StressPeerDialAddressState>,
+    },
+    #[cfg(feature = "swarm-stress")]
+    StressRelayReservationState {
+        relay_peer_id: libp2p::PeerId,
+        completed: oneshot::Sender<StressRelayReservationState>,
+    },
     DownloadOffer { offer: FileOffer, attempt: u8, manual: bool },
     DownloadOfferFromRoomPeers {
         offer: FileOffer,
@@ -1062,6 +1095,71 @@ impl DhtHandle {
         self.commands.send(Command::StressSeedInventoryPeerState { peer_id, completed }).await
             .context("DHT worker is not running while inspecting room seed inventory state")?;
         result.await.context("DHT worker stopped before returning room seed inventory state")
+    }
+
+    /// Pin one peer to an exact set of addresses for the forced-circuit fixture.
+    /// Passing None restores the currently signed room-address set. This hook is
+    /// stress-only and does not alter production address-selection policy.
+    #[cfg(feature = "swarm-stress")]
+    pub async fn stress_set_peer_dial_addresses(
+        &self,
+        peer_id: String,
+        addresses: Option<Vec<String>>,
+    ) -> Result<()> {
+        let target = peer_id.parse::<libp2p::PeerId>()
+            .context("invalid Peer ID while pinning a stress dial route")?;
+        let parsed = addresses.map(|addresses| -> Result<Vec<Multiaddr>> {
+            if addresses.is_empty() {
+                bail!("a forced stress dial route must contain at least one address");
+            }
+            let mut parsed = Vec::with_capacity(addresses.len());
+            for address in addresses {
+                let (transport, address_peer) = split_peer_address(&address)
+                    .context("forced stress route must be a full /p2p/<peer-id> multiaddress")?;
+                if address_peer != target {
+                    bail!("forced stress route address names peer {address_peer}, expected {target}");
+                }
+                if !parsed.contains(&transport) {
+                    parsed.push(transport);
+                }
+            }
+            Ok(parsed)
+        }).transpose()?;
+        let (completed, result) = oneshot::channel();
+        self.commands.send(Command::StressSetPeerDialAddresses {
+            peer_id: target,
+            addresses: parsed,
+            completed,
+        }).await.context("DHT worker is not running while pinning a stress dial route")?;
+        result.await.context("DHT worker stopped before applying a stress dial route")?
+    }
+
+    /// Inspect whether this worker has an upstream reservation at one exact relay.
+    #[cfg(feature = "swarm-stress")]
+    pub async fn stress_relay_reservation_state(
+        &self,
+        relay_peer_id: String,
+    ) -> Result<StressRelayReservationState> {
+        let relay_peer_id = relay_peer_id.parse::<libp2p::PeerId>()
+            .context("invalid relay Peer ID while inspecting a stress reservation")?;
+        let (completed, result) = oneshot::channel();
+        self.commands.send(Command::StressRelayReservationState { relay_peer_id, completed }).await
+            .context("DHT worker is not running while inspecting a stress relay reservation")?;
+        result.await.context("DHT worker stopped before returning stress relay reservation state")
+    }
+
+    /// Inspect the exact address set used by the forced-circuit stress fixture.
+    #[cfg(feature = "swarm-stress")]
+    pub async fn stress_peer_dial_address_state(
+        &self,
+        peer_id: String,
+    ) -> Result<StressPeerDialAddressState> {
+        let peer_id = peer_id.parse::<libp2p::PeerId>()
+            .context("invalid Peer ID while inspecting a stress dial route")?;
+        let (completed, result) = oneshot::channel();
+        self.commands.send(Command::StressPeerDialAddressState { peer_id, completed }).await
+            .context("DHT worker is not running while inspecting a stress dial route")?;
+        result.await.context("DHT worker stopped before returning stress dial route state")
     }
 
     /// Return a terminal worker error to the loopback-only stress harness.
@@ -1760,6 +1858,14 @@ fn split_peer_address(address: &str) -> Result<(Multiaddr, libp2p::PeerId)> {
         _ => bail!("bootstrap multiaddress must end in /p2p/<peer-id>"),
     };
     Ok((multiaddr, peer_id))
+}
+
+#[cfg(any(feature = "swarm-stress", test))]
+fn stress_forced_route_allows_address(
+    address: &Multiaddr,
+    allowed_addresses: Option<&[Multiaddr]>,
+) -> bool {
+    allowed_addresses.is_none_or(|allowed| allowed.contains(address))
 }
 
 struct SharedFile {
@@ -3202,6 +3308,12 @@ async fn run_node(
     let mut pending_room_offers = Vec::<(FileOffer, u8, bool)>::new();
     let mut pending_room_discoveries = Vec::<FileOffer>::new();
     let mut bootstrap_addresses: HashMap<libp2p::PeerId, Vec<Multiaddr>> = HashMap::new();
+    // The forced-circuit fixture pins only its two test endpoints. Production
+    // builds do not compile this state or its address-learning restrictions.
+    #[cfg(feature = "swarm-stress")]
+    let mut stress_forced_peer_dial_addresses = HashMap::<libp2p::PeerId, Vec<Multiaddr>>::new();
+    #[cfg(feature = "swarm-stress")]
+    let mut stress_rejected_identify_addresses = HashMap::<libp2p::PeerId, usize>::new();
     // Direct bootstrap peers can provide relay reservations. A relayed peer
     // address is a valid DHT route but must not be mistaken for a relay server.
     let mut relay_addresses: HashMap<libp2p::PeerId, Multiaddr> = HashMap::new();
@@ -3908,6 +4020,10 @@ async fn run_node(
                 }
 
                 for (peer_id, addresses) in retry_addresses_by_peer {
+                    #[cfg(feature = "swarm-stress")]
+                    let addresses = stress_forced_peer_dial_addresses.get(&peer_id)
+                        .cloned()
+                        .unwrap_or(addresses);
                     if peer_id == *swarm.local_peer_id()
                         || swarm.is_connected(&peer_id)
                         || dialing_peer_ids.contains(&peer_id)
@@ -3926,11 +4042,20 @@ async fn run_node(
                     {
                         continue;
                     }
-                    let dial_opts = libp2p::swarm::dial_opts::DialOpts::peer_id(peer_id)
+                    let dial_builder = libp2p::swarm::dial_opts::DialOpts::peer_id(peer_id)
                         .condition(libp2p::swarm::dial_opts::PeerCondition::Disconnected)
-                        .addresses(addresses.clone())
-                        .extend_addresses_through_behaviour()
-                        .build();
+                        .addresses(addresses.clone());
+                    #[cfg(feature = "swarm-stress")]
+                    let forced_route = stress_forced_peer_dial_addresses.contains_key(&peer_id);
+                    #[cfg(not(feature = "swarm-stress"))]
+                    let forced_route = false;
+                    let dial_opts = if forced_route {
+                        // A circuit-only regression fixture must not silently regain
+                        // direct addresses from a behaviour's address provider.
+                        dial_builder.build()
+                    } else {
+                        dial_builder.extend_addresses_through_behaviour().build()
+                    };
                     match swarm.dial(dial_opts) {
                         Ok(_) => {
                             if !bootstrap_ids.contains(&peer_id) { bootstrap_ids.push(peer_id); }
@@ -4739,6 +4864,77 @@ async fn run_node(
                             probing: inventory_probe_peer_ids.contains(&peer_id),
                             dialing: dialing_peer_ids.contains(&peer_id),
                             last_refresh_age_ms,
+                        });
+                    }
+                    #[cfg(feature = "swarm-stress")]
+                    Command::StressSetPeerDialAddresses { peer_id, addresses, completed } => {
+                        let result: Result<()> = (|| {
+                            if peer_id == *swarm.local_peer_id() {
+                                bail!("refusing to pin a stress dial route for the local Peer ID");
+                            }
+                            let (effective_addresses, forced) = match addresses {
+                                Some(addresses) => (addresses, true),
+                                None => {
+                                    let signed = peer_directory.records()
+                                        .find(|record| record.peer_id == peer_id.to_string())
+                                        .map(|record| record.addresses.clone())
+                                        .unwrap_or_default();
+                                    let mut restored = Vec::with_capacity(signed.len());
+                                    for address in signed {
+                                        let (transport, address_peer) = split_peer_address(&address)
+                                            .context("cached signed address is invalid while restoring a stress route")?;
+                                        if address_peer != peer_id {
+                                            bail!("cached signed route names peer {address_peer}, expected {peer_id}");
+                                        }
+                                        if !restored.contains(&transport) {
+                                            restored.push(transport);
+                                        }
+                                    }
+                                    (restored, false)
+                                }
+                            };
+                            let previous = bootstrap_addresses.remove(&peer_id).unwrap_or_default();
+                            for address in &previous {
+                                swarm.behaviour_mut().kademlia.remove_address(&peer_id, address);
+                            }
+                            for address in &effective_addresses {
+                                let _ = swarm.behaviour_mut().kademlia.add_address(&peer_id, address.clone());
+                            }
+                            if !effective_addresses.is_empty() {
+                                bootstrap_addresses.insert(peer_id, effective_addresses.clone());
+                            }
+                            if forced {
+                                stress_forced_peer_dial_addresses.insert(peer_id, effective_addresses);
+                                stress_rejected_identify_addresses.insert(peer_id, 0);
+                            } else {
+                                stress_forced_peer_dial_addresses.remove(&peer_id);
+                                stress_rejected_identify_addresses.remove(&peer_id);
+                            }
+                            Ok(())
+                        })();
+                        let _ = completed.send(result);
+                    }
+                    #[cfg(feature = "swarm-stress")]
+                    Command::StressPeerDialAddressState { peer_id, completed } => {
+                        let mut effective_addresses = bootstrap_addresses.get(&peer_id)
+                            .into_iter()
+                            .flatten()
+                            .map(|address| address.clone().with(Protocol::P2p(peer_id)).to_string())
+                            .collect::<Vec<_>>();
+                        effective_addresses.sort();
+                        let _ = completed.send(StressPeerDialAddressState {
+                            forced: stress_forced_peer_dial_addresses.contains_key(&peer_id),
+                            effective_addresses,
+                            rejected_identify_addresses: stress_rejected_identify_addresses
+                                .get(&peer_id).copied().unwrap_or(0),
+                        });
+                    }
+                    #[cfg(feature = "swarm-stress")]
+                    Command::StressRelayReservationState { relay_peer_id, completed } => {
+                        let _ = completed.send(StressRelayReservationState {
+                            address_known: relay_addresses.contains_key(&relay_peer_id),
+                            request_pending: relay_reservations.contains(&relay_peer_id),
+                            accepted: accepted_relay_reservations.contains(&relay_peer_id),
                         });
                     }
                     Command::DiscoverProviders { mut offer } => {
@@ -6636,7 +6832,7 @@ async fn run_node(
                             info!(%peer_id, relayed = endpoint.is_relayed(), "connected to a Matrix-discovered bootstrap peer");
                         }
                     }
-                    libp2p::swarm::SwarmEvent::OutgoingConnectionError { peer_id: Some(peer_id), error, .. } => {
+                    libp2p::swarm::SwarmEvent::OutgoingConnectionError { peer_id: Some(peer_id), connection_id, error, .. } => {
                         dialing_peer_ids.remove(&peer_id);
                         // A room transition can mark an in-flight probe as
                         // intentionally completed before its dial fails. Consume
@@ -6667,7 +6863,23 @@ async fn run_node(
                             peer_directory.mark_failed(&peer_id.to_string());
                         }
                         peer_directory_dirty = true;
-                        tracing::debug!(%peer_id, %error, "outgoing peer connection failed");
+                        #[cfg(feature = "swarm-stress")]
+                        if let Some(addresses) = stress_forced_peer_dial_addresses.get(&peer_id) {
+                            let forced_addresses = addresses.iter()
+                                .map(|address| address.clone().with(Protocol::P2p(peer_id)).to_string())
+                                .collect::<Vec<_>>();
+                            tracing::warn!(
+                                %peer_id,
+                                ?connection_id,
+                                ?error,
+                                ?forced_addresses,
+                                "outgoing connection failed for a stress-pinned peer route"
+                            );
+                        } else {
+                            tracing::debug!(%peer_id, ?connection_id, %error, "outgoing peer connection failed");
+                        }
+                        #[cfg(not(feature = "swarm-stress"))]
+                        tracing::debug!(%peer_id, ?connection_id, %error, "outgoing peer connection failed");
                     }
                     libp2p::swarm::SwarmEvent::ConnectionClosed {
                         peer_id,
@@ -6851,6 +7063,21 @@ async fn run_node(
                                     if let Some(Protocol::P2p(address_peer)) = address.iter().last() {
                                         if address_peer != peer_id { continue; }
                                         let _ = address.pop();
+                                    }
+                                    #[cfg(feature = "swarm-stress")]
+                                    if !stress_forced_route_allows_address(
+                                        &address,
+                                        stress_forced_peer_dial_addresses.get(&peer_id).map(Vec::as_slice),
+                                    ) {
+                                        let rejected = stress_rejected_identify_addresses.entry(peer_id).or_default();
+                                        *rejected = rejected.saturating_add(1);
+                                        tracing::info!(
+                                            %peer_id,
+                                            %address,
+                                            rejected_identify_addresses = *rejected,
+                                            "ignored Identify listen address outside the stress-pinned route set"
+                                        );
+                                        continue;
                                     }
                                     if address.iter().next().is_none()
                                         || matches!(address.iter().next(), Some(Protocol::Ip4(ip)) if ip.is_unspecified())
@@ -7192,21 +7419,29 @@ async fn run_node(
                         }
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::RelayServer(event)) => {
+                        #[allow(deprecated)]
                         match &event {
+                            relay::Event::ReservationReqAccepted { src_peer_id, renewed } => {
+                                info!(
+                                    relay_peer_id = %swarm.local_peer_id(),
+                                    source_peer_id = %src_peer_id,
+                                    renewed,
+                                    "Circuit Relay v2 server accepted a reservation"
+                                );
+                            }
                             relay::Event::ReservationReqDenied { src_peer_id, status } => {
                                 if !relay_server_enabled {
-                                    // The pre-armed HOP behaviour still receives requests while
-                                    // offline relay serving is intentionally disabled. Its gate
-                                    // maps this expected rejection to ResourceLimitExceeded.
                                     tracing::debug!(
-                                        %src_peer_id,
+                                        relay_peer_id = %swarm.local_peer_id(),
+                                        source_peer_id = %src_peer_id,
                                         ?status,
                                         "incoming Circuit Relay v2 reservation rejected while relay serving is disabled"
                                     );
                                 } else {
                                     let settings = &crate::config::current().relay;
                                     warn!(
-                                        %src_peer_id,
+                                        relay_peer_id = %swarm.local_peer_id(),
+                                        source_peer_id = %src_peer_id,
                                         ?status,
                                         relay_serving_enabled = true,
                                         observed_active_reservations = relay_load_tracker.reservations.len(),
@@ -7217,7 +7452,89 @@ async fn run_node(
                                     );
                                 }
                             }
-                            _ => info!(?event, "Circuit Relay v2 server event"),
+                            relay::Event::ReservationReqAcceptFailed { src_peer_id, error } => {
+                                warn!(
+                                    relay_peer_id = %swarm.local_peer_id(),
+                                    source_peer_id = %src_peer_id,
+                                    ?error,
+                                    "Circuit Relay v2 server failed to accept a reservation"
+                                );
+                            }
+                            relay::Event::ReservationReqDenyFailed { src_peer_id, error } => {
+                                warn!(
+                                    relay_peer_id = %swarm.local_peer_id(),
+                                    source_peer_id = %src_peer_id,
+                                    ?error,
+                                    "Circuit Relay v2 server failed to deny a reservation"
+                                );
+                            }
+                            relay::Event::ReservationClosed { src_peer_id } => {
+                                info!(
+                                    relay_peer_id = %swarm.local_peer_id(),
+                                    source_peer_id = %src_peer_id,
+                                    "Circuit Relay v2 server closed a reservation"
+                                );
+                            }
+                            relay::Event::ReservationTimedOut { src_peer_id } => {
+                                warn!(
+                                    relay_peer_id = %swarm.local_peer_id(),
+                                    source_peer_id = %src_peer_id,
+                                    "Circuit Relay v2 server reservation timed out"
+                                );
+                            }
+                            relay::Event::CircuitReqDenied { src_peer_id, dst_peer_id, status } => {
+                                warn!(
+                                    relay_peer_id = %swarm.local_peer_id(),
+                                    source_peer_id = %src_peer_id,
+                                    destination_peer_id = %dst_peer_id,
+                                    ?status,
+                                    "Circuit Relay v2 server denied a circuit request"
+                                );
+                            }
+                            relay::Event::CircuitReqDenyFailed { src_peer_id, dst_peer_id, error } => {
+                                warn!(
+                                    relay_peer_id = %swarm.local_peer_id(),
+                                    source_peer_id = %src_peer_id,
+                                    destination_peer_id = %dst_peer_id,
+                                    ?error,
+                                    "Circuit Relay v2 server failed to deny a circuit request"
+                                );
+                            }
+                            relay::Event::CircuitReqAccepted { src_peer_id, dst_peer_id } => {
+                                info!(
+                                    relay_peer_id = %swarm.local_peer_id(),
+                                    source_peer_id = %src_peer_id,
+                                    destination_peer_id = %dst_peer_id,
+                                    "Circuit Relay v2 server accepted a circuit request"
+                                );
+                            }
+                            relay::Event::CircuitReqOutboundConnectFailed { src_peer_id, dst_peer_id, error } => {
+                                warn!(
+                                    relay_peer_id = %swarm.local_peer_id(),
+                                    source_peer_id = %src_peer_id,
+                                    destination_peer_id = %dst_peer_id,
+                                    ?error,
+                                    "Circuit Relay v2 server could not connect outbound to the destination"
+                                );
+                            }
+                            relay::Event::CircuitReqAcceptFailed { src_peer_id, dst_peer_id, error } => {
+                                warn!(
+                                    relay_peer_id = %swarm.local_peer_id(),
+                                    source_peer_id = %src_peer_id,
+                                    destination_peer_id = %dst_peer_id,
+                                    ?error,
+                                    "Circuit Relay v2 server failed to accept a circuit request"
+                                );
+                            }
+                            relay::Event::CircuitClosed { src_peer_id, dst_peer_id, error } => {
+                                info!(
+                                    relay_peer_id = %swarm.local_peer_id(),
+                                    source_peer_id = %src_peer_id,
+                                    destination_peer_id = %dst_peer_id,
+                                    ?error,
+                                    "Circuit Relay v2 server closed a circuit"
+                                );
+                            }
                         }
                         if relay_load_tracker.apply_event(event) {
                             #[cfg(feature = "swarm-stress")]
@@ -7236,7 +7553,11 @@ async fn run_node(
                         }
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::RelayClient(event)) => {
-                        tracing::debug!(?event, "Circuit Relay v2 client event");
+                        tracing::info!(
+                            local_peer_id = %swarm.local_peer_id(),
+                            ?event,
+                            "Circuit Relay v2 client reservation/circuit event"
+                        );
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Autonat(event)) => {
                         tracing::debug!(?event, "AutoNAT event");
@@ -10804,6 +11125,17 @@ mod tests {
         assert!(!relay_reservation_retry_allowed(&relay_a, &backoff, 1_000));
         backoff.remove(&relay_a);
         assert!(relay_reservation_retry_allowed(&relay_a, &backoff, 1_000));
+    }
+
+    #[test]
+    fn forced_stress_route_rejects_identify_learned_direct_addresses() {
+        let direct = "/ip4/127.0.0.1/tcp/41001".parse::<Multiaddr>().unwrap();
+        let circuit = "/ip4/127.0.0.1/tcp/41002/p2p-circuit".parse::<Multiaddr>().unwrap();
+        let allowed = vec![circuit.clone()];
+
+        assert!(stress_forced_route_allows_address(&circuit, Some(&allowed)));
+        assert!(!stress_forced_route_allows_address(&direct, Some(&allowed)));
+        assert!(stress_forced_route_allows_address(&direct, None));
     }
 
     #[test]

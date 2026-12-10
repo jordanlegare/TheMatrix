@@ -1651,6 +1651,42 @@ async fn run_forced_relay_circuit(
     receiver_applied.context("apply receiver's relay-hop and circuit-only peer routes")?;
     client_applied.context("apply client's reciprocal circuit-only receiver route")?;
 
+    // A circuit destination must hold its own reservation at the selected
+    // relay. The client's reservation is what supplies its advertised circuit
+    // address; the receiver needs a separate accepted reservation as well.
+    let reservation_check = timeout(Duration::from_secs(45), async {
+        loop {
+            let client_reservation = nodes[client_index].handle
+                .stress_relay_reservation_state(relay_peer_id.clone()).await?;
+            let receiver_reservation = nodes[receiver_index].handle
+                .stress_relay_reservation_state(relay_peer_id.clone()).await?;
+            if client_reservation.accepted && receiver_reservation.accepted {
+                return Ok(());
+            }
+            for index in [client_index, upstream_relay_index, receiver_index] {
+                if let Some(error) = nodes[index].handle.worker_error() {
+                    bail!("relay fixture worker {index} stopped while reserving both circuit endpoints: {error}");
+                }
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    }).await;
+    match reservation_check {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return Err(error),
+        Err(_) => {
+            let client_reservation = nodes[client_index].handle
+                .stress_relay_reservation_state(relay_peer_id.clone()).await?;
+            let receiver_reservation = nodes[receiver_index].handle
+                .stress_relay_reservation_state(relay_peer_id.clone()).await?;
+            let relay_server_reservations = nodes[upstream_relay_index].handle
+                .stress_resource_counts().relay_server_reservations;
+            bail!(
+                "selected relay did not accept reservations from both circuit endpoints within 45s: relay={relay_peer_id}, client={client_peer_id} client_state={client_reservation:?}, receiver={receiver_peer_id} receiver_state={receiver_reservation:?}, relay_server_accepted_reservations={relay_server_reservations}"
+            );
+        }
+    }
+
     // Fail fast with the exact missing authorization rather than waiting for
     // a circuit dial that the room-membership gate will correctly reject.
     for (owner_index, member_index, relationship) in [
@@ -1699,9 +1735,34 @@ async fn run_forced_relay_circuit(
         "relay fixture did not establish its authorized client/relay/receiver control-plane links"
     )??;
 
-    // Both endpoint room records now point at circuit-only routes. This prevents
-    // the client from winning a race by re-dialing the receiver over its old
-    // direct address after the receiver closes the existing direct connection.
+    // Pin both endpoint dial sets to their exact circuit-only addresses. The
+    // stress-only DHT hook removes older Kademlia/bootstrap addresses, overrides
+    // the reconnect scheduler's cached candidates, and rejects later Identify
+    // addresses outside the route pin.
+    nodes[receiver_index].handle.stress_set_peer_dial_addresses(
+        client_peer_id.clone(),
+        Some(vec![circuit_address.to_string()]),
+    ).await.context("pin receiver's client route to the selected relay circuit")?;
+    nodes[client_index].handle.stress_set_peer_dial_addresses(
+        receiver_peer_id.clone(),
+        Some(vec![receiver_circuit_address.to_string()]),
+    ).await.context("pin client's receiver route to the selected relay circuit")?;
+    let receiver_dial_state = nodes[receiver_index].handle
+        .stress_peer_dial_address_state(client_peer_id.clone()).await?;
+    let client_dial_state = nodes[client_index].handle
+        .stress_peer_dial_address_state(receiver_peer_id.clone()).await?;
+    if !receiver_dial_state.forced
+        || receiver_dial_state.effective_addresses != vec![circuit_address.to_string()]
+        || !client_dial_state.forced
+        || client_dial_state.effective_addresses != vec![receiver_circuit_address.to_string()]
+    {
+        bail!(
+            "forced relay fixture did not install exclusive circuit-only dial sets: receiver={receiver_dial_state:?}, client={client_dial_state:?}"
+        );
+    }
+
+    // Closing the existing direct link now leaves no bootstrap or Kademlia
+    // address that can bypass the pinned relay circuit.
     nodes[receiver_index].handle.stress_disconnect_peer(client_peer_id.clone()).await
         .context("close direct endpoint connection before relay-only redial")?;
 
@@ -1728,13 +1789,44 @@ async fn run_forced_relay_circuit(
         let relay_links = nodes[upstream_relay_index].handle.connected_peer_ids()
             .into_iter().collect::<Vec<_>>();
         let relay_counts = nodes[upstream_relay_index].handle.stress_resource_counts();
+        let client_counts = nodes[client_index].handle.stress_resource_counts();
         let receiver_route = nodes[receiver_index].handle.peer_connection_details()
             .get(&client_peer_id).copied();
         let client_route = nodes[client_index].handle.peer_connection_details()
             .get(&receiver_peer_id).copied();
+        let receiver_dial_state = nodes[receiver_index].handle
+            .stress_peer_dial_address_state(client_peer_id.clone()).await
+            .map(|state| format!("{state:?}"))
+            .unwrap_or_else(|error| format!("error:{error:#}"));
+        let client_dial_state = nodes[client_index].handle
+            .stress_peer_dial_address_state(receiver_peer_id.clone()).await
+            .map(|state| format!("{state:?}"))
+            .unwrap_or_else(|error| format!("error:{error:#}"));
+        let receiver_trust_for_relay = nodes[receiver_index].handle
+            .stress_peer_trust_level(relay_peer_id.clone()).await
+            .map(|trust| format!("{trust:?}"))
+            .unwrap_or_else(|error| format!("error:{error:#}"));
+        let client_reservation_state = nodes[client_index].handle
+            .stress_relay_reservation_state(relay_peer_id.clone()).await
+            .map(|state| format!("{state:?}"))
+            .unwrap_or_else(|error| format!("error:{error:#}"));
+        let receiver_reservation_state = nodes[receiver_index].handle
+            .stress_relay_reservation_state(relay_peer_id.clone()).await
+            .map(|state| format!("{state:?}"))
+            .unwrap_or_else(|error| format!("error:{error:#}"));
+        let relay_trust_for_client = nodes[upstream_relay_index].handle
+            .stress_peer_trust_level(client_peer_id.clone()).await
+            .map(|trust| format!("{trust:?}"))
+            .unwrap_or_else(|error| format!("error:{error:#}"));
+        let relay_trust_for_receiver = nodes[upstream_relay_index].handle
+            .stress_peer_trust_level(receiver_peer_id.clone()).await
+            .map(|trust| format!("{trust:?}"))
+            .unwrap_or_else(|error| format!("error:{error:#}"));
         bail!(
-            "receiver failed to reconnect through the circuit-only address within 90s; client node={client_index} ({client_peer_id}) route={client_route:?}, relay node={upstream_relay_index} ({relay_peer_id}) links={relay_links:?} accepted_reservations={} active_circuits={}, receiver node={receiver_index} ({receiver_peer_id}) route={receiver_route:?} links={receiver_links:?}, client links={client_links:?}; inspect receiver's relay-hop authorization, relay server admission, and circuit request events",
-            relay_counts.private_worker_state.accepted_client_relay_reservations,
+            "receiver failed to reconnect through the circuit-only address within 90s; client node={client_index} ({client_peer_id}) route={client_route:?} accepted_upstream_reservations={} selected_relay_reservation={client_reservation_state} dial_addresses={client_dial_state} links={client_links:?}, relay node={upstream_relay_index} ({relay_peer_id}) links={relay_links:?} server_enabled={} server_accepted_reservations={} active_circuits={} relay_trust={{client:{relay_trust_for_client},receiver:{relay_trust_for_receiver}}}, receiver node={receiver_index} ({receiver_peer_id}) route={receiver_route:?} selected_relay_reservation={receiver_reservation_state} dial_addresses={receiver_dial_state} trust_for_relay={receiver_trust_for_relay} links={receiver_links:?}",
+            client_counts.private_worker_state.accepted_client_relay_reservations,
+            nodes[upstream_relay_index].handle.is_relay_server_enabled(),
+            relay_counts.relay_server_reservations,
             relay_counts.relay_server_circuits,
         );
     }
@@ -1753,6 +1845,12 @@ async fn run_forced_relay_circuit(
     let circuits = nodes[upstream_relay_index].handle.stress_resource_counts().relay_server_circuits;
     apply_signed_room_views(nodes, graph).await
         .context("restore direct signed room addresses after relay-circuit scenario")?;
+    nodes[receiver_index].handle
+        .stress_set_peer_dial_addresses(client_peer_id.clone(), None).await
+        .context("release receiver's temporary circuit-only route pin")?;
+    nodes[client_index].handle
+        .stress_set_peer_dial_addresses(receiver_peer_id.clone(), None).await
+        .context("release client's temporary circuit-only route pin")?;
     wait_for_overlay(nodes, graph).await
         .context("direct sparse overlay did not recover after relay-circuit scenario")?;
 
