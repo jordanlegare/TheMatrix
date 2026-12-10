@@ -1201,7 +1201,7 @@ pub fn parse_p2p_offer(body: &str) -> Option<FileOffer> {
 }
 
 pub fn file_manifest(body: &str) -> Option<(String, u64)> {
-    if body.len() > 64 * 1024 {
+    if body.len() > 1024 * 1024 {
         return None;
     }
     if let Some(json) = body.strip_prefix(V4_PACKET_PREFIX)
