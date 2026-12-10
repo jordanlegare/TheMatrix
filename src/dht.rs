@@ -5156,7 +5156,8 @@ async fn run_node(
                                     &last_seed_inventory_refresh,
                                     Instant::now(),
                                     SEED_INVENTORY_STALE_REQUEST_TIMEOUT,
-                                ) {
+                                );
+                                if superseded_stale_request {
                                     tracing::warn!(
                                         %peer_id,
                                         stale_after_secs = SEED_INVENTORY_STALE_REQUEST_TIMEOUT.as_secs(),
