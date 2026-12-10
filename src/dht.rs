@@ -5439,6 +5439,7 @@ async fn run_node(
                                                 sequence,
                                                 signed_announcement: announcement.signed_announcement.clone(),
                                             });
+                                            relay_directory::prune_tombstones(&mut relay_directory_tombstones, unix_time());
                                             if let Err(error) = relay_directory::save_tombstones(&relay_directory_tombstones_path, &relay_directory_tombstones).await {
                                                 warn!(%error, "could not persist signed relay-directory withdrawal");
                                             }
@@ -7249,6 +7250,7 @@ async fn run_node(
                                         relay_reservation_listeners: &mut relay_reservation_listeners,
                                     }).withdraw_room_peer(origin_peer_id);
                                     relay_directory_tombstones.insert(tombstone.peer_id.clone(), tombstone);
+                                    relay_directory::prune_tombstones(&mut relay_directory_tombstones, now);
                                     changed_tombstones = true;
                                     applied += 1;
                                 }
