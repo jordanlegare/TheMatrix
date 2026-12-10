@@ -628,6 +628,16 @@ fn next_ping_failure_count(failures: &mut u8) -> bool {
     *failures >= MAX_REPORTED_PING_FAILURES
 }
 
+/// A missed ping is not sufficient evidence to tear down an authorized room route.
+/// Request/response and transfer protocols have their own bounded failure handling;
+/// closing the shared multiplexed connection here can abort otherwise active streams.
+fn should_close_peer_connection_after_ping_failures(
+    close_threshold_reached: bool,
+    current_room_peer: bool,
+) -> bool {
+    close_threshold_reached && !current_room_peer
+}
+
 fn record_ping_unsupported(health: &mut PeerHealth) {
     if health.last_rtt_ms.is_none() && health.consecutive_failures == 0 {
         health.status = PeerHealthStatus::Unsupported;
@@ -7588,9 +7598,18 @@ async fn run_node(
                                 health.status = PeerHealthStatus::Degraded;
                                 health.consecutive_failures = *failures;
                                 tracing::warn!(%peer_id, ?connection_id, consecutive_failures = *failures, %error, "P2P health check failed");
-                                if close {
-                                    tracing::warn!(%peer_id, ?connection_id, "closing unresponsive P2P connection after consecutive health-check failures");
+                                if should_close_peer_connection_after_ping_failures(
+                                    close,
+                                    active_room_peer_ids.contains(&peer_id),
+                                ) {
+                                    tracing::warn!(%peer_id, ?connection_id, "closing unresponsive non-room P2P connection after consecutive health-check failures");
                                     let _ = swarm.close_connection(connection_id);
+                                } else if close {
+                                    tracing::info!(
+                                        %peer_id,
+                                        ?connection_id,
+                                        "retaining authorized room-peer connection after consecutive ping failures; protocol and transport outcomes remain authoritative"
+                                    );
                                 }
                             }
                         }
@@ -12812,12 +12831,28 @@ mod tests {
     }
 
     #[test]
-    fn health_check_requires_multiple_reported_failures_before_retiring_connection() {
+    fn health_check_requires_multiple_reported_failures_before_reaching_close_threshold() {
         let mut failures = 0;
         assert!(!next_ping_failure_count(&mut failures));
         assert_eq!(failures, 1);
         assert!(next_ping_failure_count(&mut failures));
         assert_eq!(failures, MAX_REPORTED_PING_FAILURES);
+    }
+
+    #[test]
+    fn ping_failures_do_not_retire_current_room_peer_connections() {
+        assert!(
+            !should_close_peer_connection_after_ping_failures(true, true),
+            "an authorized room route must survive ping-only failures"
+        );
+        assert!(
+            should_close_peer_connection_after_ping_failures(true, false),
+            "the existing ping close threshold still applies to non-room peers"
+        );
+        assert!(
+            !should_close_peer_connection_after_ping_failures(false, false),
+            "a peer below the close threshold must remain connected"
+        );
     }
 
     #[test]
