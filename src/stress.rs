@@ -81,11 +81,14 @@ struct Settings {
 impl Settings {
     fn from_env() -> Result<Self> {
         let live_nodes = number("THEMATRIX_STRESS_LIVE_NODES", 10usize)?;
-        let fanout = number("THEMATRIX_STRESS_FANOUT", 3usize)?;
+        let fanout_default = 3usize.min(live_nodes.saturating_sub(1));
+        let fanout = number("THEMATRIX_STRESS_FANOUT", fanout_default)?;
         let transport = env::var("THEMATRIX_STRESS_TRANSPORT").unwrap_or_else(|_| "tcp".to_owned());
-        let transfer_clients = number("THEMATRIX_STRESS_TRANSFER_CLIENTS", 3usize)?;
+        let transfer_clients_default = 3usize.min(fanout);
+        let transfer_clients = number("THEMATRIX_STRESS_TRANSFER_CLIENTS", transfer_clients_default)?;
         let file_mib = number("THEMATRIX_STRESS_FILE_MIB", 1usize)?;
-        let relay_nodes = number("THEMATRIX_STRESS_RELAY_NODES", 2usize)?;
+        let relay_nodes_default = 2usize.min(live_nodes.saturating_sub(1));
+        let relay_nodes = number("THEMATRIX_STRESS_RELAY_NODES", relay_nodes_default)?;
         let transfer_cycles = number("THEMATRIX_STRESS_TRANSFER_CYCLES", 5usize)?;
         let activity_interval_secs = number("THEMATRIX_STRESS_ACTIVITY_INTERVAL_SECS", 900_u64)?;
         let max_rss_growth_mib = match env::var("THEMATRIX_STRESS_MAX_RSS_GROWTH_MIB") {
@@ -858,32 +861,6 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
     result
 }
 
-async fn wait_for_transfer_phase(
-    nodes: &[StressNode],
-    consumer_indexes: &[usize],
-    transfer_id: &str,
-    expected: TransferPhase,
-    timeout_duration: Duration,
-) -> Result<()> {
-    timeout(timeout_duration, async {
-        loop {
-            let all_match = consumer_indexes.iter().all(|index| {
-                nodes[*index].handle.stress_transfer_phase(transfer_id) == Some(expected)
-            });
-            if all_match { return; }
-            for index in consumer_indexes {
-                if let Some(error) = nodes[*index].handle.worker_error() {
-                    bail!("worker {} stopped while waiting for transfer {transfer_id}: {error}", nodes[*index].index);
-                }
-            }
-            sleep(Duration::from_millis(100)).await;
-        }
-    }).await.with_context(|| format!(
-        "timed out waiting for transfer {transfer_id} to reach {expected:?}"
-    ))?;
-    Ok(())
-}
-
 /// Repeatedly exercises the real provider registration -> room-authorized
 /// download -> verification -> automatic-seed handoff -> StopSeeding lifecycle.
 /// One cycle deliberately cancels and manually retries one client transfer.
@@ -921,7 +898,6 @@ async fn run_repeated_transfer_cycle(
     // is intentionally submitted with the same transfer ID so the suppression
     // marker and authenticated resume state are both tested.
     if cycle == 0 {
-        sleep(Duration::from_millis(75)).await;
         let cancelled = nodes[consumers[0]].handle.cancel_download(transfer_id.clone()).await
             .context("cancel first repeated-cycle transfer")?;
         if !cancelled {
@@ -1026,7 +1002,10 @@ async fn run_control_plane_scenarios(
     nodes: &mut [StressNode],
     graph: &[HashSet<usize>],
 ) -> Result<String> {
-    if nodes.len() < 3 || !graph.get(1).is_some_and(|neighbors| neighbors.contains(&0)) {
+    if nodes.len() < 3 {
+        return Ok("skipped: signed membership churn requires at least 3 live peers".to_owned());
+    }
+    if !graph.get(1).is_some_and(|neighbors| neighbors.contains(&0)) {
         bail!("control-plane stress scenarios require peer 1 to have peer 0 as a direct neighbor");
     }
     let client_index = 1usize;
@@ -1255,7 +1234,7 @@ async fn run_live_soak(
             seeded_files = seeded_files.saturating_add(counts.seeded_files);
             provider_entries = provider_entries.saturating_add(counts.provider_transfer_entries);
             relay_records = relay_records.saturating_add(counts.relay_directory_records);
-            healthy_peers = healthy_peers.saturating_add(counts.peer_health_records);
+            healthy_peers = healthy_peers.saturating_add(counts.healthy_peers);
             transfer_rows = transfer_rows.saturating_add(counts.transfer_status_rows);
             client_reservations = client_reservations.saturating_add(counts.relay_client_reservations);
             server_reservations = server_reservations.saturating_add(counts.relay_server_reservations);
