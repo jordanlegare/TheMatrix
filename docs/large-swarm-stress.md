@@ -131,7 +131,7 @@ The live swarm fails if a worker exits, a transfer fails content verification, a
 
 ## What this test does not simulate
 
-The live stage deliberately starts offline DHT workers with synthetic signed room snapshots. It does not create a Matrix SDK session or a real homeserver. Therefore it does not test Matrix login, room E2EE encryption/decryption, invite/join flows, homeserver sync, Matrix media fallback, or the real Matrix-to-offline pause/resume workflow.
+The live stage deliberately starts offline DHT workers with synthetic signed room snapshots. It does not create a Matrix SDK session or a real homeserver. Therefore it does not test Matrix login, room E2EE encryption/decryption, invite/join flows, homeserver sync, Matrix media fallback/acknowledgement, or the real Matrix-to-offline pause/resume workflow. The live encrypted transfer scenario uses protocol v3; it does not exercise v4 recipient-specific PQC envelope creation, distribution to larger rooms, or per-device envelope unwrap. TheMatrix's PQC unit and recipient-limit tests remain separate from this loopback soak.
 
 All live listeners are loopback-only and external IP discovery/UPnP are disabled. This does not reproduce real WAN routes, CGNAT, NAT mapping behavior, firewall policy, packet loss, multi-homed routing, router UPnP firmware, Internet relay placement, or independent-host clock/network differences. TCP and QUIC are real libp2p transports here, but over loopback.
 
