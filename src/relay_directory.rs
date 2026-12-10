@@ -456,10 +456,9 @@ pub fn handle_http_request(
     if request.method == "GET" && request.body.is_empty()
         && matches!(route, "/v1/relays" | "/v1/relay-directory")
     {
-        if let Some(since) = query_u64(&request.path, "since") {
-            snapshot.records.retain(|record| record.sequence > since);
-            snapshot.tombstones.retain(|tombstone| tombstone.sequence > since);
-        }
+        // A scalar since value cannot represent independent sequence watermarks
+        // for multiple peer origins. Return the authoritative full paginated room
+        // snapshot; consumers apply per-origin signed revisions idempotently.
         return json_response(200, &page_snapshot(snapshot, &request.path));
     }
 
@@ -471,8 +470,9 @@ pub fn handle_http_request(
         if sync.room_id != snapshot.room_id {
             return error_response(409, "requested room does not match the server's selected room");
         }
-        snapshot.records.retain(|record| record.sequence > sync.since);
-        snapshot.tombstones.retain(|tombstone| tombstone.sequence > sync.since);
+        // Keep accepting the legacy scalar hint, but never use it to suppress
+        // records from another origin or a tombstone whose counter is lower.
+        let _client_revision_hint = sync.since;
         return json_response(200, &page_snapshot(snapshot, &request.path));
     }
 
@@ -686,8 +686,20 @@ mod tests {
     }
 
     #[test]
-    fn sync_requires_the_selected_room_and_filters_newer_records() {
-        let snapshot = fixture_snapshot();
+    fn revision_hints_never_drop_other_origin_records_or_signed_withdrawals() {
+        let mut snapshot = fixture_snapshot();
+        let withdrawn_peer = PeerId::random();
+        snapshot.tombstones.push(RelayDirectoryTombstone {
+            room_id: snapshot.room_id.clone(),
+            peer_id: withdrawn_peer.to_string(),
+            matrix_user_id: "@withdrawn:example.org".to_owned(),
+            issued_at: 41,
+            expires_at: 900,
+            sequence: 41_000_000_000,
+            signed_announcement: "THEMATRIX_DISCOVERY/1 signed-withdrawal-fixture".to_owned(),
+        });
+        snapshot.total_tombstones = 1;
+
         let mismatch = handle_http_request(
             &build_http_request("POST", "/v1/relay-directory/sync", r#"{"room_id":"!other:example.org"}"#),
             true,
@@ -695,15 +707,18 @@ mod tests {
         );
         assert_eq!(parse_http_response(&mismatch).expect("parse room conflict").status, 409);
 
-        let since = handle_http_request(
+        // The scalar hint is higher than this origin's revision. Both its
+        // record and lower-sequence tombstone must still be returned.
+        let response = handle_http_request(
             &build_http_request("GET", "/v1/relay-directory?since=42000000000", ""),
             true,
             Some(snapshot),
         );
-        let parsed = parse_http_response(&since).expect("parse incremental sync");
-        let decoded: RelayDirectorySnapshot = serde_json::from_str(&parsed.body).expect("decode delta");
+        let parsed = parse_http_response(&response).expect("parse authoritative snapshot");
+        let decoded: RelayDirectorySnapshot = serde_json::from_str(&parsed.body).expect("decode snapshot");
         assert_eq!(parsed.status, 200);
-        assert!(decoded.records.is_empty());
+        assert_eq!(decoded.records.len(), 1);
+        assert_eq!(decoded.tombstones.len(), 1);
         assert_eq!(decoded.revision, 42_000_000_000);
     }
 
