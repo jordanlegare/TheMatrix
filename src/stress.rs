@@ -775,9 +775,7 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
             loop {
                 for index in &consumers {
                     if finished.contains(index) || failed.contains(index) { continue; }
-                    let phase = nodes[*index].handle.transfer_status_snapshot().into_iter()
-                        .find(|(_, update)| update.transfer_id == transfer_id)
-                        .map(|(_, update)| update.phase);
+                    let phase = nodes[*index].handle.stress_transfer_phase(&transfer_id);
                     match phase {
                         Some(TransferPhase::Complete) => { finished.insert(*index); }
                         Some(TransferPhase::Failed | TransferPhase::DiscoveryFailed | TransferPhase::Unavailable) => { failed.insert(*index); }
@@ -898,6 +896,19 @@ async fn run_repeated_transfer_cycle(
     // is intentionally submitted with the same transfer ID so the suppression
     // marker and authenticated resume state are both tested.
     if cycle == 0 {
+        timeout(Duration::from_secs(30), async {
+            loop {
+                if nodes[consumers[0]].handle.stress_transfer_phase(&transfer_id)
+                    == Some(TransferPhase::Transferring)
+                {
+                    break;
+                }
+                if let Some(error) = nodes[consumers[0]].handle.worker_error() {
+                    bail!("consumer worker stopped before cancellation test: {error}");
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+        }).await.context("first repeated transfer never entered Transferring before cancellation")??;
         let cancelled = nodes[consumers[0]].handle.cancel_download(transfer_id.clone()).await
             .context("cancel first repeated-cycle transfer")?;
         if !cancelled {
@@ -1063,6 +1074,18 @@ async fn run_control_plane_scenarios(
         STRESS_ROOM_ID.to_owned(),
         reduced,
     ).await.context("apply reduced room membership snapshot")?;
+    let omitted_peer_id = nodes[omitted_peer].handle.local_peer_id().to_owned();
+    timeout(Duration::from_secs(30), async {
+        loop {
+            if !nodes[client_index].handle.connected_peer_ids().contains(&omitted_peer_id) {
+                return;
+            }
+            if let Some(error) = nodes[client_index].handle.worker_error() {
+                bail!("client worker stopped while enforcing membership withdrawal: {error}");
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    }).await.context("removed room member remained connected after signed membership withdrawal")??;
 
     let mut restored = Vec::new();
     for peer in graph[client_index].iter().copied() {
