@@ -2968,7 +2968,7 @@ mod tests {
             serde_json::to_string(&WirePacket::MatrixFallbackV4Manifest { offer: offer.clone() })
                 .expect("serialize recipient-scoped recovery manifest"),
         );
-        let mut receiver = PacketReceiver::new(
+        let receiver = PacketReceiver::new(
             downloads.clone(),
             true,
             TransferUpdateHub::new(16),
@@ -2982,7 +2982,7 @@ mod tests {
             let end = (offset + CHUNK_SIZE).min(plaintext.len());
             let chunk = &plaintext[offset..end];
             let aad = aad_for_stream_chunk(
-                &transfer_id, total_bytes, total_chunks, &digest, 0 + index, chunk.len(),
+                &transfer_id, total_bytes, total_chunks, &digest, index, chunk.len(),
             );
             let ciphertext = encrypt_chunk(
                 &file_key,
