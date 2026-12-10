@@ -14564,7 +14564,7 @@ mod room_seed_inventory_handshake_tests {
             } else {
                 (remote, local)
             };
-        let mut explicit_refreshes = HashSet::from([preferred.clone()]);
+        let mut explicit_refreshes = HashSet::from([preferred]);
         assert!(should_request_room_seed_inventory_after_connection(
             &nonpreferred, &preferred, &mut explicit_refreshes,
         ), "queued explicit refresh must override deterministic direction");
