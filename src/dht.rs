@@ -696,7 +696,8 @@ fn request_relay_directory_sync(
 ) {
     if pending.len() >= crate::config::current().network.max_pending_relay_directory_requests
         || pending.values().any(|candidate| *candidate == peer)
-        || last_sync.get(&peer).is_some_and(|last| last.elapsed() < RELAY_DIRECTORY_SYNC_INTERVAL)
+        || last_sync.get(&peer).is_some_and(|last| last.elapsed()
+            < Duration::from_secs(crate::config::current().network.relay_directory_sync_interval_secs))
     {
         return;
     }
@@ -3335,7 +3336,9 @@ async fn run_node(
                 }
             }
             _ = relay_directory_sync_timer.tick() => {
-                if pending_relay_directory_requests.len() < MAX_PENDING_RELAY_DIRECTORY_REQUESTS {
+                if pending_relay_directory_requests.len()
+                    < crate::config::current().network.max_pending_relay_directory_requests
+                {
                     let peers = order_peers_by_oldest_activity(
                         active_room_peer_ids.iter()
                             .filter(|peer_id| swarm.is_connected(peer_id))
@@ -3491,10 +3494,8 @@ async fn run_node(
                     });
                 }
                 let expired_records = peer_directory.expire(now, matrix.is_none()) > 0;
-                if (expired_records || removed_connection || !expired_room_peers.is_empty())
-                    && let Err(error) = peer_directory.save().await
-                {
-                    warn!(%error, "could not save expired peer cache");
+                if expired_records || removed_connection || !expired_room_peers.is_empty() {
+                    peer_directory_dirty = true;
                 }
                 if removed_connection {
                     let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
@@ -3618,10 +3619,8 @@ async fn run_node(
                         }
                     }
                 }
-                if retry_state_changed
-                    && let Err(error) = peer_directory.save().await
-                {
-                    warn!(%error, "could not save peer retry state");
+                if retry_state_changed {
+                    peer_directory_dirty = true;
                 }
             }
             _ = announcement_timer.tick(), if matrix.is_some() && (!current_announcement_addresses.is_empty() || announced_any_address) => {
@@ -5338,9 +5337,7 @@ async fn run_node(
                                         dialing: &mut dialing_peer_ids,
                                     },
                                 );
-                                if let Err(error) = peer_directory.save().await {
-                                    warn!(%error, "could not persist the active Matrix room peer snapshot");
-                                }
+                                peer_directory_dirty = true;
                                 if removed_connection {
                                     let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
                                     let _ = peer_connection_details_tx.send(peer_connection_details.clone());
@@ -5464,9 +5461,7 @@ async fn run_node(
                                                         dialing: &mut dialing_peer_ids,
                                                     },
                                                 );
-                                                if let Err(error) = peer_directory.save().await {
-                                                    warn!(%error, "could not persist a live Matrix peer announcement");
-                                                }
+                                                peer_directory_dirty = true;
                                             }
                                             Ok(None) => tracing::debug!(
                                                 %peer_id,
@@ -6133,7 +6128,7 @@ async fn run_node(
                         }
                         let _ = peer_connection_details_tx.send(peer_connection_details.clone());
                         peer_directory.mark_connected(&peer_id.to_string(), Some(established_in.as_millis() as u64));
-                        if let Err(error) = peer_directory.save().await { warn!(%error, "could not persist peer health"); }
+                        peer_directory_dirty = true;
                         let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
                         if active_room_peer_ids.contains(&peer_id) {
                             request_room_seed_inventory(
@@ -6190,7 +6185,7 @@ async fn run_node(
                         if !swarm.is_connected(&peer_id) {
                             peer_directory.mark_failed(&peer_id.to_string());
                         }
-                        if let Err(save_error) = peer_directory.save().await { warn!(%save_error, "could not persist outgoing connection failure"); }
+                        peer_directory_dirty = true;
                         tracing::debug!(%peer_id, %error, "outgoing peer connection failed");
                     }
                     libp2p::swarm::SwarmEvent::ConnectionClosed {
@@ -6283,7 +6278,7 @@ async fn run_node(
                             connected_peer_ids.remove(&peer_id.to_string());
                             if !completed_inventory_probe_peer_ids.remove(&peer_id) {
                                 peer_directory.mark_failed(&peer_id.to_string());
-                                if let Err(error) = peer_directory.save().await { warn!(%error, "could not persist peer failure"); }
+                                peer_directory_dirty = true;
                             }
                             let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
                             connected_to_bootstrap = bootstrap_ids.iter().any(|known| swarm.is_connected(known));
@@ -7398,10 +7393,8 @@ async fn run_node(
                                     warn!(%error, %peer, "could not persist gossiped relay-directory tombstones");
                                 }
 
-                                if applied > 0
-                                    && let Err(error) = peer_directory.save().await
-                                {
-                                    warn!(%error, %peer, "could not persist relay-directory peer updates");
+                                if applied > 0 {
+                                    peer_directory_dirty = true;
                                 }
                                 if applied > 0 || rejected > 0 {
                                     let _ = download_updates.send(format!(
@@ -7817,6 +7810,11 @@ async fn run_node(
         }
     }
 
+    if peer_directory_dirty
+        && let Err(error) = peer_directory.save().await
+    {
+        warn!(%error, "could not flush peer directory during DHT worker shutdown");
+    }
     if let Some(mappings) = upnp_mappings.as_ref() {
         mappings.remove_owned_mappings().await;
     }
@@ -12518,4 +12516,55 @@ mod tests {
         );
     }
 
+}
+
+
+#[cfg(test)]
+mod large_swarm_scheduling_tests {
+    use super::*;
+
+    #[test]
+    fn oldest_activity_order_prioritizes_unseen_and_stale_room_peers() {
+        let peers = (0..5)
+            .map(|_| libp2p::PeerId::random())
+            .collect::<Vec<_>>();
+        let now = Instant::now();
+        let last_activity = HashMap::from([
+            (peers[0], now),
+            (peers[1], now - Duration::from_secs(5)),
+            (peers[2], now - Duration::from_secs(30)),
+        ]);
+
+        let ordered = order_peers_by_oldest_activity(peers.iter().copied(), &last_activity);
+        let mut unseen = vec![peers[3], peers[4]];
+        unseen.sort();
+
+        assert_eq!(&ordered[..2], unseen.as_slice());
+        assert_eq!(ordered[2], peers[2]);
+        assert_eq!(ordered[3], peers[1]);
+        assert_eq!(ordered[4], peers[0]);
+    }
+
+    #[test]
+    fn bounded_sync_batches_make_progress_without_reselecting_recent_peers() {
+        let peers = (0..128)
+            .map(|_| libp2p::PeerId::random())
+            .collect::<Vec<_>>();
+        let mut last_activity = HashMap::new();
+        let mut selected = HashSet::new();
+
+        for _ in 0..4 {
+            let batch = order_peers_by_oldest_activity(peers.iter().copied(), &last_activity)
+                .into_iter()
+                .take(32)
+                .collect::<Vec<_>>();
+            assert_eq!(batch.len(), 32);
+            for peer in batch {
+                assert!(selected.insert(peer), "a recent peer was selected twice before every peer received a turn");
+                last_activity.insert(peer, Instant::now());
+            }
+        }
+
+        assert_eq!(selected.len(), peers.len());
+    }
 }
