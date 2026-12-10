@@ -1,70 +1,119 @@
-# Large-swarm and overnight stress testing
+# Large-swarm, role, lifecycle, and memory stress testing
 
-The staged stress runner is an opt-in developer workload. It is part of the application binary only when Cargo feature swarm-stress is enabled.
+The stress runner is an opt-in developer workload enabled only by Cargo feature `swarm-stress`:
 
-The runner has two distinct test classes:
+```sh
+cargo build --release --no-default-features --features swarm-stress
+./target/release/thematrix --swarm-stress
+```
 
-1. **Virtual scale milestones:** 10, 100, 1,000, and 10,000 synthetic room peers exercise the production relay-directory serializer, bounded HTTP page handler, snapshot consistency token, signed-record layout, tombstone pagination, and sparse topology invariants. These peers are virtual records; they are not 10,000 OS processes or live network sockets.
-2. **Live libp2p stage:** starts a configurable number of independent production Swarm instances with separate persistent Peer IDs and peer directories. It applies signed room peer snapshots, discovers actual live seed inventory, downloads and verifies an encrypted v3 transfer, checks restart identity persistence and neighbor recovery, then runs the live overlay for the requested overnight duration.
+It has two different scale classes. They must not be confused:
 
-The large-swarm module is guarded with #[cfg(feature = "swarm-stress")]. Normal GitHub CI runs with process-test and does not enable swarm-stress, so the staged benchmark is not compiled or run by the standard CI jobs. Release builds also omit this feature.
+1. **Virtual directory milestones:** 10, 100, 1,000, and 10,000 synthetic room peers exercise the production relay-directory serializer, bounded HTTP page handler, snapshot consistency token, signed-record layout, tombstone pagination, and sparse-topology invariants. These are virtual records, not 10,000 OS processes, libp2p Swarms, or sockets.
+2. **Live libp2p stage:** starts 2–256 independent production DHT workers in one process and one Tokio runtime. Each worker has its own persistent Peer ID, peer directory, listener and transfer state. The live stage applies real origin-signed room announcements, connects a sparse graph, exercises relay-server and ordinary-client roles, transfers encrypted v3 files, checks cancellation/retry and automatic seeding, toggles peer block state, changes and restores a signed membership snapshot, restarts a worker, and runs an optional overnight resource soak.
 
-## Run overnight on Linux
+The live workers use the production DHT and libp2p code. They are not separate OS processes or machines. A signed synthetic room snapshot goes through the production DHT room-update command, but does not invoke the Matrix SDK or a real homeserver.
 
-Run from the repository root:
+## Default run
 
-~~~sh
+```sh
 THEMATRIX_STRESS_LIVE_NODES=10 \
 THEMATRIX_STRESS_FANOUT=3 \
 THEMATRIX_STRESS_TRANSPORT=tcp \
 THEMATRIX_STRESS_TRANSFER_CLIENTS=3 \
+THEMATRIX_STRESS_RELAY_NODES=2 \
 THEMATRIX_STRESS_FILE_MIB=8 \
+THEMATRIX_STRESS_TRANSFER_CYCLES=5 \
+THEMATRIX_STRESS_ACTIVITY_INTERVAL_SECS=900 \
 THEMATRIX_STRESS_HOURS=8 \
 THEMATRIX_STRESS_SAMPLE_SECS=30 \
 THEMATRIX_STRESS_RESTART_EVERY_SECS=1800 \
 cargo run --release --no-default-features --features swarm-stress -- --swarm-stress
-~~~
+```
 
-This runs the four virtual scale milestones first, followed by a live 10-node P2P stage and an eight-hour soak. It samples every 30 seconds and restarts a different live node every 30 minutes. Each restart must preserve the node's Peer ID and restore the configured sparse overlay before the run continues.
+Run the live stage over QUIC by setting `THEMATRIX_STRESS_TRANSPORT=quic`. The 10,000-peer virtual directory milestones run in either mode. Start with 10 live nodes and increase gradually after checking RAM, CPU, disk, and file-descriptor headroom. The supported maximum remains 256 live workers in one process.
 
-Run the live stage over QUIC instead of TCP by setting THEMATRIX_STRESS_TRANSPORT=quic. The virtual scale tiers run in either mode.
+## Role and action coverage
+
+The first `THEMATRIX_STRESS_RELAY_NODES` workers run with the real relay-server runtime enabled and advertise the signed `relay` capability. Remaining workers run as ordinary clients. All workers use the same production DHT worker implementation; role differences are explicit runtime configuration, not mock relay records.
+
+The live scenarios exercise these supported operations:
+
+| Scenario | Production path exercised | Success evidence |
+|---|---|---|
+| Startup and listener binding | DHT worker startup, TCP/UDP listener reservation, libp2p Swarm | Each worker listener is ready; its worker reports no terminal error |
+| Room authorization | Signed origin announcement verification, selected-room snapshot application, bootstrap address admission | Each node reaches the configured sparse-neighbor degree |
+| Relay role | Relay-server behaviour enabled on designated workers; signed relay capability advertised | Role is reported in the soak; server reservation and circuit event counters are sampled |
+| Relay client | Client-side relay discovery and reservation logic when a relay-capable room peer is available | Current client reservation count is sampled per worker |
+| Block/unblock | Peer-directory block decision and reconnection path | Blocked-peer watch reflects the block; room-authorized peer reconnects after unblock |
+| Membership churn | Signed room snapshot temporarily omits a neighbour, then restores it | Client recovers its original authorized sparse-neighbour set |
+| Provider/seed registration | Encrypted provider snapshot and provider catalogue registration | Consumer sees the actual libp2p seed inventory |
+| File download | Room-authorized direct provider selection, encrypted v3 chunk transfer, hash/content verification | Every consumer reaches Complete and the bytes match the source |
+| Cancellation and retry | Active/queued download cancellation, terminal Cancelled status, manual retry with the same transfer ID | Cancellation is observed and the retry subsequently completes |
+| Automatic seeding | Completed-download seed journal, provider snapshot creation and registration | Every completed consumer appears as a local seed |
+| Seed removal | StopSeeding and provider catalogue removal | Each temporary seed is unregistered; temporary plaintext and provider snapshots are removed |
+| Repeated transfer churn | New transfer IDs over repeated provider/download/seed/stop cycles | Completed transfer provider-peer UI entries are reclaimed |
+| Restart recovery | Graceful DHT shutdown, persistent identity and provider catalogue reload, room snapshot reapplication | Peer ID remains stable, sparse links recover, original seed is rediscovered |
+| Long-running resource soak | Production timers and all live DHT workers continue running between samples | Per-worker state counts and process resource metrics remain available over time |
+| Shutdown | Explicit DHT shutdown on all workers | Worker confirms shutdown and the harness records any cleanup error |
+
+The soak no longer sends an explicit inventory-refresh command to every worker on every sample. Initial discovery and restart recovery may still refresh missing inventories. During the soak, each DHT worker's own configured inventory timer drives normal refresh.
+
+The repeated transfer cycle deliberately uses a fresh transfer ID each time. Its first run cancels one consumer's transfer and then retries it manually. Every successful consumer must auto-seed the completed file before the harness stops that seed. This checks lifecycle cleanup that a one-transfer-only smoke test would miss.
+
+### Relay-specific interpretation
+
+The designated relay-server workers have the production relay server enabled and advertise relay capability. Other workers exercise the relay-client discovery/reservation path when they learn those advertisements. The soak records live client reservations, accepted server reservations, and active server circuits.
+
+A reservation count proves the reservation path was accepted; it does **not** by itself prove that a file-transfer stream was forwarded through a relay circuit. The sparse topology advertises direct loopback addresses as well, so libp2p may choose a direct path. Check the relayed-connection and server-circuit counters before claiming a relay-carried file transfer. Use the existing Docker NAT/process integration suite for more realistic relay/NAT coverage.
 
 ## Tune the live test
 
 | Environment variable | Default | Valid range / meaning |
 |---|---:|---|
-| THEMATRIX_STRESS_LIVE_NODES | 10 | 2..=256 live libp2p Swarms in one process |
-| THEMATRIX_STRESS_FANOUT | 3 | 1..=8 sparse forward links per node; must be less than live node count |
-| THEMATRIX_STRESS_TRANSPORT | tcp | tcp or quic for the live stage |
-| THEMATRIX_STRESS_TRANSFER_CLIENTS | 3 | 1..=fanout direct consumers that receive the encrypted test file |
-| THEMATRIX_STRESS_FILE_MIB | 1 | 1..=32 encrypted test file size in MiB |
-| THEMATRIX_STRESS_HOURS | 8 | 1..=168 live soak duration |
-| THEMATRIX_STRESS_SAMPLE_SECS | 30 | 1..=3600 seconds between samples |
-| THEMATRIX_STRESS_RESTART_EVERY_SECS | 1800 | Restart interval; 0 disables periodic restarts |
-| THEMATRIX_STRESS_DIR | ./thematrix-stress-run | Directory for live peer state and output files |
-| THEMATRIX_STRESS_OUTPUT | milestones.csv under stress dir | Virtual milestone CSV |
-| THEMATRIX_STRESS_REPORT | milestones.md beside milestone CSV | Final Markdown report |
-| THEMATRIX_STRESS_SOAK_OUTPUT | live-soak.csv under stress dir | Per-sample live soak CSV |
+| `THEMATRIX_STRESS_LIVE_NODES` | 10 | 2..=256 live libp2p Swarms in one process |
+| `THEMATRIX_STRESS_FANOUT` | 3 | 1..=8 sparse forward links; must be less than live node count. Edges are symmetric, so the expected degree is usually about twice fanout |
+| `THEMATRIX_STRESS_TRANSPORT` | tcp | `tcp` or `quic` for the live stage |
+| `THEMATRIX_STRESS_TRANSFER_CLIENTS` | 3 | 1..=fanout direct consumers of the provider |
+| `THEMATRIX_STRESS_RELAY_NODES` | 2 | 0..(live nodes - 1) relay-server-role nodes; the first N workers are relay servers |
+| `THEMATRIX_STRESS_FILE_MIB` | 1 | 1..=32 encrypted test file size in MiB |
+| `THEMATRIX_STRESS_TRANSFER_CYCLES` | 5 | 1..=1,000 unique repeated transfer/seed cleanup cycles during the soak |
+| `THEMATRIX_STRESS_ACTIVITY_INTERVAL_SECS` | 900 | Seconds between repeated transfer cycles; 0 disables periodic activity |
+| `THEMATRIX_STRESS_HOURS` | 8 | 1..=168 live soak duration |
+| `THEMATRIX_STRESS_SAMPLE_SECS` | 30 | 1..=3,600 seconds between resource samples |
+| `THEMATRIX_STRESS_RESTART_EVERY_SECS` | 1,800 | Restart interval; 0 disables periodic restarts |
+| `THEMATRIX_STRESS_MAX_RSS_GROWTH_MIB` | unset | Optional positive RSS growth allowance above the settled sample-5 baseline |
+| `THEMATRIX_STRESS_MAX_GROWTH_CONSECUTIVE_SAMPLES` | 5 | 1..=100 consecutive samples above the RSS allowance before failing |
+| `THEMATRIX_STRESS_DIR` | ./thematrix-stress-run | Directory for live peer state and output files |
+| `THEMATRIX_STRESS_OUTPUT` | milestones.csv under stress dir | Virtual milestone CSV |
+| `THEMATRIX_STRESS_REPORT` | milestones.md beside milestone CSV | Final Markdown report |
+| `THEMATRIX_STRESS_SOAK_OUTPUT` | live-soak.csv under stress dir | Per-sample live soak CSV |
 
-Start with the default 10 live nodes. Increase THEMATRIX_STRESS_LIVE_NODES gradually (for example 16, 32, then 64) after checking available RAM, CPU, disk, and file-descriptor headroom. These are independent Swarms in one OS process—not independent OS processes—and the virtual 10,000-peer tier must not be mistaken for 10,000 live sockets.
+The optional RSS ceiling is intentionally unset by default because acceptable memory depends on the node count, file size, allocator, kernel and host. Set it when you have a known machine/build baseline. It compares current RSS against the baseline captured after five samples and fails only after the configured number of consecutive over-limit samples. `VmHWM` is a high-water mark and is **not** used as a growth threshold.
 
-To run only a short one-hour smoke soak before an overnight run, set THEMATRIX_STRESS_HOURS=1. To avoid node restarts, set THEMATRIX_STRESS_RESTART_EVERY_SECS=0.
-
-## Output and interpretation
+## Output and memory measurements
 
 The runner writes:
 
-- milestones.csv: virtual 10/100/1,000/10,000 peer directory/topology metrics, page counts, response bytes, elapsed time, records per second, and host process resource measurements.
-- live-soak.csv: periodic live connection degree, inventory and seed counts, relay-directory record counts, healthy peer counts, transfer-state count, RSS, high-water RSS, open file descriptors, and CPU ticks.
-- milestones.md: a final report combining virtual milestones, live encrypted transfer throughput, identity-preserving restart, and overnight soak results.
-- live-peer-*/: per-node data directories, persisted libp2p identities, downloaded test data, and provider snapshots.
+- `milestones.csv`: virtual 10/100/1,000/10,000 peer directory/topology metrics and before/after host resources.
+- `live-soak.csv`: connection degree, inventory/seed/provider counts, relay reservation/circuit counters, transfer status row count, RSS and RSS growth, anonymous and file-backed RSS, virtual size, cgroup memory (when cgroup v2 is mounted), high-water RSS, open file descriptors, thread count, and process CPU ticks.
+- `milestones.md`: configuration, outcomes, and resource metric interpretation.
+- `live-peer-*/`: per-node data directories, persisted libp2p identities, downloaded test data, and provider snapshots.
 
-The live swarm is considered failed if a node's Peer ID changes after restart, the sparse overlay cannot be restored, encrypted transfer fails content verification, or any peer remains at zero connected neighbors for three consecutive sample windows. A temporary reduction below the target graph degree is recorded for analysis; an isolated sample is tolerated so brief connection transitions do not fail an otherwise healthy run.
+Resource counters are collected using count-only watch reads; the soak does not clone or sort the complete provider, room-inventory, seed, peer-health or transfer-status collections merely to count them. The 15/32 MiB payload buffer used for the initial transfer is dropped before the soak begins.
 
-Linux resource measurements come from /proc. RSS and high-water RSS describe the process hosting all live Swarms, not an isolated memory measurement per Swarm. Open FDs are process-wide. CPU ticks are raw user+system jiffies. Other operating systems report these /proc metrics as unavailable.
+On Linux, `VmRSS` is current process resident memory; `RssAnon` and `RssFile` help separate anonymous from file-backed resident pages; `VmSize` is virtual address space; `VmHWM` is the process high-water resident memory; `Threads` and `/proc/self/fd` indicate thread and descriptor counts. `memory.current` from cgroup v2 may include sibling processes in the same cgroup. CPU ticks are raw process user+system jiffies. These are **not direct heap-allocation measurements**. Use Heaptrack, Massif or another allocator profiler when RSS rises but the live collection counts remain flat.
 
-The live throughput result is loopback performance on the machine running the test. It is useful for comparing code changes on the same hardware/build, but it does not forecast Internet throughput, NAT traversal success, CGNAT behavior, or relay throughput. The virtual 10,000-peer milestone validates bounded directory processing and pagination, not 10,000 live nodes.
+The live swarm fails if a worker exits, a transfer fails content verification, a requested control-plane transition cannot recover, a node changes Peer ID after restart, or any peer remains at zero connected neighbours for three consecutive samples. A configured memory-growth allowance can also fail the soak.
+
+## What this test does not simulate
+
+The live stage deliberately starts offline DHT workers with synthetic signed room snapshots. It does not create a Matrix SDK session or a real homeserver. Therefore it does not test Matrix login, room E2EE encryption/decryption, invite/join flows, homeserver sync, Matrix media fallback, or the real Matrix-to-offline pause/resume workflow.
+
+All live listeners are loopback-only and external IP discovery/UPnP are disabled. This does not reproduce real WAN routes, CGNAT, NAT mapping behavior, firewall policy, packet loss, multi-homed routing, router UPnP firmware, Internet relay placement, or independent-host clock/network differences. TCP and QUIC are real libp2p transports here, but over loopback.
+
+The virtual 10,000-peer milestone validates directory size and pagination, not 10,000 live peers. The 256-node live stage has 256 independent Swarms in one process, not 256 OS processes or 256 physical devices. See [Stress failure diagnosis and patch guidance](stress-diagnostics.md) for evidence interpretation and known limitations.
 
 ## Safe operation
 
-Keep the machine on AC power, prevent automatic sleep, and monitor CPU, RAM, file descriptors, and disk consumption. Use a dedicated test directory; the runner does not log in to Matrix or use production room data, but it does open real local TCP/UDP listeners and creates persistent identities and encrypted test files. Preserve the CSV and Markdown outputs before deleting the stress directory.
+Keep the machine on AC power, prevent automatic sleep, and monitor CPU, RAM, file descriptors, disk and thermal headroom. Use a dedicated test directory; the runner does not log in to Matrix or use production room data, but it opens real local TCP/UDP listeners and creates persistent identities and encrypted test files. Preserve CSV and Markdown outputs before deleting the stress directory.
