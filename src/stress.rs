@@ -1806,6 +1806,14 @@ async fn run_forced_relay_circuit(
             .stress_peer_trust_level(relay_peer_id.clone()).await
             .map(|trust| format!("{trust:?}"))
             .unwrap_or_else(|error| format!("error:{error:#}"));
+        let client_reservation_state = nodes[client_index].handle
+            .stress_relay_reservation_state(relay_peer_id.clone()).await
+            .map(|state| format!("{state:?}"))
+            .unwrap_or_else(|error| format!("error:{error:#}"));
+        let receiver_reservation_state = nodes[receiver_index].handle
+            .stress_relay_reservation_state(relay_peer_id.clone()).await
+            .map(|state| format!("{state:?}"))
+            .unwrap_or_else(|error| format!("error:{error:#}"));
         let relay_trust_for_client = nodes[upstream_relay_index].handle
             .stress_peer_trust_level(client_peer_id.clone()).await
             .map(|trust| format!("{trust:?}"))
@@ -1815,7 +1823,7 @@ async fn run_forced_relay_circuit(
             .map(|trust| format!("{trust:?}"))
             .unwrap_or_else(|error| format!("error:{error:#}"));
         bail!(
-            "receiver failed to reconnect through the circuit-only address within 90s; client node={client_index} ({client_peer_id}) route={client_route:?} accepted_upstream_reservations={} dial_addresses={client_dial_state} links={client_links:?}, relay node={upstream_relay_index} ({relay_peer_id}) links={relay_links:?} server_enabled={} server_accepted_reservations={} active_circuits={} relay_trust={{client:{relay_trust_for_client},receiver:{relay_trust_for_receiver}}}, receiver node={receiver_index} ({receiver_peer_id}) route={receiver_route:?} dial_addresses={receiver_dial_state} trust_for_relay={receiver_trust_for_relay} links={receiver_links:?}",
+            "receiver failed to reconnect through the circuit-only address within 90s; client node={client_index} ({client_peer_id}) route={client_route:?} accepted_upstream_reservations={} selected_relay_reservation={client_reservation_state} dial_addresses={client_dial_state} links={client_links:?}, relay node={upstream_relay_index} ({relay_peer_id}) links={relay_links:?} server_enabled={} server_accepted_reservations={} active_circuits={} relay_trust={{client:{relay_trust_for_client},receiver:{relay_trust_for_receiver}}}, receiver node={receiver_index} ({receiver_peer_id}) route={receiver_route:?} selected_relay_reservation={receiver_reservation_state} dial_addresses={receiver_dial_state} trust_for_relay={receiver_trust_for_relay} links={receiver_links:?}",
             client_counts.private_worker_state.accepted_client_relay_reservations,
             nodes[upstream_relay_index].handle.is_relay_server_enabled(),
             relay_counts.relay_server_reservations,
