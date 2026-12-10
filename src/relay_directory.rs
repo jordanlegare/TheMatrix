@@ -403,13 +403,6 @@ fn json_response_without_fallback<T: Serialize>(status: u16, value: &T) -> Strin
     http_response(status, &body)
 }
 
-fn query_u64(path: &str, key: &str) -> Option<u64> {
-    path.split_once('?')?.1.split('&').find_map(|pair| {
-        let (name, value) = pair.split_once('=')?;
-        (name == key).then(|| value.parse::<u64>().ok()).flatten()
-    })
-}
-
 fn query_usize(path: &str, key: &str) -> Option<usize> {
     path.split_once('?')?.1.split('&').find_map(|pair| {
         let (name, value) = pair.split_once('=')?;
