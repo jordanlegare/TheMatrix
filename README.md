@@ -294,7 +294,7 @@ This is HTTP/1.1 carried inside a private libp2p protocol, not a conventional br
 
 ## Development and tests
 
-The repository's normal CI checks formatting, desktop and terminal compilation, unit tests, multi-process network integration, and Clippy. The long-running swarm stress workload is gated behind the opt-in `swarm-stress` Cargo feature and is not compiled or run by normal GitHub CI.
+The repository's normal CI checks formatting, desktop and terminal compilation, unit tests, multi-process network integration, and Clippy. The optional `swarm-stress` feature is compile-checked by GitHub CI, but the live swarm workload and overnight soak are **not run on GitHub Actions**. Run them locally; see [Large-swarm stress testing](docs/large-swarm-stress.md) and [Stress failure diagnosis](docs/stress-diagnostics.md).
 
 ```sh
 cargo fmt --all
