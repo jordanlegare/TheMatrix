@@ -665,6 +665,196 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
     result
 }
 
+async fn run_live_soak(
+    nodes: &mut [StressNode],
+    graph: &[HashSet<usize>],
+    settings: &Settings,
+) -> Result<String> {
+    if nodes.is_empty() || nodes.len() != graph.len() {
+        bail!("live soak requires a non-empty peer set and matching sparse topology");
+    }
+    if let Some(parent) = settings.soak_csv_output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut csv = BufWriter::new(File::create(&settings.soak_csv_output)
+        .with_context(|| format!("create live soak CSV {}", settings.soak_csv_output.display()))?);
+    writeln!(
+        csv,
+        "sample,elapsed_secs,event,node_count,total_connections,min_degree,average_degree,max_degree,inventory_entries,seeded_files,relay_directory_records,healthy_peers,transfer_status_rows,rss_mib,rss_high_water_mib,open_fds,cpu_ticks"
+    )?;
+    csv.flush()?;
+
+    let duration = Duration::from_secs(settings.soak_hours.saturating_mul(3_600));
+    let sample_interval = Duration::from_secs(settings.sample_secs);
+    let started = Instant::now();
+    let mut next_restart = if settings.restart_every_secs == 0 {
+        None
+    } else {
+        Some(Duration::from_secs(settings.restart_every_secs))
+    };
+    let mut sample = 0_u64;
+    let mut restarts = 0_u64;
+    let mut min_degree_seen = usize::MAX;
+    let mut degree_sum = 0_u128;
+    let mut degree_samples = 0_u128;
+    let mut zero_degree_samples = 0_u64;
+    let mut next_restart_index = 0usize;
+
+    println!(
+        "[OVERNIGHT SOAK] {} live Swarms for {} hours; sample every {}s; restart every {}s (0 disables)",
+        nodes.len(), settings.soak_hours, settings.sample_secs, settings.restart_every_secs,
+    );
+
+    while started.elapsed() < duration {
+        if let Some(restart_at) = next_restart
+            && started.elapsed() >= restart_at
+        {
+            let index = next_restart_index % nodes.len();
+            let previous_peer_id = nodes[index].handle.local_peer_id().to_owned();
+            let spec = NodeSpec {
+                index: nodes[index].index,
+                port: nodes[index].port,
+                data_dir: nodes[index].data_dir.clone(),
+                downloads_dir: nodes[index].downloads_dir.clone(),
+                transport: settings.transport.clone(),
+            };
+            println!(
+                "[OVERNIGHT SOAK] restarting node {} after {} seconds",
+                index, started.elapsed().as_secs(),
+            );
+            nodes[index].handle.shutdown().await
+                .with_context(|| format!("shutdown soak peer {index}"))?;
+            let restarted = start_node(spec).await
+                .with_context(|| format!("restart soak peer {index}"))?;
+            if restarted.handle.local_peer_id() != previous_peer_id {
+                bail!("soak peer {index} changed Peer ID across restart");
+            }
+            nodes[index] = restarted;
+            apply_signed_room_views(nodes, graph).await
+                .context("reapply signed sparse-room snapshot after soak restart")?;
+            wait_for_overlay(nodes, graph).await
+                .context("sparse overlay did not recover after soak restart")?;
+            restarts = restarts.saturating_add(1);
+            next_restart_index = next_restart_index.saturating_add(1);
+            next_restart = Some(restart_at + Duration::from_secs(settings.restart_every_secs));
+            writeln!(
+                csv,
+                "{},{},restart,{},{},,,,,,,,,,,,",
+                sample,
+                started.elapsed().as_secs(),
+                nodes.len(),
+                0,
+            )?;
+            csv.flush()?;
+        }
+
+        for node in nodes.iter() {
+            node.handle.refresh_room_seed_inventory().await
+                .with_context(|| format!("refresh live inventory from node {}", node.index))?;
+        }
+
+        let resources = ResourceSnapshot::capture();
+        let mut total_connections = 0usize;
+        let mut min_degree = usize::MAX;
+        let mut max_degree = 0usize;
+        let mut inventory_entries = 0usize;
+        let mut seeded_files = 0usize;
+        let mut relay_records = 0usize;
+        let mut healthy_peers = 0usize;
+        let mut transfer_rows = 0usize;
+        for (index, node) in nodes.iter().enumerate() {
+            let degree = node.handle.connected_peer_ids().len();
+            total_connections = total_connections.saturating_add(degree);
+            min_degree = min_degree.min(degree);
+            max_degree = max_degree.max(degree);
+            inventory_entries = inventory_entries.saturating_add(node.handle.room_seed_inventory().len());
+            seeded_files = seeded_files.saturating_add(node.handle.seeded_files().len());
+            relay_records = relay_records.saturating_add(node.handle.relay_directory_records().len());
+            healthy_peers = healthy_peers.saturating_add(
+                node.handle.peer_health().values()
+                    .filter(|health| health.status == dht::PeerHealthStatus::Healthy)
+                    .count(),
+            );
+            transfer_rows = transfer_rows.saturating_add(node.handle.transfer_status_snapshot().len());
+            if degree < graph[index].len() {
+                tracing::debug!(
+                    node = index,
+                    actual_degree = degree,
+                    expected_degree = graph[index].len(),
+                    "live soak observed a sparse-overlay degree reduction"
+                );
+            }
+        }
+        if min_degree == usize::MAX {
+            min_degree = 0;
+        }
+        if min_degree == 0 {
+            zero_degree_samples = zero_degree_samples.saturating_add(1);
+        }
+        min_degree_seen = min_degree_seen.min(min_degree);
+        degree_sum = degree_sum.saturating_add(total_connections as u128);
+        degree_samples = degree_samples.saturating_add(nodes.len() as u128);
+        sample = sample.saturating_add(1);
+        let elapsed = started.elapsed().as_secs();
+        writeln!(
+            csv,
+            "{sample},{elapsed},sample,{},{total_connections},{min_degree},{:.3},{max_degree},{inventory_entries},{seeded_files},{relay_records},{healthy_peers},{transfer_rows},{},{},{},{:?}",
+            nodes.len(),
+            total_connections as f64 / nodes.len() as f64,
+            resources.rss_mib.map(|value| format!("{value:.2}")).unwrap_or_default(),
+            resources.high_water_rss_mib.map(|value| format!("{value:.2}")).unwrap_or_default(),
+            resources.open_fds.map(|value| value.to_string()).unwrap_or_default(),
+            resources.cpu_ticks,
+        )?;
+        csv.flush()?;
+        if sample == 1 || sample % 10 == 0 {
+            println!(
+                "[OVERNIGHT SOAK] sample={sample} elapsed={}h{}m min_degree={min_degree} avg_degree={:.2} inventory={inventory_entries} seeded={seeded_files} relay_records={relay_records} rss_mib={}",
+                elapsed / 3600,
+                (elapsed % 3600) / 60,
+                total_connections as f64 / nodes.len() as f64,
+                resources.rss_mib.map(|value| format!("{value:.1}")).unwrap_or_else(|| "n/a".to_owned()),
+            );
+        }
+        let remaining = duration.saturating_sub(started.elapsed());
+        sleep(sample_interval.min(remaining)).await;
+    }
+
+    let average_degree = if degree_samples == 0 {
+        0.0
+    } else {
+        degree_sum as f64 / degree_samples as f64
+    };
+    if zero_degree_samples > 0 {
+        bail!(
+            "overnight soak observed {} sample(s) with a zero-degree peer; inspect {}",
+            zero_degree_samples,
+            settings.soak_csv_output.display(),
+        );
+    }
+    writeln!(
+        csv,
+        "{},{},complete,{},{},{:.3},,,,,,,,,,,",
+        sample,
+        started.elapsed().as_secs(),
+        nodes.len(),
+        min_degree_seen,
+        average_degree,
+    )?;
+    csv.flush()?;
+    Ok(format!(
+        "{}h, {} samples, {} controlled restarts, minimum per-node degree {}, mean per-node degree {:.2}; CSV {}",
+        settings.soak_hours,
+        sample,
+        restarts,
+        min_degree_seen,
+        average_degree,
+        settings.soak_csv_output.display(),
+    ))
+}
+
 fn report_text(metrics: &[MilestoneMetrics], live_summary: &str, settings: &Settings) -> String {
     let host_cpus = std::thread::available_parallelism().map(|count| count.get().to_string())
         .unwrap_or_else(|_| "unknown".to_owned());
