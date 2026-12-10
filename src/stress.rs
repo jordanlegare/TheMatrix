@@ -2231,11 +2231,12 @@ mod tests {
             (1, Some(make_progress(TransferPhase::Complete, 100)), 0),
             (2, None, 0),
             (7, Some(make_progress(TransferPhase::Transferring, 50)), 3),
+            (8, Some(make_progress(TransferPhase::Transferring, 20)), 2),
         ];
 
         assert_eq!(
             partial_in_flight_consumers(&candidates),
-            vec![(7, 50)],
+            vec![(7, 50), (8, 20)],
         );
         assert_eq!(
             partial_in_flight_consumers(&candidates[..2]),
