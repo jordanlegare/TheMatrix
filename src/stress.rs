@@ -622,10 +622,6 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
         let transfer_seconds = download_started.elapsed().as_secs_f64().max(0.001);
         let aggregate_mib = (finished.len() * size) as f64 / (1024.0 * 1024.0);
         let throughput = aggregate_mib / transfer_seconds;
-        let _ = nodes[0].handle.stop_seeding(transfer_id).await;
-        let _ = tokio::fs::remove_file(source).await;
-        let _ = tokio::fs::remove_file(snapshot).await;
-
         let restart_index = settings.live_nodes / 2;
         let stable_peer_id = nodes[restart_index].handle.local_peer_id().to_owned();
         let restart_spec = NodeSpec {
@@ -650,10 +646,17 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
             bail!("restarted peer recovered only {recovered_connections}/{min_degree} neighbor connections");
         }
 
+        let soak_summary = run_live_soak(&mut nodes, &graph, settings).await
+            .context("overnight live overlay/resource soak failed")?;
+        let _ = nodes[0].handle.stop_seeding(transfer_id.clone()).await;
+        let _ = tokio::fs::remove_file(source).await;
+        let _ = tokio::fs::remove_file(snapshot).await;
+
         Ok(format!(
-            "PASS: {} live libp2p nodes over {}; sparse overlay {} aggregate connections; {} encrypted transfers completed, {:.2} aggregate MiB/s; restarted peer {} retained Peer ID and recovered {}/{} neighbors.",
+            "PASS: {} live libp2p nodes over {}; sparse overlay {} aggregate connections; {} encrypted transfers completed, {:.2} aggregate MiB/s; restarted peer {} retained Peer ID and recovered {}/{} neighbors. Overnight soak: {}",
             nodes.len(), settings.transport.to_uppercase(), actual_connections,
             finished.len(), throughput, restart_index, recovered_connections, min_degree,
+            soak_summary,
         ))
     }.await;
 
@@ -836,10 +839,11 @@ async fn run_live_soak(
     }
     writeln!(
         csv,
-        "{},{},complete,{},{},{:.3},,,,,,,,,,,",
+        "{},{},complete,{},{},{},{:.3},,,,,,,,,,,",
         sample,
         started.elapsed().as_secs(),
         nodes.len(),
+        degree_sum,
         min_degree_seen,
         average_degree,
     )?;
@@ -859,9 +863,10 @@ fn report_text(metrics: &[MilestoneMetrics], live_summary: &str, settings: &Sett
     let host_cpus = std::thread::available_parallelism().map(|count| count.get().to_string())
         .unwrap_or_else(|_| "unknown".to_owned());
     let mut report = format!(
-        "# TheMatrix staged large-swarm stress report\n\n- Result: **PASS** — all four virtual swarm milestones and the live libp2p transfer/restart check passed.\n- OS/architecture: {}/{}\n- Available logical CPUs: {}\n- Live transport: {}\n- Live nodes: {}\n- Sparse fanout: {}\n- Test file size: {} MiB\n- Report generated (UTC epoch seconds): {}\n\n## Virtual scale milestones\n\nThe tiers represent virtual room members in the signed-directory and sparse-topology benchmark. They are not 10,000 simultaneous OS processes or live libp2p sockets. Each tier builds a connected sparse graph, builds the directory, and retrieves every record and tombstone through the production bounded HTTP pagination handler. Synthetic signatures are placeholders for serialization; actual signature verification is checked in the live-node phase.\n\n| Virtual peers | Edges | Degree min/avg/max | Records | Tombstones | Pages | Response MiB | Elapsed s | Records/s | RSS before→after MiB | RSS high-water MiB | Open FDs before→after | CPU ticks |\n|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+        "# TheMatrix staged large-swarm stress report\n\n- Result: **PASS** — all four virtual swarm milestones, live encrypted transfer/restart check, and configured overnight live soak passed.\n- OS/architecture: {}/{}\n- Available logical CPUs: {}\n- Live transport: {}\n- Live nodes: {}\n- Sparse fanout: {}\n- Test file size: {} MiB\n- Overnight soak duration: {} hours\n- Soak sample interval: {} seconds\n- Restart interval: {} seconds (0 disables)\n- Report generated (UTC epoch seconds): {}\n\n## Virtual scale milestones\n\nThe tiers represent virtual room members in the signed-directory and sparse-topology benchmark. They are not 10,000 simultaneous OS processes or live libp2p sockets. Each tier builds a connected sparse graph, builds the directory, and retrieves every record and tombstone through the production bounded HTTP pagination handler. Synthetic signatures are placeholders for serialization; actual signature verification is checked in the live-node phase.\n\n| Virtual peers | Edges | Degree min/avg/max | Records | Tombstones | Pages | Response MiB | Elapsed s | Records/s | RSS before→after MiB | RSS high-water MiB | Open FDs before→after | CPU ticks |\n|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
         env::consts::OS, env::consts::ARCH, host_cpus, settings.transport.to_uppercase(),
         settings.live_nodes, settings.fanout, settings.file_mib,
+        settings.soak_hours, settings.sample_secs, settings.restart_every_secs,
         SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
     );
     for item in metrics {
@@ -887,8 +892,8 @@ fn report_text(metrics: &[MilestoneMetrics], live_summary: &str, settings: &Sett
         ));
     }
     report.push_str(&format!(
-        "\n## Live libp2p validation\n\n{}\n\nThis stage runs separate production Swarm instances in one operating-system process and one Tokio runtime. The nodes have independent persistent identities, peer directories, listener ports and transfer state. The stage applies origin-signed peer announcements, uses room-scoped provider authorization, transfers a real encrypted v3 file to direct neighbors, verifies the downloaded bytes and digest, then restarts one node and verifies identity and neighbor recovery. It does not simulate a Matrix homeserver, room E2EE, or 10,000 separate processes or machines.\n\n## Outputs\n\n- Milestone CSV: {}\n- Human-readable report: {}\n- Per-node state: {}\n\n## Resource metric notes\n\nRSS and high-water RSS are process resident memory as reported by Linux /proc/self/status. Open descriptors are counted from /proc/self/fd. CPU ticks are the raw process user+system jiffies from /proc/self/stat (not converted to seconds because the kernel tick rate varies). On non-Linux platforms, /proc resource measurements are reported as unavailable. Memory deltas include allocator behavior and should be compared on the same machine/build. Loopback throughput is not an Internet or CGNAT performance forecast.\n",
-        live_summary, settings.csv_output.display(), settings.report_output.display(), settings.root.display(),
+        "\n## Live libp2p validation\n\n{}\n\nThis stage runs separate production Swarm instances in one operating-system process and one Tokio runtime. The nodes have independent persistent identities, peer directories, listener ports and transfer state. The stage applies origin-signed peer announcements, uses room-scoped provider authorization, transfers a real encrypted v3 file to direct neighbors, verifies the downloaded bytes and digest, then restarts one node and verifies identity and neighbor recovery. It does not simulate a Matrix homeserver, room E2EE, or 10,000 separate processes or machines.\n\n## Outputs\n\n- Milestone CSV: {}\n- Live overnight soak CSV: {}\n- Human-readable report: {}\n- Per-node state: {}\n\n## Resource metric notes\n\nRSS and high-water RSS are process resident memory as reported by Linux /proc/self/status. Open descriptors are counted from /proc/self/fd. CPU ticks are the raw process user+system jiffies from /proc/self/stat (not converted to seconds because the kernel tick rate varies). On non-Linux platforms, /proc resource measurements are reported as unavailable. Memory deltas include allocator behavior and should be compared on the same machine/build. Loopback throughput is not an Internet or CGNAT performance forecast.\n",
+        live_summary, settings.csv_output.display(), settings.soak_csv_output.display(), settings.report_output.display(), settings.root.display(),
     ));
     report
 }
@@ -914,7 +919,6 @@ pub async fn run() -> Result<()> {
         SCALE_MILESTONES, settings.live_nodes, settings.transport.to_uppercase());
 
     let mut milestones = Vec::with_capacity(SCALE_MILESTONES.len());
-    let mut live_summary = None;
     for peers in SCALE_MILESTONES {
         println!("\nStarting {}-peer directory/topology milestone...", peers);
         let metrics = benchmark_scale_milestone(peers, settings.fanout)
@@ -923,20 +927,14 @@ pub async fn run() -> Result<()> {
         csv_milestone(&mut csv, &metrics)?;
         milestones.push(metrics);
 
-        // Couple the first virtual tier to a real, independently identified
-        // libp2p swarm. After that validation passes, continue the virtual
-        // directory/topology stages without opening thousands of OS sockets.
-        if peers == 10 {
-            println!("\n[STRESS LIVE STAGE] 10-peer tier passed. Starting real libp2p inventory, encrypted transfer, and restart validation...");
-            let summary = run_live_network_test(&settings).await
-                .context("live libp2p overlay/transfer/restart validation failed at the 10-peer stage")?;
-            println!("\n[LIVE NETWORK: PASS] {summary}");
-            live_summary = Some(summary);
-        }
     }
 
-    println!("\n[STRESS MILESTONE: PASS] 10,000 virtual peers paginated and reconciled successfully. Building the final human-readable report.");
-    let live_summary = live_summary.context("the required live libp2p validation did not run")?;
+    println!("\n[STRESS MILESTONE: PASS] 10,000 virtual peers paginated and reconciled successfully.");
+    println!("\n[STRESS LIVE STAGE] Starting real libp2p inventory, encrypted transfer, restart recovery, and overnight soak...");
+    let live_summary = run_live_network_test(&settings).await
+        .context("live libp2p overlay/transfer/restart/overnight validation failed")?;
+    println!("\n[LIVE NETWORK + OVERNIGHT SOAK: PASS] {live_summary}");
+    println!("\n[STRESS] Building the final human-readable report.");
     let report = report_text(&milestones, &live_summary, &settings);
     fs::write(&settings.report_output, &report)
         .with_context(|| format!("write final stress report {}", settings.report_output.display()))?;
