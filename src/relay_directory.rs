@@ -532,21 +532,44 @@ pub async fn load_tombstones(path: &Path) -> Result<HashMap<String, RelayDirecto
         Ok(bytes) => {
             let mut records: Vec<RelayDirectoryTombstone> = serde_json::from_slice(&bytes)
                 .with_context(|| format!("decode relay-directory tombstones at {}", path.display()))?;
-            if records.len() > MAX_DIRECTORY_RECORDS {
-                records.sort_by_key(|record| record.sequence);
-                records.drain(..records.len() - MAX_DIRECTORY_RECORDS);
-            }
-            Ok(records.into_iter().map(|record| (record.peer_id.clone(), record)).collect())
+            let mut records = records.into_iter()
+                .map(|record| (record.peer_id.clone(), record))
+                .collect::<HashMap<_, _>>();
+            prune_tombstones(&mut records, unix_time_secs());
+            Ok(records)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
         Err(error) => Err(error).with_context(|| format!("read relay-directory tombstones at {}", path.display())),
     }
 }
 
+/// Prune expired withdrawals and retain only the newest bounded set in memory.
+/// The caller persists after pruning so memory and disk expose the same journal.
+pub fn prune_tombstones(
+    records: &mut HashMap<String, RelayDirectoryTombstone>,
+    now: u64,
+) {
+    records.retain(|_, record| record.expires_at > now);
+    if records.len() <= MAX_DIRECTORY_RECORDS {
+        return;
+    }
+    let mut oldest = records.iter()
+        .map(|(peer_id, record)| (peer_id.clone(), record.sequence))
+        .collect::<Vec<_>>();
+    oldest.sort_by_key(|(_, sequence)| *sequence);
+    let remove_count = records.len() - MAX_DIRECTORY_RECORDS;
+    for (peer_id, _) in oldest.into_iter().take(remove_count) {
+        records.remove(&peer_id);
+    }
+}
+
 /// Persist bounded tombstones atomically. Only signed origin withdrawals are
 /// stored; local Matrix membership revocations are enforced independently.
 pub async fn save_tombstones(path: &Path, records: &HashMap<String, RelayDirectoryTombstone>) -> Result<()> {
-    let mut values = records.values().cloned().collect::<Vec<_>>();
+    let mut values = records.values()
+        .filter(|record| record.expires_at > unix_time_secs())
+        .cloned()
+        .collect::<Vec<_>>();
     values.sort_by(|left, right| left.peer_id.cmp(&right.peer_id));
     if values.len() > MAX_DIRECTORY_RECORDS {
         values.drain(..values.len() - MAX_DIRECTORY_RECORDS);
