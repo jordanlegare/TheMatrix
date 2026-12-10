@@ -25,6 +25,8 @@ pub const PROTOCOL: &str = "/thematrix/relay-directory-http/1.0.0";
 pub const API_VERSION: u8 = 1;
 pub const MAX_DIRECTORY_RECORDS: usize = 16_384;
 pub const MAX_DIRECTORY_PAGE_SIZE: usize = 64;
+/// Older v1 directory peers send one unpaged response capped at 256 records.
+pub const LEGACY_DIRECTORY_SNAPSHOT_LIMIT: usize = 256;
 pub const MAX_SIGNED_ANNOUNCEMENT_BYTES: usize = 16 * 1024;
 const MAX_HTTP_REQUEST_BYTES: usize = 32 * 1024;
 const MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
