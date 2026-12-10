@@ -701,6 +701,9 @@ async fn live_seed_inventory_diagnostics(
             .map(|trust| format!("{trust:?}"))
             .unwrap_or_else(|error| format!("error:{error:#}"));
         let counts = node.handle.stress_resource_counts();
+        let provider_inventory_state = node.handle.stress_seed_inventory_peer_state(provider_id.to_owned()).await
+            .map(|state| format!("{state:?}"))
+            .unwrap_or_else(|error| format!("error:{error:#}"));
         let inventory_rows = node.handle.room_seed_inventory().into_iter()
             .filter(|entry| entry.offer.sha256 == digest)
             .map(|entry| format!(
@@ -711,7 +714,7 @@ async fn live_seed_inventory_diagnostics(
             .collect::<Vec<_>>();
 
         consumer_states.push(format!(
-            "peer={index} peer_id={} connected_to_provider={connected} active_room={consumer_room:?} consumer_trust_for_provider={consumer_trust} provider_trust_for_consumer={provider_trust} active_room_members={} room_inventory_entries={} pending_inventory_requests={} matching_digest_rows={inventory_rows:?} worker_error={:?}",
+            "peer={index} peer_id={} connected_to_provider={connected} active_room={consumer_room:?} consumer_trust_for_provider={consumer_trust} provider_trust_for_consumer={provider_trust} active_room_members={} room_inventory_entries={} pending_inventory_requests={} provider_inventory_state={provider_inventory_state} matching_digest_rows={inventory_rows:?} worker_error={:?}",
             node.handle.local_peer_id(),
             counts.private_worker_state.active_room_members,
             counts.room_seed_inventory_entries,
