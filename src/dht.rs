@@ -1098,8 +1098,9 @@ impl DhtHandle {
     }
 
     /// Pin one peer to an exact set of addresses for the forced-circuit fixture.
-    /// Passing None restores the currently signed room-address set. This hook is
-    /// stress-only and does not alter production address-selection policy.
+    /// An empty set suppresses outbound dialing to that peer; None restores the
+    /// currently signed room-address set. This hook is stress-only and does not
+    /// alter production address-selection policy.
     #[cfg(feature = "swarm-stress")]
     pub async fn stress_set_peer_dial_addresses(
         &self,
@@ -1109,9 +1110,6 @@ impl DhtHandle {
         let target = peer_id.parse::<libp2p::PeerId>()
             .context("invalid Peer ID while pinning a stress dial route")?;
         let parsed = addresses.map(|addresses| -> Result<Vec<Multiaddr>> {
-            if addresses.is_empty() {
-                bail!("a forced stress dial route must contain at least one address");
-            }
             let mut parsed = Vec::with_capacity(addresses.len());
             for address in addresses {
                 let (transport, address_peer) = split_peer_address(&address)
@@ -11135,6 +11133,9 @@ mod tests {
 
         assert!(stress_forced_route_allows_address(&circuit, Some(&allowed)));
         assert!(!stress_forced_route_allows_address(&direct, Some(&allowed)));
+        let no_outbound_routes = Vec::new();
+        assert!(!stress_forced_route_allows_address(&direct, Some(&no_outbound_routes)));
+        assert!(!stress_forced_route_allows_address(&circuit, Some(&no_outbound_routes)));
         assert!(stress_forced_route_allows_address(&direct, None));
     }
 
