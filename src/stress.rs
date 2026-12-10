@@ -948,14 +948,14 @@ fn has_partial_in_flight_progress(
         && pending_requests > 0
 }
 
-fn select_partial_in_flight_consumer(
+fn partial_in_flight_consumers(
     candidates: &[(usize, Option<transfer::TransferProgress>, usize)],
-) -> Option<(usize, u64)> {
-    candidates.iter().find_map(|(index, progress, pending_requests)| {
+) -> Vec<(usize, u64)> {
+    candidates.iter().filter_map(|(index, progress, pending_requests)| {
         let progress = progress.as_ref()?;
         has_partial_in_flight_progress(progress, *pending_requests)
             .then_some((*index, progress.completed_bytes))
-    })
+    }).collect()
 }
 
 fn repeated_cycle_diagnostics(
@@ -1132,7 +1132,7 @@ async fn run_repeated_transfer_cycle(
                     candidates.push((*index, progress, state.pending_file_requests));
                 }
 
-                for (index, verified_bytes) in select_partial_in_flight_consumer(&candidates).into_iter() {
+                for (index, verified_bytes) in partial_in_flight_consumers(&candidates) {
                     let cancelled = nodes[index].handle.cancel_download(transfer_id.clone()).await
                         .context("cancel repeated-cycle transfer at partial-progress checkpoint")?;
                     if cancelled {
@@ -2234,12 +2234,12 @@ mod tests {
         ];
 
         assert_eq!(
-            select_partial_in_flight_consumer(&candidates),
-            Some((7, 50)),
+            partial_in_flight_consumers(&candidates),
+            vec![(7, 50)],
         );
         assert_eq!(
-            select_partial_in_flight_consumer(&candidates[..2]),
-            None,
+            partial_in_flight_consumers(&candidates[..2]),
+            Vec::<(usize, u64)>::new(),
         );
     }
 
