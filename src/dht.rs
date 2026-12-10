@@ -62,6 +62,11 @@ const MAX_PROVIDER_DISCOVERY_QUERIES: usize = 32;
 // Keep a bounded room/bootstrap working set warm; excess idle provider
 // connections expire after the ten-minute swarm idle timeout.
 const P2P_IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+// libp2p 0.56 defaults to 128 concurrently negotiating inbound substreams per
+// connection. Streams over that limit are reset before NetworkBehaviours (and
+// request-response diagnostics) can observe them. Keep the Swarm-level limit
+// aligned with the 512-stream inventory budget while retaining a hard bound.
+const P2P_MAX_NEGOTIATING_INBOUND_STREAMS: usize = 512;
 const P2P_PING_INTERVAL: Duration = Duration::from_secs(15);
 const P2P_PING_TIMEOUT: Duration = Duration::from_secs(20);
 // Older builds use libp2p's default 10-second idle timeout. Identify Push opens
@@ -3485,7 +3490,9 @@ async fn run_node(
             }
         })?
         .with_swarm_config(|config| {
-            config.with_idle_connection_timeout(P2P_IDLE_CONNECTION_TIMEOUT)
+            config
+                .with_idle_connection_timeout(P2P_IDLE_CONNECTION_TIMEOUT)
+                .with_max_negotiating_inbound_streams(P2P_MAX_NEGOTIATING_INBOUND_STREAMS)
         })
         .build();
 
