@@ -3939,6 +3939,7 @@ async fn run_node(
                         &active_room_peer_ids,
                         &bootstrap_addresses,
                         &mut RoomSeedInventoryProbeQueue {
+                            allow_nonpreferred: false,
                             queue: &mut queued_seed_inventory_peers,
                             queued: &mut queued_seed_inventory_peer_ids,
                             probing: &mut inventory_probe_peer_ids,
@@ -4303,8 +4304,8 @@ async fn run_node(
                     &mut pending_seed_inventory_requests,
                     &mut refreshing_seed_inventory_peers,
                     &mut last_seed_inventory_refresh,
-                    false,
                     &mut RoomSeedInventoryProbeQueue {
+                        allow_nonpreferred: false,
                         queue: &mut queued_seed_inventory_peers,
                         queued: &mut queued_seed_inventory_peer_ids,
                         probing: &mut inventory_probe_peer_ids,
@@ -5119,8 +5120,8 @@ async fn run_node(
                             &mut pending_seed_inventory_requests,
                             &mut refreshing_seed_inventory_peers,
                             &mut last_seed_inventory_refresh,
-                            true,
                             &mut RoomSeedInventoryProbeQueue {
+                                allow_nonpreferred: true,
                                 queue: &mut queued_seed_inventory_peers,
                                 queued: &mut queued_seed_inventory_peer_ids,
                                 probing: &mut inventory_probe_peer_ids,
@@ -5204,6 +5205,7 @@ async fn run_node(
                                 &active_room_peer_ids,
                                 &bootstrap_addresses,
                                 &mut RoomSeedInventoryProbeQueue {
+                                    allow_nonpreferred: false,
                                     queue: &mut queued_seed_inventory_peers,
                                     queued: &mut queued_seed_inventory_peer_ids,
                                     probing: &mut inventory_probe_peer_ids,
@@ -5963,8 +5965,8 @@ async fn run_node(
                                         &mut pending_seed_inventory_requests,
                                         &mut refreshing_seed_inventory_peers,
                                         &mut last_seed_inventory_refresh,
-                                        false,
                                         &mut RoomSeedInventoryProbeQueue {
+                                            allow_nonpreferred: false,
                                             queue: &mut queued_seed_inventory_peers,
                                             queued: &mut queued_seed_inventory_peer_ids,
                                             probing: &mut inventory_probe_peer_ids,
@@ -6360,8 +6362,8 @@ async fn run_node(
                                     &mut pending_seed_inventory_requests,
                                     &mut refreshing_seed_inventory_peers,
                                     &mut last_seed_inventory_refresh,
-                                    false,
                                     &mut RoomSeedInventoryProbeQueue {
+                                        allow_nonpreferred: false,
                                         queue: &mut queued_seed_inventory_peers,
                                         queued: &mut queued_seed_inventory_peer_ids,
                                         probing: &mut inventory_probe_peer_ids,
@@ -6496,8 +6498,8 @@ async fn run_node(
                                                     &mut pending_seed_inventory_requests,
                                                     &mut refreshing_seed_inventory_peers,
                                                     &mut last_seed_inventory_refresh,
-                                                    false,
                                                     &mut RoomSeedInventoryProbeQueue {
+                                                        allow_nonpreferred: false,
                                                         queue: &mut queued_seed_inventory_peers,
                                                         queued: &mut queued_seed_inventory_peer_ids,
                                                         probing: &mut inventory_probe_peer_ids,
@@ -7373,6 +7375,7 @@ async fn run_node(
                             &active_room_peer_ids,
                             &bootstrap_addresses,
                             &mut RoomSeedInventoryProbeQueue {
+                                allow_nonpreferred: false,
                                 queue: &mut queued_seed_inventory_peers,
                                 queued: &mut queued_seed_inventory_peer_ids,
                                 probing: &mut inventory_probe_peer_ids,
@@ -7509,6 +7512,7 @@ async fn run_node(
                                 &active_room_peer_ids,
                                 &bootstrap_addresses,
                                 &mut RoomSeedInventoryProbeQueue {
+                                    allow_nonpreferred: false,
                                     queue: &mut queued_seed_inventory_peers,
                                     queued: &mut queued_seed_inventory_peer_ids,
                                     probing: &mut inventory_probe_peer_ids,
@@ -9093,6 +9097,7 @@ async fn run_node(
                                                 &active_room_peer_ids,
                                                 &bootstrap_addresses,
                                                 &mut RoomSeedInventoryProbeQueue {
+                                                    allow_nonpreferred: false,
                                                     queue: &mut queued_seed_inventory_peers,
                                                     queued: &mut queued_seed_inventory_peer_ids,
                                                     probing: &mut inventory_probe_peer_ids,
@@ -9125,6 +9130,7 @@ async fn run_node(
                                             &active_room_peer_ids,
                                             &bootstrap_addresses,
                                             &mut RoomSeedInventoryProbeQueue {
+                                                allow_nonpreferred: false,
                                                 queue: &mut queued_seed_inventory_peers,
                                                 queued: &mut queued_seed_inventory_peer_ids,
                                                 probing: &mut inventory_probe_peer_ids,
@@ -9177,6 +9183,7 @@ async fn run_node(
                                 &active_room_peer_ids,
                                 &bootstrap_addresses,
                                 &mut RoomSeedInventoryProbeQueue {
+                                    allow_nonpreferred: false,
                                     queue: &mut queued_seed_inventory_peers,
                                     queued: &mut queued_seed_inventory_peer_ids,
                                     probing: &mut inventory_probe_peer_ids,
@@ -11427,6 +11434,7 @@ struct RoomSeedInventoryProbeQueue<'a> {
     queued: &'a mut HashSet<libp2p::PeerId>,
     probing: &'a mut HashSet<libp2p::PeerId>,
     dialing: &'a mut HashSet<libp2p::PeerId>,
+    allow_nonpreferred: bool,
 }
 
 fn schedule_room_seed_inventory_refresh(
@@ -11436,7 +11444,6 @@ fn schedule_room_seed_inventory_refresh(
     pending: &mut HashMap<request_response::OutboundRequestId, (libp2p::PeerId, u32)>,
     refreshing: &mut HashSet<libp2p::PeerId>,
     last_refreshed: &mut HashMap<libp2p::PeerId, Instant>,
-    allow_nonpreferred: bool,
     probe_queue: &mut RoomSeedInventoryProbeQueue<'_>,
 ) {
     last_refreshed.retain(|peer_id, _| active_room_peer_ids.contains(peer_id));
@@ -11449,7 +11456,7 @@ fn schedule_room_seed_inventory_refresh(
             continue;
         }
         if swarm.is_connected(&peer_id) {
-            request_room_seed_inventory(swarm, peer_id, pending, refreshing, last_refreshed, allow_nonpreferred);
+            request_room_seed_inventory(swarm, peer_id, pending, refreshing, last_refreshed, probe_queue.allow_nonpreferred);
         } else if !refreshing.contains(&peer_id)
             && !probe_queue.probing.contains(&peer_id)
             && !probe_queue.dialing.contains(&peer_id)
