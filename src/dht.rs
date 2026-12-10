@@ -7197,8 +7197,12 @@ async fn run_node(
                                     let previous_revision = active_room_announcements.get(&origin_peer_id)
                                         .map(announcement_revision)
                                         .unwrap_or(0);
+                                    let previous_tombstone_revision = relay_directory_tombstones
+                                        .get(&tombstone.peer_id)
+                                        .map(|current| current.sequence)
+                                        .unwrap_or(0);
                                     if !exact_tombstone || !locally_bound_owner
-                                        || tombstone.sequence <= previous_revision
+                                        || tombstone.sequence <= previous_revision.max(previous_tombstone_revision)
                                         || peer_directory.is_blocked(&tombstone.peer_id)
                                     {
                                         rejected += 1;
