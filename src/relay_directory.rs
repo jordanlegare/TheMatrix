@@ -151,6 +151,7 @@ pub struct RelayDirectoryRecord {
     pub issued_at: u64,
     pub expires_at: u64,
     /// Origin-signed epoch-nanosecond revision; zero denotes a legacy v1 announcement.
+    #[serde(default)]
     pub sequence: u64,
     pub addresses: Vec<String>,
     pub relay_load: Option<RelayLoad>,
@@ -163,11 +164,16 @@ pub struct RelayDirectorySnapshot {
     /// Highest durable origin revision included in this snapshot.
     pub revision: u64,
     pub generated_at: u64,
+    #[serde(default)]
     pub total_records: usize,
+    #[serde(default)]
     pub total_tombstones: usize,
+    #[serde(default)]
     pub next_cursor: Option<usize>,
+    #[serde(default)]
     pub next_tombstone_cursor: Option<usize>,
     pub records: Vec<RelayDirectoryRecord>,
+    #[serde(default)]
     pub tombstones: Vec<RelayDirectoryTombstone>,
 }
 
