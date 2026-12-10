@@ -646,8 +646,13 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
             bail!("restarted peer recovered only {recovered_connections}/{min_degree} neighbor connections");
         }
 
-        let soak_summary = run_live_soak(&mut nodes, &graph, settings).await
-            .context("overnight live overlay/resource soak failed")?;
+        let soak_summary = run_live_soak(
+            &mut nodes,
+            &graph,
+            settings,
+            &transfer_id,
+            &provider_id,
+        ).await.context("overnight live overlay/resource soak failed")?;
         let _ = nodes[0].handle.stop_seeding(transfer_id.clone()).await;
         let _ = tokio::fs::remove_file(source).await;
         let _ = tokio::fs::remove_file(snapshot).await;
@@ -672,6 +677,8 @@ async fn run_live_soak(
     nodes: &mut [StressNode],
     graph: &[HashSet<usize>],
     settings: &Settings,
+    expected_seed_transfer_id: &str,
+    expected_seed_peer_id: &str,
 ) -> Result<String> {
     if nodes.is_empty() || nodes.len() != graph.len() {
         bail!("live soak requires a non-empty peer set and matching sparse topology");
@@ -741,6 +748,37 @@ async fn run_live_soak(
                 .context("reapply signed sparse-room snapshot after soak restart")?;
             wait_for_overlay(nodes, graph).await
                 .context("sparse overlay did not recover after soak restart")?;
+            if index == 0 {
+                // The original provider must restore the durable encrypted seed
+                // catalogue, not merely its peer identity and network routes.
+                timeout(Duration::from_secs(30), async {
+                    loop {
+                        let restored = nodes[0].handle.seeded_files().iter()
+                            .any(|file| file.transfer_id == expected_seed_transfer_id);
+                        if restored { break; }
+                        sleep(Duration::from_millis(200)).await;
+                    }
+                }).await.context("original seeder did not restore its completed-file seed after restart")?;
+                if nodes[0].handle.local_peer_id() != expected_seed_peer_id {
+                    bail!("original seeder changed Peer ID while restoring its durable seed");
+                }
+                for node in nodes.iter().skip(1) {
+                    node.handle.refresh_room_seed_inventory().await
+                        .context("refresh room inventory after original seeder restart")?;
+                }
+                timeout(Duration::from_secs(30), async {
+                    loop {
+                        let visible_everywhere = nodes.iter().skip(1).all(|node| {
+                            node.handle.room_seed_inventory().iter().any(|entry| {
+                                entry.offer.transfer_id == expected_seed_transfer_id
+                                    && entry.provider_peer_ids.iter().any(|peer| peer == expected_seed_peer_id)
+                            })
+                        });
+                        if visible_everywhere { break; }
+                        sleep(Duration::from_millis(250)).await;
+                    }
+                }).await.context("restored seeder did not reappear in all neighboring live inventories")?;
+            }
             restarts = restarts.saturating_add(1);
             next_restart_index = next_restart_index.saturating_add(1);
             next_restart = Some(restart_at + Duration::from_secs(settings.restart_every_secs));
