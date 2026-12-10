@@ -415,6 +415,7 @@ pub struct StressWorkerStateCounts {
     pub fallback_sends_inflight: usize,
     pub fallback_sends_queued: usize,
     pub relay_reservation_listeners: usize,
+    pub accepted_client_relay_reservations: usize,
     pub dialing_peers: usize,
     pub active_room_members: usize,
 }
@@ -3615,6 +3616,7 @@ async fn run_node(
                         fallback_sends_inflight: fallback_inflight.len(),
                         fallback_sends_queued: pending_fallback_sends.len(),
                         relay_reservation_listeners: relay_reservation_listeners.len(),
+                        accepted_client_relay_reservations: accepted_relay_reservations.len(),
                         dialing_peers: dialing_peer_ids.len(),
                         active_room_members: active_room_peer_ids.len(),
                     });
