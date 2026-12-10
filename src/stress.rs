@@ -1730,10 +1730,39 @@ async fn run_forced_relay_circuit(
         );
     }
 
-    // Closing the existing direct link now leaves no bootstrap or Kademlia
-    // address that can bypass the pinned relay circuit.
-    nodes[receiver_index].handle.stress_disconnect_peer(client_peer_id.clone()).await
-        .context("close direct endpoint connection before relay-only redial")?;
+    // Close both sides after the pins are installed. Closing only the receiver
+    // side leaves room for the client to preserve or recreate its direct route
+    // through another room-dial path. The DHT stress hook makes disconnect
+    // idempotent so the two workers can race their close notifications safely.
+    let (receiver_disconnect, client_disconnect) = tokio::join!(
+        nodes[receiver_index].handle.stress_disconnect_peer(client_peer_id.clone()),
+        nodes[client_index].handle.stress_disconnect_peer(receiver_peer_id.clone()),
+    );
+    receiver_disconnect.context("close receiver-side endpoint connection before relay-only redial")?;
+    client_disconnect.context("close client-side endpoint connection before relay-only redial")?;
+
+    // Do not begin accepting a relayed result while an old direct path is still
+    // preferred in the connection metadata. The two room-routing peers must
+    // first report no direct route (or an already-established relay route).
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let receiver_route = nodes[receiver_index].handle.peer_connection_details()
+                .get(&client_peer_id).copied();
+            let client_route = nodes[client_index].handle.peer_connection_details()
+                .get(&receiver_peer_id).copied();
+            let receiver_direct = receiver_route.is_some_and(|(is_relayed, _)| !is_relayed);
+            let client_direct = client_route.is_some_and(|(is_relayed, _)| !is_relayed);
+            if !receiver_direct && !client_direct {
+                return Ok(());
+            }
+            for index in [client_index, receiver_index] {
+                if let Some(error) = nodes[index].handle.worker_error() {
+                    bail!("relay endpoint worker {index} stopped while closing the direct route: {error}");
+                }
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    }).await.context("direct endpoint route remained active after bidirectional stress disconnect")??;
 
     let reconnect = timeout(Duration::from_secs(90), async {
         loop {
