@@ -7461,9 +7461,9 @@ async fn run_node(
                                 // relay in the offline cached topology.
                                 if remote_supports_relay {
                                     if let Some(relay_base) = identified_relay_base.clone()
-                                        .or_else(|| relay_addresses.get(&peer_id).cloned().and_then(|mut address| {
+                                        .or_else(|| relay_addresses.get(&peer_id).cloned().map(|mut address| {
                                             let _ = address.pop();
-                                            Some(address)
+                                            address
                                         }))
                                         .or_else(|| bootstrap_addresses.get(&peer_id)
                                             .and_then(|addresses| addresses.iter().find(|address| !is_relay_circuit_address(address)))
