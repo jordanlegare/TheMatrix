@@ -45,6 +45,7 @@ struct NodeSpec {
     data_dir: PathBuf,
     downloads_dir: PathBuf,
     transport: String,
+    relay_server: bool,
 }
 
 struct StressNode {
@@ -53,6 +54,7 @@ struct StressNode {
     address: String,
     data_dir: PathBuf,
     downloads_dir: PathBuf,
+    relay_server: bool,
     handle: DhtHandle,
 }
 
@@ -62,6 +64,11 @@ struct Settings {
     transport: String,
     transfer_clients: usize,
     file_mib: usize,
+    relay_nodes: usize,
+    transfer_cycles: usize,
+    activity_interval_secs: u64,
+    max_rss_growth_mib: Option<f64>,
+    max_growth_consecutive_samples: usize,
     soak_hours: u64,
     sample_secs: u64,
     restart_every_secs: u64,
@@ -78,6 +85,22 @@ impl Settings {
         let transport = env::var("THEMATRIX_STRESS_TRANSPORT").unwrap_or_else(|_| "tcp".to_owned());
         let transfer_clients = number("THEMATRIX_STRESS_TRANSFER_CLIENTS", 3usize)?;
         let file_mib = number("THEMATRIX_STRESS_FILE_MIB", 1usize)?;
+        let relay_nodes = number("THEMATRIX_STRESS_RELAY_NODES", 2usize)?;
+        let transfer_cycles = number("THEMATRIX_STRESS_TRANSFER_CYCLES", 5usize)?;
+        let activity_interval_secs = number("THEMATRIX_STRESS_ACTIVITY_INTERVAL_SECS", 900_u64)?;
+        let max_rss_growth_mib = match env::var("THEMATRIX_STRESS_MAX_RSS_GROWTH_MIB") {
+            Ok(value) => {
+                let parsed = value.parse::<f64>()
+                    .map_err(|_| anyhow::anyhow!("THEMATRIX_STRESS_MAX_RSS_GROWTH_MIB has invalid numeric value {value:?}"))?;
+                if !parsed.is_finite() || parsed <= 0.0 {
+                    bail!("THEMATRIX_STRESS_MAX_RSS_GROWTH_MIB must be a finite positive number when set");
+                }
+                Some(parsed)
+            }
+            Err(env::VarError::NotPresent) => None,
+            Err(error) => return Err(error.into()),
+        };
+        let max_growth_consecutive_samples = number("THEMATRIX_STRESS_MAX_GROWTH_CONSECUTIVE_SAMPLES", 5usize)?;
         let soak_hours = number("THEMATRIX_STRESS_HOURS", 8_u64)?;
         let sample_secs = number("THEMATRIX_STRESS_SAMPLE_SECS", 30_u64)?;
         let restart_every_secs = number("THEMATRIX_STRESS_RESTART_EVERY_SECS", 1_800_u64)?;
@@ -105,6 +128,15 @@ impl Settings {
         if file_mib == 0 || file_mib > 32 {
             bail!("THEMATRIX_STRESS_FILE_MIB must be between 1 and 32");
         }
+        if relay_nodes >= live_nodes {
+            bail!("THEMATRIX_STRESS_RELAY_NODES must be less than live-node count (0 disables relay-server roles)");
+        }
+        if transfer_cycles == 0 || transfer_cycles > 1_000 {
+            bail!("THEMATRIX_STRESS_TRANSFER_CYCLES must be between 1 and 1000");
+        }
+        if max_growth_consecutive_samples == 0 || max_growth_consecutive_samples > 100 {
+            bail!("THEMATRIX_STRESS_MAX_GROWTH_CONSECUTIVE_SAMPLES must be between 1 and 100");
+        }
         if !(1..=168).contains(&soak_hours) {
             bail!("THEMATRIX_STRESS_HOURS must be between 1 and 168");
         }
@@ -113,6 +145,8 @@ impl Settings {
         }
         Ok(Self {
             live_nodes, fanout, transport, transfer_clients, file_mib,
+            relay_nodes, transfer_cycles, activity_interval_secs,
+            max_rss_growth_mib, max_growth_consecutive_samples,
             soak_hours, sample_secs, restart_every_secs, root,
             csv_output, report_output, soak_csv_output,
         })
@@ -129,8 +163,13 @@ fn number<T: std::str::FromStr>(name: &str, default: T) -> Result<T> {
 #[derive(Debug, Clone, Copy, Default)]
 struct ResourceSnapshot {
     rss_mib: Option<f64>,
+    anonymous_rss_mib: Option<f64>,
+    file_rss_mib: Option<f64>,
+    virtual_size_mib: Option<f64>,
+    cgroup_memory_mib: Option<f64>,
     high_water_rss_mib: Option<f64>,
     open_fds: Option<usize>,
+    threads: Option<usize>,
     cpu_ticks: Option<u64>,
 }
 
@@ -146,6 +185,11 @@ impl ResourceSnapshot {
                 })?;
                 Some(value as f64 / 1024.0)
             };
+            let field_usize = |name: &str| -> Option<usize> {
+                status.as_ref()?.lines().find_map(|line| {
+                    line.strip_prefix(name)?.split_whitespace().next()?.parse::<usize>().ok()
+                })
+            };
             let open_fds = fs::read_dir("/proc/self/fd").ok()
                 .map(|entries| entries.filter_map(std::result::Result::ok).count());
             let cpu_ticks = fs::read_to_string("/proc/self/stat").ok().and_then(|stat| {
@@ -154,10 +198,20 @@ impl ResourceSnapshot {
                 let system = fields.get(12)?.parse::<u64>().ok()?;
                 Some(user.saturating_add(system))
             });
+            // cgroup v2 includes sibling processes in the same cgroup, if any.
+            // It is contextual telemetry, not a per-process heap measurement.
+            let cgroup_memory_mib = fs::read_to_string("/sys/fs/cgroup/memory.current").ok()
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .map(|bytes| bytes as f64 / (1024.0 * 1024.0));
             Self {
                 rss_mib: field_mib("VmRSS:"),
+                anonymous_rss_mib: field_mib("RssAnon:"),
+                file_rss_mib: field_mib("RssFile:"),
+                virtual_size_mib: field_mib("VmSize:"),
+                cgroup_memory_mib,
                 high_water_rss_mib: field_mib("VmHWM:"),
                 open_fds,
+                threads: field_usize("Threads:"),
                 cpu_ticks,
             }
         }
@@ -410,7 +464,7 @@ async fn start_node(
     fs::create_dir_all(&spec.data_dir)?;
     fs::create_dir_all(&spec.downloads_dir)?;
     let handle = dht::start_stress_offline_with_downloads_dir(
-        spec.port, spec.data_dir.clone(), spec.downloads_dir.clone(), listener_reservation,
+        spec.port, spec.data_dir.clone(), spec.downloads_dir.clone(), spec.relay_server, listener_reservation,
     ).await.with_context(|| format!("start live stress node {}", spec.index))?;
     let peer_id = handle.local_peer_id().to_owned();
     let address = if spec.transport == "quic" {
@@ -424,6 +478,7 @@ async fn start_node(
         address,
         data_dir: spec.data_dir,
         downloads_dir: spec.downloads_dir,
+        relay_server: spec.relay_server,
         handle,
     })
 }
@@ -476,7 +531,7 @@ async fn apply_signed_room_views(nodes: &[StressNode], graph: &[HashSet<usize>])
     for node in nodes {
         let user_id = format!("@thematrix-stress-{}:example.org", node.index);
         let announcement = dht::stress_create_signed_room_announcement(
-            &node.data_dir, &user_id, vec![node.address.clone()],
+            &node.data_dir, &user_id, vec![node.address.clone()], node.relay_server,
         ).await.with_context(|| format!("create signed room announcement for live peer {}", node.index))?;
         if announcement.peer_id != node.handle.local_peer_id() {
             bail!("stress announcement identity does not match live node {}", node.index);
@@ -609,6 +664,7 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
                     data_dir: settings.root.join(format!("live-peer-{index:04}/data")),
                     downloads_dir: settings.root.join(format!("live-peer-{index:04}/downloads")),
                     transport: settings.transport.clone(),
+                    relay_server: index < settings.relay_nodes,
                 },
                 reservation,
             ));
@@ -754,6 +810,7 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
             data_dir: nodes[restart_index].data_dir.clone(),
             downloads_dir: nodes[restart_index].downloads_dir.clone(),
             transport: settings.transport.clone(),
+            relay_server: nodes[restart_index].relay_server,
         };
         nodes[restart_index].handle.shutdown().await
             .context("stop live stress peer for persistence/restart test")?;
@@ -855,6 +912,7 @@ async fn run_live_soak(
                 data_dir: nodes[index].data_dir.clone(),
                 downloads_dir: nodes[index].downloads_dir.clone(),
                 transport: settings.transport.clone(),
+                relay_server: nodes[index].relay_server,
             };
             println!(
                 "[OVERNIGHT SOAK] restarting node {} after {} seconds",
