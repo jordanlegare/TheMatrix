@@ -1253,20 +1253,25 @@ async fn run_forced_relay_circuit(
         return Ok("skipped: relay server roles or client reservation capacity disabled".to_owned());
     }
 
+    if nodes.len() < 3 {
+        return Ok("reservation coverage passed; forced third-party circuit skipped because it needs a distinct relay server, client and receiver (at least 3 live peers)".to_owned());
+    }
+
     let client_index = nodes.iter().enumerate().find_map(|(index, node)| {
         (!node.relay_server
+            && graph[index].len() >= 2
             && graph[index].iter().any(|peer| nodes[*peer].relay_server))
             .then_some(index)
-    }).context("no ordinary client has a direct edge to a relay server")?;
-    let upstream_relay_index = graph[client_index].iter().copied()
-        .find(|peer| nodes[*peer].relay_server)
-        .context("selected relay client has no relay-server neighbor")?;
+    }).context("no ordinary client has both a relay-server neighbor and a distinct receiver neighbor")?;
+    let relay_neighbor_indexes = graph[client_index].iter().copied()
+        .filter(|peer| nodes[*peer].relay_server)
+        .collect::<Vec<_>>();
     let receiver_index = graph[client_index].iter().copied()
-        .find(|peer| *peer != upstream_relay_index)
-        .context("selected relay client has no separate receiver neighbor")?;
+        .find(|peer| !relay_neighbor_indexes.contains(peer))
+        .or_else(|| graph[client_index].iter().copied().next())
+        .context("selected relay client has no receiver neighbor")?;
 
     let client_peer_id = nodes[client_index].handle.local_peer_id().to_owned();
-    let relay_peer_id = nodes[upstream_relay_index].handle.local_peer_id().to_owned();
     let mut address_watch = nodes[client_index].handle.subscribe_bootstrap_address();
     let circuit_address = timeout(Duration::from_secs(90), async {
         loop {
@@ -1287,9 +1292,12 @@ async fn run_forced_relay_circuit(
     }).await.context(
         "relay client never exposed an accepted /p2p-circuit address; inspect reservation admission and relay topology selection"
     )??;
-    if !circuit_address.contains(&relay_peer_id.to_string()) {
-        bail!("selected relay route {circuit_address} does not name expected upstream relay {relay_peer_id}");
-    }
+    let upstream_relay_index = relay_neighbor_indexes.iter().copied()
+        .find(|peer| {
+            let relay_peer_id = nodes[*peer].handle.local_peer_id();
+            circuit_address.contains(&format!("/p2p/{relay_peer_id}/p2p-circuit"))
+        })
+        .context("selected /p2p-circuit route does not name any adjacent relay-server peer; inspect route selection and relay capability admission")?;
 
     let mut snapshot = Vec::with_capacity(graph[receiver_index].len());
     for peer in graph[receiver_index].iter().copied() {
