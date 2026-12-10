@@ -31,7 +31,7 @@ use tracing::{error, info, warn};
 use crate::{
     dht::{self, DhtHandle},
     discovery,
-    pqc::PqcPublicBundle,
+    pqc::{PqcIdentity, PqcPublicBundle},
     transfer::{self, PacketReceiver},
 };
 
