@@ -17,6 +17,7 @@ use futures::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use anyhow::{Context, Result};
 use libp2p::{PeerId, StreamProtocol, request_response};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::discovery::{AnnouncementKind, RelayLoad, VerifiedAnnouncement};
 
@@ -172,6 +173,10 @@ pub struct RelayDirectorySnapshot {
     pub next_cursor: Option<usize>,
     #[serde(default)]
     pub next_tombstone_cursor: Option<usize>,
+    /// Hash of the complete sorted directory state. Follow-up pages must present
+    /// this token so concurrent room changes cannot shift offset pagination.
+    #[serde(default)]
+    pub snapshot_id: String,
     pub records: Vec<RelayDirectoryRecord>,
     #[serde(default)]
     pub tombstones: Vec<RelayDirectoryTombstone>,
@@ -275,6 +280,20 @@ pub fn snapshot_for_room_with_tombstones(
     let revision = records.iter().map(|record| record.sequence)
         .chain(tombstones.iter().map(|tombstone| tombstone.sequence))
         .max().unwrap_or(0);
+    let mut hasher = Sha256::new();
+    for record in &records {
+        hasher.update((record.peer_id.len() as u64).to_be_bytes());
+        hasher.update(record.peer_id.as_bytes());
+        hasher.update((record.signed_announcement.len() as u64).to_be_bytes());
+        hasher.update(record.signed_announcement.as_bytes());
+    }
+    for tombstone in &tombstones {
+        hasher.update((tombstone.peer_id.len() as u64).to_be_bytes());
+        hasher.update(tombstone.peer_id.as_bytes());
+        hasher.update((tombstone.signed_announcement.len() as u64).to_be_bytes());
+        hasher.update(tombstone.signed_announcement.as_bytes());
+    }
+    let snapshot_id = hex::encode(hasher.finalize());
     RelayDirectorySnapshot {
         api_version: API_VERSION,
         room_id: room_id.to_owned(),
@@ -284,6 +303,7 @@ pub fn snapshot_for_room_with_tombstones(
         total_tombstones: tombstones.len(),
         next_cursor: None,
         next_tombstone_cursor: None,
+        snapshot_id,
         records,
         tombstones,
     }
@@ -403,6 +423,13 @@ fn json_response_without_fallback<T: Serialize>(status: u16, value: &T) -> Strin
     http_response(status, &body)
 }
 
+fn query_string(path: &str, key: &str) -> Option<String> {
+    path.split_once('?')?.1.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (name == key).then(|| value.to_owned())
+    })
+}
+
 fn query_usize(path: &str, key: &str) -> Option<usize> {
     path.split_once('?')?.1.split('&').find_map(|pair| {
         let (name, value) = pair.split_once('=')?;
@@ -445,6 +472,11 @@ pub fn handle_http_request(
     let Some(mut snapshot) = snapshot else {
         return error_response(503, "no selected room is available for relay discovery");
     };
+    if let Some(expected_snapshot) = query_string(&request.path, "snapshot_id")
+        && expected_snapshot != snapshot.snapshot_id
+    {
+        return error_response(409, "relay directory changed during pagination; restart from cursor zero");
+    }
     let route = request.path.split('?').next().unwrap_or_default();
     if request.method == "GET" && request.body.is_empty()
         && matches!(route, "/v1/relays" | "/v1/relay-directory")
@@ -523,7 +555,7 @@ pub fn handle_http_request(
 pub async fn load_tombstones(path: &Path) -> Result<HashMap<String, RelayDirectoryTombstone>> {
     match tokio::fs::read(path).await {
         Ok(bytes) => {
-            let mut records: Vec<RelayDirectoryTombstone> = serde_json::from_slice(&bytes)
+            let records: Vec<RelayDirectoryTombstone> = serde_json::from_slice(&bytes)
                 .with_context(|| format!("decode relay-directory tombstones at {}", path.display()))?;
             let mut records = records.into_iter()
                 .map(|record| (record.peer_id.clone(), record))
@@ -607,6 +639,7 @@ mod tests {
             total_tombstones: 0,
             next_cursor: None,
             next_tombstone_cursor: None,
+            snapshot_id: "fixture-snapshot".to_owned(),
             records: vec![RelayDirectoryRecord {
                 peer_id: peer.to_string(),
                 matrix_user_id: "@relay:example.org".to_owned(),
