@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     io::ErrorKind,
     sync::{Arc, atomic::{AtomicBool, Ordering}},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
@@ -7700,6 +7700,61 @@ pub async fn local_peer_id(data_dir: &Path) -> Result<String> {
     Ok(load_or_create_identity(data_dir).await?.public().to_peer_id().to_string())
 }
 
+/// Serialize sequence allocation within this process. The sequence file is
+/// atomically replaced and synced before a signed event is returned, so every
+/// announcement from this device has a durable, strictly increasing revision.
+static ANNOUNCEMENT_SEQUENCE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn next_persisted_announcement_sequence(data_dir: &Path) -> Result<u64> {
+    let _guard = ANNOUNCEMENT_SEQUENCE_LOCK.lock().await;
+    tokio::fs::create_dir_all(data_dir).await
+        .context("create peer data directory for discovery sequence")?;
+    let path = data_dir.join("discovery-sequence");
+    let previous = match tokio::fs::read_to_string(&path).await {
+        Ok(contents) => contents.trim().parse::<u64>()
+            .context("persisted discovery-sequence file is not a valid unsigned integer")?,
+        Err(error) if error.kind() == ErrorKind::NotFound => 0,
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    let wall_clock = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)
+        .context("system clock is before the Unix epoch")?.as_nanos())
+        .context("discovery sequence exceeds u64")?;
+    let sequence = wall_clock.max(previous.saturating_add(1));
+    let temporary = path.with_extension(format!("sequence.{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(&temporary).await
+        .with_context(|| format!("create durable sequence journal {}", temporary.display()))?;
+    let result: Result<()> = async {
+        file.write_all(sequence.to_string().as_bytes()).await
+            .context("write durable discovery sequence")?;
+        file.write_all(b"\\n").await.context("terminate durable discovery sequence")?;
+        file.sync_all().await.context("sync durable discovery sequence")?;
+        Ok(())
+    }.await;
+    if let Err(error) = result {
+        drop(file);
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(error);
+    }
+    drop(file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(error) = std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600)) {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(error).context("restrict discovery sequence journal permissions");
+        }
+    }
+    if let Err(error) = tokio::fs::rename(&temporary, &path).await {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(error).with_context(|| format!("install durable sequence journal {}", path.display()));
+    }
+    #[cfg(unix)]
+    std::fs::File::open(data_dir)
+        .and_then(|directory| directory.sync_all())
+        .context("sync peer data directory after discovery sequence update")?;
+    Ok(sequence)
+}
+
 /// Create and immediately verify a signed room announcement using the
 /// persistent identity of a stress node. This ensures the live-network
 /// harness exercises the exact origin signature parser used in production.
@@ -7710,12 +7765,16 @@ pub async fn stress_create_signed_room_announcement(
     addresses: Vec<String>,
 ) -> Result<discovery::VerifiedAnnouncement> {
     let identity = load_or_create_identity(data_dir).await?;
-    let body = discovery::create_announcement(
+    let sequence = next_persisted_announcement_sequence(data_dir).await?;
+    let body = discovery::create_announcement_with_pqc_and_relay_load_sequence(
         &identity,
         matrix_user_id,
         "announce",
         addresses,
         false,
+        None,
+        None,
+        sequence,
     ).context("create signed stress room announcement")?;
     discovery::verify_announcement_details(&body, matrix_user_id)
         .context("verify signed stress room announcement")
@@ -7908,7 +7967,8 @@ async fn publish_peer_announcement(
     relay_load: Option<discovery::RelayLoad>,
 ) -> Result<()> {
     let pqc_capability = (kind == "announce").then(|| pqc_identity.announcement_capability());
-    let message = discovery::create_announcement_with_pqc_and_relay_load(
+    let sequence = next_persisted_announcement_sequence(&matrix.data_dir()).await?;
+    let message = discovery::create_announcement_with_pqc_and_relay_load_sequence(
         identity,
         &matrix.user_id(),
         kind,
@@ -7916,6 +7976,7 @@ async fn publish_peer_announcement(
         relay_server_enabled,
         relay_load,
         pqc_capability.as_deref(),
+        sequence,
     )?;
     matrix.send_dht_announcement(&message).await
 }
