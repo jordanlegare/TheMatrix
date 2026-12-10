@@ -59,7 +59,6 @@ const MAX_FALLBACK_ACKNOWLEDGEMENTS: usize = 10_000;
 const MAX_PROVIDER_DISCOVERY_QUERIES: usize = 32;
 // Keep a sparse, bounded set of idle room connections instead of building an
 // all-to-all mesh. File providers are dialed on demand by request-response.
-const MAX_RECONNECT_PEERS_PER_TICK: usize = 32;
 // Keep a bounded room/bootstrap working set warm; excess idle provider
 // connections expire after the ten-minute swarm idle timeout.
 const P2P_IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -112,10 +111,7 @@ const RECIPIENT_PROGRESS_PROTOCOL: &str = "/thematrix/transfer-progress/1.0.0";
 const RECIPIENT_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 const SEED_INVENTORY_PROTOCOL: &str = "/thematrix/seed-inventory/1.0.0";
 const SEED_INVENTORY_PAGE_SIZE: usize = 64;
-const SEED_INVENTORY_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
-const RELAY_DIRECTORY_SYNC_INTERVAL: Duration = Duration::from_secs(60);
 const KADEMLIA_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
-const MAX_PENDING_RELAY_DIRECTORY_REQUESTS: usize = 32;
 // Inventory discovery walks the signed room peer directory in bounded batches.
 fn kademlia_memory_store(peer_id: libp2p::PeerId) -> MemoryStore {
     // Keep a configurable, meaningful in-memory bound. The provider catalogue
@@ -674,15 +670,34 @@ fn announcement_revision(announcement: &discovery::VerifiedAnnouncement) -> u64 
         .unwrap_or_else(|| announcement.issued_at.saturating_mul(1_000_000_000))
 }
 
+/// Order room peers by the oldest synchronization timestamp first.
+/// Peers without a timestamp are preferred; Peer ID is a stable tie-breaker.
+fn order_peers_by_oldest_activity(
+    peers: impl IntoIterator<Item = libp2p::PeerId>,
+    last_activity: &HashMap<libp2p::PeerId, Instant>,
+) -> Vec<libp2p::PeerId> {
+    let mut ordered = peers.into_iter().collect::<Vec<_>>();
+    ordered.sort_by(|left, right| {
+        match (last_activity.get(left), last_activity.get(right)) {
+            (None, None) => left.cmp(right),
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (Some(left_at), Some(right_at)) => left_at.cmp(right_at).then_with(|| left.cmp(right)),
+        }
+    });
+    ordered
+}
+
 fn request_relay_directory_sync(
     swarm: &mut libp2p::Swarm<Behaviour>,
     peer: libp2p::PeerId,
     pending: &mut HashMap<request_response::OutboundRequestId, libp2p::PeerId>,
     last_sync: &mut HashMap<libp2p::PeerId, Instant>,
 ) {
-    if pending.len() >= MAX_PENDING_RELAY_DIRECTORY_REQUESTS
+    if pending.len() >= crate::config::current().network.max_pending_relay_directory_requests
         || pending.values().any(|candidate| *candidate == peer)
-        || last_sync.get(&peer).is_some_and(|last| last.elapsed() < RELAY_DIRECTORY_SYNC_INTERVAL)
+        || last_sync.get(&peer).is_some_and(|last| last.elapsed()
+            < Duration::from_secs(crate::config::current().network.relay_directory_sync_interval_secs))
     {
         return;
     }
@@ -3151,15 +3166,25 @@ async fn run_node(
     relay_reservation_timer.tick().await;
     let mut identify_push_timer = tokio::time::interval(P2P_IDENTIFY_PUSH_INTERVAL);
     identify_push_timer.tick().await;
-    let mut seed_inventory_timer = tokio::time::interval(SEED_INVENTORY_REFRESH_INTERVAL);
+    let mut seed_inventory_timer = tokio::time::interval(Duration::from_secs(
+        crate::config::current().network.seed_inventory_refresh_interval_secs,
+    ));
     seed_inventory_timer.tick().await;
-    let mut relay_directory_sync_timer = tokio::time::interval(RELAY_DIRECTORY_SYNC_INTERVAL);
+    let mut relay_directory_sync_timer = tokio::time::interval(Duration::from_secs(
+        crate::config::current().network.relay_directory_sync_interval_secs,
+    ));
     relay_directory_sync_timer.tick().await;
     let mut kademlia_refresh_timer = tokio::time::interval(KADEMLIA_REFRESH_INTERVAL);
     kademlia_refresh_timer.tick().await;
     let mut pending_relay_directory_requests =
         HashMap::<request_response::OutboundRequestId, libp2p::PeerId>::new();
     let mut last_relay_directory_sync = HashMap::<libp2p::PeerId, Instant>::new();
+    let mut last_seed_inventory_refresh = HashMap::<libp2p::PeerId, Instant>::new();
+    let mut peer_directory_dirty = false;
+    let mut peer_directory_save_timer = tokio::time::interval(Duration::from_secs(
+        crate::config::current().network.peer_directory_save_interval_secs,
+    ));
+    peer_directory_save_timer.tick().await;
     // Periodic reconciliation is a safety net for state changes caused by
     // commands (room replacement, block/unblock, shutdown) as well as swarm
     // events. The Swarm's established-peer iterator is the source of truth.
@@ -3176,6 +3201,12 @@ async fn run_node(
     let mut shutdown_ack = None;
     loop {
         tokio::select! {
+            _ = peer_directory_save_timer.tick(), if peer_directory_dirty => {
+                match peer_directory.save().await {
+                    Ok(()) => peer_directory_dirty = false,
+                    Err(error) => warn!(%error, "could not flush coalesced peer-directory updates"),
+                }
+            }
             _ = download_queue_timer.tick(), if !queued_download_offers.is_empty() => {
                 let active = active_download_slots_used(
                     &downloads,
@@ -3305,12 +3336,15 @@ async fn run_node(
                 }
             }
             _ = relay_directory_sync_timer.tick() => {
-                if pending_relay_directory_requests.len() < MAX_PENDING_RELAY_DIRECTORY_REQUESTS {
-                    let mut peers = active_room_peer_ids.iter()
-                        .filter(|peer_id| swarm.is_connected(peer_id))
-                        .copied()
-                        .collect::<Vec<_>>();
-                    peers.sort();
+                if pending_relay_directory_requests.len()
+                    < crate::config::current().network.max_pending_relay_directory_requests
+                {
+                    let peers = order_peers_by_oldest_activity(
+                        active_room_peer_ids.iter()
+                            .filter(|peer_id| swarm.is_connected(peer_id))
+                            .copied(),
+                        &last_relay_directory_sync,
+                    );
                     for peer_id in peers {
                         request_relay_directory_sync(
                             &mut swarm,
@@ -3460,10 +3494,8 @@ async fn run_node(
                     });
                 }
                 let expired_records = peer_directory.expire(now, matrix.is_none()) > 0;
-                if (expired_records || removed_connection || !expired_room_peers.is_empty())
-                    && let Err(error) = peer_directory.save().await
-                {
-                    warn!(%error, "could not save expired peer cache");
+                if expired_records || removed_connection || !expired_room_peers.is_empty() {
+                    peer_directory_dirty = true;
                 }
                 if removed_connection {
                     let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
@@ -3485,6 +3517,7 @@ async fn run_node(
                     &bootstrap_addresses,
                     &mut pending_seed_inventory_requests,
                     &mut refreshing_seed_inventory_peers,
+                    &mut last_seed_inventory_refresh,
                     &mut RoomSeedInventoryProbeQueue {
                         queue: &mut queued_seed_inventory_peers,
                         queued: &mut queued_seed_inventory_peer_ids,
@@ -3531,7 +3564,7 @@ async fn run_node(
                 let mut retry_addresses_by_peer = HashMap::<libp2p::PeerId, Vec<Multiaddr>>::new();
                 for address in peer_directory.retry_candidates_excluding_with_cached_room(
                     unix_time(),
-                    MAX_RECONNECT_PEERS_PER_TICK,
+                    crate::config::current().network.max_reconnect_peers_per_tick,
                     &reconnect_exclusions,
                     matrix.is_none(),
                 ) {
@@ -3586,10 +3619,8 @@ async fn run_node(
                         }
                     }
                 }
-                if retry_state_changed
-                    && let Err(error) = peer_directory.save().await
-                {
-                    warn!(%error, "could not save peer retry state");
+                if retry_state_changed {
+                    peer_directory_dirty = true;
                 }
             }
             _ = announcement_timer.tick(), if matrix.is_some() && (!current_announcement_addresses.is_empty() || announced_any_address) => {
@@ -4266,6 +4297,7 @@ async fn run_node(
                             &bootstrap_addresses,
                             &mut pending_seed_inventory_requests,
                             &mut refreshing_seed_inventory_peers,
+                            &mut last_seed_inventory_refresh,
                             &mut RoomSeedInventoryProbeQueue {
                                 queue: &mut queued_seed_inventory_peers,
                                 queued: &mut queued_seed_inventory_peer_ids,
@@ -4914,6 +4946,7 @@ async fn run_node(
                                         &bootstrap_addresses,
                                         &mut pending_seed_inventory_requests,
                                         &mut refreshing_seed_inventory_peers,
+                                        &mut last_seed_inventory_refresh,
                                         &mut RoomSeedInventoryProbeQueue {
                                             queue: &mut queued_seed_inventory_peers,
                                             queued: &mut queued_seed_inventory_peer_ids,
@@ -5296,6 +5329,7 @@ async fn run_node(
                                     &bootstrap_addresses,
                                     &mut pending_seed_inventory_requests,
                                     &mut refreshing_seed_inventory_peers,
+                                    &mut last_seed_inventory_refresh,
                                     &mut RoomSeedInventoryProbeQueue {
                                         queue: &mut queued_seed_inventory_peers,
                                         queued: &mut queued_seed_inventory_peer_ids,
@@ -5303,8 +5337,15 @@ async fn run_node(
                                         dialing: &mut dialing_peer_ids,
                                     },
                                 );
-                                if let Err(error) = peer_directory.save().await {
-                                    warn!(%error, "could not persist the active Matrix room peer snapshot");
+                                // This complete Matrix-authenticated room snapshot can
+                                // revoke cached members. Persist it immediately because offline
+                                // startup uses this snapshot as its selected-room authorization cache.
+                                match peer_directory.save().await {
+                                    Ok(()) => peer_directory_dirty = false,
+                                    Err(error) => {
+                                        peer_directory_dirty = true;
+                                        warn!(%error, "could not immediately persist the authoritative active Matrix room snapshot");
+                                    }
                                 }
                                 if removed_connection {
                                     let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
@@ -5421,6 +5462,7 @@ async fn run_node(
                                                     &bootstrap_addresses,
                                                     &mut pending_seed_inventory_requests,
                                                     &mut refreshing_seed_inventory_peers,
+                                                    &mut last_seed_inventory_refresh,
                                                     &mut RoomSeedInventoryProbeQueue {
                                                         queue: &mut queued_seed_inventory_peers,
                                                         queued: &mut queued_seed_inventory_peer_ids,
@@ -5428,9 +5470,7 @@ async fn run_node(
                                                         dialing: &mut dialing_peer_ids,
                                                     },
                                                 );
-                                                if let Err(error) = peer_directory.save().await {
-                                                    warn!(%error, "could not persist a live Matrix peer announcement");
-                                                }
+                                                peer_directory_dirty = true;
                                             }
                                             Ok(None) => tracing::debug!(
                                                 %peer_id,
@@ -6097,7 +6137,7 @@ async fn run_node(
                         }
                         let _ = peer_connection_details_tx.send(peer_connection_details.clone());
                         peer_directory.mark_connected(&peer_id.to_string(), Some(established_in.as_millis() as u64));
-                        if let Err(error) = peer_directory.save().await { warn!(%error, "could not persist peer health"); }
+                        peer_directory_dirty = true;
                         let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
                         if active_room_peer_ids.contains(&peer_id) {
                             request_room_seed_inventory(
@@ -6105,6 +6145,7 @@ async fn run_node(
                                 peer_id,
                                 &mut pending_seed_inventory_requests,
                                 &mut refreshing_seed_inventory_peers,
+                                &mut last_seed_inventory_refresh,
                             );
                             request_relay_directory_sync(
                                 &mut swarm,
@@ -6153,7 +6194,7 @@ async fn run_node(
                         if !swarm.is_connected(&peer_id) {
                             peer_directory.mark_failed(&peer_id.to_string());
                         }
-                        if let Err(save_error) = peer_directory.save().await { warn!(%save_error, "could not persist outgoing connection failure"); }
+                        peer_directory_dirty = true;
                         tracing::debug!(%peer_id, %error, "outgoing peer connection failed");
                     }
                     libp2p::swarm::SwarmEvent::ConnectionClosed {
@@ -6246,7 +6287,7 @@ async fn run_node(
                             connected_peer_ids.remove(&peer_id.to_string());
                             if !completed_inventory_probe_peer_ids.remove(&peer_id) {
                                 peer_directory.mark_failed(&peer_id.to_string());
-                                if let Err(error) = peer_directory.save().await { warn!(%error, "could not persist peer failure"); }
+                                peer_directory_dirty = true;
                             }
                             let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
                             connected_to_bootstrap = bootstrap_ids.iter().any(|known| swarm.is_connected(known));
@@ -7361,10 +7402,8 @@ async fn run_node(
                                     warn!(%error, %peer, "could not persist gossiped relay-directory tombstones");
                                 }
 
-                                if applied > 0
-                                    && let Err(error) = peer_directory.save().await
-                                {
-                                    warn!(%error, %peer, "could not persist relay-directory peer updates");
+                                if applied > 0 {
+                                    peer_directory_dirty = true;
                                 }
                                 if applied > 0 || rejected > 0 {
                                     let _ = download_updates.send(format!(
@@ -7780,6 +7819,11 @@ async fn run_node(
         }
     }
 
+    if peer_directory_dirty
+        && let Err(error) = peer_directory.save().await
+    {
+        warn!(%error, "could not flush peer directory during DHT worker shutdown");
+    }
     if let Some(mappings) = upnp_mappings.as_ref() {
         mappings.remove_owned_mappings().await;
     }
@@ -9691,6 +9735,7 @@ fn request_room_seed_inventory(
     peer_id: libp2p::PeerId,
     pending: &mut HashMap<request_response::OutboundRequestId, (libp2p::PeerId, u32)>,
     refreshing: &mut HashSet<libp2p::PeerId>,
+    last_refreshed: &mut HashMap<libp2p::PeerId, Instant>,
 ) {
     if !swarm.is_connected(&peer_id) || !refreshing.insert(peer_id) {
         return;
@@ -9700,6 +9745,7 @@ fn request_room_seed_inventory(
         SeedInventoryRequest { cursor: 0 },
     );
     pending.insert(request_id, (peer_id, 0));
+    last_refreshed.insert(peer_id, Instant::now());
 }
 
 /// Forget older inventory requests for peers in the selected room before
@@ -9728,14 +9774,20 @@ fn schedule_room_seed_inventory_refresh(
     bootstrap_addresses: &HashMap<libp2p::PeerId, Vec<Multiaddr>>,
     pending: &mut HashMap<request_response::OutboundRequestId, (libp2p::PeerId, u32)>,
     refreshing: &mut HashSet<libp2p::PeerId>,
+    last_refreshed: &mut HashMap<libp2p::PeerId, Instant>,
     probe_queue: &mut RoomSeedInventoryProbeQueue<'_>,
 ) {
-    for peer_id in active_room_peer_ids.iter().copied() {
+    last_refreshed.retain(|peer_id, _| active_room_peer_ids.contains(peer_id));
+    let peers = order_peers_by_oldest_activity(
+        active_room_peer_ids.iter().copied(),
+        last_refreshed,
+    );
+    for peer_id in peers {
         if peer_id == *swarm.local_peer_id() {
             continue;
         }
         if swarm.is_connected(&peer_id) {
-            request_room_seed_inventory(swarm, peer_id, pending, refreshing);
+            request_room_seed_inventory(swarm, peer_id, pending, refreshing, last_refreshed);
         } else if !refreshing.contains(&peer_id)
             && !probe_queue.probing.contains(&peer_id)
             && !probe_queue.dialing.contains(&peer_id)
@@ -12473,4 +12525,82 @@ mod tests {
         );
     }
 
+}
+
+
+#[cfg(test)]
+mod large_swarm_scheduling_tests {
+    use super::*;
+
+    #[test]
+    fn oldest_activity_order_prioritizes_unseen_and_stale_room_peers() {
+        let peers = (0..5)
+            .map(|_| libp2p::PeerId::random())
+            .collect::<Vec<_>>();
+        let now = Instant::now();
+        let last_activity = HashMap::from([
+            (peers[0], now),
+            (peers[1], now - Duration::from_secs(5)),
+            (peers[2], now - Duration::from_secs(30)),
+        ]);
+
+        let ordered = order_peers_by_oldest_activity(peers.iter().copied(), &last_activity);
+        let mut unseen = vec![peers[3], peers[4]];
+        unseen.sort();
+
+        assert_eq!(&ordered[..2], unseen.as_slice());
+        assert_eq!(ordered[2], peers[2]);
+        assert_eq!(ordered[3], peers[1]);
+        assert_eq!(ordered[4], peers[0]);
+    }
+
+    #[test]
+    fn bounded_sync_batches_make_progress_without_reselecting_recent_peers() {
+        let peers = (0..128)
+            .map(|_| libp2p::PeerId::random())
+            .collect::<Vec<_>>();
+        let mut last_activity = HashMap::new();
+        let mut selected = HashSet::new();
+
+        for _ in 0..4 {
+            let batch = order_peers_by_oldest_activity(peers.iter().copied(), &last_activity)
+                .into_iter()
+                .take(32)
+                .collect::<Vec<_>>();
+            assert_eq!(batch.len(), 32);
+            for peer in batch {
+                assert!(selected.insert(peer), "a recent peer was selected twice before every peer received a turn");
+                last_activity.insert(peer, Instant::now());
+            }
+        }
+
+        assert_eq!(selected.len(), peers.len());
+    }
+
+    #[test]
+    fn ten_thousand_room_peers_all_receive_a_turn_in_bounded_batches() {
+        let peers = (0..10_000)
+            .map(|_| libp2p::PeerId::random())
+            .collect::<Vec<_>>();
+        let mut last_activity = HashMap::new();
+        let mut selected = HashSet::with_capacity(peers.len());
+
+        for _ in 0..40 {
+            let batch = order_peers_by_oldest_activity(peers.iter().copied(), &last_activity)
+                .into_iter()
+                .take(250)
+                .collect::<Vec<_>>();
+            assert_eq!(batch.len(), 250);
+            let refreshed_at = Instant::now();
+            for peer in batch {
+                assert!(
+                    selected.insert(peer),
+                    "a previously refreshed peer was selected again before all room peers were visited",
+                );
+                last_activity.insert(peer, refreshed_at);
+            }
+        }
+
+        assert_eq!(selected.len(), peers.len());
+    }
 }

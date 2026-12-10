@@ -172,6 +172,11 @@ The main settings are:
 | `network` | `max_queued_p2p_downloads` | `256` | Waiting P2P downloads per device |
 | `network` | `max_concurrent_room_inventory_probes` | `16` | Concurrent live seed-inventory probes; higher values accelerate large-room enumeration |
 | `network` | `max_kademlia_provided_keys` | `16384` | Bounded locally published Kademlia content keys |
+| `network` | `max_reconnect_peers_per_tick` | `32` | Maximum peers considered for each bounded reconnect pass |
+| `network` | `max_pending_relay_directory_requests` | `32` | Concurrent relay-directory synchronization requests |
+| `network` | `seed_inventory_refresh_interval_secs` | `15` | Minimum seconds between full seed-inventory sweeps |
+| `network` | `relay_directory_sync_interval_secs` | `60` | Minimum seconds between relay-directory sweeps |
+| `network` | `peer_directory_save_interval_secs` | `2` | Coalescing interval for non-critical peer-cache writes |
 | `matrix` | `auto_join_invites` | `false` | Automatically join invitations; false leaves them pending for manual review |
 | `relay` | `server_enabled` | `false` | Whether this device offers Circuit Relay v2 service in Matrix-connected sessions |
 | `relay` | `offline_server_enabled` | `true` | Whether offline P2P starts a local Circuit Relay v2 server automatically |
@@ -187,7 +192,7 @@ The main settings are:
 | `relay` | `max_announced_relays` | `3` | Upstream relay routes published in the signed room announcement |
 | `relay` | `circuits_per_minute` | `30` | Additional circuit-rate guard per peer per minute (libp2p also applies its built-in limits) |
 
-The generated `config.toml` is the authoritative reference for accepted values and inline operational notes. Changes take effect after restart; values are validated at startup, and unknown keys are rejected. Increasing concurrency or relay limits consumes sockets, CPU, memory, disk I/O, or bandwidth, so tune them against the hardware and network you operate.
+The generated `config.toml` is the authoritative reference for accepted values and inline operational notes. Changes take effect after restart; values are validated at startup, and unknown keys are rejected. Room-peer inventory and relay-directory discovery use oldest-first scheduling so recently serviced peers do not continually starve older peers when a room exceeds one bounded batch. Non-critical peer-cache mutations are coalesced into periodic snapshots; room-scope and trust/block changes are still persisted immediately. Increasing concurrency or relay limits consumes sockets, CPU, memory, disk I/O, or bandwidth, so tune them against the hardware and network you operate.
 
 Matrix-connected relay serving is off by default (`server_enabled = false`). Offline relay capacity is pre-armed by default so a running P2P worker can switch modes without rebuilding its Swarm; the runtime admission gate prevents it from accepting relay reservations or circuits in Matrix mode unless `server_enabled = true`. `max_client_reservations` controls how many upstream relay reservations this client maintains, while `max_announced_relays` limits how many accepted relay routes it publishes in its signed room announcement. `require_room_members` is not an open-relay switch: cached selected-room membership and explicit local bootstrap trust remain subject to the overlay's authorization rules, and local blocks always take precedence. Offline membership remains usable beyond its signed announcement lease because departures cannot be observed until Matrix reconnects. Relay-client behavior remains available even when this device does not serve as a relay.
 
