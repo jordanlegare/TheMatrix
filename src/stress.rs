@@ -736,7 +736,10 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
         for (spec, _) in &batch_specs {
             let peer_directory = spec.data_dir.join("peer-directory.json");
             match fs::remove_file(&peer_directory) {
-                Ok(()) => tracing::debug!(path = %peer_directory.display(), "cleared prior stress peer-directory cache"),
+                Ok(()) => tracing::debug!(
+                    path = %peer_directory.display(),
+                    "cleared prior stress peer-directory cache"
+                ),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error).with_context(|| format!(
                     "clear prior stress peer-directory cache {}", peer_directory.display()
