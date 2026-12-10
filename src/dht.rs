@@ -4219,6 +4219,20 @@ async fn run_node(
                         let _ = completed.send(Ok(cancelled));
                     }
                     Command::RefreshRoomSeedInventory => {
+                        // An automatic probe may have started as soon as the
+                        // connection came up, before a newly registered seed was
+                        // available. Explicit refresh must supersede that stale
+                        // request instead of being discarded by the in-flight
+                        // de-duplication guard in request_room_seed_inventory.
+                        let connected_room_peers = active_room_peer_ids.iter()
+                            .copied()
+                            .filter(|peer| swarm.is_connected(peer))
+                            .collect::<HashSet<_>>();
+                        supersede_connected_room_seed_inventory_requests(
+                            &connected_room_peers,
+                            &mut pending_seed_inventory_requests,
+                            &mut refreshing_seed_inventory_peers,
+                        );
                         schedule_room_seed_inventory_refresh(
                             &mut swarm,
                             &active_room_peer_ids,
@@ -9657,6 +9671,19 @@ fn request_room_seed_inventory(
     pending.insert(request_id, (peer_id, 0));
 }
 
+/// Forget an older inventory request for peers about to be explicitly refreshed.
+/// The underlying request-response stream may still complete, but its request ID
+/// is no longer tracked, so a stale empty response cannot win over the fresh
+/// catalogue requested after a file was registered or a room changed.
+fn supersede_connected_room_seed_inventory_requests<K: Eq + std::hash::Hash>(
+    connected_peers: &HashSet<libp2p::PeerId>,
+    pending: &mut HashMap<K, (libp2p::PeerId, u32)>,
+    refreshing: &mut HashSet<libp2p::PeerId>,
+) {
+    pending.retain(|_, (peer, _)| !connected_peers.contains(peer));
+    refreshing.retain(|peer| !connected_peers.contains(peer));
+}
+
 struct RoomSeedInventoryProbeQueue<'a> {
     queue: &'a mut VecDeque<libp2p::PeerId>,
     queued: &'a mut HashSet<libp2p::PeerId>,
@@ -12364,6 +12391,28 @@ mod tests {
             identified_peer_is_relay_candidate(&hop, false, true),
             "operator-added bootstrap relays remain eligible without a room capability"
         );
+    }
+
+    #[test]
+    fn explicit_inventory_refresh_supersedes_only_connected_peers_in_flight_requests() {
+        let first = libp2p::PeerId::random();
+        let second = libp2p::PeerId::random();
+        let not_connected = libp2p::PeerId::random();
+        let mut pending = HashMap::from([
+            (1_u64, (first, 0_u32)),
+            (2_u64, (first, 64_u32)),
+            (3_u64, (second, 0_u32)),
+        ]);
+        let mut refreshing = HashSet::from([first, second, not_connected]);
+
+        supersede_connected_room_seed_inventory_requests(
+            &HashSet::from([first]),
+            &mut pending,
+            &mut refreshing,
+        );
+
+        assert_eq!(pending, HashMap::from([(3_u64, (second, 0_u32))]));
+        assert_eq!(refreshing, HashSet::from([second, not_connected]));
     }
 
     #[test]
