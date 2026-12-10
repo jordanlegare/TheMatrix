@@ -5187,7 +5187,8 @@ async fn run_node(
                                     pending_inventory_probe_disconnects.remove(&peer_id);
                                     inventory_probe_peer_ids.remove(&peer_id);
                                 }
-                                if !inventory_probe_peer_ids.contains(&peer_id)
+                                if should_initiate_room_seed_inventory(swarm.local_peer_id(), &peer_id)
+                                    && !inventory_probe_peer_ids.contains(&peer_id)
                                     && !dialing_peer_ids.contains(&peer_id)
                                     && queued_seed_inventory_peer_ids.insert(peer_id)
                                 {
@@ -11431,7 +11432,8 @@ fn schedule_room_seed_inventory_refresh(
         }
         if swarm.is_connected(&peer_id) {
             request_room_seed_inventory(swarm, peer_id, pending, refreshing, last_refreshed, allow_nonpreferred);
-        } else if !refreshing.contains(&peer_id)
+        } else if (allow_nonpreferred || should_initiate_room_seed_inventory(swarm.local_peer_id(), &peer_id))
+            && !refreshing.contains(&peer_id)
             && !probe_queue.probing.contains(&peer_id)
             && !probe_queue.dialing.contains(&peer_id)
             && probe_queue.queued.insert(peer_id)
