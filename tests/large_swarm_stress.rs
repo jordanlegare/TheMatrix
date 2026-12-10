@@ -27,7 +27,6 @@ const EVENT_PREFIX: &str = "THEMATRIX_PRODUCTION_P2P_EVENT ";
 
 struct Worker {
     index: usize,
-    port: u16,
     child: Child,
     stdin: ChildStdin,
     stdout: Lines<BufReader<ChildStdout>>,
@@ -53,7 +52,7 @@ impl Worker {
         let stdin = child.stdin.take().context("open stress-worker stdin")?;
         let stdout = child.stdout.take().context("open stress-worker stdout")?;
         let mut worker = Self {
-            index, port, child, stdin, stdout: BufReader::new(stdout).lines(),
+            index, child, stdin, stdout: BufReader::new(stdout).lines(),
             peer_id: String::new(), address: String::new(),
         };
         let ready = worker.next_event_type("ready", Duration::from_secs(30)).await?;
@@ -258,6 +257,9 @@ async fn overnight_large_swarm_connectivity_churn_and_memory() -> Result<()> {
         sleep(sample_interval.min(duration.saturating_sub(started.elapsed()))).await;
     }
 
+    if minimum_neighbors == 0 {
+        bail!("at least one node lost all authorized P2P connections during the stress window");
+    }
     let average_neighbors = if connection_samples == 0 { 0.0 } else {
         total_connection_samples as f64 / connection_samples as f64
     };
