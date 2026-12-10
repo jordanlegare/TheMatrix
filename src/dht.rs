@@ -419,6 +419,7 @@ pub struct StressWorkerStateCounts {
     pub active_room_members: usize,
 }
 
+#[cfg(feature = "swarm-stress")]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StressResourceCounts {
     pub connected_peers: usize,
