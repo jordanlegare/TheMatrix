@@ -109,6 +109,7 @@ A reservation count proves the reservation path was accepted; it does **not** by
 | `THEMATRIX_STRESS_OUTPUT` | milestones.csv under stress dir | Virtual milestone CSV |
 | `THEMATRIX_STRESS_REPORT` | milestones.md beside milestone CSV | Final Markdown report |
 | `THEMATRIX_STRESS_SOAK_OUTPUT` | live-soak.csv under stress dir | Per-sample live soak CSV |
+| `THEMATRIX_STRESS_WORKER_OUTPUT` | live-workers.csv under stress dir | Per-node state counts for each sample, including peer ID and client/relay role |
 
 The optional RSS ceiling is intentionally unset by default because acceptable memory depends on the node count, file size, allocator, kernel and host. Set it when you have a known machine/build baseline. It compares current RSS against the baseline captured after five samples and fails only after the configured number of consecutive over-limit samples. `VmHWM` is a high-water mark and is **not** used as a growth threshold.
 
@@ -117,7 +118,8 @@ The optional RSS ceiling is intentionally unset by default because acceptable me
 The runner writes:
 
 - `milestones.csv`: virtual 10/100/1,000/10,000 peer directory/topology metrics and before/after host resources.
-- `live-soak.csv`: connection degree, inventory/seed/provider counts, active downloads, pending file requests, offer/discovery queries, queued offers, completed-transfer receipt count, pending provider publication, relay-directory and seed-inventory requests, fallback queue/in-flight counts, relay reservation/circuit counters, transfer status row count, RSS and RSS growth, anonymous and file-backed RSS, virtual size, cgroup memory (when cgroup v2 is mounted), high-water RSS, open file descriptors, thread count, and process CPU ticks.
+- `live-soak.csv`: process-wide RSS and RSS growth, anonymous/file-backed RSS, virtual size, cgroup memory (when cgroup v2 is mounted), high-water RSS, open file descriptors, threads and CPU ticks, plus aggregate counts for connections, inventory/seeds, active/pending transfers, provider queries, relay reservations/circuits and fallback work.
+- `live-workers.csv`: one row per live worker per sample, with node index, stable Peer ID, role (client or relay-server), connected peers, peer health, seed/provider/inventory rows, transfer-status rows, accepted/pending relay reservations, server circuits and private DHT queue/journal counts. Compare this file with `live-soak.csv` to identify which worker's state grows alongside process memory.
 - `milestones.md`: configuration, outcomes, and resource metric interpretation.
 - `live-peer-*/`: per-node data directories, persisted libp2p identities, downloaded test data, and provider snapshots.
 
