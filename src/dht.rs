@@ -7484,30 +7484,34 @@ async fn run_node(
                         }
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(request_response::Event::OutboundFailure { peer, request_id, error, .. })) => {
-                        pending_seed_inventory_requests.remove(&request_id);
-                        refreshing_seed_inventory_peers.remove(&peer);
-                        let was_probe = inventory_probe_peer_ids.remove(&peer);
-                        room_seed_inventory_by_peer.remove(&peer);
-                        if was_probe && !should_keep_inventory_probe_connection(matrix.is_some()) {
-                            let _ = swarm.disconnect_peer_id(peer);
+                        // A manually superseded request can still fail later. Do
+                        // not let that stale failure clear the state or inventory
+                        // belonging to the newer request for the same peer.
+                        if pending_seed_inventory_requests.remove(&request_id).is_some() {
+                            refreshing_seed_inventory_peers.remove(&peer);
+                            let was_probe = inventory_probe_peer_ids.remove(&peer);
+                            room_seed_inventory_by_peer.remove(&peer);
+                            if was_probe && !should_keep_inventory_probe_connection(matrix.is_some()) {
+                                let _ = swarm.disconnect_peer_id(peer);
+                            }
+                            publish_room_seed_inventory(
+                                &room_seed_inventory_tx,
+                                &room_seed_inventory_by_peer,
+                                &active_room_peer_ids,
+                            );
+                            tracing::debug!(%peer, %error, "room seed inventory request failed");
+                            drive_room_seed_inventory_queue(
+                                &mut swarm,
+                                &active_room_peer_ids,
+                                &bootstrap_addresses,
+                                &mut RoomSeedInventoryProbeQueue {
+                                    queue: &mut queued_seed_inventory_peers,
+                                    queued: &mut queued_seed_inventory_peer_ids,
+                                    probing: &mut inventory_probe_peer_ids,
+                                    dialing: &mut dialing_peer_ids,
+                                },
+                            );
                         }
-                        publish_room_seed_inventory(
-                            &room_seed_inventory_tx,
-                            &room_seed_inventory_by_peer,
-                            &active_room_peer_ids,
-                        );
-                        tracing::debug!(%peer, %error, "room seed inventory request failed");
-                        drive_room_seed_inventory_queue(
-                            &mut swarm,
-                            &active_room_peer_ids,
-                            &bootstrap_addresses,
-                            &mut RoomSeedInventoryProbeQueue {
-                                queue: &mut queued_seed_inventory_peers,
-                                queued: &mut queued_seed_inventory_peer_ids,
-                                probing: &mut inventory_probe_peer_ids,
-                                dialing: &mut dialing_peer_ids,
-                            },
-                        );
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(_)) => {}
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::FileTransfer(request_response::Event::Message { peer, connection_id, message })) => {
@@ -12390,7 +12394,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_inventory_refresh_supersedes_only_connected_peers_in_flight_requests() {
+    fn explicit_inventory_refresh_supersedes_only_selected_room_requests() {
         let first = libp2p::PeerId::random();
         let second = libp2p::PeerId::random();
         let not_connected = libp2p::PeerId::random();
