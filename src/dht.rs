@@ -8774,7 +8774,7 @@ async fn run_node(
                                     active_room_peer_ids.remove(&origin_peer_id);
                                     active_room_peer_owners.remove(&origin_peer_id);
                                     active_room_announcements.remove(&origin_peer_id);
-                                     pending_inventory_probe_disconnects.remove(&origin_peer_id);
+                                    pending_inventory_probe_disconnects.remove(&origin_peer_id);
                                     room_seed_inventory_by_peer.remove(&origin_peer_id);
                                     refreshing_seed_inventory_peers.remove(&origin_peer_id);
                                     queued_seed_inventory_peers.retain(|candidate| *candidate != origin_peer_id);
@@ -14238,10 +14238,8 @@ mod tests {
         let mut pending = HashMap::new();
 
         schedule_room_seed_inventory_probe_disconnect(&mut pending, peer, started);
-        assert_eq!(
-            pending.get(&peer),
-            Some(&(started + ROOM_INVENTORY_PROBE_DRAIN_GRACE))
-        );
+        let initial_deadline = started + ROOM_INVENTORY_PROBE_DRAIN_GRACE;
+        assert_eq!(pending.get(&peer), Some(&initial_deadline));
 
         let reciprocal_activity = started + Duration::from_millis(900);
         assert!(extend_room_seed_inventory_probe_disconnect(
@@ -14249,10 +14247,8 @@ mod tests {
             &peer,
             reciprocal_activity,
         ));
-        assert_eq!(
-            pending.get(&peer),
-            Some(&(reciprocal_activity + ROOM_INVENTORY_PROBE_DRAIN_GRACE))
-        );
+        let extended_deadline = reciprocal_activity + ROOM_INVENTORY_PROBE_DRAIN_GRACE;
+        assert_eq!(pending.get(&peer), Some(&extended_deadline));
         assert!(
             !extend_room_seed_inventory_probe_disconnect(
                 &mut pending,
