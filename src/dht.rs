@@ -460,6 +460,14 @@ pub struct StressPeerDialAddressState {
     pub rejected_identify_addresses: usize,
 }
 
+#[cfg(feature = "swarm-stress")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StressRelayReservationState {
+    pub address_known: bool,
+    pub request_pending: bool,
+    pub accepted: bool,
+}
+
 const RELAY_THROUGHPUT_MAX_AGE_SECS: u64 = 5 * 60;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -876,6 +884,11 @@ enum Command {
         peer_id: libp2p::PeerId,
         completed: oneshot::Sender<StressPeerDialAddressState>,
     },
+    #[cfg(feature = "swarm-stress")]
+    StressRelayReservationState {
+        relay_peer_id: libp2p::PeerId,
+        completed: oneshot::Sender<StressRelayReservationState>,
+    },
     DownloadOffer { offer: FileOffer, attempt: u8, manual: bool },
     DownloadOfferFromRoomPeers {
         offer: FileOffer,
@@ -1119,6 +1132,20 @@ impl DhtHandle {
             completed,
         }).await.context("DHT worker is not running while pinning a stress dial route")?;
         result.await.context("DHT worker stopped before applying a stress dial route")?
+    }
+
+    /// Inspect whether this worker has an upstream reservation at one exact relay.
+    #[cfg(feature = "swarm-stress")]
+    pub async fn stress_relay_reservation_state(
+        &self,
+        relay_peer_id: String,
+    ) -> Result<StressRelayReservationState> {
+        let relay_peer_id = relay_peer_id.parse::<libp2p::PeerId>()
+            .context("invalid relay Peer ID while inspecting a stress reservation")?;
+        let (completed, result) = oneshot::channel();
+        self.commands.send(Command::StressRelayReservationState { relay_peer_id, completed }).await
+            .context("DHT worker is not running while inspecting a stress relay reservation")?;
+        result.await.context("DHT worker stopped before returning stress relay reservation state")
     }
 
     /// Inspect the exact address set used by the forced-circuit stress fixture.
@@ -4900,6 +4927,14 @@ async fn run_node(
                             effective_addresses,
                             rejected_identify_addresses: stress_rejected_identify_addresses
                                 .get(&peer_id).copied().unwrap_or(0),
+                        });
+                    }
+                    #[cfg(feature = "swarm-stress")]
+                    Command::StressRelayReservationState { relay_peer_id, completed } => {
+                        let _ = completed.send(StressRelayReservationState {
+                            address_known: relay_addresses.contains_key(&relay_peer_id),
+                            request_pending: relay_reservations.contains(&relay_peer_id),
+                            accepted: accepted_relay_reservations.contains(&relay_peer_id),
                         });
                     }
                     Command::DiscoverProviders { mut offer } => {
