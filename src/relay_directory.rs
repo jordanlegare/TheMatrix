@@ -667,7 +667,7 @@ mod tests {
         assert_eq!(parse_http_response(&mismatch).expect("parse room conflict").status, 409);
 
         let since = handle_http_request(
-            &build_http_request("GET", "/v1/relay-directory?since=42", ""),
+            &build_http_request("GET", "/v1/relay-directory?since=42000000000", ""),
             true,
             Some(snapshot),
         );
@@ -675,7 +675,7 @@ mod tests {
         let decoded: RelayDirectorySnapshot = serde_json::from_str(&parsed.body).expect("decode delta");
         assert_eq!(parsed.status, 200);
         assert!(decoded.records.is_empty());
-        assert_eq!(decoded.revision, 42);
+        assert_eq!(decoded.revision, 42_000_000_000);
     }
 
 
