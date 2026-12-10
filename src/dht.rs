@@ -937,6 +937,11 @@ impl DhtHandle {
         self.transfer_updates.latest_for(transfer_id).map(|progress| progress.phase)
     }
 
+    #[cfg(feature = "swarm-stress")]
+    pub fn stress_provider_transfer_present(&self, transfer_id: &str) -> bool {
+        self.provider_peers.borrow().contains_key(transfer_id)
+    }
+
     /// Return the currently registered local seeds, without exposing their
     /// encryption keys, capabilities, or on-disk snapshot paths.
     pub fn seeded_files(&self) -> Vec<SeededFile> {
@@ -1341,6 +1346,13 @@ async fn start_worker(
     })
 }
 
+fn remove_provider_transfer_from_snapshot(
+    snapshot: &mut HashMap<String, Vec<String>>,
+    transfer_id: &str,
+) -> bool {
+    snapshot.remove(transfer_id).is_some()
+}
+
 fn remove_provider_peer_from_snapshot(
     snapshot: &mut HashMap<String, Vec<String>>,
     peer_id: &str,
@@ -1348,6 +1360,19 @@ fn remove_provider_peer_from_snapshot(
     for providers in snapshot.values_mut() {
         providers.retain(|provider| provider.as_str() != peer_id);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn completed_transfer_removes_its_provider_snapshot_entry() {
+    let mut snapshot = HashMap::from([
+        ("transfer-a".to_owned(), vec!["peer-a".to_owned()]),
+        ("transfer-b".to_owned(), vec!["peer-b".to_owned()]),
+    ]);
+    assert!(remove_provider_transfer_from_snapshot(&mut snapshot, "transfer-a"));
+    assert!(!snapshot.contains_key("transfer-a"));
+    assert!(snapshot.contains_key("transfer-b"));
+    assert!(!remove_provider_transfer_from_snapshot(&mut snapshot, "missing"));
 }
 
 #[cfg(test)]
@@ -7881,7 +7906,7 @@ async fn run_node(
                                                 if complete {
                                                     if let Some(mut finished) = downloads.remove(&pending.transfer_id) {
                                                         provider_peers_tx.send_modify(|snapshot| {
-                                                            snapshot.remove(&pending.transfer_id);
+                                                            remove_provider_transfer_from_snapshot(snapshot, &pending.transfer_id);
                                                         });
                                                         for provider in &finished.providers {
                                                             let _ = swarm.behaviour_mut().recipient_progress.send_request(
