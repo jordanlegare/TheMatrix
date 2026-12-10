@@ -149,6 +149,8 @@ const RECIPIENT_PROGRESS_PROTOCOL: &str = "/thematrix/transfer-progress/1.0.0";
 const RECIPIENT_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 const SEED_INVENTORY_PROTOCOL: &str = "/thematrix/seed-inventory/1.0.0";
 const SEED_INVENTORY_PAGE_SIZE: usize = 64;
+const SEED_INVENTORY_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const SEED_INVENTORY_STALE_REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 const KADEMLIA_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 // Inventory discovery walks the signed room peer directory in bounded batches.
 fn kademlia_memory_store(peer_id: libp2p::PeerId) -> MemoryStore {
@@ -435,6 +437,17 @@ pub struct StressResourceCounts {
     pub relay_server_reservations: usize,
     pub relay_server_circuits: usize,
     pub private_worker_state: StressWorkerStateCounts,
+}
+
+#[cfg(feature = "swarm-stress")]
+#[derive(Debug, Clone, Default)]
+pub struct StressSeedInventoryPeerState {
+    pub pending_request_cursors: Vec<u32>,
+    pub refreshing: bool,
+    pub queued: bool,
+    pub probing: bool,
+    pub dialing: bool,
+    pub last_refresh_age_ms: Option<u64>,
 }
 
 const RELAY_THROUGHPUT_MAX_AGE_SECS: u64 = 5 * 60;
@@ -837,6 +850,11 @@ enum Command {
         peer_id: libp2p::PeerId,
         completed: oneshot::Sender<Result<()>>,
     },
+    #[cfg(feature = "swarm-stress")]
+    StressSeedInventoryPeerState {
+        peer_id: libp2p::PeerId,
+        completed: oneshot::Sender<StressSeedInventoryPeerState>,
+    },
     DownloadOffer { offer: FileOffer, attempt: u8, manual: bool },
     DownloadOfferFromRoomPeers {
         offer: FileOffer,
@@ -1032,6 +1050,17 @@ impl DhtHandle {
         self.commands.send(Command::RefreshRoomSeedInventoryFromPeer { peer_id, completed }).await
             .context("DHT worker is not running while refreshing a room peer seed inventory")?;
         result.await.context("DHT worker stopped before scheduling a targeted room seed inventory refresh")?
+    }
+
+    /// Inspect the live request state for one provider without exposing offer secrets.
+    #[cfg(feature = "swarm-stress")]
+    pub async fn stress_seed_inventory_peer_state(&self, peer_id: String) -> Result<StressSeedInventoryPeerState> {
+        let peer_id = peer_id.parse::<libp2p::PeerId>()
+            .context("invalid Peer ID while inspecting room seed inventory state")?;
+        let (completed, result) = oneshot::channel();
+        self.commands.send(Command::StressSeedInventoryPeerState { peer_id, completed }).await
+            .context("DHT worker is not running while inspecting room seed inventory state")?;
+        result.await.context("DHT worker stopped before returning room seed inventory state")
     }
 
     /// Return a terminal worker error to the loopback-only stress harness.
@@ -3049,7 +3078,8 @@ async fn run_node(
                         StreamProtocol::new(SEED_INVENTORY_PROTOCOL),
                         request_response::ProtocolSupport::Full,
                     )],
-                    request_response::Config::default(),
+                    request_response::Config::default()
+                        .with_request_timeout(SEED_INVENTORY_REQUEST_TIMEOUT),
                 ),
                 relay_directory: request_response::Behaviour::with_codec(
                     HttpCodec,
@@ -4625,6 +4655,24 @@ async fn run_node(
                             // sweeps, but a UI/stress retry for one known peer should
                             // not fan out another full request set to every neighbor.
                             if swarm.is_connected(&peer_id) {
+                                // The initial connection probe can remain marked in-flight
+                                // while its request-response stream stalls. A targeted retry
+                                // must eventually replace that request, otherwise the normal
+                                // deduplication guard turns every retry into a no-op.
+                                if supersede_stale_room_seed_inventory_peer_requests(
+                                    &peer_id,
+                                    &mut pending_seed_inventory_requests,
+                                    &mut refreshing_seed_inventory_peers,
+                                    &last_seed_inventory_refresh,
+                                    Instant::now(),
+                                    SEED_INVENTORY_STALE_REQUEST_TIMEOUT,
+                                ) {
+                                    tracing::warn!(
+                                        %peer_id,
+                                        stale_after_secs = SEED_INVENTORY_STALE_REQUEST_TIMEOUT.as_secs(),
+                                        "superseding stale room seed inventory request before targeted retry"
+                                    );
+                                }
                                 request_room_seed_inventory(
                                     &mut swarm,
                                     peer_id,
@@ -4672,6 +4720,25 @@ async fn run_node(
                             Ok(())
                         })();
                         let _ = completed.send(result);
+                    }
+                    #[cfg(feature = "swarm-stress")]
+                    Command::StressSeedInventoryPeerState { peer_id, completed } => {
+                        let mut pending_request_cursors = pending_seed_inventory_requests
+                            .values()
+                            .filter_map(|(peer, cursor)| (*peer == peer_id).then_some(*cursor))
+                            .collect::<Vec<_>>();
+                        pending_request_cursors.sort_unstable();
+                        let last_refresh_age_ms = last_seed_inventory_refresh.get(&peer_id)
+                            .map(|last| Instant::now().saturating_duration_since(*last)
+                                .as_millis().min(u64::MAX as u128) as u64);
+                        let _ = completed.send(StressSeedInventoryPeerState {
+                            pending_request_cursors,
+                            refreshing: refreshing_seed_inventory_peers.contains(&peer_id),
+                            queued: queued_seed_inventory_peer_ids.contains(&peer_id),
+                            probing: inventory_probe_peer_ids.contains(&peer_id),
+                            dialing: dialing_peer_ids.contains(&peer_id),
+                            last_refresh_age_ms,
+                        });
                     }
                     Command::DiscoverProviders { mut offer } => {
                         if let Err(error) = unwrap_v4_offer_for_local_device(
@@ -7909,7 +7976,14 @@ async fn run_node(
                                         error: Some("peer is blocked or has no verified membership in the selected room cache".to_owned()),
                                     }
                                 };
-                                let _ = swarm.behaviour_mut().seed_inventory.send_response(channel, response);
+                                if let Err(response) = swarm.behaviour_mut().seed_inventory.send_response(channel, response) {
+                                    tracing::debug!(
+                                        %peer,
+                                        cursor = request.cursor,
+                                        rejected_response_offers = response.offers.len(),
+                                        "could not queue live room seed inventory response"
+                                    );
+                                }
                             }
                             request_response::Message::Response { request_id, response } => {
                                 if let Some((expected_peer, cursor)) = pending_seed_inventory_requests.remove(&request_id) {
@@ -8032,6 +8106,9 @@ async fn run_node(
                                 },
                             );
                         }
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(request_response::Event::InboundFailure { peer, error, .. })) => {
+                        tracing::debug!(%peer, %error, "inbound live room seed inventory stream failed");
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(_)) => {}
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::FileTransfer(request_response::Event::Message { peer, connection_id, message })) => {
@@ -10203,6 +10280,7 @@ fn request_room_seed_inventory(
     );
     pending.insert(request_id, (peer_id, 0));
     last_refreshed.insert(peer_id, Instant::now());
+    tracing::debug!(%peer_id, ?request_id, "requested live room seed inventory from authorized room peer");
 }
 
 /// Forget older inventory requests for peers in the selected room before
@@ -10225,6 +10303,24 @@ fn clear_room_seed_inventory_peer_requests<K>(
 ) {
     pending.retain(|_, (peer, _)| peer != peer_id);
     refreshing.remove(peer_id);
+}
+
+fn supersede_stale_room_seed_inventory_peer_requests<K>(
+    peer_id: &libp2p::PeerId,
+    pending: &mut HashMap<K, (libp2p::PeerId, u32)>,
+    refreshing: &mut HashSet<libp2p::PeerId>,
+    last_refreshed: &HashMap<libp2p::PeerId, Instant>,
+    now: Instant,
+    stale_after: Duration,
+) -> bool {
+    let stale = refreshing.contains(peer_id)
+        && last_refreshed.get(peer_id).is_none_or(|last| {
+            now.saturating_duration_since(*last) >= stale_after
+        });
+    if stale {
+        clear_room_seed_inventory_peer_requests(peer_id, pending, refreshing);
+    }
+    stale
 }
 
 struct RoomSeedInventoryProbeQueue<'a> {
