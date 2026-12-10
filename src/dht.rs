@@ -12567,4 +12567,31 @@ mod large_swarm_scheduling_tests {
 
         assert_eq!(selected.len(), peers.len());
     }
+
+    #[test]
+    fn ten_thousand_room_peers_all_receive_a_turn_in_bounded_batches() {
+        let peers = (0..10_000)
+            .map(|_| libp2p::PeerId::random())
+            .collect::<Vec<_>>();
+        let mut last_activity = HashMap::new();
+        let mut selected = HashSet::with_capacity(peers.len());
+
+        for _ in 0..40 {
+            let batch = order_peers_by_oldest_activity(peers.iter().copied(), &last_activity)
+                .into_iter()
+                .take(250)
+                .collect::<Vec<_>>();
+            assert_eq!(batch.len(), 250);
+            let refreshed_at = Instant::now();
+            for peer in batch {
+                assert!(
+                    selected.insert(peer),
+                    "a previously refreshed peer was selected again before all room peers were visited",
+                );
+                last_activity.insert(peer, refreshed_at);
+            }
+        }
+
+        assert_eq!(selected.len(), peers.len());
+    }
 }
