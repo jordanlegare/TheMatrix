@@ -7087,6 +7087,9 @@ async fn run_node(
                                 swarm.is_connected(&peer_id),
                                 dialing_peer_ids.contains(&peer_id),
                                 failed_relay_fallback,
+                                peer_is_allowed_in_active_overlay(
+                                    &peer_id, matrix.is_some(), &active_room_peer_ids, &peer_directory,
+                                ),
                                 !relay_routes.is_empty(),
                             )
                         {
