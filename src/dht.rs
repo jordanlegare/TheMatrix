@@ -1123,6 +1123,9 @@ pub async fn start_offline_with_downloads_dir(
     ).await
 }
 
+// Keep the worker startup inputs explicit: the optional listener lease is only
+// used by the stress harness and the other arguments mirror production startup.
+#[allow(clippy::too_many_arguments)]
 async fn start_worker(
     listen_port: u16,
     matrix: Option<MatrixController>,
