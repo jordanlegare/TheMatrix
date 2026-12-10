@@ -707,6 +707,9 @@ async fn live_seed_inventory_diagnostics(
             .map(|trust| format!("{trust:?}"))
             .unwrap_or_else(|error| format!("error:{error:#}"));
         let counts = node.handle.stress_resource_counts();
+        let consumer_pending_file_requests = counts.private_worker_state.pending_file_requests;
+        let consumer_active_downloads = counts.private_worker_state.active_downloads;
+        let consumer_pending_seed_inventory_requests = counts.private_worker_state.pending_seed_inventory_requests;
         let provider_inventory_state = node.handle.stress_seed_inventory_peer_state(provider_id.to_owned()).await
             .map(|state| format!("{state:?}"))
             .unwrap_or_else(|error| format!("error:{error:#}"));
@@ -725,7 +728,7 @@ async fn live_seed_inventory_diagnostics(
             .collect::<Vec<_>>();
 
         consumer_states.push(format!(
-            "peer={index} peer_id={} connected_to_provider={connected} source_connected_to_consumer={source_connected} consumer_route={consumer_route:?} source_route={source_route:?} active_room={consumer_room:?} consumer_trust_for_provider={consumer_trust} provider_trust_for_consumer={provider_trust} active_room_members={} room_inventory_entries={} pending_inventory_requests={} consumer_view_of_provider={provider_inventory_state} source_view_of_consumer={source_view_of_consumer} matching_digest_rows={inventory_rows:?} worker_error={:?}",
+            "peer={index} peer_id={} connected_to_provider={connected} source_connected_to_consumer={source_connected} consumer_route={consumer_route:?} source_route={source_route:?} consumer_pending_file_requests={consumer_pending_file_requests} consumer_active_downloads={consumer_active_downloads} consumer_pending_seed_inventory_requests={consumer_pending_seed_inventory_requests} active_room={consumer_room:?} consumer_trust_for_provider={consumer_trust} provider_trust_for_consumer={provider_trust} active_room_members={} room_inventory_entries={} pending_inventory_requests={} consumer_view_of_provider={provider_inventory_state} source_view_of_consumer={source_view_of_consumer} matching_digest_rows={inventory_rows:?} worker_error={:?}",
             node.handle.local_peer_id(),
             counts.private_worker_state.active_room_members,
             counts.room_seed_inventory_entries,
@@ -735,9 +738,12 @@ async fn live_seed_inventory_diagnostics(
     }
 
     format!(
-        "source_seed_registered={source_registered} source_local_seed_records={} source_published_provider_records={} source_worker_error={:?}; missing_consumer_states=[{}]",
+        "source_seed_registered={source_registered} source_local_seed_records={} source_published_provider_records={} source_pending_file_requests={} source_active_downloads={} source_pending_seed_inventory_requests={} source_worker_error={:?}; missing_consumer_states=[{}]",
         source_counts.private_worker_state.local_seed_records,
         source_counts.private_worker_state.published_provider_records,
+        source_counts.private_worker_state.pending_file_requests,
+        source_counts.private_worker_state.active_downloads,
+        source_counts.private_worker_state.pending_seed_inventory_requests,
         nodes[0].handle.worker_error(),
         consumer_states.join("; "),
     )
