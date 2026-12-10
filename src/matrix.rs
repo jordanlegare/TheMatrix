@@ -263,11 +263,13 @@ impl MatrixController {
             .await
             .map(|value| value.trim().eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        let pqc_identity = Arc::new(PqcIdentity::load_or_create(&data_dir).await?);
+        let local_peer_id = crate::dht::local_peer_id(&data_dir).await?;
         let packet_receiver = PacketReceiver::new(
             downloads_dir.clone(),
             auto_download_enabled,
             transfer_updates.clone(),
-        );
+        ).with_pqc_identity(pqc_identity, local_peer_id);
         packet_receiver.register(
             &client,
             authorized_users.clone(),
@@ -1015,6 +1017,15 @@ impl MatrixController {
         let room_id = origin_room_id.parse::<OwnedRoomId>()
             .context("Matrix fallback send has no valid origin room ID")?;
         self.ensure_room_members_authorized_without_switching_tracker(&room_id).await?;
+        let room = self.client.get_room(&room_id).context("originating fallback room is not available")?;
+        if offer.protocol_version == 4 {
+            return transfer::send_p2p_v4_matrix_fallback(
+                &room,
+                offer,
+                encrypted_snapshot,
+                &self.transfer_updates,
+            ).await;
+        }
         let plaintext = transfer::materialize_p2p_snapshot(
             &self.data_dir,
             offer,
