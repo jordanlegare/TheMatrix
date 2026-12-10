@@ -3668,6 +3668,10 @@ async fn run_node(
     // request. This serializes the first two directions without delaying pages.
     let mut pending_seed_inventory_reciprocals =
         HashMap::<request_response::InboundRequestId, libp2p::PeerId>::new();
+    // Explicit peer-targeted refreshes must survive an asynchronous probe dial;
+    // ConnectionEstablished consumes this marker and bypasses the automatic
+    // deterministic initiator rule exactly once.
+    let mut pending_explicit_seed_inventory_refreshes = HashSet::<libp2p::PeerId>::new();
     #[cfg(feature = "swarm-stress")]
     let mut stress_seed_inventory_peer_counters =
         HashMap::<libp2p::PeerId, StressSeedInventoryPeerCounters>::new();
@@ -4199,6 +4203,7 @@ async fn run_node(
                         info!(%peer_id, "Matrix peer announcement lease expired; revoking peer route");
                         expired_peer_ids.push(peer_id);
                         active_room_peer_ids.remove(&peer_id);
+                        pending_explicit_seed_inventory_refreshes.remove(&peer_id);
                         last_seed_inventory_refresh.remove(&peer_id);
                         room_seed_inventory_by_peer.remove(&peer_id);
                         refreshing_seed_inventory_peers.remove(&peer_id);
@@ -4259,6 +4264,7 @@ async fn run_node(
                 };
                 for peer_id in &expired_room_peers {
                     active_room_peer_ids.remove(peer_id);
+                    pending_explicit_seed_inventory_refreshes.remove(peer_id);
                     last_seed_inventory_refresh.remove(peer_id);
                     // Explicit bootstrap trust may keep a generic route alive,
                     // but it must never outlive the signed room capability.
@@ -5151,6 +5157,9 @@ async fn run_node(
                             // sweeps, but a UI/stress retry for one known peer should
                             // not fan out another full request set to every neighbor.
                             if swarm.is_connected(&peer_id) {
+                                // A previous targeted probe may have connected before this
+                                // command was handled; fulfil that intent on this path.
+                                pending_explicit_seed_inventory_refreshes.remove(&peer_id);
                                 // The initial connection probe can remain marked in-flight
                                 // while its request-response stream stalls. A targeted retry
                                 // must eventually replace that request, otherwise the normal
@@ -5179,6 +5188,9 @@ async fn run_node(
                                     true,
                                 );
                             } else {
+                                // Keep the explicit direction override while a queued or
+                                // already-running dial establishes the transport route.
+                                pending_explicit_seed_inventory_refreshes.insert(peer_id);
                                 // A direct overlay connection can disappear while
                                 // its inventory request is in flight. If it is no
                                 // longer connected or dialing, discard only that
@@ -5199,6 +5211,7 @@ async fn run_node(
                                 {
                                     if !bootstrap_addresses.contains_key(&peer_id) {
                                         queued_seed_inventory_peer_ids.remove(&peer_id);
+                                        pending_explicit_seed_inventory_refreshes.remove(&peer_id);
                                         bail!("authorized peer {peer_id} has no verified dial address for inventory refresh");
                                     }
                                     queued_seed_inventory_peers.push_back(peer_id);
@@ -6349,12 +6362,15 @@ async fn run_node(
                                     }
                                     pending_seed_inventory_requests.clear();
                                     pending_seed_inventory_reciprocals.clear();
+                                    pending_explicit_seed_inventory_refreshes.clear();
                                 } else {
                                     room_seed_inventory_by_peer.retain(|peer, _| active_room_peer_ids.contains(peer));
                                     refreshing_seed_inventory_peers.retain(|peer| active_room_peer_ids.contains(peer));
                                     pending_seed_inventory_requests.retain(|_, (peer, _)| active_room_peer_ids.contains(peer));
                                     last_seed_inventory_refresh.retain(|peer, _| active_room_peer_ids.contains(peer));
                                 }
+                                pending_explicit_seed_inventory_refreshes
+                                    .retain(|peer| active_room_peer_ids.contains(peer));
                                 publish_room_seed_inventory(
                                     &room_seed_inventory_tx,
                                     &room_seed_inventory_by_peer,
@@ -6574,6 +6590,7 @@ async fn run_node(
                                             "received signed Matrix peer withdrawal"
                                         );
                                         active_room_peer_ids.remove(&peer_id);
+                                        pending_explicit_seed_inventory_refreshes.remove(&peer_id);
                                         last_seed_inventory_refresh.remove(&peer_id);
                                         room_seed_inventory_by_peer.remove(&peer_id);
                                         refreshing_seed_inventory_peers.remove(&peer_id);
@@ -6790,6 +6807,7 @@ async fn run_node(
                                 // but do not treat it as an active room member while
                                 // the local block policy is in force.
                                 active_room_peer_ids.remove(&peer_id);
+                                pending_explicit_seed_inventory_refreshes.remove(&peer_id);
                                 room_seed_inventory_by_peer.remove(&peer_id);
                                 refreshing_seed_inventory_peers.remove(&peer_id);
                                 queued_seed_inventory_peers.retain(|known| *known != peer_id);
@@ -7080,6 +7098,7 @@ async fn run_node(
                             let mut removed_connection = false;
                             for peer_id in stale_peers {
                                 active_room_peer_ids.remove(&peer_id);
+                                pending_explicit_seed_inventory_refreshes.remove(&peer_id);
                                 active_room_peer_owners.remove(&peer_id);
                                 active_room_announcements.remove(&peer_id);
                                 let removed = (BootstrapRouting {
@@ -7324,13 +7343,19 @@ async fn run_node(
                         peer_directory_dirty = true;
                         let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
                         if active_room_peer_ids.contains(&peer_id) {
+                            let allow_inventory_request =
+                                should_request_room_seed_inventory_after_connection(
+                                    swarm.local_peer_id(),
+                                    &peer_id,
+                                    &mut pending_explicit_seed_inventory_refreshes,
+                                );
                             request_room_seed_inventory(
                                 &mut swarm,
                                 peer_id,
                                 &mut pending_seed_inventory_requests,
                                 &mut refreshing_seed_inventory_peers,
                                 &mut last_seed_inventory_refresh,
-                                false,
+                                allow_inventory_request,
                             );
                             request_relay_directory_sync(
                                 &mut swarm,
@@ -8842,6 +8867,7 @@ async fn run_node(
                                     }
                                     let withdrawn_peer = tombstone.peer_id.clone();
                                     active_room_peer_ids.remove(&origin_peer_id);
+                                    pending_explicit_seed_inventory_refreshes.remove(&origin_peer_id);
                                     active_room_peer_owners.remove(&origin_peer_id);
                                     active_room_announcements.remove(&origin_peer_id);
                                     pending_inventory_probe_disconnects.remove(&origin_peer_id);
@@ -11358,6 +11384,15 @@ fn should_initiate_room_seed_inventory(
     // The higher ID opens the first stream; the other endpoint sends its request
     // only after its response to that first request has been flushed.
     local_peer_id.to_bytes() > remote_peer_id.to_bytes()
+}
+
+fn should_request_room_seed_inventory_after_connection(
+    local_peer_id: &libp2p::PeerId,
+    remote_peer_id: &libp2p::PeerId,
+    pending_explicit_refreshes: &mut HashSet<libp2p::PeerId>,
+) -> bool {
+    pending_explicit_refreshes.remove(remote_peer_id)
+        || should_initiate_room_seed_inventory(local_peer_id, remote_peer_id)
 }
 
 fn should_start_reciprocal_room_seed_inventory(
@@ -14517,6 +14552,28 @@ mod room_seed_inventory_handshake_tests {
             should_initiate_room_seed_inventory(&second, &first),
             "exactly one endpoint must open the first room-inventory stream"
         );
+    }
+
+    #[test]
+    fn queued_targeted_inventory_refresh_overrides_deterministic_initiator_once() {
+        let local = libp2p::PeerId::random();
+        let remote = libp2p::PeerId::random();
+        let (preferred, nonpreferred) =
+            if should_initiate_room_seed_inventory(&local, &remote) {
+                (local, remote)
+            } else {
+                (remote, local)
+            };
+        let mut explicit_refreshes = HashSet::from([nonpreferred]);
+        assert!(should_request_room_seed_inventory_after_connection(
+            &nonpreferred, &preferred, &mut explicit_refreshes,
+        ), "queued explicit refresh must override deterministic direction");
+        assert!(!should_request_room_seed_inventory_after_connection(
+            &nonpreferred, &preferred, &mut explicit_refreshes,
+        ), "explicit override must be consumed exactly once");
+        assert!(should_request_room_seed_inventory_after_connection(
+            &preferred, &nonpreferred, &mut explicit_refreshes,
+        ), "automatic refresh must retain deterministic direction");
     }
 
     #[test]
