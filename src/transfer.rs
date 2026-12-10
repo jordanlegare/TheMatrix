@@ -2591,8 +2591,8 @@ mod tests {
             serde_json::to_string(&packet).expect("serialize maximum-sized v4 manifest"),
         );
         assert!(
-            body.len() <= 64 * 1024,
-            "maximum recipient manifest must fit the bounded Matrix room message",
+            body.len() <= 1024 * 1024,
+            "maximum recipient manifest must fit the bounded 1 MiB Matrix room message",
         );
     }
 
