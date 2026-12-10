@@ -948,6 +948,16 @@ fn has_partial_in_flight_progress(
         && pending_requests > 0
 }
 
+fn select_partial_in_flight_consumer(
+    candidates: &[(usize, Option<transfer::TransferProgress>, usize)],
+) -> Option<(usize, u64)> {
+    candidates.iter().find_map(|(index, progress, pending_requests)| {
+        let progress = progress.as_ref()?;
+        has_partial_in_flight_progress(progress, *pending_requests)
+            .then_some((*index, progress.completed_bytes))
+    })
+}
+
 fn repeated_cycle_diagnostics(
     nodes: &[StressNode],
     consumers: &[usize],
@@ -1093,49 +1103,60 @@ async fn run_repeated_transfer_cycle(
     // is intentionally submitted with the same transfer ID so the suppression
     // marker and authenticated resume state are both tested.
     if cycle == 0 {
-        let cancel_checkpoint = timeout(Duration::from_secs(90), async {
+        // Consumers run concurrently and can finish at very different times.
+        // Do not pin the cancellation test to consumers[0]: a fast first client
+        // may already be Complete while a later client still has verified
+        // partial bytes and outstanding chunk requests. Scan all clients and
+        // cancel whichever is currently eligible. If it completes between the
+        // snapshot and command handling, try the next eligible consumer.
+        let (cancel_index, cancel_checkpoint) = timeout(Duration::from_secs(90), async {
             loop {
-                let progress = nodes[consumers[0]].handle.stress_transfer_progress(&transfer_id);
-                let state = nodes[consumers[0]].handle.stress_resource_counts().private_worker_state;
-                if let Some(progress) = progress.as_ref()
-                    && has_partial_in_flight_progress(progress, state.pending_file_requests)
-                {
-                    return Ok(progress.completed_bytes);
+                let mut candidates = Vec::with_capacity(consumers.len());
+                for index in &consumers {
+                    let progress = nodes[*index].handle.stress_transfer_progress(&transfer_id);
+                    let state = nodes[*index].handle.stress_resource_counts().private_worker_state;
+                    if let Some(progress) = progress.as_ref()
+                        && matches!(
+                            progress.phase,
+                            TransferPhase::Failed | TransferPhase::DiscoveryFailed | TransferPhase::Unavailable
+                        )
+                    {
+                        bail!(
+                            "consumer {index} failed before the partial-progress cancellation checkpoint: phase={:?} bytes={}/{}",
+                            progress.phase, progress.completed_bytes, progress.total_bytes,
+                        );
+                    }
+                    if let Some(error) = nodes[*index].handle.worker_error() {
+                        bail!("consumer {index} worker stopped before cancellation test: {error}");
+                    }
+                    candidates.push((*index, progress, state.pending_file_requests));
                 }
-                if let Some(progress) = progress
-                    && matches!(
-                        progress.phase,
-                        TransferPhase::Failed | TransferPhase::DiscoveryFailed | TransferPhase::Unavailable
-                    )
-                {
-                    bail!(
-                        "consumer {} failed before the partial-progress cancellation checkpoint: phase={:?} bytes={}/{}",
-                        consumers[0], progress.phase, progress.completed_bytes, progress.total_bytes,
-                    );
+
+                for (index, verified_bytes) in select_partial_in_flight_consumer(&candidates).into_iter() {
+                    let cancelled = nodes[index].handle.cancel_download(transfer_id.clone()).await
+                        .context("cancel repeated-cycle transfer at partial-progress checkpoint")?;
+                    if cancelled {
+                        return Ok((index, verified_bytes));
+                    }
+                    // The transfer may have completed after the progress/count
+                    // snapshot but before CancelDownload reached its worker.
+                    // Re-scan all consumers instead of failing on that race.
                 }
-                if let Some(error) = nodes[consumers[0]].handle.worker_error() {
-                    bail!("consumer worker stopped before cancellation test: {error}");
-                }
-                sleep(Duration::from_millis(25)).await;
+                sleep(Duration::from_millis(2)).await;
             }
         }).await.with_context(|| format!(
-            "cycle {cycle}: first repeated transfer never reached partial verified progress with requests still in flight; {}",
+            "cycle {cycle}: no consumer reached partial verified progress with requests still in flight before the cancellation deadline; {}",
             repeated_cycle_diagnostics(nodes, &consumers, &transfer_id, &provider_id),
         ))??;
         tracing::info!(
             cycle,
-            consumer = consumers[0],
+            consumer = cancel_index,
             verified_bytes_before_cancel = cancel_checkpoint,
-            "cancelling a genuinely active repeated transfer after partial progress"
+            "cancelling an active repeated transfer after partial verified progress"
         );
-        let cancelled = nodes[consumers[0]].handle.cancel_download(transfer_id.clone()).await
-            .context("cancel first repeated-cycle transfer")?;
-        if !cancelled {
-            bail!("cycle {cycle}: cancellation did not find the just-started transfer");
-        }
         timeout(Duration::from_secs(10), async {
             loop {
-                if nodes[consumers[0]].handle.stress_transfer_phase(&transfer_id)
+                if nodes[cancel_index].handle.stress_transfer_phase(&transfer_id)
                     == Some(TransferPhase::Cancelled)
                 {
                     break;
@@ -1143,19 +1164,19 @@ async fn run_repeated_transfer_cycle(
                 sleep(Duration::from_millis(50)).await;
             }
         }).await.context("cancelled transfer never published its terminal status")?;
-        nodes[consumers[0]].handle.download_offer_from_room_peers(
+        nodes[cancel_index].handle.download_offer_from_room_peers(
             offer.clone(),
             STRESS_ROOM_ID.to_owned(),
             vec![provider_id.clone()],
         ).await.context("manually retry cancelled transfer")?;
         timeout(Duration::from_secs(30), async {
             loop {
-                match nodes[consumers[0]].handle.stress_transfer_phase(&transfer_id) {
+                match nodes[cancel_index].handle.stress_transfer_phase(&transfer_id) {
                     Some(TransferPhase::Cancelled) | None => {}
                     Some(TransferPhase::Failed | TransferPhase::DiscoveryFailed | TransferPhase::Unavailable) => {
                         bail!(
                             "manual retry remained terminal after cancellation: {:?}",
-                            nodes[consumers[0]].handle.stress_transfer_phase(&transfer_id)
+                            nodes[cancel_index].handle.stress_transfer_phase(&transfer_id)
                         );
                     }
                     Some(_) => return Ok(()),
@@ -2191,6 +2212,35 @@ mod tests {
         progress.completed_bytes = 50;
         progress.phase = TransferPhase::Cancelled;
         assert!(!has_partial_in_flight_progress(&progress, 1));
+    }
+
+    #[test]
+    fn cancellation_checkpoint_selects_any_active_consumer_not_a_completed_first_client() {
+        let make_progress = |phase, completed_bytes| transfer::TransferProgress {
+            transfer_id: "stress-cancel-selection".to_owned(),
+            origin_room_id: Some(STRESS_ROOM_ID.to_owned()),
+            filename: "selection.bin".to_owned(),
+            direction: transfer::TransferDirection::Incoming,
+            phase,
+            completed_bytes,
+            total_bytes: 100,
+            provider_count: Some(1),
+            sha256: None,
+        };
+        let candidates = vec![
+            (1, Some(make_progress(TransferPhase::Complete, 100)), 0),
+            (2, None, 0),
+            (7, Some(make_progress(TransferPhase::Transferring, 50)), 3),
+        ];
+
+        assert_eq!(
+            select_partial_in_flight_consumer(&candidates),
+            Some((7, 50)),
+        );
+        assert_eq!(
+            select_partial_in_flight_consumer(&candidates[..2]),
+            None,
+        );
     }
 
     #[test]
