@@ -1,14 +1,20 @@
-//! Opt-in local large-swarm benchmark. This module is compiled only with
-//! --features swarm-stress and is intentionally excluded from normal CI.
+//! Opt-in, staged large-swarm stress harness.
+//!
+//! The 10/100/1,000/10,000 stages build virtual room-peer populations and
+//! exercise the production directory serializer, bounded HTTP API, pagination,
+//! and sparse-topology invariants. A separate small live stage starts real
+//! libp2p workers and tests signed room snapshots, encrypted transfer, and
+//! restart recovery. The 10,000 stage is not represented as 10,000 OS processes
+//! or live sockets; the final report labels both test classes separately.
 
 use std::{
+    collections::{HashMap, HashSet, VecDeque},
     env,
     fs::{self, File},
     io::{BufWriter, Write},
     net::TcpListener,
     path::PathBuf,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-    collections::HashSet,
 };
 
 use anyhow::{Context, Result, bail};
@@ -21,11 +27,15 @@ use tokio::time::{sleep, timeout};
 
 use crate::{
     crypto,
-    discovery::{self, AnnouncementKind, VerifiedAnnouncement},
+    discovery::{AnnouncementKind, VerifiedAnnouncement},
     dht::{self, DhtHandle},
-    relay_directory,
+    relay_directory::{self, RelayDirectoryTombstone},
     transfer::{self, FileOffer, TransferPhase},
 };
+
+const SCALE_MILESTONES: [usize; 4] = [10, 100, 1_000, 10_000];
+const STRESS_ROOM_ID: &str = "!thematrix-large-swarm-stress:example.org";
+const SYNTHETIC_TOMBSTONE_RATIO: usize = 10;
 
 #[derive(Clone)]
 struct NodeSpec {
@@ -36,72 +46,58 @@ struct NodeSpec {
     transport: String,
 }
 
-#[derive(Clone)]
 struct StressNode {
     index: usize,
     port: u16,
     address: String,
     data_dir: PathBuf,
+    downloads_dir: PathBuf,
     handle: DhtHandle,
 }
 
 struct Settings {
-    peers: usize,
-    hours: u64,
+    live_nodes: usize,
     fanout: usize,
     transport: String,
     transfer_clients: usize,
     file_mib: usize,
-    transfer_interval: Duration,
-    restart_interval: Duration,
-    directory_records: usize,
     root: PathBuf,
-    output: PathBuf,
+    csv_output: PathBuf,
+    report_output: PathBuf,
 }
 
 impl Settings {
     fn from_env() -> Result<Self> {
-        let peers = number("THEMATRIX_STRESS_PEERS", 32usize)?;
-        let hours = number("THEMATRIX_STRESS_HOURS", 8u64)?;
+        let live_nodes = number("THEMATRIX_STRESS_LIVE_NODES", 10usize)?;
         let fanout = number("THEMATRIX_STRESS_FANOUT", 3usize)?;
         let transport = env::var("THEMATRIX_STRESS_TRANSPORT").unwrap_or_else(|_| "tcp".to_owned());
-        let transfer_clients = number("THEMATRIX_STRESS_TRANSFER_CLIENTS", 8usize)?;
-        let file_mib = number("THEMATRIX_STRESS_FILE_MIB", 4usize)?;
-        let transfer_interval = Duration::from_secs(
-            number("THEMATRIX_STRESS_TRANSFER_INTERVAL_MINUTES", 30u64)?.saturating_mul(60),
-        );
-        let restart_interval = Duration::from_secs(
-            number("THEMATRIX_STRESS_RESTART_INTERVAL_MINUTES", 20u64)?.saturating_mul(60),
-        );
-        let directory_records = number("THEMATRIX_STRESS_DIRECTORY_RECORDS", 4096usize)?;
-        let root = PathBuf::from(env::var("THEMATRIX_STRESS_DIR").unwrap_or_else(|_| "./thematrix-stress-run".to_owned()));
-        let output = PathBuf::from(env::var("THEMATRIX_STRESS_OUTPUT")
-            .unwrap_or_else(|_| root.join("stress.csv").to_string_lossy().into_owned()));
+        let transfer_clients = number("THEMATRIX_STRESS_TRANSFER_CLIENTS", 3usize)?;
+        let file_mib = number("THEMATRIX_STRESS_FILE_MIB", 1usize)?;
+        let root = PathBuf::from(env::var("THEMATRIX_STRESS_DIR")
+            .unwrap_or_else(|_| "./thematrix-stress-run".to_owned()));
+        let csv_output = PathBuf::from(env::var("THEMATRIX_STRESS_OUTPUT")
+            .unwrap_or_else(|_| root.join("milestones.csv").to_string_lossy().into_owned()));
+        let report_output = PathBuf::from(env::var("THEMATRIX_STRESS_REPORT")
+            .unwrap_or_else(|_| csv_output.with_extension("md").to_string_lossy().into_owned()));
 
-        if !(2..=256).contains(&peers) {
-            bail!("THEMATRIX_STRESS_PEERS must be between 2 and 256");
+        if !(2..=256).contains(&live_nodes) {
+            bail!("THEMATRIX_STRESS_LIVE_NODES must be between 2 and 256");
         }
-        if hours == 0 || hours > 168 {
-            bail!("THEMATRIX_STRESS_HOURS must be between 1 and 168");
-        }
-        if fanout == 0 || fanout > 16 || fanout >= peers {
-            bail!("THEMATRIX_STRESS_FANOUT must be between 1 and 16 and less than peer count");
+        if fanout == 0 || fanout > 8 || fanout >= live_nodes {
+            bail!("THEMATRIX_STRESS_FANOUT must be between 1 and 8 and less than live-node count");
         }
         if !matches!(transport.as_str(), "tcp" | "quic") {
             bail!("THEMATRIX_STRESS_TRANSPORT must be either tcp or quic");
         }
-        if transfer_clients == 0 || transfer_clients >= peers {
-            bail!("THEMATRIX_STRESS_TRANSFER_CLIENTS must be between 1 and peer count - 1");
+        if transfer_clients == 0 || transfer_clients > fanout {
+            bail!("THEMATRIX_STRESS_TRANSFER_CLIENTS must be between 1 and fanout so every consumer has a direct seed route");
         }
-        if file_mib == 0 || file_mib > 128 {
-            bail!("THEMATRIX_STRESS_FILE_MIB must be between 1 and 128");
-        }
-        if directory_records == 0 || directory_records > relay_directory::MAX_DIRECTORY_RECORDS {
-            bail!("THEMATRIX_STRESS_DIRECTORY_RECORDS must be between 1 and {}", relay_directory::MAX_DIRECTORY_RECORDS);
+        if file_mib == 0 || file_mib > 32 {
+            bail!("THEMATRIX_STRESS_FILE_MIB must be between 1 and 32");
         }
         Ok(Self {
-            peers, hours, fanout, transport, transfer_clients, file_mib, transfer_interval,
-            restart_interval, directory_records, root, output,
+            live_nodes, fanout, transport, transfer_clients, file_mib, root,
+            csv_output, report_output,
         })
     }
 }
@@ -114,27 +110,307 @@ fn number<T: std::str::FromStr>(name: &str, default: T) -> Result<T> {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct ResourceSnapshot {
+    rss_mib: Option<f64>,
+    high_water_rss_mib: Option<f64>,
+    open_fds: Option<usize>,
+    cpu_ticks: Option<u64>,
+}
+
+impl ResourceSnapshot {
+    fn capture() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            let status = fs::read_to_string("/proc/self/status").ok();
+            let field_mib = |name: &str| -> Option<f64> {
+                let value = status.as_ref()?.lines().find_map(|line| {
+                    let value = line.strip_prefix(name)?.split_whitespace().next()?;
+                    value.parse::<u64>().ok()
+                })?;
+                Some(value as f64 / 1024.0)
+            };
+            let open_fds = fs::read_dir("/proc/self/fd").ok()
+                .map(|entries| entries.filter_map(std::result::Result::ok).count());
+            let cpu_ticks = fs::read_to_string("/proc/self/stat").ok().and_then(|stat| {
+                let fields = stat.rsplit_once(')')?.1.split_whitespace().collect::<Vec<_>>();
+                let user = fields.get(11)?.parse::<u64>().ok()?;
+                let system = fields.get(12)?.parse::<u64>().ok()?;
+                Some(user.saturating_add(system))
+            });
+            Self {
+                rss_mib: field_mib("VmRSS:"),
+                high_water_rss_mib: field_mib("VmHWM:"),
+                open_fds,
+                cpu_ticks,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MilestoneMetrics {
+    peers: usize,
+    edges: usize,
+    min_degree: usize,
+    average_degree: f64,
+    max_degree: usize,
+    directory_records: usize,
+    tombstones: usize,
+    pages: usize,
+    response_bytes: usize,
+    elapsed_ms: u128,
+    records_per_second: f64,
+    resources_before: ResourceSnapshot,
+    resources_after: ResourceSnapshot,
+}
+
+fn build_sparse_topology(peer_count: usize, fanout: usize) -> Vec<HashSet<usize>> {
+    let mut graph = vec![HashSet::new(); peer_count];
+    for peer in 0..peer_count {
+        for offset in 1..=fanout.min(peer_count.saturating_sub(1)) {
+            let neighbor = (peer + offset) % peer_count;
+            if neighbor != peer {
+                graph[peer].insert(neighbor);
+                graph[neighbor].insert(peer);
+            }
+        }
+    }
+    graph
+}
+
+fn topology_metrics(graph: &[HashSet<usize>]) -> Result<(usize, usize, f64, usize)> {
+    if graph.is_empty() {
+        bail!("empty synthetic swarm topology");
+    }
+    let mut visited = vec![false; graph.len()];
+    let mut queue = VecDeque::from([0usize]);
+    visited[0] = true;
+    while let Some(peer) = queue.pop_front() {
+        for neighbor in &graph[peer] {
+            if !visited[*neighbor] {
+                visited[*neighbor] = true;
+                queue.push_back(*neighbor);
+            }
+        }
+    }
+    let connected = visited.iter().filter(|seen| **seen).count();
+    if connected != graph.len() {
+        bail!("synthetic overlay is disconnected: reached {connected} of {} peers", graph.len());
+    }
+    let min_degree = graph.iter().map(HashSet::len).min().unwrap_or(0);
+    let max_degree = graph.iter().map(HashSet::len).max().unwrap_or(0);
+    let degree_sum: usize = graph.iter().map(HashSet::len).sum();
+    if min_degree == 0 {
+        bail!("synthetic overlay contains a peer with no connections");
+    }
+    let edges = degree_sum / 2;
+    Ok((edges, min_degree, degree_sum as f64 / graph.len() as f64, max_degree))
+}
+
+fn synthetic_announcement(index: usize, now: u64) -> (PeerId, VerifiedAnnouncement) {
+    let peer = PeerId::random();
+    let announcement = VerifiedAnnouncement {
+        matrix_user_id: format!("@stress-{index}:example.org"),
+        peer_id: peer.to_string(),
+        kind: AnnouncementKind::Announce,
+        addresses: vec![format!("/ip4/192.0.2.1/tcp/4001/p2p/{peer}")],
+        capabilities: vec!["kad".to_owned(), "file-transfer".to_owned(), "relay".to_owned()],
+        issued_at: now,
+        expires_at: now + 900,
+        relay_load: None,
+        // Synthetic placeholders measure directory capacity and serialization.
+        // They are not crypto-valid; the real-node phase verifies signed messages.
+        signed_announcement: format!("THEMATRIX_DISCOVERY/1 {}", "s".repeat(768)),
+    };
+    (peer, announcement)
+}
+
+fn benchmark_scale_milestone(peer_count: usize, fanout: usize) -> Result<MilestoneMetrics> {
+    if peer_count > relay_directory::MAX_DIRECTORY_RECORDS {
+        bail!("milestone {peer_count} exceeds the production room-directory cap of {}",
+            relay_directory::MAX_DIRECTORY_RECORDS);
+    }
+    let resources_before = ResourceSnapshot::capture();
+    let started = Instant::now();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let mut announcements = HashMap::with_capacity(peer_count);
+    for index in 0..peer_count {
+        let (peer_id, announcement) = synthetic_announcement(index, now);
+        announcements.insert(peer_id, announcement);
+    }
+    let tombstone_count = (peer_count / SYNTHETIC_TOMBSTONE_RATIO).max(1);
+    let tombstones = (0..tombstone_count).map(|index| {
+        let peer_id = PeerId::random();
+        RelayDirectoryTombstone {
+            room_id: STRESS_ROOM_ID.to_owned(),
+            peer_id: peer_id.to_string(),
+            matrix_user_id: format!("@stress-withdrawn-{index}:example.org"),
+            issued_at: now,
+            expires_at: now + 900,
+            sequence: (now + index as u64 + 1).saturating_mul(1_000_000_000),
+            signed_announcement: format!("THEMATRIX_DISCOVERY/1 {}", "w".repeat(768)),
+        }
+    }).collect::<Vec<_>>();
+
+    let graph = build_sparse_topology(peer_count, fanout);
+    let (edges, min_degree, average_degree, max_degree) = topology_metrics(&graph)?;
+    let snapshot = relay_directory::snapshot_for_room_with_tombstones(
+        STRESS_ROOM_ID, &announcements, &tombstones, now,
+    );
+    if snapshot.total_records != peer_count || snapshot.total_tombstones != tombstone_count {
+        bail!("directory builder returned {} records and {} tombstones; expected {peer_count} and {tombstone_count}",
+            snapshot.total_records, snapshot.total_tombstones);
+    }
+
+    let mut record_cursor = 0usize;
+    let mut tombstone_cursor = 0usize;
+    let mut pages = 0usize;
+    let mut response_bytes = 0usize;
+    let mut records_seen = HashSet::with_capacity(peer_count);
+    let mut tombstones_seen = HashSet::with_capacity(tombstone_count);
+    loop {
+        let path = format!(
+            "/v1/relay-directory?cursor={record_cursor}&tombstone_cursor={tombstone_cursor}&limit={}",
+            relay_directory::MAX_DIRECTORY_PAGE_SIZE,
+        );
+        let response = relay_directory::handle_http_request(
+            &relay_directory::build_http_request("GET", &path, ""),
+            true,
+            Some(snapshot.clone()),
+        );
+        let parsed = relay_directory::parse_http_response(&response)
+            .context("parse paginated relay-directory stress response")?;
+        if parsed.status != 200 {
+            bail!("relay-directory stress page returned HTTP {}", parsed.status);
+        }
+        if response.len() > 8 * 1024 * 1024 {
+            bail!("relay-directory stress response exceeded the production 8 MiB response bound");
+        }
+        let page: relay_directory::RelayDirectorySnapshot = serde_json::from_str(&parsed.body)
+            .context("decode paginated relay-directory stress page")?;
+        if page.records.len() > relay_directory::MAX_DIRECTORY_PAGE_SIZE
+            || page.tombstones.len() > relay_directory::MAX_DIRECTORY_PAGE_SIZE
+        {
+            bail!("relay-directory page exceeded the configured 64-record page bound");
+        }
+        for record in page.records {
+            if !records_seen.insert(record.peer_id) {
+                bail!("relay-directory pagination returned a duplicate record");
+            }
+        }
+        for tombstone in page.tombstones {
+            if !tombstones_seen.insert(tombstone.peer_id) {
+                bail!("relay-directory pagination returned a duplicate tombstone");
+            }
+        }
+        pages += 1;
+        response_bytes = response_bytes.saturating_add(response.len());
+        record_cursor = page.next_cursor.unwrap_or(page.total_records);
+        tombstone_cursor = page.next_tombstone_cursor.unwrap_or(page.total_tombstones);
+        if record_cursor >= snapshot.total_records && tombstone_cursor >= snapshot.total_tombstones {
+            break;
+        }
+        if pages > (peer_count + tombstone_count).div_ceil(relay_directory::MAX_DIRECTORY_PAGE_SIZE) + 2 {
+            bail!("relay-directory pagination failed to advance its cursor");
+        }
+    }
+    if records_seen.len() != peer_count || tombstones_seen.len() != tombstone_count {
+        bail!("pagination covered {}/{} records and {}/{} tombstones",
+            records_seen.len(), peer_count, tombstones_seen.len(), tombstone_count);
+    }
+    let elapsed_ms = started.elapsed().as_millis();
+    let resources_after = ResourceSnapshot::capture();
+    let elapsed_secs = started.elapsed().as_secs_f64().max(0.001);
+    Ok(MilestoneMetrics {
+        peers: peer_count,
+        edges,
+        min_degree,
+        average_degree,
+        max_degree,
+        directory_records: records_seen.len(),
+        tombstones: tombstones_seen.len(),
+        pages,
+        response_bytes,
+        elapsed_ms,
+        records_per_second: peer_count as f64 / elapsed_secs,
+        resources_before,
+        resources_after,
+    })
+}
+
+fn print_milestone(metrics: &MilestoneMetrics) {
+    println!(
+        "\n[STRESS MILESTONE: PASS] {:>5} virtual room peers | connected graph: {} edges, degree min/avg/max {}/{:.1}/{} | directory: {} records + {} tombstones across {} pages ({} KiB) | {:.2}s ({:.0} records/s)",
+        metrics.peers, metrics.edges, metrics.min_degree, metrics.average_degree,
+        metrics.max_degree, metrics.directory_records, metrics.tombstones, metrics.pages,
+        metrics.response_bytes / 1024, metrics.elapsed_ms as f64 / 1000.0,
+        metrics.records_per_second,
+    );
+    println!(
+        "  Resources: RSS {:?} -> {:?} MiB (high-water {:?} MiB); open FDs {:?} -> {:?}; CPU ticks +{}",
+        metrics.resources_before.rss_mib,
+        metrics.resources_after.rss_mib,
+        metrics.resources_after.high_water_rss_mib,
+        metrics.resources_before.open_fds,
+        metrics.resources_after.open_fds,
+        metrics.resources_after.cpu_ticks.unwrap_or(0)
+            .saturating_sub(metrics.resources_before.cpu_ticks.unwrap_or(0)),
+    );
+}
+
+fn csv_header(writer: &mut BufWriter<File>) -> Result<()> {
+    writeln!(writer, "milestone,passed,edges,min_degree,average_degree,max_degree,directory_records,tombstones,pages,response_bytes,elapsed_ms,records_per_second,rss_before_mib,rss_after_mib,rss_high_water_mib,open_fds_before,open_fds_after,cpu_ticks_delta")?;
+    writer.flush()?;
+    Ok(())
+}
+
+fn csv_milestone(writer: &mut BufWriter<File>, metrics: &MilestoneMetrics) -> Result<()> {
+    let cpu_ticks = metrics.resources_after.cpu_ticks.unwrap_or(0)
+        .saturating_sub(metrics.resources_before.cpu_ticks.unwrap_or(0));
+    writeln!(writer, "{},{},{},{},{:.2},{},{},{},{},{},{},{:.2},{},{},{},{},{},{}",
+        metrics.peers, true, metrics.edges, metrics.min_degree, metrics.average_degree,
+        metrics.max_degree, metrics.directory_records, metrics.tombstones, metrics.pages,
+        metrics.response_bytes, metrics.elapsed_ms, metrics.records_per_second,
+        metrics.resources_before.rss_mib.map(|v| format!("{v:.2}")).unwrap_or_default(),
+        metrics.resources_after.rss_mib.map(|v| format!("{v:.2}")).unwrap_or_default(),
+        metrics.resources_after.high_water_rss_mib.map(|v| format!("{v:.2}")).unwrap_or_default(),
+        metrics.resources_before.open_fds.map(|v| v.to_string()).unwrap_or_default(),
+        metrics.resources_after.open_fds.map(|v| v.to_string()).unwrap_or_default(),
+        cpu_ticks,
+    )?;
+    writer.flush()?;
+    Ok(())
+}
+
 fn free_tcp_port() -> Result<u16> {
-    Ok(TcpListener::bind(("127.0.0.1", 0))?
-        .local_addr()?.port())
+    Ok(TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
 }
 
 async fn start_node(spec: NodeSpec) -> Result<StressNode> {
     fs::create_dir_all(&spec.data_dir)?;
     fs::create_dir_all(&spec.downloads_dir)?;
     let handle = dht::start_offline_with_downloads_dir(
-        spec.port,
-        spec.data_dir.clone(),
-        spec.downloads_dir,
-        false,
-    ).await.with_context(|| format!("start stress swarm node {}", spec.index))?;
+        spec.port, spec.data_dir.clone(), spec.downloads_dir.clone(), false,
+    ).await.with_context(|| format!("start live stress node {}", spec.index))?;
     let peer_id = handle.local_peer_id().to_owned();
     let address = if spec.transport == "quic" {
         format!("/ip4/127.0.0.1/udp/{}/quic-v1/p2p/{peer_id}", spec.port)
     } else {
         format!("/ip4/127.0.0.1/tcp/{}/p2p/{peer_id}", spec.port)
     };
-    Ok(StressNode { index: spec.index, port: spec.port, address, data_dir: spec.data_dir, handle })
+    Ok(StressNode {
+        index: spec.index,
+        port: spec.port,
+        address,
+        data_dir: spec.data_dir,
+        downloads_dir: spec.downloads_dir,
+        handle,
+    })
 }
 
 async fn wait_for_listeners(nodes: &[StressNode]) -> Result<()> {
@@ -150,31 +426,50 @@ async fn wait_for_listeners(nodes: &[StressNode]) -> Result<()> {
             if ready { return; }
             sleep(Duration::from_millis(250)).await;
         }
-    }).await.context("timed out waiting for all stress-node TCP listeners")?;
+    }).await.context("timed out waiting for live stress-node TCP listeners")?;
     Ok(())
 }
 
-async fn connect_sparse_overlay(nodes: &[StressNode], fanout: usize) -> Result<()> {
-    // Build a sparse, undirected circulant topology. Every edge is explicitly
-    // trusted at both ends and all connections use the production Noise/Yamux
-    // or QUIC-enabled Swarm.
-    for index in 0..nodes.len() {
-        for offset in 1..=fanout {
-            let target = (index + offset) % nodes.len();
-            nodes[index].handle.add_bootstrap_address(nodes[target].address.clone()).await?;
-            nodes[target].handle.add_bootstrap_address(nodes[index].address.clone()).await?;
+fn live_topology(count: usize, fanout: usize) -> Vec<HashSet<usize>> {
+    build_sparse_topology(count, fanout)
+}
+
+async fn apply_signed_room_views(nodes: &[StressNode], graph: &[HashSet<usize>]) -> Result<()> {
+    let mut announcements = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let user_id = format!("@thematrix-stress-{}:example.org", node.index);
+        let announcement = dht::stress_create_signed_room_announcement(
+            &node.data_dir, &user_id, vec![node.address.clone()],
+        ).await.with_context(|| format!("create signed room announcement for live peer {}", node.index))?;
+        if announcement.peer_id != node.handle.local_peer_id() {
+            bail!("stress announcement identity does not match live node {}", node.index);
         }
+        announcements.push(announcement);
     }
-    let expected = (fanout.saturating_mul(2)).min(nodes.len() - 1);
+
+    for (index, node) in nodes.iter().enumerate() {
+        let mut neighbors = Vec::with_capacity(graph[index].len());
+        for neighbor in &graph[index] {
+            node.handle.add_bootstrap_address(nodes[*neighbor].address.clone()).await
+                .with_context(|| format!("add live neighbor {} to peer {index}", neighbor))?;
+            neighbors.push(announcements[*neighbor].clone());
+        }
+        node.handle.stress_apply_room_snapshot(STRESS_ROOM_ID.to_owned(), neighbors).await
+            .with_context(|| format!("apply verified room snapshot to live peer {index}"))?;
+    }
+    Ok(())
+}
+
+async fn wait_for_overlay(nodes: &[StressNode], graph: &[HashSet<usize>]) -> Result<()> {
     timeout(Duration::from_secs(180), async {
         loop {
-            let connected = nodes.iter()
-                .filter(|node| node.handle.connected_peer_ids().len() >= expected)
-                .count();
-            if connected == nodes.len() { return; }
-            sleep(Duration::from_secs(1)).await;
+            let all_ready = nodes.iter().enumerate().all(|(index, node)| {
+                node.handle.connected_peer_ids().len() >= graph[index].len()
+            });
+            if all_ready { return; }
+            sleep(Duration::from_millis(500)).await;
         }
-    }).await.context("timed out waiting for sparse overlay convergence")?;
+    }).await.context("live libp2p overlay did not reach expected sparse connection degree")?;
     Ok(())
 }
 
@@ -192,7 +487,7 @@ fn build_offer(transfer_id: String, filename: String, bytes: &[u8]) -> Result<Fi
     let offer = FileOffer {
         protocol_version: 3,
         transfer_id,
-        origin_room_id: None,
+        origin_room_id: Some(STRESS_ROOM_ID.to_owned()),
         filename,
         total_bytes: bytes.len() as u64,
         encrypted_bytes,
@@ -206,146 +501,9 @@ fn build_offer(transfer_id: String, filename: String, bytes: &[u8]) -> Result<Fi
     Ok(offer)
 }
 
-async fn transfer_round(nodes: Vec<StressNode>, round: u64, clients: usize, file_mib: usize)
-    -> Result<(usize, usize, f64)>
-{
-    let seed = &nodes[0];
-    let size = file_mib.checked_mul(1024 * 1024).context("stress file size overflow")?;
-    let payload = (0..size)
-        .map(|index| ((index.wrapping_mul(31).wrapping_add(round as usize * 7)) % 251) as u8)
-        .collect::<Vec<_>>();
-    let transfer_id = uuid::Uuid::new_v4().to_string();
-    let filename = format!("thematrix-stress-{round}.bin");
-    let offer = build_offer(transfer_id.clone(), filename.clone(), &payload)?;
-    let source = seed.data_dir.join(format!("stress-source-{round}.bin"));
-    tokio::fs::write(&source, &payload).await.context("write stress source file")?;
-    let snapshot = transfer::create_downloaded_provider_snapshot(&seed.data_dir, &offer, &source)
-        .await.context("create encrypted stress provider snapshot")?;
-    seed.handle.advertise_file(offer.clone(), snapshot.clone()).await
-        .context("advertise stress provider snapshot")?;
-
-    // Let the provider publication enter Kademlia before consumers start lookup.
-    sleep(Duration::from_secs(3)).await;
-    let targets = nodes.iter().skip(1).take(clients).collect::<Vec<_>>();
-    let mut started = Vec::new();
-    let begun = Instant::now();
-    for node in &targets {
-        match node.handle.download_offer(offer.clone()).await {
-            Ok(()) => started.push(node.index),
-            Err(error) => tracing::warn!(node = node.index, %error, "stress transfer could not be queued"),
-        }
-    }
-    let mut completed = 0usize;
-    let mut failed = 0usize;
-    let mut finished = HashSet::new();
-    let deadline = Instant::now() + Duration::from_secs(180);
-    while completed + failed < started.len() && Instant::now() < deadline {
-        for index in &started {
-            let node = &nodes[*index];
-            let phase = node.handle.transfer_status_snapshot().into_iter()
-                .find(|(_, update)| update.transfer_id == transfer_id)
-                .map(|(_, update)| update.phase);
-            match phase {
-                Some(TransferPhase::Complete) if !finished.contains(index) => {
-                    completed += 1;
-                    finished.insert(*index);
-                }
-                Some(TransferPhase::Failed | TransferPhase::DiscoveryFailed | TransferPhase::Unavailable)
-                    if !finished.contains(index) =>
-                {
-                    failed += 1;
-                    finished.insert(*index);
-                }
-                _ => {}
-            }
-        }
-        if completed + failed < started.len() { sleep(Duration::from_millis(500)).await; }
-    }
-    if completed + failed < started.len() {
-        failed += started.len() - completed - failed;
-    }
-    let elapsed = begun.elapsed().as_secs_f64().max(0.001);
-    let transferred = completed.saturating_mul(size);
-    let mbps = transferred as f64 / elapsed / (1024.0 * 1024.0);
-    let _ = seed.handle.stop_seeding(transfer_id.clone()).await;
-    let _ = tokio::fs::remove_file(&source).await;
-    let _ = tokio::fs::remove_file(&snapshot).await;
-    Ok((completed, failed, mbps))
-}
-
-fn rss_megabytes() -> f64 {
-    let Ok(status) = fs::read_to_string("/proc/self/status") else { return 0.0; };
-    status.lines().find_map(|line| {
-        let value = line.strip_prefix("VmRSS:")?.split_whitespace().next()?.parse::<u64>().ok()?;
-        Some(value as f64 / 1024.0)
-    }).unwrap_or(0.0)
-}
-
-fn directory_pagination_benchmark(record_count: usize) -> Result<(usize, u128, usize)> {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let mut announcements = std::collections::HashMap::with_capacity(record_count);
-    for index in 0..record_count {
-        let peer = PeerId::random();
-        let announcement = VerifiedAnnouncement {
-            matrix_user_id: format!("@stress{index}:example.org"),
-            peer_id: peer.to_string(),
-            kind: AnnouncementKind::Announce,
-            addresses: vec![format!("/ip4/192.0.2.1/tcp/4001/p2p/{peer}")],
-            capabilities: vec!["kad".to_owned(), "relay".to_owned()],
-            issued_at: now,
-            expires_at: now + 900,
-            relay_load: None,
-            // The benchmark intentionally isolates snapshot building, bounded
-            // JSON encoding and page traversal. Signature verification is tested
-            // separately against actual Matrix-origin signed announcements.
-            signed_announcement: format!("stress-signed-record-{index}"),
-        };
-        announcements.insert(peer, announcement);
-    }
-    let started = Instant::now();
-    let snapshot = relay_directory::snapshot_for_room("!stress:example.org", &announcements, now);
-    let mut cursor = 0usize;
-    let mut page_count = 0usize;
-    let mut records_seen = 0usize;
-    loop {
-        let path = format!("/v1/relay-directory?cursor={cursor}&tombstone_cursor=0&limit={}", relay_directory::MAX_DIRECTORY_PAGE_SIZE);
-        let raw = relay_directory::handle_http_request(
-            &relay_directory::build_http_request("GET", &path, ""),
-            true,
-            Some(snapshot.clone()),
-        );
-        let parsed = relay_directory::parse_http_response(&raw)?;
-        let page: relay_directory::RelayDirectorySnapshot = serde_json::from_str(&parsed.body)?;
-        page_count += 1;
-        records_seen += page.records.len();
-        match page.next_cursor {
-            Some(next) => cursor = next,
-            None => break,
-        }
-    }
-    if records_seen != record_count {
-        bail!("relay directory benchmark only paged {records_seen} of {record_count} records");
-    }
-    Ok((page_count, started.elapsed().as_millis(), records_seen))
-}
-
-fn csv_line(writer: &mut BufWriter<File>, line: &str) -> Result<()> {
-    writeln!(writer, "{line}")?;
-    writer.flush()?;
-    Ok(())
-}
-
-pub async fn run() -> Result<()> {
-    let settings = Settings::from_env()?;
-    fs::create_dir_all(&settings.root)
-        .with_context(|| format!("create stress data root {}", settings.root.display()))?;
-    if let Some(parent) = settings.output.parent() { fs::create_dir_all(parent)?; }
-    let mut writer = BufWriter::new(File::create(&settings.output)
-        .with_context(|| format!("create stress CSV {}", settings.output.display()))?);
-    csv_line(&mut writer, "utc_epoch,elapsed_seconds,peer_count,connections_total,connections_min,connections_avg,connections_max,seed_count,transfer_round,transfer_completed,transfer_failed,transfer_mib_per_second,directory_records,directory_pages,directory_benchmark_ms,rss_mib,restarted_node")?;
-
+async fn run_live_network_test(settings: &Settings) -> Result<String> {
     let mut used_ports = HashSet::new();
-    let specs = (0..settings.peers).map(|index| -> Result<NodeSpec> {
+    let specs = (0..settings.live_nodes).map(|index| -> Result<NodeSpec> {
         let port = loop {
             let candidate = free_tcp_port()?;
             if used_ports.insert(candidate) { break candidate; }
@@ -353,129 +511,199 @@ pub async fn run() -> Result<()> {
         Ok(NodeSpec {
             index,
             port,
-            data_dir: settings.root.join(format!("peer-{index:04}/data")),
-            downloads_dir: settings.root.join(format!("peer-{index:04}/downloads")),
+            data_dir: settings.root.join(format!("live-peer-{index:04}/data")),
+            downloads_dir: settings.root.join(format!("live-peer-{index:04}/downloads")),
             transport: settings.transport.clone(),
         })
     }).collect::<Result<Vec<_>>>()?;
-    let starts = specs.into_iter().map(start_node).collect::<Vec<_>>();
-    let mut nodes = Vec::with_capacity(settings.peers);
-    for result in join_all(starts).await {
-        nodes.push(result?);
+
+    let mut nodes = Vec::with_capacity(settings.live_nodes);
+    for started in join_all(specs.into_iter().map(start_node)).await {
+        nodes.push(started?);
     }
     nodes.sort_by_key(|node| node.index);
-    wait_for_listeners(&nodes).await?;
-    tracing::info!(peers = nodes.len(), fanout = settings.fanout, "all production libp2p stress nodes are listening");
-    connect_sparse_overlay(&nodes, settings.fanout).await?;
-    tracing::info!(peer_count = nodes.len(), "sparse peer overlay reached its configured minimum degree");
 
-    let (directory_pages, directory_ms, directory_records) =
-        directory_pagination_benchmark(settings.directory_records)?;
-    tracing::info!(records = directory_records, pages = directory_pages, elapsed_ms = directory_ms,
-        "relay-directory synthetic pagination benchmark completed");
+    let result: Result<String> = async {
+        wait_for_listeners(&nodes).await?;
+        let graph = live_topology(nodes.len(), settings.fanout);
+        apply_signed_room_views(&nodes, &graph).await?;
+        wait_for_overlay(&nodes, &graph).await?;
+        let actual_connections: usize = nodes.iter()
+            .map(|node| node.handle.connected_peer_ids().len()).sum();
 
-    let run_started = Instant::now();
-    let deadline = run_started + Duration::from_secs(settings.hours.saturating_mul(3600));
-    let mut sample_interval = tokio::time::interval(Duration::from_secs(30));
-    let mut next_transfer = Instant::now();
-    let mut next_restart = Instant::now() + settings.restart_interval;
-    let mut transfer_round_id = 0u64;
-    let mut last_transfer = (0usize, 0usize, 0.0f64);
-    let mut restarted_node = -1isize;
-    let mut round_task: Option<tokio::task::JoinHandle<Result<(usize, usize, f64)>>> = None;
-    let ctrl_c = tokio::signal::ctrl_c();
-    tokio::pin!(ctrl_c);
+        let size = settings.file_mib.checked_mul(1024 * 1024)
+            .context("live stress file size overflow")?;
+        let payload = (0..size)
+            .map(|index| ((index.wrapping_mul(31).wrapping_add(17)) % 251) as u8)
+            .collect::<Vec<_>>();
+        let transfer_id = format!("thematrix-live-stress-{}", uuid::Uuid::new_v4());
+        let filename = format!("thematrix-live-stress-{}.bin", &transfer_id[0..8]);
+        let offer = build_offer(transfer_id.clone(), filename.clone(), &payload)?;
+        let source = nodes[0].data_dir.join(&filename);
+        tokio::fs::write(&source, &payload).await.context("write live stress source file")?;
+        let snapshot = transfer::create_downloaded_provider_snapshot(&nodes[0].data_dir, &offer, &source)
+            .await.context("create encrypted live stress provider snapshot")?;
+        nodes[0].handle.advertise_file(offer.clone(), snapshot.clone()).await
+            .context("register live stress file provider")?;
 
-    loop {
-        tokio::select! {
-            _ = sample_interval.tick() => {
-                let counts = nodes.iter().map(|node| node.handle.connected_peer_ids().len()).collect::<Vec<_>>();
-                let total: usize = counts.iter().sum();
-                let minimum = counts.iter().copied().min().unwrap_or(0);
-                let maximum = counts.iter().copied().max().unwrap_or(0);
-                let average = total as f64 / counts.len().max(1) as f64;
-                let seeds: usize = nodes.iter().map(|node| node.handle.seeded_files().len()).sum();
-                let epoch = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-                csv_line(&mut writer, &format!(
-                    "{epoch},{:.1},{},{total},{minimum},{average:.2},{maximum},{seeds},{transfer_round_id},{},{},{:.3},{directory_records},{directory_pages},{directory_ms},{:.1},{restarted_node}",
-                    run_started.elapsed().as_secs_f64(), nodes.len(), last_transfer.0, last_transfer.1,
-                    last_transfer.2, rss_megabytes(),
-                ))?;
-                tracing::info!(elapsed_hours = run_started.elapsed().as_secs_f64() / 3600.0,
-                    connected_total = total, connected_min = minimum, connected_avg = average,
-                    connected_max = maximum, seeds, rss_mib = rss_megabytes(),
-                    "large-swarm stress sample");
-            }
-            _ = sleep_until(deadline) => break,
-            _ = &mut ctrl_c => {
-                tracing::warn!("stress run interrupted by Ctrl+C; writing final metrics and shutting down nodes");
-                break;
-            }
-            _ = sleep_until(next_transfer), if round_task.is_none() => {
-                transfer_round_id = transfer_round_id.saturating_add(1);
-                let nodes_snapshot = nodes.clone();
-                let round = transfer_round_id;
-                let clients = settings.transfer_clients.min(nodes.len() - 1);
-                let file_mib = settings.file_mib;
-                // The round runs as a tracked task so connection sampling and
-                // restart scheduling continue while transfers are active.
-                round_task = Some(tokio::spawn(async move {
-                    transfer_round(nodes_snapshot, round, clients, file_mib).await
-                }));
-                next_transfer = Instant::now() + settings.transfer_interval;
-            }
-            _ = sleep_until(next_restart), if settings.restart_interval.as_secs() > 0 && round_task.is_none() => {
-                let index = (transfer_round_id as usize) % nodes.len();
-                nodes[index].handle.shutdown().await
-                    .with_context(|| format!("shutdown stress node {index} for restart"))?;
-                let spec = NodeSpec {
-                    index,
-                    port: nodes[index].port,
-                    data_dir: nodes[index].data_dir.clone(),
-                    downloads_dir: settings.root.join(format!("peer-{index:04}/downloads")),
-                    transport: settings.transport.clone(),
-                };
-                let replacement = start_node(spec).await?;
-                nodes[index] = replacement;
-                for offset in 1..=settings.fanout {
-                    let target = (index + offset) % nodes.len();
-                    nodes[index].handle.add_bootstrap_address(nodes[target].address.clone()).await?;
-                    nodes[target].handle.add_bootstrap_address(nodes[index].address.clone()).await?;
+        let provider_id = nodes[0].handle.local_peer_id().to_owned();
+        let consumers = (1..=settings.transfer_clients).collect::<Vec<_>>();
+        let download_started = Instant::now();
+        for index in &consumers {
+            nodes[*index].handle.download_offer_from_room_peers(
+                offer.clone(), STRESS_ROOM_ID.to_owned(), vec![provider_id.clone()],
+            ).await.with_context(|| format!("queue encrypted test download on live peer {index}"))?;
+        }
+
+        let mut finished = HashSet::new();
+        let mut failed = HashSet::new();
+        timeout(Duration::from_secs(240), async {
+            loop {
+                for index in &consumers {
+                    if finished.contains(index) || failed.contains(index) { continue; }
+                    let phase = nodes[*index].handle.transfer_status_snapshot().into_iter()
+                        .find(|(_, update)| update.transfer_id == transfer_id)
+                        .map(|(_, update)| update.phase);
+                    match phase {
+                        Some(TransferPhase::Complete) => { finished.insert(*index); }
+                        Some(TransferPhase::Failed | TransferPhase::DiscoveryFailed | TransferPhase::Unavailable) => { failed.insert(*index); }
+                        _ => {}
+                    }
                 }
-                restarted_node = index as isize;
-                tracing::info!(node = index, "restarted a stress node using its persistent peer and PQC identity");
-                next_restart = Instant::now() + settings.restart_interval;
+                if finished.len() + failed.len() == consumers.len() { return; }
+                sleep(Duration::from_millis(250)).await;
+            }
+        }).await.context("timed out waiting for live encrypted P2P downloads")?;
+        if !failed.is_empty() || finished.len() != consumers.len() {
+            bail!("live encrypted transfer completed for {}/{} consumers; failed peers: {:?}",
+                finished.len(), consumers.len(), failed);
+        }
+        for index in &consumers {
+            let installed = crate::download_store::find_verified_existing_file(
+                &nodes[*index].downloads_dir, &filename, offer.total_bytes, &offer.sha256,
+            ).await.context("verify live stress download on consumer")?
+                .with_context(|| format!("live stress download missing on peer {index}"))?;
+            let bytes = tokio::fs::read(installed).await.context("read verified live stress download")?;
+            if bytes != payload {
+                bail!("live stress download on peer {index} differs from source content");
             }
         }
+        let transfer_seconds = download_started.elapsed().as_secs_f64().max(0.001);
+        let aggregate_mib = (finished.len() * size) as f64 / (1024.0 * 1024.0);
+        let throughput = aggregate_mib / transfer_seconds;
+        let _ = nodes[0].handle.stop_seeding(transfer_id).await;
+        let _ = tokio::fs::remove_file(source).await;
+        let _ = tokio::fs::remove_file(snapshot).await;
 
-        if let Some(task) = round_task.as_ref() {
-            if task.is_finished() {
-                let completed = round_task.take().expect("tracked stress transfer task").await
-                    .context("stress transfer task panicked")??;
-                last_transfer = completed;
-                tracing::info!(round = transfer_round_id, completed = completed.0, failed = completed.1,
-                    aggregate_mib_per_second = completed.2, "stress transfer round finished");
-            }
+        let restart_index = settings.live_nodes / 2;
+        let stable_peer_id = nodes[restart_index].handle.local_peer_id().to_owned();
+        let restart_spec = NodeSpec {
+            index: nodes[restart_index].index,
+            port: nodes[restart_index].port,
+            data_dir: nodes[restart_index].data_dir.clone(),
+            downloads_dir: nodes[restart_index].downloads_dir.clone(),
+            transport: settings.transport.clone(),
+        };
+        nodes[restart_index].handle.shutdown().await
+            .context("stop live stress peer for persistence/restart test")?;
+        nodes[restart_index] = start_node(restart_spec).await
+            .context("restart live stress peer using its persisted identity")?;
+        if nodes[restart_index].handle.local_peer_id() != stable_peer_id {
+            bail!("live stress peer ID changed after process restart");
         }
-    }
+        apply_signed_room_views(&nodes, &graph).await?;
+        wait_for_overlay(&nodes, &graph).await?;
+        let recovered_connections = nodes[restart_index].handle.connected_peer_ids().len();
+        let min_degree = graph[restart_index].len();
+        if recovered_connections < min_degree {
+            bail!("restarted peer recovered only {recovered_connections}/{min_degree} neighbor connections");
+        }
 
-    if let Some(task) = round_task.take() {
-        match task.await {
-            Ok(Ok(result)) => last_transfer = result,
-            Ok(Err(error)) => tracing::warn!(%error, "final stress transfer round failed"),
-            Err(error) => tracing::warn!(%error, "final stress transfer task panicked"),
-        }
-    }
+        Ok(format!(
+            "PASS: {} live libp2p nodes over {}; sparse overlay {} aggregate connections; {} encrypted transfers completed, {:.2} aggregate MiB/s; restarted peer {} retained Peer ID and recovered {}/{} neighbors.",
+            nodes.len(), settings.transport.to_uppercase(), actual_connections,
+            finished.len(), throughput, restart_index, recovered_connections, min_degree,
+        ))
+    }.await;
+
     for node in &nodes {
         if let Err(error) = node.handle.shutdown().await {
-            tracing::warn!(node = node.index, %error, "could not gracefully stop stress node");
+            tracing::warn!(peer = node.index, %error, "could not gracefully stop a live stress node");
         }
     }
-    tracing::info!(output = %settings.output.display(), elapsed_hours = run_started.elapsed().as_secs_f64() / 3600.0,
-        "large-swarm stress run complete");
-    Ok(())
+    result
 }
 
-async fn sleep_until(deadline: Instant) {
-    tokio::time::sleep(deadline.saturating_duration_since(Instant::now())).await;
+fn report_text(metrics: &[MilestoneMetrics], live_summary: &str, settings: &Settings) -> String {
+    let host_cpus = std::thread::available_parallelism().map(|count| count.get().to_string())
+        .unwrap_or_else(|_| "unknown".to_owned());
+    let mut report = format!(
+        "# TheMatrix staged large-swarm stress report\n\n- Result: **PASS** — all four virtual swarm milestones and the live libp2p transfer/restart check passed.\n- OS/architecture: {}/{}\n- Available logical CPUs: {}\n- Live transport: {}\n- Live nodes: {}\n- Sparse fanout: {}\n- Test file size: {} MiB\n- Report generated (UTC epoch seconds): {}\n\n## Virtual scale milestones\n\nThe tiers represent virtual room members in the signed-directory and sparse-topology benchmark. They are not 10,000 simultaneous OS processes or live libp2p sockets. Each tier builds a connected sparse graph, builds the directory, and retrieves every record and tombstone through the production bounded HTTP pagination handler. Synthetic signatures are placeholders for serialization; actual signature verification is checked in the live-node phase.\n\n| Virtual peers | Edges | Degree min/avg/max | Records | Tombstones | Pages | Response MiB | Elapsed s | Records/s | RSS before→after MiB | RSS high-water MiB | Open FDs before→after | CPU ticks |\n|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+        env::consts::OS, env::consts::ARCH, host_cpus, settings.transport.to_uppercase(),
+        settings.live_nodes, settings.fanout, settings.file_mib,
+        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+    );
+    for item in metrics {
+        let rss = match (item.resources_before.rss_mib, item.resources_after.rss_mib) {
+            (Some(before), Some(after)) => format!("{before:.1}→{after:.1}"),
+            _ => "n/a".to_owned(),
+        };
+        let fds = match (item.resources_before.open_fds, item.resources_after.open_fds) {
+            (Some(before), Some(after)) => format!("{before}→{after}"),
+            _ => "n/a".to_owned(),
+        };
+        let ticks = item.resources_after.cpu_ticks.unwrap_or(0)
+            .saturating_sub(item.resources_before.cpu_ticks.unwrap_or(0));
+        report.push_str(&format!(
+            "| {} | {} | {}/{:.1}/{} | {} | {} | {} | {:.2} | {:.2} | {:.0} | {} | {} | {} | {}\n",
+            item.peers, item.edges, item.min_degree, item.average_degree, item.max_degree,
+            item.directory_records, item.tombstones, item.pages,
+            item.response_bytes as f64 / (1024.0 * 1024.0),
+            item.elapsed_ms as f64 / 1000.0, item.records_per_second,
+            rss, item.resources_after.high_water_rss_mib
+                .map(|v| format!("{v:.1}")).unwrap_or_else(|| "n/a".to_owned()),
+            fds, ticks,
+        ));
+    }
+    report.push_str(&format!(
+        "\n## Live libp2p validation\n\n{}\n\nThis stage runs separate production Swarm instances in one operating-system process and one Tokio runtime. The nodes have independent persistent identities, peer directories, listener ports and transfer state. The stage applies origin-signed peer announcements, uses room-scoped provider authorization, transfers a real encrypted v3 file to direct neighbors, verifies the downloaded bytes and digest, then restarts one node and verifies identity and neighbor recovery. It does not simulate a Matrix homeserver, room E2EE, or 10,000 separate processes or machines.\n\n## Outputs\n\n- Milestone CSV: {}\n- Human-readable report: {}\n- Per-node state: {}\n\n## Resource metric notes\n\nRSS and high-water RSS are process resident memory as reported by Linux /proc/self/status. Open descriptors are counted from /proc/self/fd. CPU ticks are the raw process user+system jiffies from /proc/self/stat (not converted to seconds because the kernel tick rate varies). On non-Linux platforms, /proc resource measurements are reported as unavailable. Memory deltas include allocator behavior and should be compared on the same machine/build. Loopback throughput is not an Internet or CGNAT performance forecast.\n",
+        live_summary, settings.csv_output.display(), settings.report_output.display(), settings.root.display(),
+    ));
+    report
+}
+
+pub async fn run() -> Result<()> {
+    let settings = Settings::from_env()?;
+    fs::create_dir_all(&settings.root)
+        .with_context(|| format!("create stress data root {}", settings.root.display()))?;
+    if let Some(parent) = settings.csv_output.parent() { fs::create_dir_all(parent)?; }
+    if let Some(parent) = settings.report_output.parent() { fs::create_dir_all(parent)?; }
+    let mut csv = BufWriter::new(File::create(&settings.csv_output)
+        .with_context(|| format!("create milestone CSV {}", settings.csv_output.display()))?);
+    csv_header(&mut csv)?;
+    println!("TheMatrix staged swarm stress: virtual tiers {:?}; live libp2p nodes {} ({})",
+        SCALE_MILESTONES, settings.live_nodes, settings.transport.to_uppercase());
+
+    let mut milestones = Vec::with_capacity(SCALE_MILESTONES.len());
+    for peers in SCALE_MILESTONES {
+        println!("\nStarting {}-peer directory/topology milestone...", peers);
+        let metrics = benchmark_scale_milestone(peers, settings.fanout)
+            .with_context(|| format!("virtual {peers}-peer milestone failed"))?;
+        print_milestone(&metrics);
+        csv_milestone(&mut csv, &metrics)?;
+        milestones.push(metrics);
+    }
+
+    println!("\n[STRESS MILESTONE: PASS] 10,000 virtual peers paginated and reconciled successfully. Starting live libp2p transfer/restart validation...");
+    let live_summary = run_live_network_test(&settings).await
+        .context("live libp2p overlay/transfer/restart validation failed after the virtual 10,000-peer stage")?;
+    println!("\n[LIVE NETWORK: PASS] {live_summary}");
+
+    let report = report_text(&milestones, &live_summary, &settings);
+    fs::write(&settings.report_output, &report)
+        .with_context(|| format!("write final stress report {}", settings.report_output.display()))?;
+    println!("\n{}", report);
+    println!("Final report written to {}", settings.report_output.display());
+    println!("Milestone CSV written to {}", settings.csv_output.display());
+    Ok(())
 }
