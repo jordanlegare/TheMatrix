@@ -20,15 +20,11 @@ pub struct AppConfig {
     pub matrix: MatrixConfig,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MatrixConfig {
     /// Automatically join invitations addressed to this account.
     pub auto_join_invites: bool,
-}
-
-impl Default for MatrixConfig {
-    fn default() -> Self { Self { auto_join_invites: false } }
 }
 
 
