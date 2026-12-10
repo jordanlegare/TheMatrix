@@ -7240,6 +7240,7 @@ async fn run_node(
                                         rejected += 1;
                                         continue;
                                     }
+                                    let withdrawn_peer = tombstone.peer_id.clone();
                                     active_room_peer_ids.remove(&origin_peer_id);
                                     active_room_peer_owners.remove(&origin_peer_id);
                                     active_room_announcements.remove(&origin_peer_id);
@@ -7248,6 +7249,30 @@ async fn run_node(
                                     queued_seed_inventory_peers.retain(|candidate| *candidate != origin_peer_id);
                                     queued_seed_inventory_peer_ids.remove(&origin_peer_id);
                                     pending_seed_inventory_requests.retain(|_, (candidate, _)| *candidate != origin_peer_id);
+                                    if inventory_probe_peer_ids.remove(&origin_peer_id) {
+                                        completed_inventory_probe_peer_ids.insert(origin_peer_id);
+                                        let _ = swarm.disconnect_peer_id(origin_peer_id);
+                                    }
+                                    for failed_request in pending_requests_for_peer(
+                                        origin_peer_id,
+                                        &downloads,
+                                        &pending_requests,
+                                    ) {
+                                        retry_provider(
+                                            &mut swarm,
+                                            &mut downloads,
+                                            &mut pending_requests,
+                                            failed_request,
+                                            &retry_context,
+                                            "room peer withdrew its signed announcement",
+                                        );
+                                    }
+                                    for (_, found) in pending_discovery_queries.values_mut() {
+                                        found.remove(&origin_peer_id);
+                                    }
+                                    provider_peers_tx.send_modify(|snapshot| {
+                                        remove_provider_peer_from_snapshot(snapshot, &withdrawn_peer);
+                                    });
                                     let _ = (BootstrapRouting {
                                         swarm: &mut swarm,
                                         peer_directory: &mut peer_directory,
@@ -7263,10 +7288,17 @@ async fn run_node(
                                         active_relay_address: &mut active_relay_address,
                                         relay_reservation_listeners: &mut relay_reservation_listeners,
                                     }).withdraw_room_peer(origin_peer_id);
-                                    relay_directory_tombstones.insert(tombstone.peer_id.clone(), tombstone);
+                                    relay_directory_tombstones.insert(withdrawn_peer, tombstone);
                                     relay_directory::prune_tombstones(&mut relay_directory_tombstones, now);
                                     changed_tombstones = true;
                                     applied += 1;
+                                }
+                                if changed_tombstones {
+                                    publish_room_seed_inventory(
+                                        &room_seed_inventory_tx,
+                                        &room_seed_inventory_by_peer,
+                                        &active_room_peer_ids,
+                                    );
                                 }
                                 if changed_tombstones
                                     && let Err(error) = relay_directory::save_tombstones(&relay_directory_tombstones_path, &relay_directory_tombstones).await
