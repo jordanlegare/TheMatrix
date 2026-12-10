@@ -9100,6 +9100,10 @@ async fn run_node(
                                 );
                             } else if was_probe {
                                 inventory_probe_peer_ids.remove(&peer);
+                                pending_inventory_probe_disconnects.remove(&peer);
+                                if !bootstrap_ids.contains(&peer) {
+                                    bootstrap_ids.push(peer);
+                                }
                             }
                             publish_room_seed_inventory(
                                 &room_seed_inventory_tx,
