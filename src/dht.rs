@@ -7798,7 +7798,7 @@ async fn next_persisted_announcement_sequence(data_dir: &Path) -> Result<u64> {
         .context("system clock is before the Unix epoch")?.as_nanos())
         .context("discovery sequence exceeds u64")?;
     let sequence = wall_clock.max(previous.saturating_add(1));
-    let mut file = tokio::fs::OpenOptions::new().create(true).write(true).open(&path).await
+    let mut file = tokio::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).await
         .with_context(|| format!("open durable sequence journal {}", path.display()))?;
     file.set_len(committed_len).await.context("truncate an incomplete discovery-sequence journal tail")?;
     file.seek(std::io::SeekFrom::Start(committed_len)).await
