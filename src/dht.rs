@@ -9847,7 +9847,11 @@ mod tests {
         assert!(third > second);
         let saved = tokio::fs::read_to_string(directory.join("discovery-sequence"))
             .await.expect("read final durable sequence");
-        assert_eq!(saved.parse::<u64>().expect("parse sequence file"), third);
+        let saved_sequences = saved.lines()
+            .map(str::parse::<u64>)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .expect("parse persisted sequence journal");
+        assert_eq!(saved_sequences, vec![second, third]);
         tokio::fs::remove_dir_all(directory).await.expect("remove sequence test directory");
     }
 
