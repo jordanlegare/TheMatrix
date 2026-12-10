@@ -668,6 +668,12 @@ fn announcement_addresses_with_direct_fallback(
     addresses
 }
 
+fn announcement_revision(announcement: &discovery::VerifiedAnnouncement) -> u64 {
+    discovery::announcement_sequence(&announcement.signed_announcement)
+        .filter(|sequence| *sequence > 0)
+        .unwrap_or_else(|| announcement.issued_at.saturating_mul(1_000_000_000))
+}
+
 fn request_relay_directory_sync(
     swarm: &mut libp2p::Swarm<Behaviour>,
     peer: libp2p::PeerId,
@@ -2826,6 +2832,14 @@ async fn run_node(
             },
         )))
         .collect::<HashMap<_, _>>();
+    let relay_directory_tombstones_path = data_dir.join("relay-directory-tombstones.json");
+    let mut relay_directory_tombstones = match relay_directory::load_tombstones(&relay_directory_tombstones_path).await {
+        Ok(records) => records,
+        Err(error) => {
+            warn!(%error, "could not load signed relay-directory tombstones; starting with an empty journal");
+            HashMap::new()
+        }
+    };
     let mut pending_room_offers = Vec::<(FileOffer, u8, bool)>::new();
     let mut pending_room_discoveries = Vec::<FileOffer>::new();
     let mut bootstrap_addresses: HashMap<libp2p::PeerId, Vec<Multiaddr>> = HashMap::new();
@@ -5094,12 +5108,29 @@ async fn run_node(
                                 }
 
                                 let room_changed = active_room_id.as_deref() != Some(room_id.as_str());
+                                if room_changed {
+                                    relay_directory_tombstones.retain(|_, tombstone| tombstone.room_id == room_id);
+                                    if let Err(error) = relay_directory::save_tombstones(&relay_directory_tombstones_path, &relay_directory_tombstones).await {
+                                        warn!(%error, "could not persist tombstone room-scope reconciliation");
+                                    }
+                                }
                                 active_room_id = Some(room_id.clone());
                                 let _ = peer_directory.set_active_room_id(Some(&room_id));
                                 let _ = active_room_id_tx.send(Some(room_id.clone()));
                                 active_room_peer_ids.clear();
                                 active_room_peer_owners = next_peer_owners;
                                 active_room_announcements = next_peer_announcements;
+                                for announcement in active_room_announcements.values() {
+                                    let id = announcement.peer_id.clone();
+                                    if relay_directory_tombstones.get(&id).is_some_and(|tombstone| {
+                                        announcement_revision(announcement) > tombstone.sequence
+                                    }) {
+                                        relay_directory_tombstones.remove(&id);
+                                    }
+                                }
+                                if let Err(error) = relay_directory::save_tombstones(&relay_directory_tombstones_path, &relay_directory_tombstones).await {
+                                    warn!(%error, "could not persist relay-directory tombstone reconciliation");
+                                }
 
                                 // Apply the complete signed address list for every
                                 // currently announced and locally unblocked peer. The
@@ -5283,6 +5314,14 @@ async fn run_node(
 
                                 match announcement.kind {
                                     discovery::AnnouncementKind::Announce => {
+                                        if relay_directory_tombstones.get(&announcement.peer_id)
+                                            .is_some_and(|tombstone| announcement_revision(&announcement) > tombstone.sequence)
+                                        {
+                                            relay_directory_tombstones.remove(&announcement.peer_id);
+                                            if let Err(error) = relay_directory::save_tombstones(&relay_directory_tombstones_path, &relay_directory_tombstones).await {
+                                                warn!(%error, "could not persist relay-directory tombstone removal");
+                                            }
+                                        }
                                         // Keep the latest signed room state even when
                                         // local policy currently blocks its route. An
                                         // explicit unblock can restore this exact record
@@ -5353,6 +5392,23 @@ async fn run_node(
                                         }
                                     }
                                     discovery::AnnouncementKind::Withdraw => {
+                                        if !announcement.signed_announcement.is_empty() {
+                                            let sequence = announcement_revision(&announcement);
+                                            if sequence > 0 {
+                                                relay_directory_tombstones.insert(announcement.peer_id.clone(), relay_directory::RelayDirectoryTombstone {
+                                                    room_id: room_id.clone(),
+                                                    peer_id: announcement.peer_id.clone(),
+                                                    matrix_user_id: announcement.matrix_user_id.clone(),
+                                                    issued_at: announcement.issued_at,
+                                                    expires_at: announcement.expires_at,
+                                                    sequence,
+                                                    signed_announcement: announcement.signed_announcement.clone(),
+                                                });
+                                                if let Err(error) = relay_directory::save_tombstones(&relay_directory_tombstones_path, &relay_directory_tombstones).await {
+                                                    warn!(%error, "could not persist signed relay-directory withdrawal");
+                                                }
+                                            }
+                                        }
                                         if current_owner != Some(&announcement.matrix_user_id) {
                                             let _ = completed.send(());
                                             continue;
@@ -7016,8 +7072,11 @@ async fn run_node(
                                     continue;
                                 }
 
-                                let now = unix_time();
+                                let next_record_cursor = snapshot.next_cursor.unwrap_or(snapshot.total_records);
+                                let next_tombstone_cursor = snapshot.next_tombstone_cursor.unwrap_or(snapshot.total_tombstones);
                                 let mut applied = 0usize;
+                                let mut changed_tombstones = false;
+                                let now = unix_time();
                                 let mut rejected = 0usize;
                                 for record in snapshot.records {
                                     if record.signed_announcement.len() > relay_directory::MAX_SIGNED_ANNOUNCEMENT_BYTES {
@@ -7049,7 +7108,8 @@ async fn run_node(
                                         && announcement.matrix_user_id == record.matrix_user_id
                                         && announcement.issued_at == record.issued_at
                                         && announcement.expires_at == record.expires_at
-                                        && announcement.addresses == record.addresses;
+                                        && announcement.addresses == record.addresses
+                                        && announcement_revision(&announcement) == record.sequence;
                                     if !locally_authorized_origin
                                         || !exact_record_match
                                         || (matrix.is_some() && announcement.expires_at <= now)
@@ -7057,8 +7117,11 @@ async fn run_node(
                                         rejected += 1;
                                         continue;
                                     }
-                                    let is_newer = active_room_announcements.get(&origin_peer_id)
-                                        .is_none_or(|current| announcement.issued_at > current.issued_at);
+                                    let current_revision = active_room_announcements.get(&origin_peer_id)
+                                        .map(announcement_revision)
+                                        .or_else(|| relay_directory_tombstones.get(origin_id).map(|tombstone| tombstone.sequence))
+                                        .unwrap_or(0);
+                                    let is_newer = record.sequence > current_revision;
                                     if !is_newer {
                                         continue;
                                     }
@@ -7089,6 +7152,76 @@ async fn run_node(
                                         }
                                     }
                                 }
+                                for tombstone in snapshot.tombstones {
+                                    if tombstone.room_id != room_id
+                                        || tombstone.signed_announcement.len() > relay_directory::MAX_SIGNED_ANNOUNCEMENT_BYTES
+                                    {
+                                        rejected += 1;
+                                        continue;
+                                    }
+                                    let Some(announcement) = discovery::verify_announcement_details(
+                                        &tombstone.signed_announcement,
+                                        &tombstone.matrix_user_id,
+                                    ) else {
+                                        rejected += 1;
+                                        continue;
+                                    };
+                                    let Ok(origin_peer_id) = announcement.peer_id.parse::<libp2p::PeerId>() else {
+                                        rejected += 1;
+                                        continue;
+                                    };
+                                    let exact_tombstone = announcement.kind == discovery::AnnouncementKind::Withdraw
+                                        && announcement.peer_id == tombstone.peer_id
+                                        && announcement.matrix_user_id == tombstone.matrix_user_id
+                                        && announcement.issued_at == tombstone.issued_at
+                                        && announcement.expires_at == tombstone.expires_at
+                                        && announcement_revision(&announcement) == tombstone.sequence;
+                                    let locally_bound_owner = active_room_peer_owners.get(&origin_peer_id)
+                                        .is_some_and(|user_id| user_id == &tombstone.matrix_user_id);
+                                    let previous_revision = active_room_announcements.get(&origin_peer_id)
+                                        .map(announcement_revision)
+                                        .unwrap_or(0);
+                                    if !exact_tombstone || !locally_bound_owner
+                                        || tombstone.sequence <= previous_revision
+                                        || peer_directory.is_blocked(&tombstone.peer_id)
+                                    {
+                                        rejected += 1;
+                                        continue;
+                                    }
+                                    active_room_peer_ids.remove(&origin_peer_id);
+                                    active_room_peer_owners.remove(&origin_peer_id);
+                                    active_room_announcements.remove(&origin_peer_id);
+                                    room_seed_inventory_by_peer.remove(&origin_peer_id);
+                                    refreshing_seed_inventory_peers.remove(&origin_peer_id);
+                                    queued_seed_inventory_peers.retain(|candidate| *candidate != origin_peer_id);
+                                    queued_seed_inventory_peer_ids.remove(&origin_peer_id);
+                                    pending_seed_inventory_requests.retain(|_, (candidate, _)| *candidate != origin_peer_id);
+                                    let _ = (BootstrapRouting {
+                                        swarm: &mut swarm,
+                                        peer_directory: &mut peer_directory,
+                                        bootstrap_ids: &mut bootstrap_ids,
+                                        dialing_peer_ids: &mut dialing_peer_ids,
+                                        bootstrap_addresses: &mut bootstrap_addresses,
+                                        relay_addresses: &mut relay_addresses,
+                                        relay_load_by_peer: &mut relay_load_by_peer,
+                                        relay_reservation_backoff: &mut relay_reservation_backoff,
+                                        relay_reservations: &mut relay_reservations,
+                                        accepted_relay_reservations: &mut accepted_relay_reservations,
+                                        active_relay_peer: &mut active_relay_peer,
+                                        active_relay_address: &mut active_relay_address,
+                                        relay_reservation_listeners: &mut relay_reservation_listeners,
+                                    }).withdraw_room_peer(origin_peer_id);
+                                    relay_directory_tombstones.insert(tombstone.peer_id.clone(), tombstone);
+                                    changed_tombstones = true;
+                                    applied += 1;
+                                }
+                                if changed_tombstones
+                                    && let Err(error) = relay_directory::save_tombstones(&relay_directory_tombstones_path, &relay_directory_tombstones).await
+                                {
+                                    warn!(%error, %peer, "could not persist gossiped relay-directory tombstones");
+                                }
+                                let _ = next_record_cursor;
+                                let _ = next_tombstone_cursor;
                                 if applied > 0
                                     && let Err(error) = peer_directory.save().await
                                 {
@@ -7096,8 +7229,17 @@ async fn run_node(
                                 }
                                 if applied > 0 || rejected > 0 {
                                     let _ = download_updates.send(format!(
-                                        "Relay directory sync from {peer}: applied {applied} newer signed relay records; rejected {rejected}."
+                                        "Relay directory sync from {peer}: applied {applied} signed record/tombstone updates; rejected {rejected}."
                                     ));
+                                }
+                                if next_record_cursor < snapshot.total_records || next_tombstone_cursor < snapshot.total_tombstones {
+                                    let next_request = relay_directory::build_http_request(
+                                        "GET",
+                                        &format!("/v1/relay-directory?cursor={next_record_cursor}&tombstone_cursor={next_tombstone_cursor}&limit={}", relay_directory::MAX_DIRECTORY_PAGE_SIZE),
+                                        "",
+                                    );
+                                    let next_id = swarm.behaviour_mut().relay_directory.send_request(&peer, next_request);
+                                    pending_relay_directory_requests.insert(next_id, peer);
                                 }
                             }
                         }
