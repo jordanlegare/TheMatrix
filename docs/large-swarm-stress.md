@@ -69,7 +69,7 @@ The live scenarios exercise these supported operations:
 | Block/unblock | Peer-directory block decision and reconnection path | Blocked-peer watch reflects the block; room-authorized peer reconnects after unblock |
 | Membership churn | Signed room snapshot temporarily omits a neighbour, then restores it | Client recovers its original authorized sparse-neighbour set |
 | Provider/seed registration and discovery | Encrypted provider snapshot, provider catalogue registration, actual room seed inventory, and a separate standalone Kademlia provider lookup | Consumer sees the live seed in room inventory and the Kademlia lookup returns the source Peer ID |
-| File download | Room-authorized direct provider selection, encrypted v3 chunk transfer, hash/content verification | Every consumer reaches Complete and the bytes match the source |
+| File download | Both room-authorized direct-provider download and generic manual Kademlia provider discovery/download, encrypted v3 chunk transfer, hash/content verification | Every consumer reaches Complete and the bytes match the source; the Kademlia lookup separately confirms the advertising Peer ID |
 | Cancellation and retry | Active/queued download cancellation, terminal Cancelled status, manual retry with the same transfer ID | Cancellation is observed and the retry subsequently completes |
 | Automatic seeding | Completed-download seed journal, provider snapshot creation and registration | Every completed consumer appears as a local seed |
 | Seed removal | StopSeeding and provider catalogue removal | Each temporary seed is unregistered; temporary plaintext and provider snapshots are removed |
