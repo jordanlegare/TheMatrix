@@ -4224,12 +4224,8 @@ async fn run_node(
                         // available. Explicit refresh must supersede that stale
                         // request instead of being discarded by the in-flight
                         // de-duplication guard in request_room_seed_inventory.
-                        let connected_room_peers = active_room_peer_ids.iter()
-                            .copied()
-                            .filter(|peer| swarm.is_connected(peer))
-                            .collect::<HashSet<_>>();
-                        supersede_connected_room_seed_inventory_requests(
-                            &connected_room_peers,
+                        supersede_room_seed_inventory_requests(
+                            &active_room_peer_ids,
                             &mut pending_seed_inventory_requests,
                             &mut refreshing_seed_inventory_peers,
                         );
@@ -9671,17 +9667,17 @@ fn request_room_seed_inventory(
     pending.insert(request_id, (peer_id, 0));
 }
 
-/// Forget an older inventory request for peers about to be explicitly refreshed.
-/// The underlying request-response stream may still complete, but its request ID
-/// is no longer tracked, so a stale empty response cannot win over the fresh
-/// catalogue requested after a file was registered or a room changed.
-fn supersede_connected_room_seed_inventory_requests<K: Eq + std::hash::Hash>(
-    connected_peers: &HashSet<libp2p::PeerId>,
+/// Forget older inventory requests for peers in the selected room before
+/// an explicit refresh. The underlying streams may still complete, but their
+/// request IDs are no longer tracked, so stale replies cannot win over a fresh
+/// catalogue. Clearing disconnected peers also makes them eligible for re-dial.
+fn supersede_room_seed_inventory_requests<K: Eq + std::hash::Hash>(
+    room_peer_ids: &HashSet<libp2p::PeerId>,
     pending: &mut HashMap<K, (libp2p::PeerId, u32)>,
     refreshing: &mut HashSet<libp2p::PeerId>,
 ) {
-    pending.retain(|_, (peer, _)| !connected_peers.contains(peer));
-    refreshing.retain(|peer| !connected_peers.contains(peer));
+    pending.retain(|_, (peer, _)| !room_peer_ids.contains(peer));
+    refreshing.retain(|peer| !room_peer_ids.contains(peer));
 }
 
 struct RoomSeedInventoryProbeQueue<'a> {
@@ -12405,14 +12401,14 @@ mod tests {
         ]);
         let mut refreshing = HashSet::from([first, second, not_connected]);
 
-        supersede_connected_room_seed_inventory_requests(
-            &HashSet::from([first]),
+        supersede_room_seed_inventory_requests(
+            &HashSet::from([first, second]),
             &mut pending,
             &mut refreshing,
         );
 
-        assert_eq!(pending, HashMap::from([(3_u64, (second, 0_u32))]));
-        assert_eq!(refreshing, HashSet::from([second, not_connected]));
+        assert!(pending.is_empty(), "all previous room requests must be superseded");
+        assert_eq!(refreshing, HashSet::from([not_connected]));
     }
 
     #[test]
