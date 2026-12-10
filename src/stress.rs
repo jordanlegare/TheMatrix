@@ -911,14 +911,14 @@ async fn run_repeated_transfer_cycle(
                 if nodes[consumers[0]].handle.stress_transfer_phase(&transfer_id)
                     == Some(TransferPhase::Transferring)
                 {
-                    break;
+                    return Ok(());
                 }
                 if let Some(error) = nodes[consumers[0]].handle.worker_error() {
                     bail!("consumer worker stopped before cancellation test: {error}");
                 }
                 sleep(Duration::from_millis(25)).await;
             }
-        }).await.context("first repeated transfer never entered Transferring before cancellation")??;
+        }).await.context("first repeated transfer never entered Transferring before cancellation")?;
         let cancelled = nodes[consumers[0]].handle.cancel_download(transfer_id.clone()).await
             .context("cancel first repeated-cycle transfer")?;
         if !cancelled {
@@ -956,7 +956,7 @@ async fn run_repeated_transfer_cycle(
                     _ => all_terminal = false,
                 }
             }
-            if all_terminal { return; }
+            if all_terminal { return Ok(()); }
             sleep(Duration::from_millis(100)).await;
         }
     }).await.with_context(|| format!("cycle {cycle}: encrypted transfers did not complete"))??;
@@ -1063,7 +1063,7 @@ async fn run_control_plane_scenarios(
     timeout(Duration::from_secs(60), async {
         loop {
             if nodes[client_index].handle.connected_peer_ids().contains(&provider_id) {
-                return;
+                return Ok(());
             }
             if let Some(error) = nodes[client_index].handle.worker_error() {
                 bail!("client worker stopped while reconnecting after unblock: {error}");
@@ -1096,7 +1096,7 @@ async fn run_control_plane_scenarios(
     timeout(Duration::from_secs(30), async {
         loop {
             if !nodes[client_index].handle.connected_peer_ids().contains(&omitted_peer_id) {
-                return;
+                return Ok(());
             }
             if let Some(error) = nodes[client_index].handle.worker_error() {
                 bail!("client worker stopped while enforcing membership withdrawal: {error}");
@@ -1180,6 +1180,9 @@ async fn run_live_soak(
     let mut next_restart_index = 0usize;
     let mut memory_baseline: Option<ResourceSnapshot> = None;
     let mut over_budget_streak = 0usize;
+    let mut client_reservations = 0usize;
+    let mut server_reservations = 0usize;
+    let mut server_circuits = 0usize;
 
     println!(
         "[OVERNIGHT SOAK] {} live Swarms for {} hours; sample every {}s; restart every {}s; periodic transfer actions every {}s",
@@ -1275,9 +1278,9 @@ async fn run_live_soak(
         let mut healthy_peers = 0usize;
         let mut transfer_rows = 0usize;
         let mut private_state = dht::StressWorkerStateCounts::default();
-        let mut client_reservations = 0usize;
-        let mut server_reservations = 0usize;
-        let mut server_circuits = 0usize;
+        client_reservations = 0;
+        server_reservations = 0;
+        server_circuits = 0;
         for (index, node) in nodes.iter().enumerate() {
             let counts = node.handle.stress_resource_counts();
             total_connections = total_connections.saturating_add(counts.connected_peers);
@@ -1408,14 +1411,17 @@ async fn run_live_soak(
             && over_budget_streak >= settings.max_growth_consecutive_samples
         {
             bail!(
-                "sustained RSS growth exceeded {:.1} MiB for {} consecutive samples; baseline RSS {:?}, current RSS {:?}, anonymous growth {:?}, provider entries {}, transfers {}, open FDs {:?}; inspect {}",
+                "sustained RSS growth exceeded {:.1} MiB for {} consecutive samples; baseline RSS {:?}, current RSS {:?}, anonymous growth {:?}, provider entries {}, active downloads {}, pending requests {}, completed receipts {}, queued offers {}, open FDs {:?}; inspect {}",
                 settings.max_rss_growth_mib.unwrap_or_default(),
                 settings.max_growth_consecutive_samples,
                 memory_baseline.and_then(|baseline| baseline.rss_mib),
                 resources.rss_mib,
                 anonymous_growth,
                 provider_entries,
-                transfer_rows,
+                private_state.active_downloads,
+                private_state.pending_file_requests,
+                private_state.completed_transfer_receipts,
+                private_state.queued_download_offers,
                 resources.open_fds,
                 settings.soak_csv_output.display(),
             );
