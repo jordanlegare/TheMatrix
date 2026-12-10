@@ -972,6 +972,13 @@ impl DhtHandle {
         self.transfer_updates.latest_for(transfer_id).map(|progress| progress.phase)
     }
 
+    /// Latest complete progress record for stress failure diagnosis. This reads
+    /// one transfer row only; it does not clone the worker's full status snapshot.
+    #[cfg(feature = "swarm-stress")]
+    pub fn stress_transfer_progress(&self, transfer_id: &str) -> Option<transfer::TransferProgress> {
+        self.transfer_updates.latest_for(transfer_id)
+    }
+
     #[cfg(feature = "swarm-stress")]
     pub fn stress_provider_transfer_present(&self, transfer_id: &str) -> bool {
         self.provider_peers.borrow().contains_key(transfer_id)
