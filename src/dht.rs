@@ -844,6 +844,8 @@ enum Command {
     AddCachedBootstrap(String),
     RoomPeerUpdate(discovery::RoomPeerUpdate),
     SetPeerBlocked { peer_id: String, blocked: bool, completed: oneshot::Sender<Result<()>> },
+    #[cfg(feature = "swarm-stress")]
+    StressDisconnectPeer { peer_id: String, completed: oneshot::Sender<Result<()>> },
     RequestMatrixFallback { offer: FileOffer },
     MatrixTransferUpdate(transfer::TransferProgress),
     FallbackRequested { transfer_id: String, sender: String, room_id: String },
@@ -1028,6 +1030,17 @@ impl DhtHandle {
         self.commands.send(Command::SetPeerBlocked { peer_id, blocked, completed }).await
             .context("DHT worker is not running while changing peer trust")?;
         result.await.context("DHT worker stopped before applying peer trust")?
+    }
+
+    /// Drop one established connection without revoking its room authorization.
+    /// This is used by the stress harness to prove that a circuit-only route is
+    /// genuinely used instead of silently remaining on an earlier direct path.
+    #[cfg(feature = "swarm-stress")]
+    pub async fn stress_disconnect_peer(&self, peer_id: String) -> Result<()> {
+        let (completed, result) = oneshot::channel();
+        self.commands.send(Command::StressDisconnectPeer { peer_id, completed }).await
+            .context("DHT worker is not running while forcing a stress connection transition")?;
+        result.await.context("DHT worker stopped before confirming the stress disconnect")?
     }
 
     pub async fn attach_matrix(&self, matrix: MatrixController) -> Result<()> {
@@ -6115,6 +6128,22 @@ async fn run_node(
                         if let Err(error) = &result {
                             warn!(%error, "could not apply local peer trust decision");
                         }
+                        let _ = completed.send(result);
+                    }
+                    #[cfg(feature = "swarm-stress")]
+                    Command::StressDisconnectPeer { peer_id, completed } => {
+                        let result: Result<()> = async {
+                            let peer_id = peer_id.parse::<libp2p::PeerId>()
+                                .context("invalid Peer ID in stress disconnect command")?;
+                            if peer_id == *swarm.local_peer_id() {
+                                anyhow::bail!("refusing to disconnect the local Peer ID");
+                            }
+                            if !swarm.is_connected(&peer_id) {
+                                anyhow::bail!("stress disconnect target is not currently connected");
+                            }
+                            swarm.disconnect_peer_id(peer_id);
+                            Ok(())
+                        }.await;
                         let _ = completed.send(result);
                     }
                     Command::DetachMatrix { completed } => {
