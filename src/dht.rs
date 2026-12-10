@@ -2587,6 +2587,8 @@ struct BootstrapRouting<'a> {
     active_relay_peer: &'a mut Option<libp2p::PeerId>,
     active_relay_address: &'a mut Option<Multiaddr>,
     relay_reservation_listeners: &'a mut HashMap<libp2p::core::transport::ListenerId, libp2p::PeerId>,
+    #[cfg(feature = "swarm-stress")]
+    stress_forced_peer_dial_addresses: &'a HashMap<libp2p::PeerId, Vec<Multiaddr>>,
 }
 
 impl BootstrapRouting<'_> {
@@ -2601,6 +2603,14 @@ impl BootstrapRouting<'_> {
         if peer_id == *self.swarm.local_peer_id()
             || self.peer_directory.is_blocked(&peer_id.to_string())
         {
+            return Ok(false);
+        }
+        #[cfg(feature = "swarm-stress")]
+        if !stress_forced_route_allows_address(
+            &transport_address,
+            self.stress_forced_peer_dial_addresses.get(&peer_id).map(Vec::as_slice),
+        ) {
+            tracing::debug!(%peer_id, %transport_address, "ignored bootstrap route outside the stress-pinned address set");
             return Ok(false);
         }
 
@@ -2720,6 +2730,26 @@ impl BootstrapRouting<'_> {
         }
         let complete_addresses: Vec<String> = parsed.iter()
             .map(|(address, _)| address.clone()).collect();
+        // Keep the verified signed announcement intact in the peer directory,
+        // but restrict the live routing table and immediate dial to the
+        // stress-only allowlist while a forced circuit scenario is active.
+        let routing_parsed = parsed.iter()
+            .filter(|(_, address)| {
+                #[cfg(feature = "swarm-stress")]
+                {
+                    stress_forced_route_allows_address(
+                        address,
+                        self.stress_forced_peer_dial_addresses.get(&peer_id).map(Vec::as_slice),
+                    )
+                }
+                #[cfg(not(feature = "swarm-stress"))]
+                {
+                    let _ = address;
+                    true
+                }
+            })
+            .cloned()
+            .collect::<Vec<_>>();
         if !self.peer_directory.replace_addresses(&announcement.peer_id, &complete_addresses, ttl) {
             return Ok(None);
         }
@@ -2745,7 +2775,7 @@ impl BootstrapRouting<'_> {
             admission.allow_peer(peer_id);
         }
         let new_transport_addresses: Vec<Multiaddr> =
-            parsed.iter().map(|(_, address)| address.clone()).collect();
+            routing_parsed.iter().map(|(_, address)| address.clone()).collect();
         let old_transport_addresses = self.bootstrap_addresses
             .insert(peer_id, new_transport_addresses.clone())
             .unwrap_or_default();
@@ -2832,7 +2862,7 @@ impl BootstrapRouting<'_> {
             // operation. In particular, the addresses after the first one
             // are independent relay standbys; attempting only the first route
             // here would make advertised redundancy ineffective on failure.
-            let dial_addresses = parsed.iter()
+            let dial_addresses = routing_parsed.iter()
                 .map(|(_, address)| address.clone())
                 .collect::<Vec<_>>();
             let dial_opts = libp2p::swarm::dial_opts::DialOpts::peer_id(peer_id)
@@ -2847,7 +2877,7 @@ impl BootstrapRouting<'_> {
                     self.dialing_peer_ids.insert(peer_id);
                     info!(
                         %peer_id,
-                        routes = parsed.len(),
+                        routes = routing_parsed.len(),
                         "started peer dial across all signed direct and relay standby routes"
                     );
                 }
@@ -3848,6 +3878,8 @@ async fn run_node(
                             active_relay_peer: &mut active_relay_peer,
                             active_relay_address: &mut active_relay_address,
                             relay_reservation_listeners: &mut relay_reservation_listeners,
+                            #[cfg(feature = "swarm-stress")]
+                            stress_forced_peer_dial_addresses: &stress_forced_peer_dial_addresses,
                     }).withdraw_room_peer(peer_id);
                     if removed {
                         info!(%peer_id, "Matrix peer announcement lease expired; revoking peer route");
@@ -5700,6 +5732,8 @@ async fn run_node(
                             active_relay_peer: &mut active_relay_peer,
                             active_relay_address: &mut active_relay_address,
                             relay_reservation_listeners: &mut relay_reservation_listeners,
+                            #[cfg(feature = "swarm-stress")]
+                            stress_forced_peer_dial_addresses: &stress_forced_peer_dial_addresses,
                                         }).withdraw_room_peer(peer_id);
                                         if removed {
                                             provider_peers_tx.send_modify(|snapshot| {
@@ -5820,6 +5854,8 @@ async fn run_node(
                             active_relay_peer: &mut active_relay_peer,
                             active_relay_address: &mut active_relay_address,
                             relay_reservation_listeners: &mut relay_reservation_listeners,
+                            #[cfg(feature = "swarm-stress")]
+                            stress_forced_peer_dial_addresses: &stress_forced_peer_dial_addresses,
                                     }).withdraw_room_peer(peer_id);
                                     if removed {
                                         info!(
@@ -5880,6 +5916,8 @@ async fn run_node(
                             active_relay_peer: &mut active_relay_peer,
                             active_relay_address: &mut active_relay_address,
                             relay_reservation_listeners: &mut relay_reservation_listeners,
+                            #[cfg(feature = "swarm-stress")]
+                            stress_forced_peer_dial_addresses: &stress_forced_peer_dial_addresses,
                                     }).replace_room_announcement(&announcement, &room_id, now);
                                     match applied {
                                         Ok(Some(peer_id)) => {
@@ -6082,6 +6120,8 @@ async fn run_node(
                             active_relay_peer: &mut active_relay_peer,
                             active_relay_address: &mut active_relay_address,
                             relay_reservation_listeners: &mut relay_reservation_listeners,
+                            #[cfg(feature = "swarm-stress")]
+                            stress_forced_peer_dial_addresses: &stress_forced_peer_dial_addresses,
                                         }).replace_room_announcement(&announcement, &room_id, unix_time());
                                         match applied {
                                             Ok(Some(peer_id)) => {
@@ -6205,6 +6245,8 @@ async fn run_node(
                             active_relay_peer: &mut active_relay_peer,
                             active_relay_address: &mut active_relay_address,
                             relay_reservation_listeners: &mut relay_reservation_listeners,
+                            #[cfg(feature = "swarm-stress")]
+                            stress_forced_peer_dial_addresses: &stress_forced_peer_dial_addresses,
                                         }.withdraw_room_peer(peer_id);
                                         if removed {
                                             provider_peers_tx.send_modify(|snapshot| {
@@ -6261,6 +6303,8 @@ async fn run_node(
                             active_relay_peer: &mut active_relay_peer,
                             active_relay_address: &mut active_relay_address,
                             relay_reservation_listeners: &mut relay_reservation_listeners,
+                            #[cfg(feature = "swarm-stress")]
+                            stress_forced_peer_dial_addresses: &stress_forced_peer_dial_addresses,
                         }.add_address(&address, discovery::ANNOUNCEMENT_TTL_SECS, true, false);
                         match result {
                             Ok(true) => {
@@ -6303,6 +6347,8 @@ async fn run_node(
                             active_relay_peer: &mut active_relay_peer,
                             active_relay_address: &mut active_relay_address,
                             relay_reservation_listeners: &mut relay_reservation_listeners,
+                            #[cfg(feature = "swarm-stress")]
+                            stress_forced_peer_dial_addresses: &stress_forced_peer_dial_addresses,
                         }.add_address(&address, discovery::ANNOUNCEMENT_TTL_SECS, false, relay_eligible);
                         match result {
                             Ok(true) => {
@@ -6439,6 +6485,8 @@ async fn run_node(
                                                 active_relay_peer: &mut active_relay_peer,
                                                 active_relay_address: &mut active_relay_address,
                                                 relay_reservation_listeners: &mut relay_reservation_listeners,
+                            #[cfg(feature = "swarm-stress")]
+                            stress_forced_peer_dial_addresses: &stress_forced_peer_dial_addresses,
                                             }.add_address(
                                                 address,
                                                 discovery::ANNOUNCEMENT_TTL_SECS,
@@ -6462,6 +6510,8 @@ async fn run_node(
                                             active_relay_peer: &mut active_relay_peer,
                                             active_relay_address: &mut active_relay_address,
                                             relay_reservation_listeners: &mut relay_reservation_listeners,
+                            #[cfg(feature = "swarm-stress")]
+                            stress_forced_peer_dial_addresses: &stress_forced_peer_dial_addresses,
                                         }.replace_room_announcement(&announcement, room_id, unix_time())?;
                                         if restored.is_some() {
                                             active_room_peer_ids.insert(peer_id);
@@ -6487,6 +6537,8 @@ async fn run_node(
                             active_relay_peer: &mut active_relay_peer,
                             active_relay_address: &mut active_relay_address,
                             relay_reservation_listeners: &mut relay_reservation_listeners,
+                            #[cfg(feature = "swarm-stress")]
+                            stress_forced_peer_dial_addresses: &stress_forced_peer_dial_addresses,
                                         }.add_address(
                                             &address,
                                             discovery::ANNOUNCEMENT_TTL_SECS,
@@ -6517,10 +6569,12 @@ async fn run_node(
                             if peer_id == *swarm.local_peer_id() {
                                 anyhow::bail!("refusing to disconnect the local Peer ID");
                             }
-                            if !swarm.is_connected(&peer_id) {
-                                anyhow::bail!("stress disconnect target is not currently connected");
+                            // Make this idempotent so both endpoints can issue
+                            // the teardown concurrently without racing the remote
+                            // ConnectionClosed event.
+                            if swarm.is_connected(&peer_id) {
+                                let _ = swarm.disconnect_peer_id(peer_id);
                             }
-                            swarm.disconnect_peer_id(peer_id);
                             Ok(())
                         }.await;
                         let _ = completed.send(result);
@@ -6627,6 +6681,8 @@ async fn run_node(
                             active_relay_peer: &mut active_relay_peer,
                             active_relay_address: &mut active_relay_address,
                             relay_reservation_listeners: &mut relay_reservation_listeners,
+                            #[cfg(feature = "swarm-stress")]
+                            stress_forced_peer_dial_addresses: &stress_forced_peer_dial_addresses,
                                 }).withdraw_room_peer(peer_id);
                                 if removed {
                                     provider_peers_tx.send_modify(|snapshot| {
@@ -8110,6 +8166,8 @@ async fn run_node(
                                         active_relay_peer: &mut active_relay_peer,
                                         active_relay_address: &mut active_relay_address,
                                         relay_reservation_listeners: &mut relay_reservation_listeners,
+                            #[cfg(feature = "swarm-stress")]
+                            stress_forced_peer_dial_addresses: &stress_forced_peer_dial_addresses,
                                     }).replace_room_announcement(&announcement, room_id, now);
                                     match result {
                                         Ok(Some(_)) => {
@@ -8210,6 +8268,8 @@ async fn run_node(
                                         active_relay_peer: &mut active_relay_peer,
                                         active_relay_address: &mut active_relay_address,
                                         relay_reservation_listeners: &mut relay_reservation_listeners,
+                            #[cfg(feature = "swarm-stress")]
+                            stress_forced_peer_dial_addresses: &stress_forced_peer_dial_addresses,
                                     }).withdraw_room_peer(origin_peer_id);
                                     relay_directory_tombstones.insert(withdrawn_peer, tombstone);
                                     relay_directory::prune_tombstones(&mut relay_directory_tombstones, now);
