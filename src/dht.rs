@@ -123,6 +123,9 @@ const FALLBACK_AFTER: Duration = Duration::from_secs(5 * 60);
 const LOOKUP_RETRY_DELAY: Duration = Duration::from_secs(15);
 const P2P_REQUEST_STALL_TIMEOUT: Duration = Duration::from_secs(45);
 const P2P_REQUEST_STALL_SCAN_INTERVAL: Duration = Duration::from_secs(5);
+// Let the reciprocal room-inventory request/response finish before releasing a
+// short-lived probe connection. The deadline is extended by inbound activity.
+const ROOM_INVENTORY_PROBE_DRAIN_GRACE: Duration = Duration::from_secs(2);
 const EXTERNAL_IP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(8);
 const UPNP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 const UPNP_RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -2307,6 +2310,26 @@ fn should_keep_inventory_probe_connection(matrix_attached: bool) -> bool {
     !matrix_attached
 }
 
+fn schedule_room_seed_inventory_probe_disconnect(
+    pending: &mut HashMap<libp2p::PeerId, Instant>,
+    peer_id: libp2p::PeerId,
+    now: Instant,
+) {
+    pending.insert(peer_id, now + ROOM_INVENTORY_PROBE_DRAIN_GRACE);
+}
+
+fn extend_room_seed_inventory_probe_disconnect(
+    pending: &mut HashMap<libp2p::PeerId, Instant>,
+    peer_id: &libp2p::PeerId,
+    now: Instant,
+) -> bool {
+    let Some(deadline) = pending.get_mut(peer_id) else {
+        return false;
+    };
+    *deadline = now + ROOM_INVENTORY_PROBE_DRAIN_GRACE;
+    true
+}
+
 fn peer_has_remaining_connections(num_established: u32) -> bool {
     // Use the count attached to ConnectionClosed rather than querying the Swarm
     // while it is draining a batch of queued close events. The live Swarm view
@@ -3631,6 +3654,9 @@ async fn run_node(
     let mut queued_seed_inventory_peers = VecDeque::<libp2p::PeerId>::new();
     let mut queued_seed_inventory_peer_ids = HashSet::<libp2p::PeerId>::new();
     let mut inventory_probe_peer_ids = HashSet::<libp2p::PeerId>::new();
+    // A completed probe is held briefly so a reciprocal request already in
+    // flight on the same connection is not aborted by disconnect_peer_id().
+    let mut pending_inventory_probe_disconnects = HashMap::<libp2p::PeerId, Instant>::new();
     let mut completed_inventory_probe_peer_ids = HashSet::<libp2p::PeerId>::new();
     let mut pending_offer_queries: HashMap<kad::QueryId, (FileOffer, u8, bool)> = HashMap::new();
     let mut pending_discovery_queries: HashMap<
@@ -3830,7 +3856,78 @@ async fn run_node(
 
     let mut shutdown_ack = None;
     loop {
+        let next_inventory_probe_disconnect =
+            pending_inventory_probe_disconnects.values().copied().min();
         tokio::select! {
+            _ = async {
+                match next_inventory_probe_disconnect {
+                    Some(deadline) => {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                let now = Instant::now();
+                let due_peers = pending_inventory_probe_disconnects.iter()
+                    .filter_map(|(peer_id, deadline)| (*deadline <= now).then_some(*peer_id))
+                    .collect::<Vec<_>>();
+                let mut queue_capacity_released = false;
+                for peer_id in due_peers {
+                    if !active_room_peer_ids.contains(&peer_id) {
+                        pending_inventory_probe_disconnects.remove(&peer_id);
+                        inventory_probe_peer_ids.remove(&peer_id);
+                        continue;
+                    }
+                    let inventory_request_pending = pending_seed_inventory_requests.values()
+                        .any(|(pending_peer, _)| *pending_peer == peer_id);
+                    let relay_directory_request_pending =
+                        pending_relay_directory_requests.values().any(|pending_peer| *pending_peer == peer_id);
+                    if inventory_request_pending || relay_directory_request_pending {
+                        schedule_room_seed_inventory_probe_disconnect(
+                            &mut pending_inventory_probe_disconnects,
+                            peer_id,
+                            now,
+                        );
+                        continue;
+                    }
+                    pending_inventory_probe_disconnects.remove(&peer_id);
+                    if !swarm.is_connected(&peer_id) {
+                        inventory_probe_peer_ids.remove(&peer_id);
+                        continue;
+                    }
+                    let used_by_download = downloads.values()
+                        .any(|download| download.providers.contains(&peer_id));
+                    if used_by_download || should_keep_inventory_probe_connection(matrix.is_some()) {
+                        inventory_probe_peer_ids.remove(&peer_id);
+                        if !bootstrap_ids.contains(&peer_id) {
+                            bootstrap_ids.push(peer_id);
+                        }
+                    } else {
+                        inventory_probe_peer_ids.remove(&peer_id);
+                        completed_inventory_probe_peer_ids.insert(peer_id);
+                        tracing::debug!(
+                            %peer_id,
+                            grace_ms = ROOM_INVENTORY_PROBE_DRAIN_GRACE.as_millis(),
+                            "releasing an idle room inventory probe connection after reciprocal exchange grace"
+                        );
+                        let _ = swarm.disconnect_peer_id(peer_id);
+                    }
+                    queue_capacity_released = true;
+                }
+                if queue_capacity_released {
+                    drive_room_seed_inventory_queue(
+                        &mut swarm,
+                        &active_room_peer_ids,
+                        &bootstrap_addresses,
+                        &mut RoomSeedInventoryProbeQueue {
+                            queue: &mut queued_seed_inventory_peers,
+                            queued: &mut queued_seed_inventory_peer_ids,
+                            probing: &mut inventory_probe_peer_ids,
+                            dialing: &mut dialing_peer_ids,
+                        },
+                    );
+                }
+            }
             _ = peer_directory_save_timer.tick(), if peer_directory_dirty => {
                 match peer_directory.save().await {
                     Ok(()) => peer_directory_dirty = false,
@@ -4082,6 +4179,7 @@ async fn run_node(
                         refreshing_seed_inventory_peers.remove(&peer_id);
                         queued_seed_inventory_peers.retain(|peer| *peer != peer_id);
                         queued_seed_inventory_peer_ids.remove(&peer_id);
+                        pending_inventory_probe_disconnects.remove(&peer_id);
                         if inventory_probe_peer_ids.remove(&peer_id) {
                             completed_inventory_probe_peer_ids.insert(peer_id);
                             let _ = swarm.disconnect_peer_id(peer_id);
@@ -5063,6 +5161,7 @@ async fn run_node(
                                         &mut pending_seed_inventory_requests,
                                         &mut refreshing_seed_inventory_peers,
                                     );
+                                    pending_inventory_probe_disconnects.remove(&peer_id);
                                     inventory_probe_peer_ids.remove(&peer_id);
                                 }
                                 if !inventory_probe_peer_ids.contains(&peer_id)
@@ -5923,6 +6022,7 @@ async fn run_node(
                                     refreshing_seed_inventory_peers.clear();
                                     queued_seed_inventory_peers.clear();
                                     queued_seed_inventory_peer_ids.clear();
+                                    pending_inventory_probe_disconnects.clear();
                                     for peer in inventory_probe_peer_ids.drain() {
                                         completed_inventory_probe_peer_ids.insert(peer);
                                         let _ = swarm.disconnect_peer_id(peer);
@@ -6210,6 +6310,7 @@ async fn run_node(
                                     refreshing_seed_inventory_peers.clear();
                                     queued_seed_inventory_peers.clear();
                                     queued_seed_inventory_peer_ids.clear();
+                                    pending_inventory_probe_disconnects.clear();
                                     for peer in inventory_probe_peer_ids.drain() {
                                         completed_inventory_probe_peer_ids.insert(peer);
                                         let _ = swarm.disconnect_peer_id(peer);
@@ -6443,6 +6544,7 @@ async fn run_node(
                                         refreshing_seed_inventory_peers.remove(&peer_id);
                                         queued_seed_inventory_peers.retain(|peer| *peer != peer_id);
                                         queued_seed_inventory_peer_ids.remove(&peer_id);
+                                        pending_inventory_probe_disconnects.remove(&peer_id);
                                         if inventory_probe_peer_ids.remove(&peer_id) {
                                             completed_inventory_probe_peer_ids.insert(peer_id);
                                             let _ = swarm.disconnect_peer_id(peer_id);
@@ -7213,6 +7315,7 @@ async fn run_node(
                         }
                     }
                     libp2p::swarm::SwarmEvent::OutgoingConnectionError { peer_id: Some(peer_id), connection_id, error, .. } => {
+                        pending_inventory_probe_disconnects.remove(&peer_id);
                         dialing_peer_ids.remove(&peer_id);
                         // Consume the marker before deciding whether to fall back.
                         // If this was the circuit attempt itself, do not recursively
@@ -7352,6 +7455,7 @@ async fn run_node(
                             // inventory-probe connections; otherwise a normal
                             // overlay peer can remain marked "refreshing" after
                             // its request stream has been torn down.
+                            pending_inventory_probe_disconnects.remove(&peer_id);
                             clear_room_seed_inventory_peer_requests(
                                 &peer_id,
                                 &mut pending_seed_inventory_requests,
@@ -8036,6 +8140,11 @@ async fn run_node(
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(
                         request_response::Event::ResponseSent { peer, .. }
                     )) => {
+                        extend_room_seed_inventory_probe_disconnect(
+                            &mut pending_inventory_probe_disconnects,
+                            &peer,
+                            Instant::now(),
+                        );
                         #[cfg(feature = "swarm-stress")]
                         {
                             let counters = stress_seed_inventory_peer_counters.entry(peer).or_default();
@@ -8665,6 +8774,7 @@ async fn run_node(
                                     active_room_peer_ids.remove(&origin_peer_id);
                                     active_room_peer_owners.remove(&origin_peer_id);
                                     active_room_announcements.remove(&origin_peer_id);
+                                    pending_inventory_probe_disconnects.remove(&origin_peer_id);
                                     room_seed_inventory_by_peer.remove(&origin_peer_id);
                                     refreshing_seed_inventory_peers.remove(&origin_peer_id);
                                     queued_seed_inventory_peers.retain(|candidate| *candidate != origin_peer_id);
@@ -8766,6 +8876,11 @@ async fn run_node(
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(request_response::Event::Message { peer, message, .. })) => {
                         match message {
                             request_response::Message::Request { request, channel, .. } => {
+                                extend_room_seed_inventory_probe_disconnect(
+                                    &mut pending_inventory_probe_disconnects,
+                                    &peer,
+                                    Instant::now(),
+                                );
                                 #[cfg(feature = "swarm-stress")]
                                 {
                                     let counters = stress_seed_inventory_peer_counters.entry(peer).or_default();
@@ -8884,16 +8999,21 @@ async fn run_node(
                                             pending_seed_inventory_requests.insert(next_id, (peer, next_cursor));
                                         } else {
                                             refreshing_seed_inventory_peers.remove(&peer);
-                                            if inventory_probe_peer_ids.remove(&peer) {
+                                            if inventory_probe_peer_ids.contains(&peer) {
                                                 let used_by_download = downloads.values()
                                                     .any(|download| download.providers.contains(&peer));
                                                 if used_by_download || should_keep_inventory_probe_connection(matrix.is_some()) {
+                                                    inventory_probe_peer_ids.remove(&peer);
+                                                    pending_inventory_probe_disconnects.remove(&peer);
                                                     if !bootstrap_ids.contains(&peer) {
                                                         bootstrap_ids.push(peer);
                                                     }
                                                 } else {
-                                                    completed_inventory_probe_peer_ids.insert(peer);
-                                                    let _ = swarm.disconnect_peer_id(peer);
+                                                    schedule_room_seed_inventory_probe_disconnect(
+                                                        &mut pending_inventory_probe_disconnects,
+                                                        peer,
+                                                        Instant::now(),
+                                                    );
                                                 }
                                             }
                                             drive_room_seed_inventory_queue(
@@ -8916,6 +9036,7 @@ async fn run_node(
                                             remote_error = ?response.error,
                                             "discarding live room seed inventory response because peer identity or room authorization did not validate"
                                         );
+                                        pending_inventory_probe_disconnects.remove(&peer);
                                         refreshing_seed_inventory_peers.remove(&peer);
                                         room_seed_inventory_by_peer.remove(&peer);
                                         publish_room_seed_inventory(
@@ -8955,10 +9076,16 @@ async fn run_node(
                         // belonging to the newer request for the same peer.
                         if pending_seed_inventory_requests.remove(&request_id).is_some() {
                             refreshing_seed_inventory_peers.remove(&peer);
-                            let was_probe = inventory_probe_peer_ids.remove(&peer);
+                            let was_probe = inventory_probe_peer_ids.contains(&peer);
                             room_seed_inventory_by_peer.remove(&peer);
                             if was_probe && !should_keep_inventory_probe_connection(matrix.is_some()) {
-                                let _ = swarm.disconnect_peer_id(peer);
+                                schedule_room_seed_inventory_probe_disconnect(
+                                    &mut pending_inventory_probe_disconnects,
+                                    peer,
+                                    Instant::now(),
+                                );
+                            } else if was_probe {
+                                inventory_probe_peer_ids.remove(&peer);
                             }
                             publish_room_seed_inventory(
                                 &room_seed_inventory_tx,
@@ -14101,6 +14228,35 @@ mod tests {
             },
         )]);
         assert_eq!(live_seed_offers(&provided_files).len(), 1);
+    }
+
+    #[test]
+    fn reciprocal_inventory_activity_extends_probe_disconnect_grace() {
+        let peer = libp2p::PeerId::random();
+        let other_peer = libp2p::PeerId::random();
+        let started = Instant::now();
+        let mut pending = HashMap::new();
+
+        schedule_room_seed_inventory_probe_disconnect(&mut pending, peer, started);
+        let initial_deadline = started + ROOM_INVENTORY_PROBE_DRAIN_GRACE;
+        assert_eq!(pending.get(&peer), Some(&initial_deadline));
+
+        let reciprocal_activity = started + Duration::from_millis(900);
+        assert!(extend_room_seed_inventory_probe_disconnect(
+            &mut pending,
+            &peer,
+            reciprocal_activity,
+        ));
+        let extended_deadline = reciprocal_activity + ROOM_INVENTORY_PROBE_DRAIN_GRACE;
+        assert_eq!(pending.get(&peer), Some(&extended_deadline));
+        assert!(
+            !extend_room_seed_inventory_probe_disconnect(
+                &mut pending,
+                &other_peer,
+                reciprocal_activity,
+            ),
+            "activity from an unrelated peer must not extend this probe's deadline"
+        );
     }
 
     #[test]
