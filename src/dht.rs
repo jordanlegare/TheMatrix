@@ -2647,8 +2647,11 @@ impl BootstrapRouting<'_> {
         }
 
         // Keep a direct route as a potential relay server even when the same
-        // peer also advertises one or more relay-circuit addresses.
-        if !is_relayed && relay_eligible {
+        // peer also advertises one or more relay-circuit addresses. Explicitly
+        // trusted operator bootstraps can be inspected as HOP candidates too.
+        let relay_server_candidate = relay_eligible
+            || self.peer_directory.is_explicit_bootstrap(&peer_id.to_string());
+        if !is_relayed && relay_server_candidate {
             let relay_address = transport_address.clone().with(Protocol::P2p(peer_id));
             let changed = self.relay_addresses
                 .insert(peer_id, relay_address.clone())
@@ -2689,7 +2692,7 @@ impl BootstrapRouting<'_> {
             .count();
         let connection_slot_available = !is_room_peer
             || connected_room_peers + dialing_room_peers < room_peer_connection_limit();
-        if (!crate::config::relay_only_mode_enabled() || is_relayed)
+        if (!crate::config::relay_only_mode_enabled() || is_relayed || relay_server_candidate)
             && !self.swarm.is_connected(&peer_id)
             && !self.dialing_peer_ids.contains(&peer_id)
             && connection_slot_available
@@ -4026,6 +4029,7 @@ async fn run_node(
                 }
             }
             _ = reconnect_timer.tick() => {
+                relay_fallback_attempts.retain(|_, last| last.elapsed() < Duration::from_secs(30));
                 let connected_room_peers = swarm.connected_peers()
                     .filter(|peer| peer_directory.is_room_trusted(&peer.to_string()))
                     .count();
