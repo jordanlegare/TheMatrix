@@ -8687,10 +8687,6 @@ async fn run_node(
                             );
                         }
                     }
-                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(request_response::Event::InboundFailure { peer, error, .. })) => {
-                        tracing::debug!(%peer, %error, "inbound live room seed inventory stream failed");
-                    }
-                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(_)) => {}
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::FileTransfer(request_response::Event::Message { peer, connection_id, message })) => {
                         match message {
                             request_response::Message::Request { request, channel, .. } => {
