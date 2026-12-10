@@ -1266,10 +1266,9 @@ async fn run_forced_relay_circuit(
     let relay_neighbor_indexes = graph[client_index].iter().copied()
         .filter(|peer| nodes[*peer].relay_server)
         .collect::<Vec<_>>();
-    let receiver_index = graph[client_index].iter().copied()
-        .find(|peer| !relay_neighbor_indexes.contains(peer))
-        .or_else(|| graph[client_index].iter().copied().next())
-        .context("selected relay client has no receiver neighbor")?;
+    if graph[client_index].len() < 2 {
+        return Ok("reservation coverage passed; forced circuit skipped because the selected client has no second neighbor to act as a receiver".to_owned());
+    }
 
     let client_peer_id = nodes[client_index].handle.local_peer_id().to_owned();
     let mut address_watch = nodes[client_index].handle.subscribe_bootstrap_address();
@@ -1298,6 +1297,9 @@ async fn run_forced_relay_circuit(
             circuit_address.contains(&format!("/p2p/{relay_peer_id}/p2p-circuit"))
         })
         .context("selected /p2p-circuit route does not name any adjacent relay-server peer; inspect route selection and relay capability admission")?;
+    let receiver_index = graph[client_index].iter().copied()
+        .find(|peer| *peer != upstream_relay_index)
+        .context("selected relay client has no distinct receiver peer")?;
 
     let mut snapshot = Vec::with_capacity(graph[receiver_index].len());
     for peer in graph[receiver_index].iter().copied() {
