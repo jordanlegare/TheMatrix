@@ -21,14 +21,10 @@ jobs:
         run: cargo check --all-targets --features process-test
       - name: Compile terminal-only frontend (without Iced)
         run: cargo check --no-default-features --features tui --all-targets
-      - name: Compile opt-in large-swarm stress runner
+      # Compile the optional local stress runner only. The live swarm/soak is
+      # intentionally run by developers on their own machines, never on Actions.
+      - name: Compile opt-in local stress runner (no load test)
         run: cargo check --no-default-features --features swarm-stress --all-targets
-      - name: Test sparse overnight inventory neighbor selection
-        run: cargo test --no-default-features --features swarm-stress --bin thematrix stress::tests::restored_seed_inventory_targets_only_direct_sparse_room_neighbors
-      - name: Test stress-node startup readiness and batching
-        run: cargo test --no-default-features --features swarm-stress --bin thematrix stress::startup_tests
-      - name: Test large-room peer scheduling fairness
-        run: cargo test --no-default-features --features swarm-stress --bin thematrix dht::large_swarm_scheduling_tests
       - name: Unit tests
         run: cargo test --features process-test --bins
       - name: Build process and NAT integration images

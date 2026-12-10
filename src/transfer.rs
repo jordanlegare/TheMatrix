@@ -353,6 +353,24 @@ impl TransferUpdateHub {
             .map_err(|_| broadcast::error::SendError(()))
     }
 
+    /// Return the current number of retained transfer rows without cloning them.
+    #[cfg(feature = "swarm-stress")]
+    pub fn retained_len(&self) -> usize {
+        self.latest.lock().map(|latest| latest.len()).unwrap_or_default()
+    }
+
+    /// Return the latest retained status for one transfer without cloning the
+    /// complete bounded snapshot. Used by the stress harness.
+    #[cfg(feature = "swarm-stress")]
+    pub fn latest_for(&self, transfer_id: &str) -> Option<TransferProgress> {
+        self.latest.lock().ok().and_then(|latest| {
+            latest.iter()
+                .rev()
+                .find(|(_, progress)| progress.transfer_id == transfer_id)
+                .map(|(_, progress)| progress.clone())
+        })
+    }
+
     /// Return the current bounded state ordered from oldest to newest update.
     pub fn snapshot(&self) -> Vec<(std::time::Instant, TransferProgress)> {
         let mut snapshot = self.latest.lock()

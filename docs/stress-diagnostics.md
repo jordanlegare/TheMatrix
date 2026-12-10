@@ -1,0 +1,111 @@
+# Stress failure diagnosis and patch guidance
+
+This guide maps stress-run observations to likely production subsystems and gives a disciplined path from a failing assertion or resource trend to a code patch. It is intended to prevent a symptom such as rising RSS from being labelled a memory leak without supporting evidence.
+
+## First classify the failure
+
+Keep the complete output directory. The most useful artefacts are:
+
+- `live-soak.csv`: time series of connection, inventory, seed, provider, relay, transfer, memory, descriptor and thread counts.
+- `milestones.csv`: virtual relay-directory scale and pagination measurements.
+- `milestones.md`: run configuration and summary.
+- Worker logs: error context, node index, peer ID, transfer ID, relay peer, and operation name.
+
+Record the exact command, Git commit, Cargo feature set, transport, node count, fanout, relay role count, file size, cycle count, sample period, kernel, CPU, RAM, allocator and whether the process shared a cgroup with other workloads. Compare runs only when these are materially equivalent.
+
+## Resource signals and their meaning
+
+| Observation | What it suggests | Next inspection |
+|---|---|---|
+| RSS and anonymous RSS rise together; worker collection counts also rise | Live application objects are accumulating | Identify the collection whose count grows; inspect insertion, completion, cancellation, membership-leave and restart cleanup paths |
+| RSS rises but anonymous RSS and all worker counts stay flat | Allocator retention/fragmentation, a native allocation, stack growth or untracked object retention remains possible | Capture a Heaptrack or Massif profile; compare live allocations and allocation call stacks |
+| File-backed RSS rises while anonymous RSS stays flat | File mappings or file/page cache may be responsible; this does not establish a Rust heap leak | Check file-backed mappings, downloaded file handling and OS cache behavior |
+| RSS is flat but cgroup memory rises | Other processes in the cgroup, charged page cache or cgroup-specific accounting may explain the difference | Inspect cgroup membership and `memory.stat`; do not attribute the whole cgroup delta to TheMatrix |
+| VmHWM rises but VmRSS later falls or stays level | Normal high-water behavior | Do not use VmHWM as current growth; use current RSS/anonymous RSS |
+| Thread count increases across restart cycles | Worker/task/thread ownership may not be closing | Inspect spawned task lifetimes, join handles, shutdown acknowledgements and runtime ownership |
+| Open FD count increases across restart cycles | Listener, file, socket, log or directory handles may be retained | Inspect bind/accept/close paths, file lifecycle, relay listeners and shutdown |
+| Provider-transfer entries rise after transfers become terminal | Stale per-transfer provider UI/discovery state | Inspect provider-peer snapshot insertion/removal around complete, failed, cancelled and retry paths |
+| Seeded-file count stays high | May be intentional: each registered seed is retained until StopSeeding or worker restart | Confirm that the seed is still advertised and the encrypted snapshot exists; do not delete legitimate user seeds to make a graph look flat |
+| Room inventory grows with active room members and their actual seeds | May be legitimate room-scoped inventory, not a leak | Compare against authorized room size and each peer's live seeded-file count |
+| Transfer-status rows rise to 1,024 and then plateau | Expected bounded latest-state snapshot behavior | Check that the row count plateaus; do not interpret the cap as unbounded retention |
+| Relay server reservation/circuit counters rise while clients remain connected | Active relay use or stale relay lifecycle state | Correlate accepted/closed/timeout events, relay listener lifecycle, connection close events and client reservation count |
+
+Completed-transfer receipts are intentionally capped at 10,000 in the production journal. A stable receipt count at that ceiling is bounded deduplication state, not an unbounded leak. Active local seed records and published Kademlia provider records are expected to track currently registered seeds; stopping the last seed for a content key removes the local published-provider record. If those counters climb while all corresponding seeds have been stopped, inspect the StopSeeding path and provider-catalogue journal. Transient counters (active downloads, pending file requests, offer/discovery queries, queued offers, room discoveries, fallback sends, pending directory/inventory requests, dialing peers and relay listeners) should settle back to a low baseline after the respective operation completes or is cancelled.\n\nThe `live-soak.csv` reports current RSS, anonymous RSS, file-backed RSS, virtual size, optional cgroup v2 memory, high-water RSS, open descriptors, threads and CPU ticks. These are process/OS metrics, not direct Rust heap-allocation counters. The companion `live-workers.csv` writes one row per worker at every sample and identifies the worker by index, stable Peer ID and role. It includes peer health, connections, seed/provider/inventory collections, transfer progress, pending downloads and requests, Kademlia queries, completed-transfer receipts, pending directory/inventory requests, Matrix fallback queue/in-flight work, relay listeners/reservations/circuits, dialing peers and selected-room membership. Compare per-worker slopes to the aggregate RSS slope to isolate a peer or subsystem. These counters are useful growth indicators, but they still do not expose every private collection, libp2p internal store or allocator arena.
+
+## Operation-level failure map
+
+| Failure or symptom | Production code areas to inspect | Patch direction |
+|---|---|---|
+| Listener never becomes ready; address already in use | `src/dht.rs` stress listener reservation and Swarm listen startup; `src/stress.rs` batch startup | Preserve paired TCP/UDP reservation until the matching listeners bind; keep batch diagnostics and worker errors |
+| Signed room snapshot rejected or a neighbor does not connect | `src/discovery.rs` signature/sequence verification; `src/dht.rs` `BootstrapRouting`, `RoomPeerUpdate`, peer admission; `src/peer_manager.rs` | Verify origin/user/peer binding and sequence monotonicity; inspect block, expiry, trust, address and selected-room authorization before changing retry logic |
+| Blocked peer reconnects | `src/dht.rs` `SetPeerBlocked`, admission behavior and connection reconciliation | Ensure blocked state is authoritative across current connections, retries, cached addresses, and Kademlia |
+| Unblocked or rejoined peer does not reconnect | `src/dht.rs` room snapshot replacement, cached bootstrap addresses and reconnect scheduler | Re-admit only from current signed room membership or explicit trust; test that stale addresses do not override authorization |
+| Room seed inventory missing or stale | `src/dht.rs` `request_room_seed_inventory`, `schedule_room_seed_inventory_refresh`, seed-inventory request/response events | Check request ID lifecycle, pagination cursors, response authorization, superseded request handling and refresh timestamps; avoid replacing periodic scheduling with forced full refreshes |
+| Provider directory response incomplete | `src/relay_directory.rs`, `src/dht.rs` relay-directory sync/pagination, tombstones and snapshot IDs | Verify page cursors, immutable snapshot consistency, tombstone ordering, request cleanup and record bounds |
+| Download stalls or request retries grow | `src/dht.rs` `PendingFileRequest`, `retry_provider`, download stall timer; `src/transfer.rs`; `src/resume_store.rs` | Inspect request timeout, provider authorization recheck, in-flight chunk release, retry backoff, checkpoint and cancellation semantics |
+| Download completes but provider-peer row remains | `src/dht.rs` completion, retry, cancel and provider snapshot handling; `DhtHandle::provider_peers` | Remove transfer-keyed UI metadata on every terminal path and add a repeated-cycle regression test |
+| Downloaded file is not automatically seeded | `src/dht.rs` completed-download seeding queue, `spawn_completed_download_seeding`, `ProviderCatalog`; `src/download_store.rs` | Verify plaintext file identity/hash, durable seed-journal transition, provider snapshot creation, registration acknowledgement and cleanup on failure |
+| StopSeeding leaves an encrypted provider snapshot | `src/dht.rs` StopSeeding and `ProviderCatalog` unregister; filesystem path cleanup | Remove catalogue and Kademlia advertisement first, then remove only the owned encrypted snapshot; never remove the verified plaintext download |
+| Relay client never reserves an upstream relay | `src/dht.rs` `BootstrapRouting`, relay candidate capability/load filtering, reservation retry timer and `ListenerClosed` handling | The live stage asserts a non-relay client reservation and server acceptance. Check signed relay capability, relay load, capacity, admission, backoff and client reservation limit; distinguish a pending listener from an accepted reservation |
+| Forced relay-only reconnection does not report `is_relayed=true` | `src/dht.rs` `relay_circuit_address`, `refresh_relay_topology`, client reservation accepted event, receiver room snapshot replacement, stress-only disconnect command and connection endpoint metadata | Confirm selected relay peer appears in the signed circuit address; inspect reservation admission, `/p2p-circuit` address assembly, `NewConnection` endpoint metadata and stale direct-address removal. The harness requires the receiver to reconnect over the selected relay and the server to count a circuit |
+| Relay server rejects a reservation/circuit | `src/dht.rs` relay server configuration/runtime gate and `RelayLoadTracker`; `config.toml` relay limits | Correlate denial status with global/per-peer capacity and rate limits; preserve the expected distinction between disabled relay service and genuine enabled-service denials |
+| Restart loses identity, seed, or room links | `src/dht.rs` shutdown, startup restore, `ProviderCatalog`, peer directory, signed announcement sequence persistence | Confirm shutdown acknowledgement, persisted identity, provider snapshot catalogue, room authorization and reconnect/inventory recovery |
+| Matrix attach/detach path fails | `src/matrix.rs` Matrix sync/room membership handlers; `src/app.rs` lifecycle; `src/dht.rs` AttachMatrix/DetachMatrix | Use Matrix SDK integration tests with a real test homeserver; the loopback stress runner does not simulate Matrix |
+| QUIC-only failure | libp2p Swarm transport setup, QUIC listener readiness, firewall/NAT and identify/DCUtR behavior | Re-run with transport-specific logs; separate loopback QUIC regressions from WAN/NAT assumptions |
+
+## Relay and client counters: avoid over-claiming
+
+The relay-server role is an actual production relay behavior running on the selected workers, not a mock count. The pending client reservation-listener count reports open upstream reservation listeners; a separate accepted-client-reservation count comes from the relay-client accepted-reservation set. The server-side values come from observed Relay v2 events for accepted reservations and circuits.
+
+However:
+
+- A reservation accepted by a server does not mean a file transfer used that relay.
+- The live scenario now replaces one receiver's signed address for an adjacent client with the client's `/p2p-circuit` route, closes the established direct connection, and requires the new connection metadata to report `is_relayed=true`. The selected upstream server must also report an active circuit.
+- This proves that the tested client-to-receiver connection traversed a relay circuit; it does **not** prove that the encrypted file-transfer payload was carried through that circuit. The normal transfer cycles run after the direct sparse topology has been restored.
+- A server circuit count is evidence of relay circuit events, not an aggregate forwarded-byte counter.
+- The relay path remains loopback-only and does not simulate public NAT. Use the Docker NAT/process integration suite and external-host testing for public-path behavior.
+
+## Reproducing a memory-growth issue with a profiler
+
+Build the exact stress-enabled binary first:
+
+```sh
+cargo build --release --no-default-features --features swarm-stress
+```
+
+For Linux heap allocation profiles, profile the built binary rather than `cargo run` so the compiler and Cargo process do not contaminate the trace:
+
+```sh
+heaptrack ./target/release/thematrix --swarm-stress
+```
+
+Or use Massif:
+
+```sh
+valgrind --tool=massif --time-unit=ms \
+  ./target/release/thematrix --swarm-stress
+```
+
+Useful OS context while the run is active:
+
+```sh
+watch -n 5 'grep -E "VmRSS|VmHWM|RssAnon|RssFile|VmSize|Threads" /proc/$(pgrep -n thematrix)/status'
+ls /proc/$(pgrep -n thematrix)/fd | wc -l
+cat /sys/fs/cgroup/memory.current 2>/dev/null
+```
+
+The optional in-harness RSS ceiling is configured with `THEMATRIX_STRESS_MAX_RSS_GROWTH_MIB`. It uses current RSS against the baseline captured at sample 5 and requires `THEMATRIX_STRESS_MAX_GROWTH_CONSECUTIVE_SAMPLES` consecutive over-limit samples. It is a coarse guardrail, not a leak detector. Start without a ceiling, inspect the time series, then set a workload-specific allowance.
+
+## Known test exceptions and follow-up test suites
+
+The live transfer cycle uses encrypted protocol v3. It does not exercise v4 recipient-specific PQC envelope creation, large-room recipient distribution, device-specific unwrap, or the Matrix-side key-capability exchange. It also does not test Matrix fallback payload/chunk transfer or completion acknowledgement, because no Matrix SDK session exists in the stress nodes. Keep these as separate tests: PQC envelope serialization/validation and recipient-limit unit tests; a controlled Matrix homeserver integration for device key exchange, membership authorization and fallback acknowledgement.
+
+These are not covered by the offline loopback stress mode:
+
+1. **Matrix session behavior:** real login, room E2EE, invites, joins, sync event pagination, Matrix fallback file transfer and Matrix pause/resume. Use Matrix SDK integration tests with a controlled homeserver.
+2. **Public network behavior:** CGNAT, symmetric NAT, firewall traversal, UPnP/router behavior, public address discovery, packet loss, path MTU and multi-homed hosts. Use multi-process NAT-router tests and real machines on separate networks.
+3. **Relayed file payload:** the live stage does force one connection through a relay-only signed route and verifies a relayed endpoint plus a live server circuit. It does not currently run the encrypted file-transfer workload over that relay-only connection or measure forwarded bytes.
+4. **Physical scale:** 256 is the maximum live-worker count in this one-process harness; 10,000 is virtual directory/topology scale. This is not a distributed 10,000-machine experiment.
+5. **Heap ownership:** RSS and collection counts cannot identify the allocation call site. Use Heaptrack/Massif and a narrowed regression test before changing production collection policies.
+
+For each production patch derived from a failure, add a deterministic unit or multi-process regression test for the failing transition. Preserve the failing CSV and worker logs in the PR description with the exact commit and settings; avoid patching solely to improve a single RSS point without establishing which live allocation or OS resource is growing.

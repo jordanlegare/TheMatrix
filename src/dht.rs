@@ -367,6 +367,14 @@ pub struct DhtHandle {
     provider_peers: watch::Receiver<HashMap<String, Vec<String>>>,
     room_seed_inventory: watch::Receiver<Vec<RoomSeededFile>>,
     relay_directory_records: watch::Receiver<Vec<relay_directory::RelayDirectoryRecord>>,
+    #[cfg(feature = "swarm-stress")]
+    relay_client_reservations: watch::Receiver<usize>,
+    #[cfg(feature = "swarm-stress")]
+    relay_server_reservations: watch::Receiver<usize>,
+    #[cfg(feature = "swarm-stress")]
+    relay_server_circuits: watch::Receiver<usize>,
+    #[cfg(feature = "swarm-stress")]
+    worker_state_counts: watch::Receiver<StressWorkerStateCounts>,
     downloads_dir: PathBuf,
 }
 
@@ -385,6 +393,48 @@ pub struct PeerHealth {
     pub status: PeerHealthStatus,
     pub last_rtt_ms: Option<u64>,
     pub consecutive_failures: u8,
+}
+
+/// Cheap per-worker counters exported only in the opt-in stress build.
+#[cfg(feature = "swarm-stress")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StressWorkerStateCounts {
+    pub local_seed_records: usize,
+    pub active_downloads: usize,
+    pub pending_file_requests: usize,
+    pub pending_offer_queries: usize,
+    pub pending_discovery_queries: usize,
+    pub queued_download_offers: usize,
+    pub pending_room_offers: usize,
+    pub pending_room_discoveries: usize,
+    pub completed_transfer_receipts: usize,
+    pub pending_provider_queries: usize,
+    pub published_provider_records: usize,
+    pub pending_relay_directory_requests: usize,
+    pub pending_seed_inventory_requests: usize,
+    pub fallback_sends_inflight: usize,
+    pub fallback_sends_queued: usize,
+    pub relay_reservation_listeners: usize,
+    pub accepted_client_relay_reservations: usize,
+    pub dialing_peers: usize,
+    pub active_room_members: usize,
+}
+
+#[cfg(feature = "swarm-stress")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StressResourceCounts {
+    pub connected_peers: usize,
+    pub peer_health_records: usize,
+    pub healthy_peers: usize,
+    pub seeded_files: usize,
+    pub provider_transfer_entries: usize,
+    pub room_seed_inventory_entries: usize,
+    pub relay_directory_records: usize,
+    pub transfer_status_rows: usize,
+    pub relay_client_reservations: usize,
+    pub relay_server_reservations: usize,
+    pub relay_server_circuits: usize,
+    pub private_worker_state: StressWorkerStateCounts,
 }
 
 const RELAY_THROUGHPUT_MAX_AGE_SECS: u64 = 5 * 60;
@@ -794,6 +844,8 @@ enum Command {
     AddCachedBootstrap(String),
     RoomPeerUpdate(discovery::RoomPeerUpdate),
     SetPeerBlocked { peer_id: String, blocked: bool, completed: oneshot::Sender<Result<()>> },
+    #[cfg(feature = "swarm-stress")]
+    StressDisconnectPeer { peer_id: String, completed: oneshot::Sender<Result<()>> },
     RequestMatrixFallback { offer: FileOffer },
     MatrixTransferUpdate(transfer::TransferProgress),
     FallbackRequested { transfer_id: String, sender: String, room_id: String },
@@ -889,6 +941,37 @@ impl DhtHandle {
         self.transfer_updates.snapshot()
     }
 
+    /// Allocation-light process-stress counters. These read watch collection
+    /// lengths directly and never clone/sort the underlying snapshots.
+    #[cfg(feature = "swarm-stress")]
+    pub fn stress_resource_counts(&self) -> StressResourceCounts {
+        StressResourceCounts {
+            connected_peers: self.connected_peer_ids.borrow().len(),
+            peer_health_records: self.peer_health.borrow().len(),
+            healthy_peers: self.peer_health.borrow().values()
+                .filter(|health| health.status == PeerHealthStatus::Healthy).count(),
+            seeded_files: self.seeded_files.borrow().len(),
+            provider_transfer_entries: self.provider_peers.borrow().len(),
+            room_seed_inventory_entries: self.room_seed_inventory.borrow().len(),
+            relay_directory_records: self.relay_directory_records.borrow().len(),
+            transfer_status_rows: self.transfer_updates.retained_len(),
+            relay_client_reservations: *self.relay_client_reservations.borrow(),
+            relay_server_reservations: *self.relay_server_reservations.borrow(),
+            relay_server_circuits: *self.relay_server_circuits.borrow(),
+            private_worker_state: *self.worker_state_counts.borrow(),
+        }
+    }
+
+    #[cfg(feature = "swarm-stress")]
+    pub fn stress_transfer_phase(&self, transfer_id: &str) -> Option<transfer::TransferPhase> {
+        self.transfer_updates.latest_for(transfer_id).map(|progress| progress.phase)
+    }
+
+    #[cfg(feature = "swarm-stress")]
+    pub fn stress_provider_transfer_present(&self, transfer_id: &str) -> bool {
+        self.provider_peers.borrow().contains_key(transfer_id)
+    }
+
     /// Return the currently registered local seeds, without exposing their
     /// encryption keys, capabilities, or on-disk snapshot paths.
     pub fn seeded_files(&self) -> Vec<SeededFile> {
@@ -947,6 +1030,17 @@ impl DhtHandle {
         self.commands.send(Command::SetPeerBlocked { peer_id, blocked, completed }).await
             .context("DHT worker is not running while changing peer trust")?;
         result.await.context("DHT worker stopped before applying peer trust")?
+    }
+
+    /// Drop one established connection without revoking its room authorization.
+    /// This is used by the stress harness to prove that a circuit-only route is
+    /// genuinely used instead of silently remaining on an earlier direct path.
+    #[cfg(feature = "swarm-stress")]
+    pub async fn stress_disconnect_peer(&self, peer_id: String) -> Result<()> {
+        let (completed, result) = oneshot::channel();
+        self.commands.send(Command::StressDisconnectPeer { peer_id, completed }).await
+            .context("DHT worker is not running while forcing a stress connection transition")?;
+        result.await.context("DHT worker stopped before confirming the stress disconnect")?
     }
 
     pub async fn attach_matrix(&self, matrix: MatrixController) -> Result<()> {
@@ -1093,12 +1187,9 @@ pub(crate) async fn start_stress_offline_with_downloads_dir(
     listen_port: u16,
     data_dir: PathBuf,
     downloads_dir: PathBuf,
+    relay_server_enabled: bool,
     listener_reservation: Option<StressListenerReservation>,
 ) -> Result<DhtHandle> {
-    // Match the production offline entry point: stress nodes must exercise the
-    // configured offline relay policy instead of advertising HOP while the
-    // runtime admission gate is hard-disabled.
-    let relay_server_enabled = crate::config::current().relay.offline_server_enabled;
     start_worker(
         listen_port,
         None,
@@ -1182,6 +1273,14 @@ async fn start_worker(
     let (download_updates, _) = broadcast::channel::<String>(128);
     let transfer_updates = transfer::TransferUpdateHub::new(128);
     let (remote_recipient_updates, _) = broadcast::channel::<RemoteRecipientProgress>(256);
+    #[cfg(feature = "swarm-stress")]
+    let (relay_client_reservations_tx, relay_client_reservations_rx) = watch::channel(0usize);
+    #[cfg(feature = "swarm-stress")]
+    let (relay_server_reservations_tx, relay_server_reservations_rx) = watch::channel(0usize);
+    #[cfg(feature = "swarm-stress")]
+    let (relay_server_circuits_tx, relay_server_circuits_rx) = watch::channel(0usize);
+    #[cfg(feature = "swarm-stress")]
+    let (worker_state_counts_tx, worker_state_counts_rx) = watch::channel(StressWorkerStateCounts::default());
 
     if let Some(controller) = matrix.as_ref() {
         spawn_matrix_bridges(controller.clone(), tx.clone());
@@ -1228,6 +1327,14 @@ async fn start_worker(
                 provider_peers_tx: provider_peers_tx.clone(),
                 room_seed_inventory_tx: room_seed_inventory_tx.clone(),
                 relay_directory_records_tx: relay_directory_records_tx.clone(),
+                #[cfg(feature = "swarm-stress")]
+                relay_client_reservations_tx: relay_client_reservations_tx.clone(),
+                #[cfg(feature = "swarm-stress")]
+                relay_server_reservations_tx: relay_server_reservations_tx.clone(),
+                #[cfg(feature = "swarm-stress")]
+                relay_server_circuits_tx: relay_server_circuits_tx.clone(),
+                #[cfg(feature = "swarm-stress")]
+                worker_state_counts_tx: worker_state_counts_tx.clone(),
                 download_updates: worker_updates.clone(),
                 transfer_updates: worker_transfer_updates.clone(),
                 remote_recipient_updates: worker_remote_recipient_updates.clone(),
@@ -1274,8 +1381,23 @@ async fn start_worker(
         provider_peers: provider_peers_rx,
         room_seed_inventory: room_seed_inventory_rx,
         relay_directory_records: relay_directory_records_rx,
+        #[cfg(feature = "swarm-stress")]
+        relay_client_reservations: relay_client_reservations_rx,
+        #[cfg(feature = "swarm-stress")]
+        relay_server_reservations: relay_server_reservations_rx,
+        #[cfg(feature = "swarm-stress")]
+        relay_server_circuits: relay_server_circuits_rx,
+        #[cfg(feature = "swarm-stress")]
+        worker_state_counts: worker_state_counts_rx,
         downloads_dir: handle_downloads_dir,
     })
+}
+
+fn remove_provider_transfer_from_snapshot(
+    snapshot: &mut HashMap<String, Vec<String>>,
+    transfer_id: &str,
+) -> bool {
+    snapshot.remove(transfer_id).is_some()
 }
 
 fn remove_provider_peer_from_snapshot(
@@ -1285,6 +1407,19 @@ fn remove_provider_peer_from_snapshot(
     for providers in snapshot.values_mut() {
         providers.retain(|provider| provider.as_str() != peer_id);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn completed_transfer_removes_its_provider_snapshot_entry() {
+    let mut snapshot = HashMap::from([
+        ("transfer-a".to_owned(), vec!["peer-a".to_owned()]),
+        ("transfer-b".to_owned(), vec!["peer-b".to_owned()]),
+    ]);
+    assert!(remove_provider_transfer_from_snapshot(&mut snapshot, "transfer-a"));
+    assert!(!snapshot.contains_key("transfer-a"));
+    assert!(snapshot.contains_key("transfer-b"));
+    assert!(!remove_provider_transfer_from_snapshot(&mut snapshot, "missing"));
 }
 
 #[cfg(test)]
@@ -2240,6 +2375,14 @@ struct WorkerChannels {
     provider_peers_tx: watch::Sender<HashMap<String, Vec<String>>>,
     room_seed_inventory_tx: watch::Sender<Vec<RoomSeededFile>>,
     relay_directory_records_tx: watch::Sender<Vec<relay_directory::RelayDirectoryRecord>>,
+    #[cfg(feature = "swarm-stress")]
+    relay_client_reservations_tx: watch::Sender<usize>,
+    #[cfg(feature = "swarm-stress")]
+    relay_server_reservations_tx: watch::Sender<usize>,
+    #[cfg(feature = "swarm-stress")]
+    relay_server_circuits_tx: watch::Sender<usize>,
+    #[cfg(feature = "swarm-stress")]
+    worker_state_counts_tx: watch::Sender<StressWorkerStateCounts>,
     download_updates: broadcast::Sender<String>,
     transfer_updates: transfer::TransferUpdateHub,
     remote_recipient_updates: broadcast::Sender<RemoteRecipientProgress>,
@@ -2249,6 +2392,7 @@ struct RetryProviderContext {
     updates: broadcast::Sender<String>,
     transfer_updates: transfer::TransferUpdateHub,
     command_sender: mpsc::Sender<Command>,
+    provider_peers: watch::Sender<HashMap<String, Vec<String>>>,
 }
 
 struct BootstrapRouting<'a> {
@@ -2699,6 +2843,14 @@ async fn run_node(
         provider_peers_tx,
         room_seed_inventory_tx,
         relay_directory_records_tx,
+        #[cfg(feature = "swarm-stress")]
+        relay_client_reservations_tx,
+        #[cfg(feature = "swarm-stress")]
+        relay_server_reservations_tx,
+        #[cfg(feature = "swarm-stress")]
+        relay_server_circuits_tx,
+        #[cfg(feature = "swarm-stress")]
+        worker_state_counts_tx,
         download_updates,
         transfer_updates,
         remote_recipient_updates,
@@ -2710,6 +2862,7 @@ async fn run_node(
         updates: download_updates.clone(),
         transfer_updates: transfer_updates.clone(),
         command_sender: command_sender.clone(),
+        provider_peers: provider_peers_tx.clone(),
     };
 
     // Reuse a stable libp2p identity so Matrix announcements remain bound to
@@ -3457,6 +3610,34 @@ async fn run_node(
                 let _ = peer_health_tx.send(peer_health_by_id.clone());
             }
             _ = peer_cache_timer.tick() => {
+                #[cfg(feature = "swarm-stress")]
+                {
+                    let _ = worker_state_counts_tx.send(StressWorkerStateCounts {
+                        local_seed_records: provided_files.len(),
+                        active_downloads: downloads.len(),
+                        pending_file_requests: pending_requests.len(),
+                        pending_offer_queries: pending_offer_queries.len(),
+                        pending_discovery_queries: pending_discovery_queries.len(),
+                        queued_download_offers: queued_download_offers.len(),
+                        pending_room_offers: pending_room_offers.len(),
+                        pending_room_discoveries: pending_room_discoveries.len(),
+                        completed_transfer_receipts: completed_transfer_ids.ids.len(),
+                        pending_provider_queries: pending_provider_queries.len(),
+                        published_provider_records: published_providers.len(),
+                        pending_relay_directory_requests: pending_relay_directory_requests.len(),
+                        pending_seed_inventory_requests: pending_seed_inventory_requests.len(),
+                        fallback_sends_inflight: fallback_inflight.len(),
+                        fallback_sends_queued: pending_fallback_sends.len(),
+                        relay_reservation_listeners: relay_reservation_listeners.len(),
+                        accepted_client_relay_reservations: accepted_relay_reservations.len(),
+                        dialing_peers: dialing_peer_ids.len(),
+                        active_room_members: active_room_peer_ids.len(),
+                    });
+                }
+                #[cfg(feature = "swarm-stress")]
+                {
+                    let _ = relay_client_reservations_tx.send(relay_reservations.len());
+                }
                 let now = unix_time();
                 let expired_peers = peer_directory.expired_untrusted_peer_ids(now).into_iter()
                     .filter(|peer_text| !(matrix.is_none()
@@ -5949,6 +6130,22 @@ async fn run_node(
                         }
                         let _ = completed.send(result);
                     }
+                    #[cfg(feature = "swarm-stress")]
+                    Command::StressDisconnectPeer { peer_id, completed } => {
+                        let result: Result<()> = async {
+                            let peer_id = peer_id.parse::<libp2p::PeerId>()
+                                .context("invalid Peer ID in stress disconnect command")?;
+                            if peer_id == *swarm.local_peer_id() {
+                                anyhow::bail!("refusing to disconnect the local Peer ID");
+                            }
+                            if !swarm.is_connected(&peer_id) {
+                                anyhow::bail!("stress disconnect target is not currently connected");
+                            }
+                            swarm.disconnect_peer_id(peer_id);
+                            Ok(())
+                        }.await;
+                        let _ = completed.send(result);
+                    }
                     Command::DetachMatrix { completed } => {
                         // Remove Matrix callbacks from the DHT worker immediately,
                         // then pause the Matrix SDK out-of-band. Never block the
@@ -6825,6 +7022,13 @@ async fn run_node(
                             _ => info!(?event, "Circuit Relay v2 server event"),
                         }
                         if relay_load_tracker.apply_event(event) {
+                            #[cfg(feature = "swarm-stress")]
+                            {
+                                let circuits = relay_load_tracker.circuits.values()
+                                    .copied().fold(0_u32, u32::saturating_add) as usize;
+                                let _ = relay_server_reservations_tx.send(relay_load_tracker.reservations.len());
+                                let _ = relay_server_circuits_tx.send(circuits);
+                            }
                             tracing::debug!(
                                 reservations = relay_load_tracker.reservations.len(),
                                 circuits = relay_load_tracker.circuits.values()
@@ -7792,6 +7996,9 @@ async fn run_node(
                                                 }
                                                 if complete {
                                                     if let Some(mut finished) = downloads.remove(&pending.transfer_id) {
+                                                        provider_peers_tx.send_modify(|snapshot| {
+                                                            remove_provider_transfer_from_snapshot(snapshot, &pending.transfer_id);
+                                                        });
                                                         for provider in &finished.providers {
                                                             let _ = swarm.behaviour_mut().recipient_progress.send_request(
                                                                 provider,
@@ -8014,6 +8221,7 @@ pub async fn stress_create_signed_room_announcement(
     data_dir: &Path,
     matrix_user_id: &str,
     addresses: Vec<String>,
+    relay_server_enabled: bool,
 ) -> Result<discovery::VerifiedAnnouncement> {
     let identity = load_or_create_identity(data_dir).await?;
     let sequence = next_persisted_announcement_sequence(data_dir).await?;
@@ -8022,7 +8230,7 @@ pub async fn stress_create_signed_room_announcement(
         matrix_user_id,
         "announce",
         addresses,
-        false,
+        relay_server_enabled,
         None,
         None,
         sequence,
@@ -8697,6 +8905,9 @@ fn retry_provider(
                 let completed_bytes = completed_plaintext_bytes(&state.offer, &state.received_chunks);
                 let next_attempt = next_provider_discovery_attempt(state.discovery_attempt);
                 downloads.remove(transfer_id);
+                context.provider_peers.send_modify(|snapshot| {
+                    snapshot.remove(transfer_id);
+                });
 
                 if let Some(attempt) = next_attempt {
                     let _ = context.updates.send(format!(
