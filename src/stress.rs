@@ -691,6 +691,12 @@ async fn live_seed_inventory_diagnostics(
     for index in missing_consumers {
         let node = &nodes[*index];
         let connected = node.handle.connected_peer_ids().contains(provider_id);
+        let source_connected = nodes[0].handle.connected_peer_ids()
+            .contains(node.handle.local_peer_id());
+        let consumer_route = node.handle.peer_connection_details()
+            .get(provider_id).copied();
+        let source_route = nodes[0].handle.peer_connection_details()
+            .get(node.handle.local_peer_id()).copied();
         let consumer_room = node.handle.active_room_id();
         let consumer_trust = node.handle.stress_peer_trust_level(provider_id.to_owned()).await
             .map(|trust| format!("{trust:?}"))
@@ -719,7 +725,7 @@ async fn live_seed_inventory_diagnostics(
             .collect::<Vec<_>>();
 
         consumer_states.push(format!(
-            "peer={index} peer_id={} connected_to_provider={connected} active_room={consumer_room:?} consumer_trust_for_provider={consumer_trust} provider_trust_for_consumer={provider_trust} active_room_members={} room_inventory_entries={} pending_inventory_requests={} consumer_view_of_provider={provider_inventory_state} source_view_of_consumer={source_view_of_consumer} matching_digest_rows={inventory_rows:?} worker_error={:?}",
+            "peer={index} peer_id={} connected_to_provider={connected} source_connected_to_consumer={source_connected} consumer_route={consumer_route:?} source_route={source_route:?} active_room={consumer_room:?} consumer_trust_for_provider={consumer_trust} provider_trust_for_consumer={provider_trust} active_room_members={} room_inventory_entries={} pending_inventory_requests={} consumer_view_of_provider={provider_inventory_state} source_view_of_consumer={source_view_of_consumer} matching_digest_rows={inventory_rows:?} worker_error={:?}",
             node.handle.local_peer_id(),
             counts.private_worker_state.active_room_members,
             counts.room_seed_inventory_entries,
