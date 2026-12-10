@@ -465,7 +465,7 @@ mod tests {
         create_announcement_with_pqc_and_relay_load_sequence,
         verify_announcement_details, AnnouncementKind, RelayLoad,
         SignedAnnouncement, ANNOUNCEMENT_PREFIX, ANNOUNCEMENT_TTL_SECS,
-        STANDARD, SUPPORTED_CAPABILITIES,
+        STANDARD, SUPPORTED_CAPABILITIES, ANNOUNCEMENT_SEQUENCE_CAPABILITY_PREFIX,
     };
     use base64::Engine as _;
     use libp2p::identity::Keypair;
@@ -496,8 +496,9 @@ mod tests {
             body.strip_prefix(ANNOUNCEMENT_PREFIX).expect("announcement prefix"),
         ).expect("decode signed envelope");
         assert!(envelope["payload"].get("sequence").is_none());
+        let sequence_capability = format!("{ANNOUNCEMENT_SEQUENCE_CAPABILITY_PREFIX}{sequence}");
         assert!(envelope["payload"]["capabilities"].as_array().unwrap().iter()
-            .any(|item| item.as_str() == Some(&format!("{ANNOUNCEMENT_SEQUENCE_CAPABILITY_PREFIX}{sequence}"))));
+            .any(|item| item.as_str() == Some(sequence_capability.as_str())));
 
         let verified = verify_announcement_details(&body, user_id)
             .expect("verify announcement using unchanged v1 payload shape");
