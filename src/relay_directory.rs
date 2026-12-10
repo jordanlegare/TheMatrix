@@ -712,6 +712,21 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_token_rejects_mixed_pages_after_directory_changes() {
+        let snapshot = fixture_snapshot();
+        let response = handle_http_request(
+            &build_http_request(
+                "GET",
+                "/v1/relay-directory?cursor=64&snapshot_id=stale-snapshot-token",
+                "",
+            ),
+            true,
+            Some(snapshot),
+        );
+        assert_eq!(parse_http_response(&response).expect("parse stale page response").status, 409);
+    }
+
+    #[test]
     fn revision_hints_never_drop_other_origin_records_or_signed_withdrawals() {
         let mut snapshot = fixture_snapshot();
         let withdrawn_peer = PeerId::random();
@@ -814,7 +829,7 @@ mod tests {
         let mut records_seen = 0usize;
         let mut tombstones_seen = 0usize;
         loop {
-            let path = format!("/v1/relay-directory?cursor={record_cursor}&tombstone_cursor={tombstone_cursor}&limit=64");
+            let path = format!("/v1/relay-directory?cursor={record_cursor}&tombstone_cursor={tombstone_cursor}&limit=64&snapshot_id={}", snapshot.snapshot_id);
             let response = handle_http_request(
                 &build_http_request("GET", &path, ""),
                 true,
