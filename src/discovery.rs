@@ -12,8 +12,6 @@ const VERSION: u8 = 1;
 pub const ANNOUNCEMENT_TTL_SECS: u64 = 15 * 60;
 const MAX_CLOCK_SKEW_SECS: u64 = 60;
 
-fn is_zero(value: &u64) -> bool { *value == 0 }
-
 fn unix_sequence() -> Result<u64> {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH)
         .context("system clock is before Unix epoch")?.as_nanos();
@@ -25,7 +23,10 @@ fn unix_sequence() -> Result<u64> {
 pub fn announcement_sequence(body: &str) -> Option<u64> {
     let json = body.strip_prefix(ANNOUNCEMENT_PREFIX)?;
     let envelope: SignedAnnouncement = serde_json::from_str(json).ok()?;
-    Some(envelope.payload.sequence)
+    envelope.payload.capabilities.iter().find_map(|capability| {
+        capability.strip_prefix(ANNOUNCEMENT_SEQUENCE_CAPABILITY_PREFIX)
+            .and_then(|value| value.parse::<u64>().ok())
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,10 +41,6 @@ struct AnnouncementPayload {
     capabilities: Vec<String>,
     issued_at: u64,
     expires_at: u64,
-    /// Durable origin-generated revision token (Unix epoch nanoseconds). Older
-    /// signed v1 announcements omit this field and deserialize as zero.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    sequence: u64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -128,6 +125,7 @@ impl RelayLoad {
 }
 
 const RELAY_LOAD_CAPABILITY_PREFIX: &str = "relay-load-v1:";
+const ANNOUNCEMENT_SEQUENCE_CAPABILITY_PREFIX: &str = "announcement-sequence-v1:";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SignedAnnouncement {
@@ -207,10 +205,14 @@ pub fn create_announcement_with_pqc_and_relay_load_sequence(
     let now = unix_time()?;
     let public_key = identity.public();
     let peer_id = public_key.to_peer_id();
+    if sequence == 0 {
+        bail!("signed announcement sequence must be greater than zero");
+    }
     let mut capabilities = vec![
         "kad".to_owned(),
         "file-transfer".to_owned(),
         "quic".to_owned(),
+        format!("{ANNOUNCEMENT_SEQUENCE_CAPABILITY_PREFIX}{sequence}"),
     ];
     if relay_server_enabled {
         capabilities.push("relay".to_owned());
@@ -244,7 +246,6 @@ pub fn create_announcement_with_pqc_and_relay_load_sequence(
         capabilities,
         issued_at: now,
         expires_at: now.saturating_add(ANNOUNCEMENT_TTL_SECS),
-        sequence,
     };
     let bytes = serde_json::to_vec(&payload).context("could not serialize peer announcement")?;
     let signature = identity.sign(&bytes).context("could not sign peer announcement")?;
