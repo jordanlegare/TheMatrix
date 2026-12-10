@@ -962,11 +962,16 @@ async fn run_repeated_transfer_cycle(
     }
 
     for index in &consumers {
-        nodes[*index].handle.download_offer_from_room_peers(
-            offer.clone(),
-            STRESS_ROOM_ID.to_owned(),
-            vec![provider_id.clone()],
-        ).await.with_context(|| format!("start cycle {cycle} room-authorized download on peer {index}"))?;
+        if cycle == 1 {
+            nodes[*index].handle.download_offer(offer.clone()).await
+                .with_context(|| format!("start generic manual Kademlia download on peer {index} in cycle {cycle}"))?;
+        } else {
+            nodes[*index].handle.download_offer_from_room_peers(
+                offer.clone(),
+                STRESS_ROOM_ID.to_owned(),
+                vec![provider_id.clone()],
+            ).await.with_context(|| format!("start room-authorized direct seed download on peer {index} in cycle {cycle}"))?;
+        }
     }
 
     // A live cancellation exercises the active/queued cleanup path. Manual retry
