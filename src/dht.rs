@@ -1875,6 +1875,29 @@ fn relay_circuit_transport_addresses(addresses: &[Multiaddr]) -> Vec<Multiaddr> 
     addresses.iter().filter(|address| is_relay_circuit_address(address)).cloned().collect()
 }
 
+#[cfg(test)]
+mod relay_circuit_route_tests {
+    use super::*;
+
+    #[test]
+    fn relay_only_route_filter_drops_direct_addresses_and_keeps_circuit_addresses() {
+        let relay_peer = libp2p::PeerId::random();
+        let direct = "/ip4/127.0.0.1/tcp/4100".parse::<Multiaddr>().unwrap();
+        let circuit = format!("/ip4/127.0.0.1/tcp/4101/p2p/{relay_peer}/p2p-circuit")
+            .parse::<Multiaddr>()
+            .unwrap();
+
+        let routes = relay_circuit_transport_addresses(&[direct, circuit.clone()]);
+        assert_eq!(routes, vec![circuit]);
+    }
+
+    #[test]
+    fn relay_only_route_filter_returns_empty_without_a_circuit_route() {
+        let direct = "/ip4/127.0.0.1/tcp/4100".parse::<Multiaddr>().unwrap();
+        assert!(relay_circuit_transport_addresses(&[direct]).is_empty());
+    }
+}
+
 #[cfg(any(feature = "swarm-stress", test))]
 fn stress_forced_route_allows_address(
     address: &Multiaddr,
