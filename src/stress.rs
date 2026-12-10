@@ -578,6 +578,45 @@ async fn wait_for_overlay(nodes: &[StressNode], graph: &[HashSet<usize>]) -> Res
     Ok(())
 }
 
+async fn wait_for_relay_reservations(
+    nodes: &[StressNode],
+    graph: &[HashSet<usize>],
+    relay_nodes: usize,
+) -> Result<String> {
+    if relay_nodes == 0 {
+        return Ok("skipped: no relay-server roles configured".to_owned());
+    }
+    let relay_client_index = nodes.iter().enumerate().find_map(|(index, node)| {
+        (!node.relay_server && graph[index].iter().any(|peer| nodes[*peer].relay_server))
+            .then_some(index)
+    }).context("relay-server roles exist but no ordinary client is adjacent to a relay server")?;
+
+    timeout(Duration::from_secs(60), async {
+        loop {
+            let client_reservations = nodes[relay_client_index]
+                .handle.stress_resource_counts().relay_client_reservations;
+            let server_reservations = nodes.iter()
+                .map(|node| node.handle.stress_resource_counts().relay_server_reservations)
+                .sum::<usize>();
+            if client_reservations > 0 && server_reservations > 0 {
+                return Ok((client_reservations, server_reservations));
+            }
+            for node in nodes {
+                if let Some(error) = node.handle.worker_error() {
+                    bail!("worker {} stopped while establishing relay reservations: {error}", node.index);
+                }
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    }).await.context("ordinary client did not obtain an upstream Circuit Relay v2 reservation from a configured relay server")?
+        .map(|(client_reservations, server_reservations)| {
+            format!(
+                "client node {relay_client_index} holds {client_reservations} upstream reservation(s); relay servers report {server_reservations} accepted reservation(s)"
+            )
+        })
+}
+
+
 /// Return only the peers with a direct edge to this peer in the sparse room
 /// overlay. Live room inventories are exchanged with authorized direct peers,
 /// not flooded through the whole connected component.
@@ -722,6 +761,8 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
         let graph = live_topology(nodes.len(), settings.fanout);
         apply_signed_room_views(&nodes, &graph).await?;
         wait_for_overlay(&nodes, &graph).await?;
+        let relay_summary = wait_for_relay_reservations(&nodes, &graph, settings.relay_nodes).await
+            .context("relay-server/client reservation scenario failed")?;
         let actual_connections: usize = nodes.iter()
             .map(|node| node.handle.connected_peer_ids().len()).sum();
 
@@ -854,10 +895,10 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
         let _ = tokio::fs::remove_file(snapshot).await;
 
         Ok(format!(
-            "PASS: {} live libp2p nodes over {}; sparse overlay {} aggregate connections; relay-server roles {}; {} encrypted transfers completed, {:.2} aggregate MiB/s; restarted peer {} retained Peer ID and recovered {}/{} neighbors. Control plane: {}. Overnight soak: {}",
+            "PASS: {} live libp2p nodes over {}; sparse overlay {} aggregate connections; relay-server roles {}; {} encrypted transfers completed, {:.2} aggregate MiB/s; restarted peer {} retained Peer ID and recovered {}/{} neighbors. Control plane: {}. Relay reservations: {}. Overnight soak: {}",
             nodes.len(), settings.transport.to_uppercase(), actual_connections, settings.relay_nodes,
             finished.len(), throughput, restart_index, recovered_connections, min_degree,
-            control_plane_summary, soak_summary,
+            control_plane_summary, relay_summary, soak_summary,
         ))
     }.await;
 
@@ -893,6 +934,32 @@ async fn run_repeated_transfer_cycle(
         .context("register repeated-cycle source as a live provider")?;
     let provider_id = nodes[0].handle.local_peer_id().to_owned();
     let consumers = (1..=settings.transfer_clients).collect::<Vec<_>>();
+
+    // One cycle explicitly exercises the standalone Kademlia availability-query
+    // API before the room-seed download command. This distinguishes provider
+    // publication/discovery failures from room-inventory failures.
+    if cycle == 1 {
+        for index in &consumers {
+            nodes[*index].handle.discover_providers(offer.clone()).await
+                .with_context(|| format!("start Kademlia provider discovery on client {index}"))?;
+        }
+        timeout(Duration::from_secs(60), async {
+            loop {
+                let all_found = consumers.iter().all(|index| {
+                    nodes[*index].handle.provider_peers()
+                        .get(&transfer_id)
+                        .is_some_and(|providers| providers.iter().any(|peer| peer == &provider_id))
+                });
+                if all_found { return Ok(()); }
+                for index in &consumers {
+                    if let Some(error) = nodes[*index].handle.worker_error() {
+                        bail!("client {index} worker stopped during Kademlia provider discovery: {error}");
+                    }
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        }).await.context("Kademlia provider discovery did not return the advertising peer")??;
+    }
 
     for index in &consumers {
         nodes[*index].handle.download_offer_from_room_peers(
