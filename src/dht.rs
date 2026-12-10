@@ -6992,6 +6992,7 @@ async fn run_node(
                         // rather than waiting for the periodic reconnect backoff.
                         if !crate::config::relay_only_mode_enabled()
                             && !swarm.is_connected(&peer_id)
+                            && !dialing_peer_ids.contains(&peer_id)
                             && relay_fallback_attempts.get(&peer_id)
                                 .is_none_or(|last| last.elapsed() >= Duration::from_secs(30))
                         {
@@ -7007,6 +7008,7 @@ async fn run_node(
                                 match swarm.dial(retry) {
                                     Ok(_) => {
                                         dialing_peer_ids.insert(peer_id);
+                                        peer_directory.mark_dialing(&peer_id.to_string(), unix_time());
                                         if !bootstrap_ids.contains(&peer_id) { bootstrap_ids.push(peer_id); }
                                         info!(%peer_id, relay_routes = relay_routes.len(), "direct-first dial failed; immediately retrying signed Circuit Relay v2 routes");
                                     }
@@ -7137,6 +7139,39 @@ async fn run_node(
                             if !completed_inventory_probe_peer_ids.remove(&peer_id) {
                                 peer_directory.mark_failed(&peer_id.to_string());
                                 peer_directory_dirty = true;
+                            }
+                            // A live direct session can fail after initial setup (for
+                            // example, a NAT mapping expires). Try the stored signed
+                            // circuit route immediately instead of waiting for backoff.
+                            if !endpoint.is_relayed()
+                                && !crate::config::relay_only_mode_enabled()
+                                && !swarm.is_connected(&peer_id)
+                                && !dialing_peer_ids.contains(&peer_id)
+                                && peer_is_allowed_in_active_overlay(
+                                    &peer_id, matrix.is_some(), &active_room_peer_ids, &peer_directory,
+                                )
+                                && relay_fallback_attempts.get(&peer_id)
+                                    .is_none_or(|last| last.elapsed() >= Duration::from_secs(30))
+                            {
+                                let relay_routes = bootstrap_addresses.get(&peer_id)
+                                    .map(|addresses| relay_circuit_transport_addresses(addresses))
+                                    .unwrap_or_default();
+                                if !relay_routes.is_empty() {
+                                    relay_fallback_attempts.insert(peer_id, Instant::now());
+                                    let retry = libp2p::swarm::dial_opts::DialOpts::peer_id(peer_id)
+                                        .condition(libp2p::swarm::dial_opts::PeerCondition::Disconnected)
+                                        .addresses(relay_routes.clone())
+                                        .build();
+                                    match swarm.dial(retry) {
+                                        Ok(_) => {
+                                            dialing_peer_ids.insert(peer_id);
+                                            peer_directory.mark_dialing(&peer_id.to_string(), unix_time());
+                                            if !bootstrap_ids.contains(&peer_id) { bootstrap_ids.push(peer_id); }
+                                            info!(%peer_id, relay_routes = relay_routes.len(), "direct P2P session closed; immediately retrying signed Circuit Relay v2 routes");
+                                        }
+                                        Err(error) => tracing::warn!(%peer_id, %error, "immediate relay fallback after direct session loss could not be started"),
+                                    }
+                                }
                             }
                             let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
                             connected_to_bootstrap = bootstrap_ids.iter().any(|known| swarm.is_connected(known));
