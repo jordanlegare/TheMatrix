@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     cmp::Reverse,
     fmt,
-    net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket},
     path::{Path, PathBuf},
     io::ErrorKind,
     sync::{Arc, atomic::{AtomicBool, Ordering}},
@@ -80,6 +80,44 @@ const DIRECT_ROUTE_FALLBACK_GRACE_SECS: u64 = 5 * 60;
 /// Resolve the listener port from the immutable startup configuration.
 pub fn configured_listen_port() -> u16 {
     crate::config::current().network.listen_port
+}
+
+/// Holds an IPv4 TCP/UDP port pair until the stress worker is ready to bind
+/// libp2p's matching listeners. This closes the discovery-to-bind race.
+#[allow(dead_code)]
+pub(crate) struct StressListenerReservation {
+    _tcp: TcpListener,
+    _udp: UdpSocket,
+}
+
+/// Reserve a port that is free for both required IPv4 transports.
+#[cfg(feature = "swarm-stress")]
+pub(crate) fn reserve_stress_listener_port() -> Result<(u16, StressListenerReservation)> {
+    const MAX_ATTEMPTS: usize = 128;
+
+    for _ in 0..MAX_ATTEMPTS {
+        let tcp = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))
+            .context("could not reserve an IPv4 TCP port for a stress worker")?;
+        let port = tcp.local_addr()
+            .context("could not inspect the reserved IPv4 TCP port")?
+            .port();
+
+        let udp = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)) {
+            Ok(socket) => socket,
+            Err(error) if error.kind() == ErrorKind::AddrInUse => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("could not reserve the IPv4 UDP port {port} for a stress worker"));
+            }
+        };
+
+        return Ok((port, StressListenerReservation {
+            _tcp: tcp,
+            _udp: udp,
+        }));
+    }
+
+    bail!("could not reserve an IPv4 TCP/UDP listener port pair after {MAX_ATTEMPTS} attempts")
 }
 const FALLBACK_AFTER: Duration = Duration::from_secs(5 * 60);
 const LOOKUP_RETRY_DELAY: Duration = Duration::from_secs(15);
@@ -1023,6 +1061,7 @@ pub async fn start(
         false,
         relay_server_enabled,
         false,
+        None,
     ).await
 }
 
@@ -1047,6 +1086,7 @@ pub(crate) async fn start_stress_offline_with_downloads_dir(
     listen_port: u16,
     data_dir: PathBuf,
     downloads_dir: PathBuf,
+    listener_reservation: Option<StressListenerReservation>,
 ) -> Result<DhtHandle> {
     // Match the production offline entry point: stress nodes must exercise the
     // configured offline relay policy instead of advertising HOP while the
@@ -1060,6 +1100,7 @@ pub(crate) async fn start_stress_offline_with_downloads_dir(
         false,
         relay_server_enabled,
         true,
+        listener_reservation,
     ).await
 }
 
@@ -1078,9 +1119,13 @@ pub async fn start_offline_with_downloads_dir(
         false,
         relay_server_enabled,
         false,
+        None,
     ).await
 }
 
+// Keep the worker startup inputs explicit: the optional listener lease is only
+// used by the stress harness and the other arguments mirror production startup.
+#[allow(clippy::too_many_arguments)]
 async fn start_worker(
     listen_port: u16,
     matrix: Option<MatrixController>,
@@ -1089,6 +1134,7 @@ async fn start_worker(
     offline_auto_download: bool,
     relay_server_enabled: bool,
     skip_external_network_setup: bool,
+    port_reservation: Option<StressListenerReservation>,
 ) -> Result<DhtHandle> {
     if listen_port == 0 {
         bail!("DHT listen port must be between 1 and 65535");
@@ -1158,6 +1204,7 @@ async fn start_worker(
             downloads_dir,
             offline_auto_download,
             skip_external_network_setup,
+            port_reservation,
             rx,
             WorkerChannels {
                 relay_server_enabled: worker_relay_server_enabled_state,
@@ -2628,6 +2675,7 @@ async fn run_node(
     downloads_dir: PathBuf,
     offline_auto_download: bool,
     skip_external_network_setup: bool,
+    port_reservation: Option<StressListenerReservation>,
     mut commands: mpsc::Receiver<Command>,
     channels: WorkerChannels,
 ) -> Result<()> {
@@ -2850,6 +2898,9 @@ async fn run_node(
         .build();
 
     swarm.behaviour_mut().kademlia.set_mode(Some(kad::Mode::Client));
+    // The stress harness keeps both sockets reserved during directory,
+    // identity, and Swarm setup. Release them only just before libp2p binds.
+    drop(port_reservation);
     let listen_addresses = [
         format!("/ip4/0.0.0.0/tcp/{listen_port}"),
         format!("/ip4/0.0.0.0/udp/{listen_port}/quic-v1"),
@@ -2858,7 +2909,7 @@ async fn run_node(
         let multiaddr: Multiaddr = address.parse()
             .context("could not construct an IPv4 DHT listen address")?;
         swarm.listen_on(multiaddr)
-            .context("could not bind a required IPv4 DHT listener")?;
+            .with_context(|| format!("could not bind required IPv4 DHT listener {address}"))?;
     }
 
     let enable_ipv6 = crate::config::current().network.enable_ipv6;
@@ -11991,7 +12042,7 @@ mod tests {
     ) -> Result<DhtHandle> {
         TEST_ASSUME_PUBLIC_NETWORK.store(true, std::sync::atomic::Ordering::Relaxed);
         TEST_SKIP_EXTERNAL_IP_LOOKUP.store(true, std::sync::atomic::Ordering::Relaxed);
-        start_worker(listen_port, None, data_dir, downloads_dir, false, false, false).await
+        start_worker(listen_port, None, data_dir, downloads_dir, false, false, false, None).await
     }
 
     fn available_test_port() -> u16 {

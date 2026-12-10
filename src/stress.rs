@@ -12,7 +12,6 @@ use std::{
     env,
     fs::{self, File},
     io::{BufWriter, Write},
-    net::TcpListener,
     path::PathBuf,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -404,15 +403,14 @@ fn csv_milestone(writer: &mut BufWriter<File>, metrics: &MilestoneMetrics) -> Re
     Ok(())
 }
 
-fn free_tcp_port() -> Result<u16> {
-    Ok(TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
-}
-
-async fn start_node(spec: NodeSpec) -> Result<StressNode> {
+async fn start_node(
+    spec: NodeSpec,
+    listener_reservation: Option<dht::StressListenerReservation>,
+) -> Result<StressNode> {
     fs::create_dir_all(&spec.data_dir)?;
     fs::create_dir_all(&spec.downloads_dir)?;
     let handle = dht::start_stress_offline_with_downloads_dir(
-        spec.port, spec.data_dir.clone(), spec.downloads_dir.clone(),
+        spec.port, spec.data_dir.clone(), spec.downloads_dir.clone(), listener_reservation,
     ).await.with_context(|| format!("start live stress node {}", spec.index))?;
     let peer_id = handle.local_peer_id().to_owned();
     let address = if spec.transport == "quic" {
@@ -595,33 +593,39 @@ fn build_offer(transfer_id: String, filename: String, bytes: &[u8]) -> Result<Fi
 }
 
 async fn run_live_network_test(settings: &Settings) -> Result<String> {
-    let mut used_ports = HashSet::new();
-    let specs = (0..settings.live_nodes).map(|index| -> Result<NodeSpec> {
-        let port = loop {
-            let candidate = free_tcp_port()?;
-            if used_ports.insert(candidate) { break candidate; }
-        };
-        Ok(NodeSpec {
-            index,
-            port,
-            data_dir: settings.root.join(format!("live-peer-{index:04}/data")),
-            downloads_dir: settings.root.join(format!("live-peer-{index:04}/downloads")),
-            transport: settings.transport.clone(),
-        })
-    }).collect::<Result<Vec<_>>>()?;
-
     let mut nodes = Vec::with_capacity(settings.live_nodes);
-    for (batch_number, batch_specs) in specs.chunks(LIVE_NODE_START_BATCH_SIZE).enumerate() {
-        let batch_results = join_all(batch_specs.iter().cloned().map(start_node)).await;
-        let mut batch_nodes = Vec::with_capacity(batch_specs.len());
+    for (batch_number, batch_start) in
+        (0..settings.live_nodes).step_by(LIVE_NODE_START_BATCH_SIZE).enumerate()
+    {
+        let batch_end = (batch_start + LIVE_NODE_START_BATCH_SIZE).min(settings.live_nodes);
+        let mut batch_specs = Vec::with_capacity(batch_end - batch_start);
+        for index in batch_start..batch_end {
+            let (port, reservation) = dht::reserve_stress_listener_port()
+                .with_context(|| format!("reserve IPv4 TCP/UDP listener port for live stress node {index}"))?;
+            batch_specs.push((
+                NodeSpec {
+                    index,
+                    port,
+                    data_dir: settings.root.join(format!("live-peer-{index:04}/data")),
+                    downloads_dir: settings.root.join(format!("live-peer-{index:04}/downloads")),
+                    transport: settings.transport.clone(),
+                },
+                reservation,
+            ));
+        }
+
+        let batch_indexes = batch_specs.iter().map(|(spec, _)| spec.index).collect::<Vec<_>>();
+        let batch_results = join_all(batch_specs.into_iter().map(|(spec, reservation)| {
+            start_node(spec, Some(reservation))
+        })).await;
+        let mut batch_nodes = Vec::with_capacity(batch_indexes.len());
         let mut batch_error = None;
-        for (spec, started) in batch_specs.iter().zip(batch_results) {
+        for (index, started) in batch_indexes.into_iter().zip(batch_results) {
             match started {
                 Ok(node) => batch_nodes.push(node),
                 Err(error) => {
                     batch_error = Some(error.context(format!(
-                        "start live stress node {} in startup batch {batch_number}",
-                        spec.index,
+                        "start live stress node {index} in startup batch {batch_number}",
                     )));
                     break;
                 }
@@ -753,7 +757,7 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
         };
         nodes[restart_index].handle.shutdown().await
             .context("stop live stress peer for persistence/restart test")?;
-        nodes[restart_index] = start_node(restart_spec).await
+        nodes[restart_index] = start_node(restart_spec, None).await
             .context("restart live stress peer using its persisted identity")?;
         if nodes[restart_index].handle.local_peer_id() != stable_peer_id {
             bail!("live stress peer ID changed after process restart");
@@ -858,7 +862,7 @@ async fn run_live_soak(
             );
             nodes[index].handle.shutdown().await
                 .with_context(|| format!("shutdown soak peer {index}"))?;
-            let restarted = start_node(spec).await
+            let restarted = start_node(spec, None).await
                 .with_context(|| format!("restart soak peer {index}"))?;
             if restarted.handle.local_peer_id() != previous_peer_id {
                 bail!("soak peer {index} changed Peer ID across restart");
@@ -1136,6 +1140,23 @@ mod tests {
 #[cfg(test)]
 mod startup_tests {
     use super::*;
+
+    #[test]
+    fn reserved_listener_ports_hold_tcp_and_udp_sockets_and_are_unique() {
+        let (first_port, first_reservation) =
+            dht::reserve_stress_listener_port().expect("reserve first listener port pair");
+        let (second_port, second_reservation) =
+            dht::reserve_stress_listener_port().expect("reserve second listener port pair");
+
+        assert_ne!(first_port, second_port);
+        assert!(std::net::TcpListener::bind(("0.0.0.0", first_port)).is_err());
+        assert!(std::net::UdpSocket::bind(("0.0.0.0", first_port)).is_err());
+        assert!(std::net::TcpListener::bind(("0.0.0.0", second_port)).is_err());
+        assert!(std::net::UdpSocket::bind(("0.0.0.0", second_port)).is_err());
+
+        drop(first_reservation);
+        drop(second_reservation);
+    }
 
     #[test]
     fn listener_readiness_reports_only_nodes_that_are_not_listening() {
