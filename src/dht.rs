@@ -4629,15 +4629,29 @@ async fn run_node(
                                     &mut refreshing_seed_inventory_peers,
                                     &mut last_seed_inventory_refresh,
                                 );
-                            } else if !inventory_probe_peer_ids.contains(&peer_id)
-                                && !dialing_peer_ids.contains(&peer_id)
-                                && queued_seed_inventory_peer_ids.insert(peer_id)
-                            {
-                                if !bootstrap_addresses.contains_key(&peer_id) {
-                                    queued_seed_inventory_peer_ids.remove(&peer_id);
-                                    bail!("authorized peer {peer_id} has no verified dial address for inventory refresh");
+                            } else {
+                                // A direct overlay connection can disappear while
+                                // its inventory request is in flight. If it is no
+                                // longer connected or dialing, discard only that
+                                // peer's orphaned request/dedup state before queueing
+                                // a new bounded probe.
+                                if !dialing_peer_ids.contains(&peer_id) {
+                                    pending_seed_inventory_requests.retain(
+                                        |_, (known, _)| *known != peer_id,
+                                    );
+                                    refreshing_seed_inventory_peers.remove(&peer_id);
+                                    inventory_probe_peer_ids.remove(&peer_id);
                                 }
-                                queued_seed_inventory_peers.push_back(peer_id);
+                                if !inventory_probe_peer_ids.contains(&peer_id)
+                                    && !dialing_peer_ids.contains(&peer_id)
+                                    && queued_seed_inventory_peer_ids.insert(peer_id)
+                                {
+                                    if !bootstrap_addresses.contains_key(&peer_id) {
+                                        queued_seed_inventory_peer_ids.remove(&peer_id);
+                                        bail!("authorized peer {peer_id} has no verified dial address for inventory refresh");
+                                    }
+                                    queued_seed_inventory_peers.push_back(peer_id);
+                                }
                             }
 
                             drive_room_seed_inventory_queue(
@@ -6624,9 +6638,17 @@ async fn run_node(
                         let still_connected = peer_has_remaining_connections(num_established);
                         ping_failures_by_connection.remove(&(peer_id, connection_id));
                         if !still_connected {
+                            // Any outbound inventory request is bound to a live
+                            // connection. Clear its per-peer dedup state when the
+                            // final connection closes, not only for short-lived
+                            // inventory-probe connections; otherwise a normal
+                            // overlay peer can remain marked "refreshing" after
+                            // its request stream has been torn down.
+                            refreshing_seed_inventory_peers.remove(&peer_id);
+                            pending_seed_inventory_requests.retain(
+                                |_, (peer, _)| *peer != peer_id,
+                            );
                             if inventory_probe_peer_ids.remove(&peer_id) {
-                                refreshing_seed_inventory_peers.remove(&peer_id);
-                                pending_seed_inventory_requests.retain(|_, (peer, _)| *peer != peer_id);
                                 if !completed_inventory_probe_peer_ids.contains(&peer_id) {
                                     room_seed_inventory_by_peer.remove(&peer_id);
                                     publish_room_seed_inventory(
@@ -6635,18 +6657,18 @@ async fn run_node(
                                         &active_room_peer_ids,
                                     );
                                 }
-                                drive_room_seed_inventory_queue(
-                                    &mut swarm,
-                                    &active_room_peer_ids,
-                                    &bootstrap_addresses,
-                                    &mut RoomSeedInventoryProbeQueue {
-                                        queue: &mut queued_seed_inventory_peers,
-                                        queued: &mut queued_seed_inventory_peer_ids,
-                                        probing: &mut inventory_probe_peer_ids,
-                                        dialing: &mut dialing_peer_ids,
-                                    },
-                                );
                             }
+                            drive_room_seed_inventory_queue(
+                                &mut swarm,
+                                &active_room_peer_ids,
+                                &bootstrap_addresses,
+                                &mut RoomSeedInventoryProbeQueue {
+                                    queue: &mut queued_seed_inventory_peers,
+                                    queued: &mut queued_seed_inventory_peer_ids,
+                                    probing: &mut inventory_probe_peer_ids,
+                                    dialing: &mut dialing_peer_ids,
+                                },
+                            );
                             // Fail active downloads over immediately when the last
                             // connection to a provider disappears. Do not wait for
                             // request-response timeouts: release its in-flight chunks
