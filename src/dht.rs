@@ -3527,7 +3527,7 @@ async fn run_node(
             _ = peer_cache_timer.tick() => {
                 #[cfg(feature = "swarm-stress")]
                 {
-                    let _ = channels.relay_client_reservations_tx.send(relay_reservations.len());
+                    let _ = relay_client_reservations_tx.send(relay_reservations.len());
                 }
                 let now = unix_time();
                 let expired_peers = peer_directory.expired_untrusted_peer_ids(now).into_iter()
@@ -6901,8 +6901,8 @@ async fn run_node(
                             {
                                 let circuits = relay_load_tracker.circuits.values()
                                     .copied().fold(0_u32, u32::saturating_add) as usize;
-                                let _ = channels.relay_server_reservations_tx.send(relay_load_tracker.reservations.len());
-                                let _ = channels.relay_server_circuits_tx.send(circuits);
+                                let _ = relay_server_reservations_tx.send(relay_load_tracker.reservations.len());
+                                let _ = relay_server_circuits_tx.send(circuits);
                             }
                             tracing::debug!(
                                 reservations = relay_load_tracker.reservations.len(),
