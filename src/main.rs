@@ -57,7 +57,7 @@ fn main() -> anyhow::Result<()> {
             }
             "--help" | "-h" => {
                 println!(
-                    "TheMatrix {}\n\nUsage: thematrix [--tui | --offline-service | --swarm-stress]\n\n  (no switch)       Launch the Iced desktop application\n  --tui             Launch the Ratatui terminal chat interface\n  --offline-service Run the cached offline P2P swarm without a UI until Ctrl+C\n",
+                    "TheMatrix {}\n\nUsage: thematrix [--tui | --offline-service | --swarm-stress]\n\n  (no switch)       Launch the Iced desktop application\n  --tui             Launch the Ratatui terminal chat interface\n  --offline-service Run the cached offline P2P swarm without a UI until Ctrl+C\n  --swarm-stress    Run opt-in staged 10/100/1000/10000-peer benchmarks and the live overnight P2P soak\n",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());
