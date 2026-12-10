@@ -12397,13 +12397,14 @@ mod tests {
     fn explicit_inventory_refresh_supersedes_only_selected_room_requests() {
         let first = libp2p::PeerId::random();
         let second = libp2p::PeerId::random();
-        let not_connected = libp2p::PeerId::random();
+        let other_room_peer = libp2p::PeerId::random();
         let mut pending = HashMap::from([
             (1_u64, (first, 0_u32)),
             (2_u64, (first, 64_u32)),
             (3_u64, (second, 0_u32)),
+            (4_u64, (other_room_peer, 0_u32)),
         ]);
-        let mut refreshing = HashSet::from([first, second, not_connected]);
+        let mut refreshing = HashSet::from([first, second, other_room_peer]);
 
         supersede_room_seed_inventory_requests(
             &HashSet::from([first, second]),
@@ -12411,8 +12412,8 @@ mod tests {
             &mut refreshing,
         );
 
-        assert!(pending.is_empty(), "all previous room requests must be superseded");
-        assert_eq!(refreshing, HashSet::from([not_connected]));
+        assert_eq!(pending, HashMap::from([(4_u64, (other_room_peer, 0_u32))]));
+        assert_eq!(refreshing, HashSet::from([other_room_peer]));
     }
 
     #[test]
