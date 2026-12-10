@@ -11456,7 +11456,14 @@ fn schedule_room_seed_inventory_refresh(
             continue;
         }
         if swarm.is_connected(&peer_id) {
-            request_room_seed_inventory(swarm, peer_id, pending, refreshing, last_refreshed, probe_queue.allow_nonpreferred);
+            request_room_seed_inventory(
+                swarm,
+                peer_id,
+                pending,
+                refreshing,
+                last_refreshed,
+                probe_queue.allow_nonpreferred,
+            );
         } else if !refreshing.contains(&peer_id)
             && !probe_queue.probing.contains(&peer_id)
             && !probe_queue.dialing.contains(&peer_id)
