@@ -686,6 +686,9 @@ mod tests {
         assert_eq!(excessive.len(), MAX_RECIPIENT_ENVELOPES + 1);
         validate_recipient_envelopes(&excessive[..MAX_RECIPIENT_ENVELOPES])
             .expect("the full supported 256-device envelope capacity must validate");
+        assert_eq!(excessive.len(), MAX_RECIPIENT_ENVELOPES + 1);
+        validate_recipient_envelopes(&excessive[..MAX_RECIPIENT_ENVELOPES])
+            .expect("the full configured recipient capacity must validate");
         assert!(validate_recipient_envelopes(&excessive).is_err());
     }
 
