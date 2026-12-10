@@ -4024,6 +4024,7 @@ async fn run_node(
                         .unwrap_or(addresses);
                     // An empty stress pin means the peer must not initiate a
                     // competing connection in this one-way circuit scenario.
+                    #[cfg(feature = "swarm-stress")]
                     if stress_forced_peer_dial_addresses.contains_key(&peer_id)
                         && addresses.is_empty()
                     {
