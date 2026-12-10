@@ -7100,9 +7100,11 @@ async fn run_node(
                                 let Some(room_id) = active_room_id.as_deref() else {
                                     continue;
                                 };
-                                let snapshot_id_valid = snapshot.snapshot_id.is_empty()
-                                    || (snapshot.snapshot_id.len() == 64
-                                        && snapshot.snapshot_id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+                                let has_next_page = snapshot.next_cursor.is_some()
+                                    || snapshot.next_tombstone_cursor.is_some();
+                                let snapshot_id_valid = (snapshot.snapshot_id.len() == 64
+                                    && snapshot.snapshot_id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                                    || (!has_next_page && snapshot.snapshot_id.is_empty());
                                 if snapshot.api_version != relay_directory::API_VERSION
                                     || snapshot.room_id != room_id
                                     || snapshot.total_records > relay_directory::MAX_DIRECTORY_RECORDS
@@ -7123,8 +7125,6 @@ async fn run_node(
 
                                 let next_record_cursor = snapshot.next_cursor.unwrap_or(snapshot.total_records);
                                 let next_tombstone_cursor = snapshot.next_tombstone_cursor.unwrap_or(snapshot.total_tombstones);
-                                let has_next_page = snapshot.next_cursor.is_some()
-                                    || snapshot.next_tombstone_cursor.is_some();
                                 let snapshot_id = snapshot.snapshot_id.clone();
                                 let mut applied = 0usize;
                                 let mut changed_tombstones = false;
