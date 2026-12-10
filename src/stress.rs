@@ -918,7 +918,7 @@ async fn run_repeated_transfer_cycle(
                 }
                 sleep(Duration::from_millis(25)).await;
             }
-        }).await.context("first repeated transfer never entered Transferring before cancellation")?;
+        }).await.context("first repeated transfer never entered Transferring before cancellation")??;
         let cancelled = nodes[consumers[0]].handle.cancel_download(transfer_id.clone()).await
             .context("cancel first repeated-cycle transfer")?;
         if !cancelled {
@@ -1134,6 +1134,32 @@ async fn run_control_plane_scenarios(
     Ok(format!("block/unblock + signed room-member removal/restoration exercised on client node {client_index}"))
 }
 
+const SOAK_CSV_COLUMN_COUNT: usize = 47;
+
+fn write_soak_event_row(
+    writer: &mut BufWriter<File>,
+    sample: u64,
+    elapsed_secs: u64,
+    event: &str,
+    node_count: usize,
+    relay_role_nodes: usize,
+    average_degree: Option<f64>,
+) -> Result<()> {
+    let mut fields = vec![String::new(); SOAK_CSV_COLUMN_COUNT];
+    fields[0] = sample.to_string();
+    fields[1] = elapsed_secs.to_string();
+    fields[2] = event.to_owned();
+    fields[3] = node_count.to_string();
+    fields[4] = relay_role_nodes.to_string();
+    if let Some(average_degree) = average_degree {
+        // average_degree is column 8 (zero-based index 7).
+        fields[7] = format!("{average_degree:.3}");
+    }
+    writeln!(writer, "{}", fields.join(","))?;
+    writer.flush()?;
+    Ok(())
+}
+
 async fn run_live_soak(
     nodes: &mut [StressNode],
     graph: &[HashSet<usize>],
@@ -1251,9 +1277,15 @@ async fn run_live_soak(
             restarts = restarts.saturating_add(1);
             next_restart_index = next_restart_index.saturating_add(1);
             next_restart = Some(restart_at + Duration::from_secs(settings.restart_every_secs));
-            writeln!(csv, "{},{},restart,{},{},,,,,,,,,,,,,,,,,,,,,,,,,",
-                sample, started.elapsed().as_secs(), nodes.len(), settings.relay_nodes)?;
-            csv.flush()?;
+            write_soak_event_row(
+                &mut csv,
+                sample,
+                started.elapsed().as_secs(),
+                "restart",
+                nodes.len(),
+                settings.relay_nodes,
+                None,
+            )?;
         }
 
         if let Some(activity_at) = next_activity
@@ -1444,16 +1476,15 @@ async fn run_live_soak(
             settings.soak_csv_output.display(),
         );
     }
-    writeln!(
-        csv,
-        "{},{},complete,{},{},,{:.3},,,,,,,,,,,,,,,,,,,,,,",
+    write_soak_event_row(
+        &mut csv,
         sample,
         started.elapsed().as_secs(),
+        "complete",
         nodes.len(),
         settings.relay_nodes,
-        average_degree,
+        Some(average_degree),
     )?;
-    csv.flush()?;
     Ok(format!(
         "{}h, {} samples, {} controlled restarts, {} periodic transfer/auto-seed/cancel cycles, minimum per-node degree {}, mean per-node degree {:.2}, {} zero-degree samples, client relay reservations {}, server reservations {}, circuits {}; CSV {}",
         settings.soak_hours,
