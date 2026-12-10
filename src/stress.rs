@@ -1154,7 +1154,7 @@ async fn run_live_soak(
         .with_context(|| format!("create live soak CSV {}", settings.soak_csv_output.display()))?);
     writeln!(
         csv,
-        "sample,elapsed_secs,event,node_count,relay_role_nodes,total_connections,min_degree,average_degree,max_degree,inventory_entries,seeded_files,provider_transfer_entries,relay_directory_records,healthy_peers,transfer_status_rows,relay_client_reservations,relay_server_reservations,relay_server_circuits,rss_mib,rss_growth_mib,anonymous_rss_mib,anonymous_growth_mib,file_rss_mib,virtual_size_mib,cgroup_memory_mib,rss_high_water_mib,open_fds,threads,cpu_ticks"
+        "sample,elapsed_secs,event,node_count,relay_role_nodes,total_connections,min_degree,average_degree,max_degree,inventory_entries,seeded_files,provider_transfer_entries,relay_directory_records,healthy_peers,transfer_status_rows,local_seed_records,active_downloads,pending_file_requests,pending_offer_queries,pending_discovery_queries,queued_download_offers,pending_room_offers,pending_room_discoveries,completed_transfer_receipts,pending_provider_queries,published_provider_records,pending_relay_directory_requests,pending_seed_inventory_requests,fallback_sends_inflight,fallback_sends_queued,relay_reservation_listeners,dialing_peers,active_room_members,relay_client_reservations,relay_server_reservations,relay_server_circuits,rss_mib,rss_growth_mib,anonymous_rss_mib,anonymous_growth_mib,file_rss_mib,virtual_size_mib,cgroup_memory_mib,rss_high_water_mib,open_fds,threads,cpu_ticks"
     )?;
     csv.flush()?;
 
@@ -1274,6 +1274,7 @@ async fn run_live_soak(
         let mut relay_records = 0usize;
         let mut healthy_peers = 0usize;
         let mut transfer_rows = 0usize;
+        let mut private_state = dht::StressWorkerStateCounts::default();
         let mut client_reservations = 0usize;
         let mut server_reservations = 0usize;
         let mut server_circuits = 0usize;
@@ -1288,6 +1289,25 @@ async fn run_live_soak(
             relay_records = relay_records.saturating_add(counts.relay_directory_records);
             healthy_peers = healthy_peers.saturating_add(counts.healthy_peers);
             transfer_rows = transfer_rows.saturating_add(counts.transfer_status_rows);
+            let state = counts.private_worker_state;
+            private_state.local_seed_records = private_state.local_seed_records.saturating_add(state.local_seed_records);
+            private_state.active_downloads = private_state.active_downloads.saturating_add(state.active_downloads);
+            private_state.pending_file_requests = private_state.pending_file_requests.saturating_add(state.pending_file_requests);
+            private_state.pending_offer_queries = private_state.pending_offer_queries.saturating_add(state.pending_offer_queries);
+            private_state.pending_discovery_queries = private_state.pending_discovery_queries.saturating_add(state.pending_discovery_queries);
+            private_state.queued_download_offers = private_state.queued_download_offers.saturating_add(state.queued_download_offers);
+            private_state.pending_room_offers = private_state.pending_room_offers.saturating_add(state.pending_room_offers);
+            private_state.pending_room_discoveries = private_state.pending_room_discoveries.saturating_add(state.pending_room_discoveries);
+            private_state.completed_transfer_receipts = private_state.completed_transfer_receipts.saturating_add(state.completed_transfer_receipts);
+            private_state.pending_provider_queries = private_state.pending_provider_queries.saturating_add(state.pending_provider_queries);
+            private_state.published_provider_records = private_state.published_provider_records.saturating_add(state.published_provider_records);
+            private_state.pending_relay_directory_requests = private_state.pending_relay_directory_requests.saturating_add(state.pending_relay_directory_requests);
+            private_state.pending_seed_inventory_requests = private_state.pending_seed_inventory_requests.saturating_add(state.pending_seed_inventory_requests);
+            private_state.fallback_sends_inflight = private_state.fallback_sends_inflight.saturating_add(state.fallback_sends_inflight);
+            private_state.fallback_sends_queued = private_state.fallback_sends_queued.saturating_add(state.fallback_sends_queued);
+            private_state.relay_reservation_listeners = private_state.relay_reservation_listeners.saturating_add(state.relay_reservation_listeners);
+            private_state.dialing_peers = private_state.dialing_peers.saturating_add(state.dialing_peers);
+            private_state.active_room_members = private_state.active_room_members.saturating_add(state.active_room_members);
             client_reservations = client_reservations.saturating_add(counts.relay_client_reservations);
             server_reservations = server_reservations.saturating_add(counts.relay_server_reservations);
             server_circuits = server_circuits.saturating_add(counts.relay_server_circuits);
@@ -1334,10 +1354,28 @@ async fn run_live_soak(
                 over_budget_streak = 0;
             }
         }
+        let local_seed_records = private_state.local_seed_records;
+        let active_downloads = private_state.active_downloads;
+        let pending_file_requests = private_state.pending_file_requests;
+        let pending_offer_queries = private_state.pending_offer_queries;
+        let pending_discovery_queries = private_state.pending_discovery_queries;
+        let queued_download_offers = private_state.queued_download_offers;
+        let pending_room_offers = private_state.pending_room_offers;
+        let pending_room_discoveries = private_state.pending_room_discoveries;
+        let completed_transfer_receipts = private_state.completed_transfer_receipts;
+        let pending_provider_queries = private_state.pending_provider_queries;
+        let published_provider_records = private_state.published_provider_records;
+        let pending_relay_directory_requests = private_state.pending_relay_directory_requests;
+        let pending_seed_inventory_requests = private_state.pending_seed_inventory_requests;
+        let fallback_sends_inflight = private_state.fallback_sends_inflight;
+        let fallback_sends_queued = private_state.fallback_sends_queued;
+        let relay_reservation_listeners = private_state.relay_reservation_listeners;
+        let dialing_peers = private_state.dialing_peers;
+        let active_room_members = private_state.active_room_members;
         let elapsed = started.elapsed().as_secs();
         writeln!(
             csv,
-            "{sample},{elapsed},sample,{},{},{total_connections},{min_degree},{:.3},{max_degree},{inventory_entries},{seeded_files},{provider_entries},{relay_records},{healthy_peers},{transfer_rows},{client_reservations},{server_reservations},{server_circuits},{},{},{},{},{},{},{},{},{},{},{:?}",
+            "{sample},{elapsed},sample,{},{},{total_connections},{min_degree},{:.3},{max_degree},{inventory_entries},{seeded_files},{provider_entries},{relay_records},{healthy_peers},{transfer_rows},{local_seed_records},{active_downloads},{pending_file_requests},{pending_offer_queries},{pending_discovery_queries},{queued_download_offers},{pending_room_offers},{pending_room_discoveries},{completed_transfer_receipts},{pending_provider_queries},{published_provider_records},{pending_relay_directory_requests},{pending_seed_inventory_requests},{fallback_sends_inflight},{fallback_sends_queued},{relay_reservation_listeners},{dialing_peers},{active_room_members},{client_reservations},{server_reservations},{server_circuits},{},{},{},{},{},{},{},{},{},{},{:?}",
             nodes.len(),
             settings.relay_nodes,
             total_connections as f64 / nodes.len() as f64,
@@ -1357,7 +1395,7 @@ async fn run_live_soak(
 
         if sample == 1 || sample % 10 == 0 {
             println!(
-                "[OVERNIGHT SOAK] sample={sample} elapsed={}h{}m degree={:.2} inventory={inventory_entries} seeds={seeded_files} provider_rows={provider_entries} relays={server_reservations}/{server_circuits} RSS={} MiB anon_growth={} MiB",
+                "[OVERNIGHT SOAK] sample={sample} elapsed={}h{}m degree={:.2} inventory={inventory_entries} seeds={seeded_files} provider_rows={provider_entries} active_downloads={active_downloads} pending_requests={pending_file_requests} completed_receipts={completed_transfer_receipts} fallback={fallback_sends_inflight}/{fallback_sends_queued} relays={server_reservations}/{server_circuits} RSS={} MiB anon_growth={} MiB",
                 elapsed / 3600,
                 (elapsed % 3600) / 60,
                 total_connections as f64 / nodes.len() as f64,
