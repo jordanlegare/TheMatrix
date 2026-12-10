@@ -1147,7 +1147,7 @@ mod startup_tests {
 
     #[test]
     fn live_node_start_batches_bound_concurrent_initialization() {
-        let node_count = 256;
+        let node_count: usize = 256;
         let batches = node_count.div_ceil(LIVE_NODE_START_BATCH_SIZE);
         assert_eq!(batches, 32);
         assert_eq!(LIVE_NODE_START_BATCH_SIZE, 8);
