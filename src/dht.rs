@@ -150,6 +150,7 @@ const RECIPIENT_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 const SEED_INVENTORY_PROTOCOL: &str = "/thematrix/seed-inventory/1.0.0";
 const SEED_INVENTORY_PAGE_SIZE: usize = 64;
 const SEED_INVENTORY_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(any(feature = "swarm-stress", test))]
 const SEED_INVENTORY_STALE_REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 const KADEMLIA_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 // Inventory discovery walks the signed room peer directory in bounded batches.
@@ -10305,6 +10306,7 @@ fn clear_room_seed_inventory_peer_requests<K>(
     refreshing.remove(peer_id);
 }
 
+#[cfg(any(feature = "swarm-stress", test))]
 fn supersede_stale_room_seed_inventory_peer_requests<K>(
     peer_id: &libp2p::PeerId,
     pending: &mut HashMap<K, (libp2p::PeerId, u32)>,
