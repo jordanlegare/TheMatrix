@@ -452,6 +452,31 @@ pub struct StressSeedInventoryPeerState {
     pub probing: bool,
     pub dialing: bool,
     pub last_refresh_age_ms: Option<u64>,
+    pub inbound_requests_received: u64,
+    pub responses_queued: u64,
+    pub responses_sent: u64,
+    pub response_queue_failures: u64,
+    pub responses_received: u64,
+    pub outbound_failures: u64,
+    pub inbound_failures: u64,
+    pub last_request_cursor: Option<u32>,
+    pub last_response_offer_count: Option<usize>,
+    pub last_failure: Option<String>,
+}
+
+#[cfg(feature = "swarm-stress")]
+#[derive(Debug, Clone, Default)]
+struct StressSeedInventoryPeerCounters {
+    inbound_requests_received: u64,
+    responses_queued: u64,
+    responses_sent: u64,
+    response_queue_failures: u64,
+    responses_received: u64,
+    outbound_failures: u64,
+    inbound_failures: u64,
+    last_request_cursor: Option<u32>,
+    last_response_offer_count: Option<usize>,
+    last_failure: Option<String>,
 }
 
 #[cfg(feature = "swarm-stress")]
@@ -3494,6 +3519,9 @@ async fn run_node(
     );
     let mut room_seed_inventory_by_peer = HashMap::<libp2p::PeerId, HashMap<String, FileOffer>>::new();
     let mut pending_seed_inventory_requests = HashMap::<request_response::OutboundRequestId, (libp2p::PeerId, u32)>::new();
+    #[cfg(feature = "swarm-stress")]
+    let mut stress_seed_inventory_peer_counters =
+        HashMap::<libp2p::PeerId, StressSeedInventoryPeerCounters>::new();
     let mut refreshing_seed_inventory_peers = HashSet::<libp2p::PeerId>::new();
     let mut queued_seed_inventory_peers = VecDeque::<libp2p::PeerId>::new();
     let mut queued_seed_inventory_peer_ids = HashSet::<libp2p::PeerId>::new();
@@ -4950,6 +4978,8 @@ async fn run_node(
                         let last_refresh_age_ms = last_seed_inventory_refresh.get(&peer_id)
                             .map(|last| Instant::now().saturating_duration_since(*last)
                                 .as_millis().min(u64::MAX as u128) as u64);
+                        let counters = stress_seed_inventory_peer_counters.get(&peer_id)
+                            .cloned().unwrap_or_default();
                         let _ = completed.send(StressSeedInventoryPeerState {
                             pending_request_cursors,
                             refreshing: refreshing_seed_inventory_peers.contains(&peer_id),
@@ -4957,6 +4987,16 @@ async fn run_node(
                             probing: inventory_probe_peer_ids.contains(&peer_id),
                             dialing: dialing_peer_ids.contains(&peer_id),
                             last_refresh_age_ms,
+                            inbound_requests_received: counters.inbound_requests_received,
+                            responses_queued: counters.responses_queued,
+                            responses_sent: counters.responses_sent,
+                            response_queue_failures: counters.response_queue_failures,
+                            responses_received: counters.responses_received,
+                            outbound_failures: counters.outbound_failures,
+                            inbound_failures: counters.inbound_failures,
+                            last_request_cursor: counters.last_request_cursor,
+                            last_response_offer_count: counters.last_response_offer_count,
+                            last_failure: counters.last_failure,
                         });
                     }
                     #[cfg(feature = "swarm-stress")]
@@ -7699,6 +7739,27 @@ async fn run_node(
                             );
                         }
                     }
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(
+                        request_response::Event::ResponseSent { peer, .. }
+                    )) => {
+                        #[cfg(feature = "swarm-stress")]
+                        {
+                            let counters = stress_seed_inventory_peer_counters.entry(peer).or_default();
+                            counters.responses_sent = counters.responses_sent.saturating_add(1);
+                        }
+                        tracing::debug!(%peer, "sent live room seed inventory response");
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(
+                        request_response::Event::InboundFailure { peer, error, .. }
+                    )) => {
+                        #[cfg(feature = "swarm-stress")]
+                        {
+                            let counters = stress_seed_inventory_peer_counters.entry(peer).or_default();
+                            counters.inbound_failures = counters.inbound_failures.saturating_add(1);
+                            counters.last_failure = Some(format!("inbound seed-inventory stream failed: {error}"));
+                        }
+                        tracing::warn!(%peer, %error, "inbound room seed inventory stream failed");
+                    }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::RelayClient(event)) => {
                         tracing::info!(
                             local_peer_id = %swarm.local_peer_id(),
@@ -8411,6 +8472,12 @@ async fn run_node(
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(request_response::Event::Message { peer, message, .. })) => {
                         match message {
                             request_response::Message::Request { request, channel, .. } => {
+                                #[cfg(feature = "swarm-stress")]
+                                {
+                                    let counters = stress_seed_inventory_peer_counters.entry(peer).or_default();
+                                    counters.inbound_requests_received = counters.inbound_requests_received.saturating_add(1);
+                                    counters.last_request_cursor = Some(request.cursor);
+                                }
                                 let requester_authorized = peer_has_current_room_authorization(
                                     &peer, &active_room_peer_ids, &peer_directory, matrix.is_none(),
                                 );
@@ -8449,16 +8516,48 @@ async fn run_node(
                                         error: Some("peer is blocked or has no verified membership in the selected room cache".to_owned()),
                                     }
                                 };
-                                if let Err(response) = swarm.behaviour_mut().seed_inventory.send_response(channel, response) {
-                                    tracing::debug!(
-                                        %peer,
-                                        cursor = request.cursor,
-                                        rejected_response_offers = response.offers.len(),
-                                        "could not queue live room seed inventory response"
-                                    );
+                                let response_offer_count = response.offers.len();
+                                match swarm.behaviour_mut().seed_inventory.send_response(channel, response) {
+                                    Ok(()) => {
+                                        #[cfg(feature = "swarm-stress")]
+                                        {
+                                            let counters = stress_seed_inventory_peer_counters.entry(peer).or_default();
+                                            counters.responses_queued = counters.responses_queued.saturating_add(1);
+                                            counters.last_response_offer_count = Some(response_offer_count);
+                                        }
+                                        tracing::debug!(
+                                            %peer,
+                                            cursor = request.cursor,
+                                            response_offers = response_offer_count,
+                                            "queued live room seed inventory response"
+                                        );
+                                    }
+                                    Err(response) => {
+                                        #[cfg(feature = "swarm-stress")]
+                                        {
+                                            let counters = stress_seed_inventory_peer_counters.entry(peer).or_default();
+                                            counters.response_queue_failures = counters.response_queue_failures.saturating_add(1);
+                                            counters.last_failure = Some("libp2p rejected the seed-inventory response channel".to_owned());
+                                        }
+                                        tracing::warn!(
+                                            %peer,
+                                            cursor = request.cursor,
+                                            rejected_response_offers = response.offers.len(),
+                                            "could not queue live room seed inventory response"
+                                        );
+                                    }
                                 }
                             }
                             request_response::Message::Response { request_id, response } => {
+                                #[cfg(feature = "swarm-stress")]
+                                {
+                                    let counters = stress_seed_inventory_peer_counters.entry(peer).or_default();
+                                    counters.responses_received = counters.responses_received.saturating_add(1);
+                                    counters.last_response_offer_count = Some(response.offers.len());
+                                    if let Some(error) = response.error.as_ref() {
+                                        counters.last_failure = Some(format!("remote seed-inventory error: {error}"));
+                                    }
+                                }
                                 if let Some((expected_peer, cursor)) = pending_seed_inventory_requests.remove(&request_id) {
                                     let peer_authorized = peer_has_current_room_authorization(
                                         &peer, &active_room_peer_ids, &peer_directory, matrix.is_none(),
@@ -8551,6 +8650,12 @@ async fn run_node(
                         }
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(request_response::Event::OutboundFailure { peer, request_id, error, .. })) => {
+                        #[cfg(feature = "swarm-stress")]
+                        {
+                            let counters = stress_seed_inventory_peer_counters.entry(peer).or_default();
+                            counters.outbound_failures = counters.outbound_failures.saturating_add(1);
+                            counters.last_failure = Some(format!("outbound seed-inventory request failed: {error}"));
+                        }
                         // A manually superseded request can still fail later. Do
                         // not let that stale failure clear the state or inventory
                         // belonging to the newer request for the same peer.
