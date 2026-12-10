@@ -938,7 +938,7 @@ async fn run_repeated_transfer_cycle(
             if all_terminal { return; }
             sleep(Duration::from_millis(100)).await;
         }
-    }).await.with_context(|| format!("cycle {cycle}: encrypted transfers did not complete"))?;
+    }).await.with_context(|| format!("cycle {cycle}: encrypted transfers did not complete"))??;
 
     for index in &consumers {
         let installed = crate::download_store::find_verified_existing_file(
@@ -954,6 +954,17 @@ async fn run_repeated_transfer_cycle(
             bail!("cycle {cycle}: peer {index} received bytes that differ from the source");
         }
     }
+
+    // Completed transfers must not leave provider-discovery UI metadata behind.
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let clean = consumers.iter().all(|index| {
+                !nodes[*index].handle.stress_provider_transfer_present(&transfer_id)
+            });
+            if clean { return; }
+            sleep(Duration::from_millis(50)).await;
+        }
+    }).await.context("completed transfer retained a provider-peer snapshot entry")?;
 
     // The production behavior under test is that completed downloads become
     // providers automatically. Wait for each handoff before stopping the seed.
@@ -1030,7 +1041,7 @@ async fn run_control_plane_scenarios(
             }
             sleep(Duration::from_millis(250)).await;
         }
-    }).await.context("room-authorized peer did not reconnect after unblock")?;
+    }).await.context("room-authorized peer did not reconnect after unblock")??;
 
     // Apply a real signed membership snapshot that temporarily omits one
     // neighbor, then restore it. This tests the same DHT room-reconciliation
@@ -1264,7 +1275,9 @@ async fn run_live_soak(
         sample = sample.saturating_add(1);
 
         let resources = ResourceSnapshot::capture();
-        if sample == 1 {
+        if sample == 5 {
+            // Ignore initial startup and cache warm-up; growth is compared against
+            // a settled five-sample baseline rather than the first post-boot sample.
             memory_baseline = Some(resources);
         }
         let rss_growth = memory_baseline.and_then(|baseline| {
