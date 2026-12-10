@@ -98,6 +98,8 @@ The optional in-harness RSS ceiling is configured with `THEMATRIX_STRESS_MAX_RSS
 
 ## Known test exceptions and follow-up test suites
 
+The live transfer cycle uses encrypted protocol v3. It does not exercise v4 recipient-specific PQC envelope creation, large-room recipient distribution, device-specific unwrap, or the Matrix-side key-capability exchange. It also does not test Matrix fallback payload/chunk transfer or completion acknowledgement, because no Matrix SDK session exists in the stress nodes. Keep these as separate tests: PQC envelope serialization/validation and recipient-limit unit tests; a controlled Matrix homeserver integration for device key exchange, membership authorization and fallback acknowledgement.
+
 These are not covered by the offline loopback stress mode:
 
 1. **Matrix session behavior:** real login, room E2EE, invites, joins, sync event pagination, Matrix fallback file transfer and Matrix pause/resume. Use Matrix SDK integration tests with a controlled homeserver.
