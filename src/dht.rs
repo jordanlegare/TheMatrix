@@ -10551,6 +10551,60 @@ mod tests {
     }
 
     #[test]
+    fn targeted_refresh_supersedes_only_a_stale_inventory_request_for_its_peer() {
+        let target = libp2p::PeerId::random();
+        let other = libp2p::PeerId::random();
+        let now = Instant::now();
+        let mut pending = HashMap::from([
+            (1_u8, (target, 0_u32)),
+            (2_u8, (other, 0_u32)),
+            (3_u8, (target, 64_u32)),
+        ]);
+        let mut refreshing = HashSet::from([target, other]);
+        let last_refreshed = HashMap::from([
+            (target, now - Duration::from_secs(30)),
+            (other, now - Duration::from_secs(30)),
+        ]);
+
+        let superseded = supersede_stale_room_seed_inventory_peer_requests(
+            &target,
+            &mut pending,
+            &mut refreshing,
+            &last_refreshed,
+            now,
+            Duration::from_secs(12),
+        );
+
+        assert!(superseded);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending.get(&2), Some(&(other, 0)));
+        assert!(!refreshing.contains(&target));
+        assert!(refreshing.contains(&other));
+    }
+
+    #[test]
+    fn targeted_refresh_keeps_a_recent_inventory_request_deduplicated() {
+        let target = libp2p::PeerId::random();
+        let now = Instant::now();
+        let mut pending = HashMap::from([(1_u8, (target, 0_u32))]);
+        let mut refreshing = HashSet::from([target]);
+        let last_refreshed = HashMap::from([(target, now - Duration::from_secs(3))]);
+
+        let superseded = supersede_stale_room_seed_inventory_peer_requests(
+            &target,
+            &mut pending,
+            &mut refreshing,
+            &last_refreshed,
+            now,
+            Duration::from_secs(12),
+        );
+
+        assert!(!superseded);
+        assert_eq!(pending.len(), 1);
+        assert!(refreshing.contains(&target));
+    }
+
+    #[test]
     fn distributed_relay_selection_ranks_healthy_low_latency_routes_first() {
         let peers = (0..5).map(|_| libp2p::PeerId::random()).collect::<Vec<_>>();
         let addresses = peers.iter().enumerate().map(|(index, peer)| (
