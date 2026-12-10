@@ -625,7 +625,7 @@ fn record_ping_success(health: &mut PeerHealth, rtt: Duration) {
 
 fn next_ping_failure_count(failures: &mut u8) -> bool {
     *failures = (*failures).saturating_add(1);
-    *failures >= MAX_REPORTED_PING_FAILURES
+    *failures == MAX_REPORTED_PING_FAILURES
 }
 
 /// A missed ping is not sufficient evidence to tear down an authorized room route.
@@ -12837,6 +12837,8 @@ mod tests {
         assert_eq!(failures, 1);
         assert!(next_ping_failure_count(&mut failures));
         assert_eq!(failures, MAX_REPORTED_PING_FAILURES);
+        assert!(!next_ping_failure_count(&mut failures));
+        assert_eq!(failures, MAX_REPORTED_PING_FAILURES + 1);
     }
 
     #[test]
