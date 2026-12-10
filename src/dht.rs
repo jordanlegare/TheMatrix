@@ -900,7 +900,8 @@ enum Command {
     AddBootstrap(String),
     AddCachedBootstrap(String),
     SetRelayOnlyMode { enabled: bool, completed: oneshot::Sender<Result<()>> },
-    RoomPeerUpdate(discovery::RoomPeerUpdate),    SetPeerBlocked { peer_id: String, blocked: bool, completed: oneshot::Sender<Result<()>> },
+    RoomPeerUpdate(discovery::RoomPeerUpdate),
+    SetPeerBlocked { peer_id: String, blocked: bool, completed: oneshot::Sender<Result<()>> },
     #[cfg(feature = "swarm-stress")]
     StressDisconnectPeer { peer_id: String, completed: oneshot::Sender<Result<()>> },
     #[cfg(feature = "swarm-stress")]
@@ -3596,6 +3597,9 @@ async fn run_node(
     let mut ping_failures_by_connection = HashMap::<(libp2p::PeerId, ConnectionId), u8>::new();
     let mut peer_connection_routes =
         HashMap::<libp2p::PeerId, HashMap<ConnectionId, (bool, u64)>>::new();
+    // Prevent a failed relay-circuit retry from recursively spawning another
+    // attempt on every OutgoingConnectionError event.
+    let mut relay_fallback_attempts = HashMap::<libp2p::PeerId, Instant>::new();
     let mut peer_cache_timer = tokio::time::interval(Duration::from_secs(1));
     peer_cache_timer.tick().await;
     // The retry policy itself applies exponential backoff per peer. Scan often
@@ -4064,6 +4068,12 @@ async fn run_node(
                     {
                         continue;
                     }
+                    if crate::config::relay_only_mode_enabled() {
+                        addresses = relay_circuit_transport_addresses(&addresses);
+                        if addresses.is_empty() {
+                            continue;
+                        }
+                    }
                     if peer_id == *swarm.local_peer_id()
                         || swarm.is_connected(&peer_id)
                         || dialing_peer_ids.contains(&peer_id)
@@ -4089,9 +4099,9 @@ async fn run_node(
                     let forced_route = stress_forced_peer_dial_addresses.contains_key(&peer_id);
                     #[cfg(not(feature = "swarm-stress"))]
                     let forced_route = false;
-                    let dial_opts = if forced_route {
-                        // A circuit-only regression fixture must not silently regain
-                        // direct addresses from a behaviour's address provider.
+                    let dial_opts = if forced_route || crate::config::relay_only_mode_enabled() {
+                        // Stress pins and production relay-only mode must not silently
+                        // regain direct addresses from behaviour address providers.
                         dial_builder.build()
                     } else {
                         dial_builder.extend_addresses_through_behaviour().build()
@@ -6348,7 +6358,61 @@ async fn run_node(
                             Err(error) => warn!(%error, address, "ignored invalid cached bootstrap address"),
                         }
                     }
-                                        Command::SetPeerBlocked { peer_id, blocked, completed } => {
+                                        Command::SetRelayOnlyMode { enabled, completed } => {
+                        if enabled {
+                            // Remove direct peer routes from Kademlia and the worker's
+                            // active dial cache. Keep direct addresses for upstream
+                            // relay servers in relay_addresses: Circuit Relay v2 still
+                            // needs that direct HOP control connection for reservations.
+                            let mut stale_direct_routes = Vec::new();
+                            for (peer_id, addresses) in &mut bootstrap_addresses {
+                                let direct = addresses.iter()
+                                    .filter(|address| !is_relay_circuit_address(address))
+                                    .cloned()
+                                    .collect::<Vec<_>>();
+                                stale_direct_routes.extend(direct.into_iter().map(|address| (*peer_id, address)));
+                                addresses.retain(is_relay_circuit_address);
+                            }
+                            for (peer_id, address) in stale_direct_routes {
+                                swarm.behaviour_mut().kademlia.remove_address(&peer_id, &address);
+                            }
+                            // Close established direct room-peer sessions immediately.
+                            // Selected upstream relay servers are exempt because the
+                            // relay client must maintain a direct control transport to HOP.
+                            let direct_connections = peer_connection_routes.iter()
+                                .filter(|(peer_id, _)| !relay_addresses.contains_key(peer_id))
+                                .flat_map(|(_, routes)| routes.iter()
+                                    .filter_map(|(connection_id, (relayed, _))| (!*relayed).then_some(*connection_id)))
+                                .collect::<Vec<_>>();
+                            for connection_id in direct_connections {
+                                let _ = swarm.close_connection(connection_id);
+                            }
+                        } else {
+                            // Restore verified, authorized signed/direct routes from
+                            // the durable peer directory when returning to direct-first.
+                            for record in peer_directory.records() {
+                                let Ok(peer_id) = record.peer_id.parse::<libp2p::PeerId>() else { continue; };
+                                if peer_directory.is_blocked(&record.peer_id)
+                                    || (!peer_directory.is_explicit_bootstrap(&record.peer_id)
+                                        && !active_room_peer_ids.contains(&peer_id))
+                                {
+                                    continue;
+                                }
+                                for address in &record.addresses {
+                                    let Ok((transport, address_peer_id)) = split_peer_address(address) else { continue; };
+                                    if address_peer_id != peer_id { continue; }
+                                    let known = bootstrap_addresses.entry(peer_id).or_default();
+                                    if !known.contains(&transport) {
+                                        known.push(transport.clone());
+                                        swarm.behaviour_mut().kademlia.add_address(&peer_id, transport);
+                                    }
+                                }
+                            }
+                        }
+                        info!(enabled, "updated live production Circuit Relay v2 routing policy");
+                        let _ = completed.send(Ok(()));
+                    }
+                    Command::SetPeerBlocked { peer_id, blocked, completed } => {
                         let result: Result<()> = async {
                             let peer_id = peer_id.parse::<libp2p::PeerId>()
                                 .context("invalid Peer ID in local trust command")?;
@@ -6781,6 +6845,18 @@ async fn run_node(
                         ..
                     } => {
                         dialing_peer_ids.remove(&peer_id);
+                        relay_fallback_attempts.remove(&peer_id);
+                        let peer_text = peer_id.to_string();
+                        let relay_server_candidate = peer_directory.supports_capability(&peer_text, "relay")
+                            || peer_directory.is_explicit_bootstrap(&peer_text);
+                        if crate::config::relay_only_mode_enabled()
+                            && !endpoint.is_relayed()
+                            && !relay_server_candidate
+                        {
+                            info!(%peer_id, ?connection_id, "closing direct peer connection because production relay-only mode is enabled");
+                            let _ = swarm.close_connection(connection_id);
+                            continue;
+                        }
                         if endpoint.is_relayed()
                             && let Some(relay_peer_id) =
                                 relay_peer_from_multiaddr(endpoint.get_remote_address())
@@ -6903,6 +6979,39 @@ async fn run_node(
                             peer_directory.mark_failed(&peer_id.to_string());
                         }
                         peer_directory_dirty = true;
+                        // A direct-first dial may fail because of NAT/firewall or
+                        // transport reachability even though this peer has a valid
+                        // signed circuit route. Start that relay retry immediately
+                        // rather than waiting for the periodic reconnect backoff.
+                        if !crate::config::relay_only_mode_enabled()
+                            && !swarm.is_connected(&peer_id)
+                            && relay_fallback_attempts.get(&peer_id)
+                                .is_none_or(|last| last.elapsed() >= Duration::from_secs(30))
+                        {
+                            let relay_routes = bootstrap_addresses.get(&peer_id)
+                                .map(|addresses| relay_circuit_transport_addresses(addresses))
+                                .unwrap_or_default();
+                            if !relay_routes.is_empty() {
+                                relay_fallback_attempts.insert(peer_id, Instant::now());
+                                let retry = libp2p::swarm::dial_opts::DialOpts::peer_id(peer_id)
+                                    .condition(libp2p::swarm::dial_opts::PeerCondition::Disconnected)
+                                    .addresses(relay_routes.clone())
+                                    .build();
+                                match swarm.dial(retry) {
+                                    Ok(_) => {
+                                        dialing_peer_ids.insert(peer_id);
+                                        if !bootstrap_ids.contains(&peer_id) { bootstrap_ids.push(peer_id); }
+                                        info!(%peer_id, relay_routes = relay_routes.len(), "direct-first dial failed; immediately retrying signed Circuit Relay v2 routes");
+                                    }
+                                    Err(relay_error) => tracing::warn!(
+                                        %peer_id,
+                                        %relay_error,
+                                        relay_routes = relay_routes.len(),
+                                        "immediate Circuit Relay v2 fallback dial could not be started"
+                                    ),
+                                }
+                            }
+                        }
                         #[cfg(feature = "swarm-stress")]
                         if let Some(addresses) = stress_forced_peer_dial_addresses.get(&peer_id) {
                             let forced_addresses = addresses.iter()
