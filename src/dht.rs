@@ -1875,6 +1875,25 @@ fn relay_circuit_transport_addresses(addresses: &[Multiaddr]) -> Vec<Multiaddr> 
     addresses.iter().filter(|address| is_relay_circuit_address(address)).cloned().collect()
 }
 
+/// A transport failure preserves the peer relationship, but an immediate circuit
+/// retry is only useful while the peer is authorized, disconnected, not already
+/// being dialed, and has at least one signed circuit route.
+fn should_start_immediate_relay_fallback(
+    direct_path_failed: bool,
+    peer_is_connected: bool,
+    peer_is_dialing: bool,
+    relay_fallback_is_pending: bool,
+    peer_is_authorized: bool,
+    has_signed_relay_route: bool,
+) -> bool {
+    direct_path_failed
+        && !peer_is_connected
+        && !peer_is_dialing
+        && !relay_fallback_is_pending
+        && peer_is_authorized
+        && has_signed_relay_route
+}
+
 #[cfg(test)]
 mod relay_circuit_route_tests {
     use super::*;
@@ -1895,6 +1914,40 @@ mod relay_circuit_route_tests {
     fn relay_only_route_filter_returns_empty_without_a_circuit_route() {
         let direct = "/ip4/127.0.0.1/tcp/4100".parse::<Multiaddr>().unwrap();
         assert!(relay_circuit_transport_addresses(&[direct]).is_empty());
+    }
+
+    #[test]
+    fn immediate_fallback_requires_a_disconnected_authorized_peer_and_a_signed_circuit() {
+        assert!(should_start_immediate_relay_fallback(
+            true, false, false, false, true, true,
+        ));
+        assert!(!should_start_immediate_relay_fallback(
+            true, true, false, false, true, true,
+        ));
+        assert!(!should_start_immediate_relay_fallback(
+            true, false, true, false, true, true,
+        ));
+        assert!(!should_start_immediate_relay_fallback(
+            true, false, false, false, false, true,
+        ));
+        assert!(!should_start_immediate_relay_fallback(
+            true, false, false, false, true, false,
+        ));
+        assert!(!should_start_immediate_relay_fallback(
+            false, false, false, false, true, true,
+        ));
+    }
+
+    #[test]
+    fn failed_relay_fallback_is_not_recursively_retried_from_its_own_error() {
+        assert!(!should_start_immediate_relay_fallback(
+            true, false, false, true, true, true,
+        ));
+        // Once the pending circuit dial fails, the next direct-path failure
+        // becomes eligible again; normal backoff handles a failed circuit dial.
+        assert!(should_start_immediate_relay_fallback(
+            true, false, false, false, true, true,
+        ));
     }
 }
 
@@ -3623,9 +3676,10 @@ async fn run_node(
     let mut ping_failures_by_connection = HashMap::<(libp2p::PeerId, ConnectionId), u8>::new();
     let mut peer_connection_routes =
         HashMap::<libp2p::PeerId, HashMap<ConnectionId, (bool, u64)>>::new();
-    // Prevent a failed relay-circuit retry from recursively spawning another
-    // attempt on every OutgoingConnectionError event.
-    let mut relay_fallback_attempts = HashMap::<libp2p::PeerId, Instant>::new();
+    // Track relay-only fallback dials while they are in flight. When one fails,
+    // its OutgoingConnectionError must not recursively launch the same fallback;
+    // the normal per-peer reconnect backoff will schedule the next attempt.
+    let mut relay_fallback_pending = HashSet::<libp2p::PeerId>::new();
     let mut peer_cache_timer = tokio::time::interval(Duration::from_secs(1));
     peer_cache_timer.tick().await;
     // The retry policy itself applies exponential backoff per peer. Scan often
@@ -4052,7 +4106,10 @@ async fn run_node(
                 }
             }
             _ = reconnect_timer.tick() => {
-                relay_fallback_attempts.retain(|_, last| last.elapsed() < Duration::from_secs(30));
+                // A peer withdrawal or cancelled dial can clear the in-flight
+                // dial without a matching completion event. Keep this guard bounded
+                // to Peer IDs that are still actively being dialed.
+                relay_fallback_pending.retain(|peer_id| dialing_peer_ids.contains(peer_id));
                 let connected_room_peers = swarm.connected_peers()
                     .filter(|peer| peer_directory.is_room_trusted(&peer.to_string()))
                     .count();
@@ -6875,7 +6932,10 @@ async fn run_node(
                         ..
                     } => {
                         dialing_peer_ids.remove(&peer_id);
-                        relay_fallback_attempts.remove(&peer_id);
+                        // Any successful connection completes an outstanding
+                        // relay fallback attempt, whether the connection arrived
+                        // through a circuit or another concurrently completed path.
+                        relay_fallback_pending.remove(&peer_id);
                         let peer_text = peer_id.to_string();
                         let relay_server_candidate = peer_directory.supports_capability(&peer_text, "relay")
                             || peer_directory.is_explicit_bootstrap(&peer_text);
@@ -6980,6 +7040,11 @@ async fn run_node(
                     }
                     libp2p::swarm::SwarmEvent::OutgoingConnectionError { peer_id: Some(peer_id), connection_id, error, .. } => {
                         dialing_peer_ids.remove(&peer_id);
+                        // Consume the marker before deciding whether to fall back.
+                        // If this was the circuit attempt itself, do not recursively
+                        // start another circuit dial; let bounded reconnect backoff
+                        // retry it after the current attempt has conclusively failed.
+                        let failed_relay_fallback = relay_fallback_pending.remove(&peer_id);
                         // A room transition can mark an in-flight probe as
                         // intentionally completed before its dial fails. Consume
                         // that marker here because no ConnectionClosed event follows.
@@ -7013,35 +7078,36 @@ async fn run_node(
                         // transport reachability even though this peer has a valid
                         // signed circuit route. Start that relay retry immediately
                         // rather than waiting for the periodic reconnect backoff.
+                        let relay_routes = bootstrap_addresses.get(&peer_id)
+                            .map(|addresses| relay_circuit_transport_addresses(addresses))
+                            .unwrap_or_default();
                         if !crate::config::relay_only_mode_enabled()
-                            && !swarm.is_connected(&peer_id)
-                            && !dialing_peer_ids.contains(&peer_id)
-                            && relay_fallback_attempts.get(&peer_id)
-                                .is_none_or(|last| last.elapsed() >= Duration::from_secs(30))
+                            && should_start_immediate_relay_fallback(
+                                true,
+                                swarm.is_connected(&peer_id),
+                                dialing_peer_ids.contains(&peer_id),
+                                failed_relay_fallback,
+                                !relay_routes.is_empty(),
+                            )
                         {
-                            let relay_routes = bootstrap_addresses.get(&peer_id)
-                                .map(|addresses| relay_circuit_transport_addresses(addresses))
-                                .unwrap_or_default();
-                            if !relay_routes.is_empty() {
-                                relay_fallback_attempts.insert(peer_id, Instant::now());
-                                let retry = libp2p::swarm::dial_opts::DialOpts::peer_id(peer_id)
-                                    .condition(libp2p::swarm::dial_opts::PeerCondition::Disconnected)
-                                    .addresses(relay_routes.clone())
-                                    .build();
-                                match swarm.dial(retry) {
-                                    Ok(_) => {
-                                        dialing_peer_ids.insert(peer_id);
-                                        peer_directory.mark_dialing(&peer_id.to_string(), unix_time());
-                                        if !bootstrap_ids.contains(&peer_id) { bootstrap_ids.push(peer_id); }
-                                        info!(%peer_id, relay_routes = relay_routes.len(), "direct-first dial failed; immediately retrying signed Circuit Relay v2 routes");
-                                    }
-                                    Err(relay_error) => tracing::warn!(
-                                        %peer_id,
-                                        %relay_error,
-                                        relay_routes = relay_routes.len(),
-                                        "immediate Circuit Relay v2 fallback dial could not be started"
-                                    ),
+                            let retry = libp2p::swarm::dial_opts::DialOpts::peer_id(peer_id)
+                                .condition(libp2p::swarm::dial_opts::PeerCondition::Disconnected)
+                                .addresses(relay_routes.clone())
+                                .build();
+                            match swarm.dial(retry) {
+                                Ok(_) => {
+                                    relay_fallback_pending.insert(peer_id);
+                                    dialing_peer_ids.insert(peer_id);
+                                    peer_directory.mark_dialing(&peer_id.to_string(), unix_time());
+                                    if !bootstrap_ids.contains(&peer_id) { bootstrap_ids.push(peer_id); }
+                                    info!(%peer_id, relay_routes = relay_routes.len(), "direct-first dial failed; immediately retrying signed Circuit Relay v2 routes");
                                 }
+                                Err(relay_error) => tracing::warn!(
+                                    %peer_id,
+                                    %relay_error,
+                                    relay_routes = relay_routes.len(),
+                                    "immediate Circuit Relay v2 fallback dial could not be started"
+                                ),
                             }
                         }
                         #[cfg(feature = "swarm-stress")]
@@ -7166,33 +7232,33 @@ async fn run_node(
                             // A live direct session can fail after initial setup (for
                             // example, a NAT mapping expires). Try the stored signed
                             // circuit route immediately instead of waiting for backoff.
-                            if !endpoint.is_relayed()
-                                && !swarm.is_connected(&peer_id)
-                                && !dialing_peer_ids.contains(&peer_id)
-                                && peer_is_allowed_in_active_overlay(
-                                    &peer_id, matrix.is_some(), &active_room_peer_ids, &peer_directory,
-                                )
-                                && relay_fallback_attempts.get(&peer_id)
-                                    .is_none_or(|last| last.elapsed() >= Duration::from_secs(30))
-                            {
-                                let relay_routes = bootstrap_addresses.get(&peer_id)
-                                    .map(|addresses| relay_circuit_transport_addresses(addresses))
-                                    .unwrap_or_default();
-                                if !relay_routes.is_empty() {
-                                    relay_fallback_attempts.insert(peer_id, Instant::now());
-                                    let retry = libp2p::swarm::dial_opts::DialOpts::peer_id(peer_id)
-                                        .condition(libp2p::swarm::dial_opts::PeerCondition::Disconnected)
-                                        .addresses(relay_routes.clone())
-                                        .build();
-                                    match swarm.dial(retry) {
-                                        Ok(_) => {
-                                            dialing_peer_ids.insert(peer_id);
-                                            peer_directory.mark_dialing(&peer_id.to_string(), unix_time());
-                                            if !bootstrap_ids.contains(&peer_id) { bootstrap_ids.push(peer_id); }
-                                            info!(%peer_id, relay_routes = relay_routes.len(), "direct P2P session closed; immediately retrying signed Circuit Relay v2 routes");
-                                        }
-                                        Err(error) => tracing::warn!(%peer_id, %error, "immediate relay fallback after direct session loss could not be started"),
+                            let relay_routes = bootstrap_addresses.get(&peer_id)
+                                .map(|addresses| relay_circuit_transport_addresses(addresses))
+                                .unwrap_or_default();
+                            let remains_authorized = peer_is_allowed_in_active_overlay(
+                                &peer_id, matrix.is_some(), &active_room_peer_ids, &peer_directory,
+                            );
+                            if should_start_immediate_relay_fallback(
+                                !endpoint.is_relayed(),
+                                swarm.is_connected(&peer_id),
+                                dialing_peer_ids.contains(&peer_id),
+                                relay_fallback_pending.contains(&peer_id),
+                                remains_authorized,
+                                !relay_routes.is_empty(),
+                            ) {
+                                let retry = libp2p::swarm::dial_opts::DialOpts::peer_id(peer_id)
+                                    .condition(libp2p::swarm::dial_opts::PeerCondition::Disconnected)
+                                    .addresses(relay_routes.clone())
+                                    .build();
+                                match swarm.dial(retry) {
+                                    Ok(_) => {
+                                        relay_fallback_pending.insert(peer_id);
+                                        dialing_peer_ids.insert(peer_id);
+                                        peer_directory.mark_dialing(&peer_id.to_string(), unix_time());
+                                        if !bootstrap_ids.contains(&peer_id) { bootstrap_ids.push(peer_id); }
+                                        info!(%peer_id, relay_routes = relay_routes.len(), "direct P2P session closed; immediately retrying signed Circuit Relay v2 routes");
                                     }
+                                    Err(error) => tracing::warn!(%peer_id, %error, "immediate relay fallback after direct session loss could not be started"),
                                 }
                             }
                             let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
