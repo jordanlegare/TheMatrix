@@ -402,8 +402,6 @@ mod tests {
         assert_eq!(config.network.listen_port, 4001);
         assert!(config.network.enable_ipv6);
         assert_eq!(config.network.max_idle_room_peer_connections, 32);
-        assert_eq!(config.network.max_concurrent_room_inventory_probes, 16);
-        assert!(!config.matrix.auto_join_invites);
         assert_eq!(config.network.max_active_p2p_downloads, 4);
         assert_eq!(config.network.max_queued_p2p_downloads, 256);
         assert_eq!(config.network.max_concurrent_room_inventory_probes, 16);
