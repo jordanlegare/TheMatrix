@@ -33,6 +33,14 @@ Offline startup cannot discover new room members, receive new Matrix file offers
 
 Disconnected peers are retried with bounded exponential backoff (starting at five seconds and capped at five minutes), plus deterministic per-peer jitter. A successful dial is temporarily marked in-flight to prevent repeated dials on every retry tick. Outgoing dial errors and final connection closures update the retry schedule.
 
+### Direct-first failover and relay-only routing
+
+With `relay.only_mode = false` (the default), a failed direct dial or loss of the final established direct session triggers an immediate second dial using the peer's known signed Circuit Relay v2 routes. The peer's room authorization and directory record are retained; only its transport path changes. This fast path is attempted only while the peer remains authorized, disconnected, and has at least one signed circuit route. It does not manufacture a route or assume that an unaccepted/expired reservation can carry a circuit.
+
+A circuit fallback is tracked while its dial is in flight. If that circuit attempt itself fails, TheMatrix does not recursively launch another identical dial from the resulting error event; the peer returns to the normal bounded reconnect/backoff schedule. This avoids a tight retry loop while preserving the next recovery attempt.
+
+With `relay.only_mode = true`, ordinary room-peer dials are filtered to signed circuit addresses, and existing direct room-peer sessions are closed so the worker can reconnect over an available circuit. Direct connections to known upstream relay servers remain allowed as Relay v2 HOP control connections used to establish and maintain reservations. Switching this setting from the Iced Network panel applies to the running worker and persists to the executable-adjacent `config.toml` without restarting TheMatrix. A peer with no valid signed circuit route remains disconnected until a route becomes available.
+
 The swarm retains connections for admitted peers while their authorization remains valid. Its idle timeout is set to one year as a safety ceiling; room switches, membership withdrawals, announcement lease expiry, and local blocks explicitly revoke and close those connections rather than relying on idle expiry.
 
 The libp2p application-level ping protocol (/ipfs/ping/1.0.0, not ICMP) sends a health check every 15 seconds and waits up to 20 seconds for a response. Two consecutive reported ping failures close the affected connection, after which the existing bounded reconnect schedule attempts recovery. The ping handler suppresses its first consecutive failure event, so the application threshold allows more than one missed exchange before closing. Older peers that do not implement the ping protocol are reported as **ping unsupported** but are not disconnected solely for that reason; transport-level close events still update the UI and reconnect schedule.

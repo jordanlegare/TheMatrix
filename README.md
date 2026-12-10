@@ -12,7 +12,7 @@
 
 The [GitHub Releases page](https://github.com/jordanlegare/TheMatrix/releases) provides native x86-64 Linux and Windows packages. The v1.0.2 release workflow builds `thematrix-1.0.2-linux-x86_64.tar.gz` and `thematrix-1.0.2-windows-x86_64.zip`, includes the README, changelog, license, and platform documentation in each archive, and publishes `SHA256SUMS.txt` for verification. Pull requests build both platform packages for validation; merging the versioned change to `main` publishes the GitHub Release. Build from source using the steps below if you prefer.
 
-TheMatrix is a file-sharing application built around **end-to-end encrypted Matrix rooms** and **peer-to-peer (P2P) file transfers**. Matrix provides the account, encrypted room, chat, and membership context. libp2p carries encrypted file chunks between peers over direct connections when possible and Circuit Relay routes when direct connectivity is unavailable.
+TheMatrix is a file-sharing application built around **end-to-end encrypted Matrix rooms** and **peer-to-peer (P2P) file transfers**. Matrix provides the account, encrypted room, chat, and membership context. libp2p carries encrypted file chunks between peers over direct connections by default, immediately retries known signed Circuit Relay v2 paths when an outbound connection fails, and supports an operator-selectable relay-only routing policy.
 
 Use the Iced desktop application for a graphical workspace, or start the Ratatui terminal interface with `--tui`. Both modes use the same account session, selected room, peer identity, transfer engine, and local configuration.
 
@@ -187,6 +187,7 @@ The main settings are:
 | `network` | `peer_directory_save_interval_secs` | `2` | Coalescing interval for non-critical peer-cache writes |
 | `matrix` | `auto_join_invites` | `false` | Automatically join invitations; false leaves them pending for manual review |
 | `relay` | `server_enabled` | `false` | Whether this device offers Circuit Relay v2 service in Matrix-connected sessions |
+| `relay` | `only_mode` | `false` | Direct-first by default; true restricts room-peer routes to signed Circuit Relay v2 circuits |
 | `relay` | `offline_server_enabled` | `true` | Whether offline P2P starts a local Circuit Relay v2 server automatically |
 | `relay` | `require_room_members` | `true` | Require cached selected-room trust or explicit bootstrap trust when restoring the offline relay allow-list |
 | `relay` | `max_reservations` | `128` | Total relay reservations |
@@ -200,7 +201,7 @@ The main settings are:
 | `relay` | `max_announced_relays` | `3` | Upstream relay routes published in the signed room announcement |
 | `relay` | `circuits_per_minute` | `30` | Additional circuit-rate guard per peer per minute (libp2p also applies its built-in limits) |
 
-The generated `config.toml` is the authoritative reference for accepted values and inline operational notes. Changes take effect after restart; values are validated at startup, and unknown keys are rejected. Room-peer inventory and relay-directory discovery use oldest-first scheduling so recently serviced peers do not continually starve older peers when a room exceeds one bounded batch. Non-critical peer-cache mutations are coalesced into periodic snapshots; room-scope and trust/block changes are still persisted immediately. Increasing concurrency or relay limits consumes sockets, CPU, memory, disk I/O, or bandwidth, so tune them against the hardware and network you operate.
+The generated `config.toml` is the authoritative reference for accepted values and inline operational notes. Startup settings take effect after restart; values are validated at startup, and unknown keys are rejected. The live `[relay].only_mode` switch is the exception: changing it in the Iced Network panel immediately updates the running P2P worker and persists the value beside the executable. It defaults to `false`. Room-peer inventory and relay-directory discovery use oldest-first scheduling so recently serviced peers do not continually starve older peers when a room exceeds one bounded batch. Non-critical peer-cache mutations are coalesced into periodic snapshots; room-scope and trust/block changes are still persisted immediately. Increasing concurrency or relay limits consumes sockets, CPU, memory, disk I/O, or bandwidth, so tune them against the hardware and network you operate.
 
 Matrix-connected relay serving is off by default (`server_enabled = false`). Offline relay capacity is pre-armed by default so a running P2P worker can switch modes without rebuilding its Swarm; the runtime admission gate prevents it from accepting relay reservations or circuits in Matrix mode unless `server_enabled = true`. `max_client_reservations` controls how many upstream relay reservations this client maintains, while `max_announced_relays` limits how many accepted relay routes it publishes in its signed room announcement. `require_room_members` is not an open-relay switch: cached selected-room membership and explicit local bootstrap trust remain subject to the overlay's authorization rules, and local blocks always take precedence. Offline membership remains usable beyond its signed announcement lease because departures cannot be observed until Matrix reconnects. Relay-client behavior remains available even when this device does not serve as a relay.
 
@@ -227,6 +228,14 @@ V4 manifests support up to 256 recipient devices, with a bounded 1 MiB Matrix pa
 This is a post-quantum **file-key establishment** upgrade, not a complete post-quantum application migration. The existing Ed25519 peer-identity signature authenticates the announced public keys; ML-DSA signatures are not included in this stage. Matrix room E2EE and the libp2p Noise transport handshake are unchanged, so chat encryption and connection handshakes are not post-quantum as a result of protocol v4. The per-device ML-KEM decapsulation key is persistent local key material stored in the application data directory with restrictive Unix file permissions; this stage does not implement prekey rotation or post-compromise forward secrecy.
 
 The RustCrypto `ml-kem` crate implements the FIPS 203 algorithm, but it has not received an independent security audit. Using it does not make TheMatrix a FIPS 140-3 validated cryptographic module. PR A has not received an independent protocol or implementation audit.
+
+## Circuit Relay routing modes
+
+The default `[relay].only_mode = false` keeps direct TCP/QUIC as the preferred transport. When an outbound peer dial fails and the peer has a verified signed Circuit Relay v2 address, the worker immediately starts a relay-circuit dial instead of waiting for the next normal reconnect interval. Normal direct-first mode continues to allow DCUtR to upgrade relay connections when a direct path becomes available.
+
+Enable **Relay-only mode** in the Iced Network panel, or set `[relay].only_mode = true` in the executable-adjacent `config.toml`. The panel applies the change to the running worker and persists the setting back to the file. With relay-only mode enabled, ordinary room-peer dials, Identify-learned routes, reconnect attempts, and live seed-inventory probes use only signed Circuit Relay v2 circuit addresses. Direct peer connections are closed unless the peer is an upstream relay server needed to establish or maintain a reservation: Circuit Relay v2 clients must still connect directly to the relay server's HOP endpoint before the end-to-end circuit can carry peer traffic. This relay-server control transport is the intentional direct-connection exception.
+
+Relay-only routing is independent of `[relay].server_enabled`. The latter controls whether this installation serves other peers; `only_mode` controls how this installation reaches room peers. Relay-only mode cannot connect to a peer that has no usable signed circuit route and is not itself an available upstream relay server.
 
 ## Distributed relay directory API
 

@@ -2,13 +2,17 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::PathBuf,
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 static APP_CONFIG: OnceLock<AppConfig> = OnceLock::new();
+static RELAY_ONLY_MODE: AtomicBool = AtomicBool::new(false);
 
 /// Complete, immutable runtime configuration loaded before the UI starts.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -98,6 +102,10 @@ pub struct RelayConfig {
     /// Enable this installation's Circuit Relay v2 server for Matrix-connected P2P.
     /// Relay-client behavior remains enabled for ordinary clients when this is false.
     pub server_enabled: bool,
+    /// Restrict outbound room-peer routing to signed Circuit Relay v2 routes.
+    /// Direct connections remain preferred when false; relay-server transports
+    /// remain direct because clients must reach a relay to reserve and use circuits.
+    pub only_mode: bool,
     /// Pre-arm Circuit Relay v2 capacity so a running Matrix P2P worker can
     /// switch offline without rebuilding its Swarm or dropping peer connections.
     /// Runtime admission remains disabled during Matrix sessions unless
@@ -139,6 +147,7 @@ impl Default for RelayConfig {
     fn default() -> Self {
         Self {
             server_enabled: false,
+            only_mode: false,
             offline_server_enabled: true,
             require_room_members: true,
             max_reservations: 128,
@@ -163,7 +172,9 @@ const DEFAULT_CONFIG_TOML: &str = r#"# TheMatrix runtime configuration
 # It is the authoritative source for runtime settings; environment variables such
 # as THEMATRIX_LISTEN_PORT and RUST_LOG are no longer read by the desktop app.
 #
-# Edit values in this file and restart TheMatrix for changes to take effect.
+# Edit startup values in this file and restart TheMatrix for changes to take effect.
+# relay.only_mode can also be changed live from the Iced Network panel; that
+# control persists the selected value back into this file immediately.
 # Values omitted from an older config file use the defaults documented below.
 # Unknown keys, invalid TOML, invalid values, and invalid logging filters are
 # reported at startup; the program does not silently overwrite a broken config.
@@ -241,6 +252,13 @@ peer_directory_save_interval_secs = 2
 # Relay-client behavior remains available while this is false, so this device
 # can still reserve and use another peer's relay.
 server_enabled = false
+
+# Force room-peer connections through signed Circuit Relay v2 routes only.
+# false (default) keeps direct TCP/QUIC first and tries known relay circuits if
+# a direct dial fails. true restricts room-peer routes to circuits; this device
+# still uses direct transport to connect to upstream relay servers for reservations.
+# The Iced Network panel can change this live and saves the value here.
+only_mode = false
 
 # Pre-arm bounded Circuit Relay v2 capacity for a Matrix -> offline transition.
 # Defaults to true so an already running P2P worker can become an offline relay
@@ -431,8 +449,65 @@ pub fn config_path() -> Result<PathBuf> {
 /// Install the startup-loaded configuration. This is intentionally write-once:
 /// all runtime subsystems observe the same immutable configuration snapshot.
 pub fn install(config: AppConfig) -> Result<()> {
+    let relay_only_mode = config.relay.only_mode;
     APP_CONFIG.set(config)
-        .map_err(|_| anyhow::anyhow!("TheMatrix runtime configuration was already initialized"))
+        .map_err(|_| anyhow::anyhow!("TheMatrix runtime configuration was already initialized"))?;
+    RELAY_ONLY_MODE.store(relay_only_mode, Ordering::Release);
+    Ok(())
+}
+
+/// Current live relay-only routing policy. The Iced Network panel can change
+/// this atomic switch without restarting the libp2p worker.
+pub fn relay_only_mode_enabled() -> bool {
+    RELAY_ONLY_MODE.load(Ordering::Acquire)
+}
+
+/// Persist the live relay-only selection beside the executable and then publish
+/// it to the networking worker. A failed write leaves the previous policy active.
+pub fn set_relay_only_mode(enabled: bool) -> Result<()> {
+    let path = config_path()?;
+    let source = fs::read_to_string(&path)
+        .with_context(|| format!("could not read configuration at {}", path.display()))?;
+    let updated = upsert_relay_only_mode(&source, enabled);
+    let mut file = OpenOptions::new().write(true).truncate(true).open(&path)
+        .with_context(|| format!("could not open configuration at {} for updating", path.display()))?;
+    file.write_all(updated.as_bytes())
+        .and_then(|()| file.sync_all())
+        .with_context(|| format!("could not persist relay.only_mode in {}", path.display()))?;
+    RELAY_ONLY_MODE.store(enabled, Ordering::Release);
+    Ok(())
+}
+
+fn upsert_relay_only_mode(source: &str, enabled: bool) -> String {
+    let mut lines = source.lines().map(str::to_owned).collect::<Vec<_>>();
+    let value = format!("only_mode = {enabled}");
+    if let Some(section_start) = lines.iter().position(|line| line.trim() == "[relay]") {
+        let section_end = lines.iter().enumerate().skip(section_start + 1)
+            .find_map(|(index, line)| {
+                let trimmed = line.trim();
+                (trimmed.starts_with('[') && trimmed.ends_with(']')).then_some(index)
+            })
+            .unwrap_or(lines.len());
+        if let Some(existing) = (section_start + 1..section_end).find(|index| {
+            lines[*index].trim_start().strip_prefix("only_mode")
+                .is_some_and(|rest| rest.trim_start().starts_with('='))
+        }) {
+            lines[existing] = value;
+        } else {
+            lines.insert(section_start + 1, value);
+        }
+    } else {
+        if !lines.is_empty() && !lines.last().is_some_and(|line| line.is_empty()) {
+            lines.push(String::new());
+        }
+        lines.push("[relay]".to_owned());
+        lines.push(value);
+    }
+    let mut updated = lines.join("\n");
+    if source.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated
 }
 
 /// Get the process configuration. Unit tests and the process-test worker use
@@ -463,6 +538,7 @@ mod tests {
         assert_eq!(config.network.peer_directory_save_interval_secs, 2);
         assert!(!config.matrix.auto_join_invites);
         assert!(!config.relay.server_enabled);
+        assert!(!config.relay.only_mode);
         assert!(config.relay.offline_server_enabled);
         assert_eq!(config.relay.max_reservations, 128);
         assert_eq!(config.relay.max_circuits, 32);
@@ -484,9 +560,28 @@ mod tests {
         assert_eq!(config.network.max_reconnect_peers_per_tick, 32);
         assert_eq!(config.network.max_pending_relay_directory_requests, 32);
         assert_eq!(config.relay.max_circuits, 32);
+        assert!(!config.relay.only_mode);
         assert!(config.relay.offline_server_enabled);
         assert_eq!(config.relay.max_client_reservations, 4);
         assert_eq!(config.relay.max_announced_relays, 3);
+    }
+
+    #[test]
+    fn relay_only_config_update_preserves_other_settings_and_inserts_missing_key() {
+        let original = "[logging]\nfilter = \"debug\"\n\n[relay]\nserver_enabled = false\n[network]\nlisten_port = 4001\n";
+        let enabled = upsert_relay_only_mode(original, true);
+        assert!(enabled.contains("[relay]\nonly_mode = true\nserver_enabled = false"));
+        assert!(enabled.contains("[network]\nlisten_port = 4001"));
+        let disabled = upsert_relay_only_mode(&enabled, false);
+        assert_eq!(disabled.matches("only_mode = false").count(), 1);
+        assert!(!disabled.contains("only_mode = true"));
+        assert!(disabled.contains("filter = \"debug\""));
+    }
+
+    #[test]
+    fn relay_only_config_update_appends_missing_relay_section() {
+        let updated = upsert_relay_only_mode("[network]\nlisten_port = 4001\n", true);
+        assert!(updated.ends_with("[relay]\nonly_mode = true\n"));
     }
 
     #[test]
