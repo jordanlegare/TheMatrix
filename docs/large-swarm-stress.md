@@ -18,7 +18,7 @@ THEMATRIX_STRESS_REPORT=./thematrix-stress-run/milestones.md \
 cargo run --release --no-default-features --features swarm-stress -- --swarm-stress
 ~~~
 
-The executable runs the four scale milestones in this exact order: **10, 100, 1,000, 10,000**. It prints a PASS line after each completed milestone, including graph edges and degree, number of directory records/tombstones and pages, serialized response bytes, elapsed time, records per second, resident/high-water memory, open file descriptors, and CPU ticks consumed. It stops if a milestone fails. Once 10,000 passes, it runs the separate live libp2p validation; after that succeeds it writes the final Markdown report and CSV and exits. It does not keep running indefinitely.
+The executable runs the scale milestones in this exact order: **10, 100, 1,000, 10,000**. It prints a PASS line after each completed milestone, including graph edges and degree, number of directory records/tombstones and pages, serialized response bytes, elapsed time, records per second, resident/high-water memory, open file descriptors, and CPU ticks consumed. At the 10-peer tier it also runs a separate live libp2p validation: actual signed peer snapshots, inventory enumeration, encrypted download, and identity-preserving restart. It then continues with 100, 1,000 and 10,000 virtual peers. It stops if a stage fails. Immediately after the 10,000 tier passes, it writes the final Markdown report and CSV and exits. It does not keep running indefinitely.
 
 Default outputs are:
 - Human report: ./thematrix-stress-run/milestones.md
@@ -40,7 +40,7 @@ The synthetic signed-announcement strings intentionally stress storage and seria
 
 ## Separate live libp2p validation
 
-After the 10,000 virtual-member stage succeeds, the harness starts a configurable number of actual production DHT workers (10 by default; 2–256). Each worker has its own persistent identity, peer directory, data/download directories, and listener port. The harness:
+Immediately after the 10-peer virtual-member stage, the harness starts a configurable number of actual production DHT workers (10 by default; 2–256), then resumes the 100, 1,000 and 10,000 virtual-member tiers. Each worker has its own persistent identity, peer directory, data/download directories, and listener port. The harness:
 
 - creates and verifies real peer-originated signed discovery announcements;
 - applies room-scoped neighbor snapshots through the same DHT update path used by Matrix sync;
