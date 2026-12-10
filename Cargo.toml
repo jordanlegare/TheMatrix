@@ -14,11 +14,6 @@ process-test = []
 # Manual, opt-in overnight swarm/load harness. Never enabled by normal CI or release builds.
 swarm-stress = []
 
-[[test]]
-name = "large_swarm_stress"
-path = "tests/large_swarm_stress.rs"
-required-features = ["process-test", "swarm-stress"]
-
 [dependencies]
 aes-gcm = "0.10"
 anyhow = "1"
