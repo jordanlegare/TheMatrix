@@ -861,6 +861,12 @@ impl DhtHandle {
             .context("DHT worker is not running while refreshing the room seed inventory")
     }
 
+    /// Return a terminal worker error to the loopback-only stress harness.
+    #[cfg(feature = "swarm-stress")]
+    pub fn worker_error(&self) -> Option<String> {
+        self.errors.borrow().clone()
+    }
+
     pub fn is_connected_to_network(&self) -> bool {
         *self.network_available.borrow()
     }
@@ -1001,6 +1007,7 @@ pub async fn start(
         downloads_dir,
         false,
         relay_server_enabled,
+        false,
     ).await
 }
 
@@ -1014,6 +1021,19 @@ pub async fn start_offline(
 ) -> Result<DhtHandle> {
     let downloads_dir = crate::download_store::default_downloads_dir(&data_dir);
     start_offline_with_downloads_dir(listen_port, data_dir, downloads_dir, relay_server_enabled).await
+}
+
+/// Start an offline worker for the loopback-only stress harness.
+///
+/// External IP discovery and UPnP setup are intentionally disabled: these
+/// nodes advertise explicit loopback addresses and do not need gateway setup.
+#[cfg(feature = "swarm-stress")]
+pub(crate) async fn start_stress_offline_with_downloads_dir(
+    listen_port: u16,
+    data_dir: PathBuf,
+    downloads_dir: PathBuf,
+) -> Result<DhtHandle> {
+    start_worker(listen_port, None, data_dir, downloads_dir, false, false, true).await
 }
 
 /// Start the offline worker with an explicit download destination.
@@ -1030,6 +1050,7 @@ pub async fn start_offline_with_downloads_dir(
         downloads_dir,
         false,
         relay_server_enabled,
+        false,
     ).await
 }
 
@@ -1040,6 +1061,7 @@ async fn start_worker(
     downloads_dir: PathBuf,
     offline_auto_download: bool,
     relay_server_enabled: bool,
+    skip_external_network_setup: bool,
 ) -> Result<DhtHandle> {
     if listen_port == 0 {
         bail!("DHT listen port must be between 1 and 65535");
@@ -1108,6 +1130,7 @@ async fn start_worker(
             data_dir,
             downloads_dir,
             offline_auto_download,
+            skip_external_network_setup,
             rx,
             WorkerChannels {
                 relay_server_enabled: worker_relay_server_enabled_state,
@@ -2568,12 +2591,16 @@ fn relay_server_config(
     config
 }
 
+// The worker owns several independent channels and state domains; keeping
+// the listener-only startup toggle explicit avoids mixing it into production config.
+#[allow(clippy::too_many_arguments)]
 async fn run_node(
     listen_port: u16,
     mut matrix: Option<MatrixController>,
     data_dir: PathBuf,
     downloads_dir: PathBuf,
     offline_auto_download: bool,
+    skip_external_network_setup: bool,
     mut commands: mpsc::Receiver<Command>,
     channels: WorkerChannels,
 ) -> Result<()> {
@@ -2693,7 +2720,7 @@ async fn run_node(
         #[cfg(not(test))]
         { false }
     };
-    let candidate_address = if skip_external_lookup {
+    let candidate_address = if skip_external_network_setup || skip_external_lookup {
         None
     } else {
         match discover_external_address(listen_port).await {
@@ -3095,7 +3122,11 @@ async fn run_node(
         }
     }
 
-    let mut upnp_mappings = discover_upnp_port_mappings(listen_port, &download_updates, true).await;
+    let mut upnp_mappings = if skip_external_network_setup {
+        None
+    } else {
+        discover_upnp_port_mappings(listen_port, &download_updates, true).await
+    };
     let mut upnp_timer = tokio::time::interval(UPNP_RETRY_INTERVAL);
     upnp_timer.tick().await;
     let mut last_upnp_renewal = tokio::time::Instant::now();
@@ -3581,7 +3612,7 @@ async fn run_node(
                     Err(error) => warn!(%error, "could not refresh the signed Matrix peer announcement"),
                 }
             }
-            _ = upnp_timer.tick() => {
+            _ = upnp_timer.tick(), if !skip_external_network_setup => {
                 if let Some(mappings) = upnp_mappings.as_mut() {
                     let mapping_missing = mappings.tcp == UpnpMappingState::Missing
                         || mappings.udp == UpnpMappingState::Missing;
@@ -11884,7 +11915,7 @@ mod tests {
     ) -> Result<DhtHandle> {
         TEST_ASSUME_PUBLIC_NETWORK.store(true, std::sync::atomic::Ordering::Relaxed);
         TEST_SKIP_EXTERNAL_IP_LOOKUP.store(true, std::sync::atomic::Ordering::Relaxed);
-        start_worker(listen_port, None, data_dir, downloads_dir, false, false).await
+        start_worker(listen_port, None, data_dir, downloads_dir, false, false, false).await
     }
 
     fn available_test_port() -> u16 {

@@ -36,6 +36,8 @@ use crate::{
 const SCALE_MILESTONES: [usize; 4] = [10, 100, 1_000, 10_000];
 const STRESS_ROOM_ID: &str = "!thematrix-large-swarm-stress:example.org";
 const SYNTHETIC_TOMBSTONE_RATIO: usize = 10;
+const LIVE_NODE_START_BATCH_SIZE: usize = 8;
+const LIVE_NODE_LISTENER_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Clone)]
 struct NodeSpec {
@@ -409,8 +411,8 @@ fn free_tcp_port() -> Result<u16> {
 async fn start_node(spec: NodeSpec) -> Result<StressNode> {
     fs::create_dir_all(&spec.data_dir)?;
     fs::create_dir_all(&spec.downloads_dir)?;
-    let handle = dht::start_offline_with_downloads_dir(
-        spec.port, spec.data_dir.clone(), spec.downloads_dir.clone(), false,
+    let handle = dht::start_stress_offline_with_downloads_dir(
+        spec.port, spec.data_dir.clone(), spec.downloads_dir.clone(),
     ).await.with_context(|| format!("start live stress node {}", spec.index))?;
     let peer_id = handle.local_peer_id().to_owned();
     let address = if spec.transport == "quic" {
@@ -428,21 +430,43 @@ async fn start_node(spec: NodeSpec) -> Result<StressNode> {
     })
 }
 
+fn missing_listener_indexes(readiness: &[(usize, bool)]) -> Vec<usize> {
+    readiness.iter().filter_map(|(index, ready)| (!ready).then_some(*index)).collect()
+}
+
 async fn wait_for_listeners(nodes: &[StressNode]) -> Result<()> {
-    timeout(Duration::from_secs(45), async {
-        loop {
-            let mut ready = true;
-            for node in nodes {
-                if tokio::net::TcpStream::connect(("127.0.0.1", node.port)).await.is_err() {
-                    ready = false;
-                    break;
-                }
+    let deadline = Instant::now() + LIVE_NODE_LISTENER_TIMEOUT;
+    loop {
+        let probes = join_all(nodes.iter().map(|node| async move {
+            (node.index, tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::net::TcpStream::connect(("127.0.0.1", node.port)),
+            ).await.is_ok_and(|result| result.is_ok()))
+        })).await;
+        let missing = missing_listener_indexes(&probes);
+
+        for node in nodes {
+            if let Some(error) = node.handle.worker_error() {
+                bail!(
+                    "live stress node {} worker stopped before its TCP listener became ready: {}",
+                    node.index,
+                    error,
+                );
             }
-            if ready { return; }
-            sleep(Duration::from_millis(250)).await;
         }
-    }).await.context("timed out waiting for live stress-node TCP listeners")?;
-    Ok(())
+
+        if missing.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "timed out waiting {:?} for live stress-node TCP listeners; still unavailable: {:?}",
+                LIVE_NODE_LISTENER_TIMEOUT,
+                missing,
+            );
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
 }
 
 fn live_topology(count: usize, fanout: usize) -> Vec<HashSet<usize>> {
@@ -587,13 +611,41 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
     }).collect::<Result<Vec<_>>>()?;
 
     let mut nodes = Vec::with_capacity(settings.live_nodes);
-    for started in join_all(specs.into_iter().map(start_node)).await {
-        nodes.push(started?);
+    for (batch_number, batch_specs) in specs.chunks(LIVE_NODE_START_BATCH_SIZE).enumerate() {
+        let batch_results = join_all(batch_specs.iter().cloned().map(start_node)).await;
+        let mut batch_nodes = Vec::with_capacity(batch_specs.len());
+        let mut batch_error = None;
+        for (spec, started) in batch_specs.iter().zip(batch_results) {
+            match started {
+                Ok(node) => batch_nodes.push(node),
+                Err(error) => {
+                    batch_error = Some(error.context(format!(
+                        "start live stress node {} in startup batch {batch_number}",
+                        spec.index,
+                    )));
+                    break;
+                }
+            }
+        }
+        if let Some(error) = batch_error {
+            for node in batch_nodes.iter().chain(nodes.iter()) {
+                let _ = node.handle.shutdown().await;
+            }
+            return Err(error);
+        }
+        if let Err(error) = wait_for_listeners(&batch_nodes).await {
+            for node in batch_nodes.iter().chain(nodes.iter()) {
+                let _ = node.handle.shutdown().await;
+            }
+            return Err(error).with_context(|| format!(
+                "live stress-node startup batch {batch_number} did not become ready"
+            ));
+        }
+        nodes.extend(batch_nodes);
     }
     nodes.sort_by_key(|node| node.index);
 
     let result: Result<String> = async {
-        wait_for_listeners(&nodes).await?;
         let graph = live_topology(nodes.len(), settings.fanout);
         apply_signed_room_views(&nodes, &graph).await?;
         wait_for_overlay(&nodes, &graph).await?;
@@ -1077,5 +1129,27 @@ mod tests {
             assert!(!graph[non_neighbor].contains(&0));
             assert!(!neighbors.contains(&non_neighbor));
         }
+    }
+}
+
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn listener_readiness_reports_only_nodes_that_are_not_listening() {
+        assert_eq!(
+            missing_listener_indexes(&[(0, true), (1, false), (2, true), (7, false)]),
+            vec![1, 7],
+        );
+    }
+
+    #[test]
+    fn live_node_start_batches_bound_concurrent_initialization() {
+        let node_count: usize = 256;
+        let batches = node_count.div_ceil(LIVE_NODE_START_BATCH_SIZE);
+        assert_eq!(batches, 32);
+        assert_eq!(LIVE_NODE_START_BATCH_SIZE, 8);
     }
 }
