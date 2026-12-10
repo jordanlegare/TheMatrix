@@ -766,6 +766,25 @@ impl DhtHandle {
         self.relay_server_enabled.load(Ordering::Acquire)
     }
 
+    /// Apply a signed synthetic selected-room snapshot for the opt-in stress
+    /// harness. This uses the same RoomPeerUpdate path as Matrix sync, but does
+    /// not contact a homeserver or claim to simulate E2EE room history.
+    #[cfg(feature = "swarm-stress")]
+    pub async fn stress_apply_room_snapshot(
+        &self,
+        room_id: String,
+        announcements: Vec<discovery::VerifiedAnnouncement>,
+    ) -> Result<()> {
+        let (completed, acknowledged) = oneshot::channel();
+        self.commands.send(Command::RoomPeerUpdate(discovery::RoomPeerUpdate::Snapshot {
+            room_id,
+            announcements,
+            completed,
+        })).await.context("DHT worker is not running while applying stress room snapshot")?;
+        acknowledged.await.context("DHT worker stopped before applying stress room snapshot")?;
+        Ok(())
+    }
+
     /// Stable libp2p identity for this worker.
     pub fn local_peer_id(&self) -> &str {
         &self.local_peer_id
@@ -7655,6 +7674,27 @@ fn restrict_data_directory_permissions(path: &Path) -> Result<()> {
 /// recipient-specific PQC envelope.
 pub async fn local_peer_id(data_dir: &Path) -> Result<String> {
     Ok(load_or_create_identity(data_dir).await?.public().to_peer_id().to_string())
+}
+
+/// Create and immediately verify a signed room announcement using the
+/// persistent identity of a stress node. This ensures the live-network
+/// harness exercises the exact origin signature parser used in production.
+#[cfg(feature = "swarm-stress")]
+pub async fn stress_create_signed_room_announcement(
+    data_dir: &Path,
+    matrix_user_id: &str,
+    addresses: Vec<String>,
+) -> Result<discovery::VerifiedAnnouncement> {
+    let identity = load_or_create_identity(data_dir).await?;
+    let body = discovery::create_announcement(
+        &identity,
+        matrix_user_id,
+        "announce",
+        addresses,
+        false,
+    ).context("create signed stress room announcement")?;
+    discovery::verify_announcement_details(&body, matrix_user_id)
+        .context("verify signed stress room announcement")
 }
 
 async fn load_or_create_identity(data_dir: &Path) -> Result<Keypair> {
