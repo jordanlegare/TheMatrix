@@ -4068,11 +4068,14 @@ async fn run_node(
                     {
                         continue;
                     }
-                    if crate::config::relay_only_mode_enabled() {
-                        addresses = relay_circuit_transport_addresses(&addresses);
-                        if addresses.is_empty() {
-                            continue;
-                        }
+                    let relay_only_mode = crate::config::relay_only_mode_enabled();
+                    let addresses = if relay_only_mode {
+                        relay_circuit_transport_addresses(&addresses)
+                    } else {
+                        addresses
+                    };
+                    if relay_only_mode && addresses.is_empty() {
+                        continue;
                     }
                     if peer_id == *swarm.local_peer_id()
                         || swarm.is_connected(&peer_id)
