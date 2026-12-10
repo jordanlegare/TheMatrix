@@ -566,7 +566,7 @@ mod tests {
 
     #[test]
     fn relay_only_config_update_preserves_other_settings_and_inserts_missing_key() {
-        let original = "[logging]\\nfilter = \\\"debug\\\"\\n\\n[relay]\\nserver_enabled = false\\n[network]\\nlisten_port = 4001\\n";
+        let original = "[logging]\nfilter = \"debug\"\n\n[relay]\nserver_enabled = false\n[network]\nlisten_port = 4001\n";
         let enabled = upsert_relay_only_mode(original, true);
         assert!(enabled.contains("[relay]\\nonly_mode = true\\nserver_enabled = false"));
         assert!(enabled.contains("[network]\\nlisten_port = 4001"));
@@ -578,7 +578,7 @@ mod tests {
 
     #[test]
     fn relay_only_config_update_appends_missing_relay_section() {
-        let updated = upsert_relay_only_mode("[network]\\nlisten_port = 4001\\n", true);
+        let updated = upsert_relay_only_mode("[network]\nlisten_port = 4001\n", true);
         assert!(updated.ends_with("[relay]\\nonly_mode = true\\n"));
     }
 
