@@ -76,6 +76,7 @@ struct Settings {
     csv_output: PathBuf,
     report_output: PathBuf,
     soak_csv_output: PathBuf,
+    worker_csv_output: PathBuf,
 }
 
 impl Settings {
@@ -115,6 +116,8 @@ impl Settings {
             .unwrap_or_else(|_| csv_output.with_extension("md").to_string_lossy().into_owned()));
         let soak_csv_output = PathBuf::from(env::var("THEMATRIX_STRESS_SOAK_OUTPUT")
             .unwrap_or_else(|_| root.join("live-soak.csv").to_string_lossy().into_owned()));
+        let worker_csv_output = PathBuf::from(env::var("THEMATRIX_STRESS_WORKER_OUTPUT")
+            .unwrap_or_else(|_| root.join("live-workers.csv").to_string_lossy().into_owned()));
 
         if !(2..=256).contains(&live_nodes) {
             bail!("THEMATRIX_STRESS_LIVE_NODES must be between 2 and 256");
@@ -151,7 +154,7 @@ impl Settings {
             relay_nodes, transfer_cycles, activity_interval_secs,
             max_rss_growth_mib, max_growth_consecutive_samples,
             soak_hours, sample_secs, restart_every_secs, root,
-            csv_output, report_output, soak_csv_output,
+            csv_output, report_output, soak_csv_output, worker_csv_output,
         })
     }
 }
@@ -1363,6 +1366,18 @@ async fn run_live_soak(
     }
     let mut csv = BufWriter::new(File::create(&settings.soak_csv_output)
         .with_context(|| format!("create live soak CSV {}", settings.soak_csv_output.display()))?);
+    if let Some(parent) = settings.worker_csv_output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut worker_csv = BufWriter::new(File::create(&settings.worker_csv_output)
+        .with_context(|| format!("create per-worker stress CSV {}", settings.worker_csv_output.display()))?);
+    writeln!(
+        worker_csv,
+        "sample,elapsed_secs,node_index,peer_id,role,connected_peers,peer_health_records,healthy_peers,seeded_files,provider_transfer_entries,room_seed_inventory_entries,relay_directory_records,transfer_status_rows,relay_client_reservation_listeners,relay_client_accepted_reservations,relay_server_reservations,relay_server_circuits,local_seed_records,active_downloads,pending_file_requests,pending_offer_queries,pending_discovery_queries,queued_download_offers,pending_room_offers,pending_room_discoveries,completed_transfer_receipts,pending_provider_queries,published_provider_records,pending_relay_directory_requests,pending_seed_inventory_requests,fallback_sends_inflight,fallback_sends_queued,relay_reservation_listeners,dialing_peers,active_room_members"
+    )?;
+    worker_csv.flush()?;
     writeln!(
         csv,
         "sample,elapsed_secs,event,node_count,relay_role_nodes,total_connections,min_degree,average_degree,max_degree,inventory_entries,seeded_files,provider_transfer_entries,relay_directory_records,healthy_peers,transfer_status_rows,local_seed_records,active_downloads,pending_file_requests,pending_offer_queries,pending_discovery_queries,queued_download_offers,pending_room_offers,pending_room_discoveries,completed_transfer_receipts,pending_provider_queries,published_provider_records,pending_relay_directory_requests,pending_seed_inventory_requests,fallback_sends_inflight,fallback_sends_queued,relay_reservation_listeners,accepted_client_relay_reservations,dialing_peers,active_room_members,relay_client_reservations,relay_server_reservations,relay_server_circuits,rss_mib,rss_growth_mib,anonymous_rss_mib,anonymous_growth_mib,file_rss_mib,virtual_size_mib,cgroup_memory_mib,rss_high_water_mib,open_fds,threads,cpu_ticks"
@@ -1555,6 +1570,50 @@ async fn run_live_soak(
         degree_samples = degree_samples.saturating_add(nodes.len() as u128);
         sample = sample.saturating_add(1);
 
+        let worker_elapsed = started.elapsed().as_secs();
+        for node in nodes.iter() {
+            let counts = node.handle.stress_resource_counts();
+            let state = counts.private_worker_state;
+            writeln!(
+                worker_csv,
+                "{sample},{worker_elapsed},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                node.index,
+                node.handle.local_peer_id(),
+                if node.relay_server { "relay-server" } else { "client" },
+                counts.connected_peers,
+                counts.peer_health_records,
+                counts.healthy_peers,
+                counts.seeded_files,
+                counts.provider_transfer_entries,
+                counts.room_seed_inventory_entries,
+                counts.relay_directory_records,
+                counts.transfer_status_rows,
+                counts.relay_client_reservations,
+                state.accepted_client_relay_reservations,
+                counts.relay_server_reservations,
+                counts.relay_server_circuits,
+                state.local_seed_records,
+                state.active_downloads,
+                state.pending_file_requests,
+                state.pending_offer_queries,
+                state.pending_discovery_queries,
+                state.queued_download_offers,
+                state.pending_room_offers,
+                state.pending_room_discoveries,
+                state.completed_transfer_receipts,
+                state.pending_provider_queries,
+                state.published_provider_records,
+                state.pending_relay_directory_requests,
+                state.pending_seed_inventory_requests,
+                state.fallback_sends_inflight,
+                state.fallback_sends_queued,
+                state.relay_reservation_listeners,
+                state.dialing_peers,
+                state.active_room_members,
+            )?;
+        }
+        worker_csv.flush()?;
+
         let resources = ResourceSnapshot::capture();
         if sample == 5 {
             // Ignore initial startup and cache warm-up; growth is compared against
@@ -1724,8 +1783,8 @@ fn report_text(metrics: &[MilestoneMetrics], live_summary: &str, settings: &Sett
         ));
     }
     report.push_str(&format!(
-        "\n## Live libp2p validation\n\n{}\n\nThis stage runs separate production Swarm instances in one operating-system process and one Tokio runtime. The nodes have independent persistent identities, peer directories, listener ports and transfer state. The stage applies origin-signed peer announcements, uses room-scoped provider authorization, transfers a real encrypted v3 file to direct neighbors, verifies the downloaded bytes and digest, then restarts one node and verifies identity and neighbor recovery. It does not simulate a Matrix homeserver, room E2EE, or 10,000 separate processes or machines.\n\n## Outputs\n\n- Milestone CSV: {}\n- Live overnight soak CSV: {}\n- Human-readable report: {}\n- Per-node state: {}\n\n## Resource metric notes\n\nRSS and high-water RSS are process resident memory as reported by Linux /proc/self/status. Open descriptors are counted from /proc/self/fd. CPU ticks are the raw process user+system jiffies from /proc/self/stat (not converted to seconds because the kernel tick rate varies). On non-Linux platforms, /proc resource measurements are reported as unavailable. Memory deltas include allocator behavior and should be compared on the same machine/build. Loopback throughput is not an Internet or CGNAT performance forecast.\n",
-        live_summary, settings.csv_output.display(), settings.soak_csv_output.display(), settings.report_output.display(), settings.root.display(),
+        "\n## Live libp2p validation\n\n{}\n\nThis stage runs separate production Swarm instances in one operating-system process and one Tokio runtime. The nodes have independent persistent identities, peer directories, listener ports and transfer state. The stage applies origin-signed peer announcements, uses room-scoped provider authorization, transfers a real encrypted v3 file to direct neighbors, verifies the downloaded bytes and digest, then restarts one node and verifies identity and neighbor recovery. It does not simulate a Matrix homeserver, room E2EE, or 10,000 separate processes or machines.\n\n## Outputs\n\n- Milestone CSV: {}\n- Live overnight soak CSV: {}\n- Per-worker state CSV: {}\n- Human-readable report: {}\n- Per-node state: {}\n\n## Resource metric notes\n\nRSS and high-water RSS are process resident memory as reported by Linux /proc/self/status. Open descriptors are counted from /proc/self/fd. CPU ticks are the raw process user+system jiffies from /proc/self/stat (not converted to seconds because the kernel tick rate varies). On non-Linux platforms, /proc resource measurements are reported as unavailable. Memory deltas include allocator behavior and should be compared on the same machine/build. Loopback throughput is not an Internet or CGNAT performance forecast.\n",
+        live_summary, settings.csv_output.display(), settings.soak_csv_output.display(), settings.worker_csv_output.display(), settings.report_output.display(), settings.root.display(),
     ));
     report
 }
