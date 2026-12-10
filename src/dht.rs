@@ -7066,6 +7066,17 @@ async fn run_node(
 
                                 let parsed = match relay_directory::parse_http_response(&response) {
                                     Ok(parsed) if parsed.status == 200 => parsed,
+                                    Ok(parsed) if parsed.status == 409 => {
+                                        tracing::debug!(%peer, "relay directory changed between pages; restarting full snapshot pagination");
+                                        last_relay_directory_sync.remove(&peer);
+                                        request_relay_directory_sync(
+                                            &mut swarm,
+                                            peer,
+                                            &mut pending_relay_directory_requests,
+                                            &mut last_relay_directory_sync,
+                                        );
+                                        continue;
+                                    }
                                     Ok(parsed) => {
                                         tracing::debug!(
                                             %peer,
@@ -7105,6 +7116,9 @@ async fn run_node(
 
                                 let next_record_cursor = snapshot.next_cursor.unwrap_or(snapshot.total_records);
                                 let next_tombstone_cursor = snapshot.next_tombstone_cursor.unwrap_or(snapshot.total_tombstones);
+                                let has_next_page = snapshot.next_cursor.is_some()
+                                    || snapshot.next_tombstone_cursor.is_some();
+                                let snapshot_id = snapshot.snapshot_id.clone();
                                 let mut applied = 0usize;
                                 let mut changed_tombstones = false;
                                 let now = unix_time();
@@ -7259,8 +7273,7 @@ async fn run_node(
                                 {
                                     warn!(%error, %peer, "could not persist gossiped relay-directory tombstones");
                                 }
-                                let _ = next_record_cursor;
-                                let _ = next_tombstone_cursor;
+
                                 if applied > 0
                                     && let Err(error) = peer_directory.save().await
                                 {
@@ -7271,10 +7284,13 @@ async fn run_node(
                                         "Relay directory sync from {peer}: applied {applied} signed record/tombstone updates; rejected {rejected}."
                                     ));
                                 }
-                                if next_record_cursor < snapshot.total_records || next_tombstone_cursor < snapshot.total_tombstones {
+                                if has_next_page {
                                     let next_request = relay_directory::build_http_request(
                                         "GET",
-                                        &format!("/v1/relay-directory?cursor={next_record_cursor}&tombstone_cursor={next_tombstone_cursor}&limit={}", relay_directory::MAX_DIRECTORY_PAGE_SIZE),
+                                        &format!(
+                                            "/v1/relay-directory?cursor={next_record_cursor}&tombstone_cursor={next_tombstone_cursor}&limit={}&snapshot_id={snapshot_id}",
+                                            relay_directory::MAX_DIRECTORY_PAGE_SIZE,
+                                        ),
                                         "",
                                     );
                                     let next_id = swarm.behaviour_mut().relay_directory.send_request(&peer, next_request);
