@@ -1327,7 +1327,7 @@ async fn run_forced_relay_circuit(
         loop {
             let relayed = nodes[receiver_index].handle.peer_connection_details()
                 .get(&client_peer_id).is_some_and(|(is_relayed, _)| *is_relayed);
-            if relayed { return; }
+            if relayed { return Ok(()); }
             if let Some(error) = nodes[receiver_index].handle.worker_error() {
                 bail!("relay receiver worker stopped during circuit reconnection: {error}");
             }
@@ -1335,7 +1335,7 @@ async fn run_forced_relay_circuit(
         }
     }).await.context(
         "receiver failed to reconnect through the circuit-only address; inspect relay reservation, address reconciliation, circuit admission, and endpoint route classification"
-    )?;
+    )??;
 
     timeout(Duration::from_secs(30), async {
         loop {
