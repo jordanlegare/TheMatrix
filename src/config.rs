@@ -17,6 +17,14 @@ pub struct AppConfig {
     pub logging: LoggingConfig,
     pub network: NetworkConfig,
     pub relay: RelayConfig,
+    pub matrix: MatrixConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MatrixConfig {
+    /// Automatically join invitations addressed to this account.
+    pub auto_join_invites: bool,
 }
 
 
@@ -49,6 +57,10 @@ pub struct NetworkConfig {
     pub max_active_p2p_downloads: usize,
     /// Maximum number of P2P downloads waiting in the local queue (1..=1,000,000).
     pub max_queued_p2p_downloads: usize,
+    /// Concurrent live-room inventory probes (1..=256).
+    pub max_concurrent_room_inventory_probes: usize,
+    /// Maximum local Kademlia provider keys retained in MemoryStore (1..=100000).
+    pub max_kademlia_provided_keys: usize,
 }
 
 impl Default for NetworkConfig {
@@ -59,6 +71,8 @@ impl Default for NetworkConfig {
             max_idle_room_peer_connections: 32,
             max_active_p2p_downloads: 4,
             max_queued_p2p_downloads: 256,
+            max_concurrent_room_inventory_probes: 16,
+            max_kademlia_provided_keys: 16_384,
         }
     }
 }
@@ -172,6 +186,16 @@ max_active_p2p_downloads = 4
 # not a room-wide limit. Valid range: 1..=1000000.
 max_queued_p2p_downloads = 256
 
+# Concurrent live seed-inventory probes. More probes shorten large-room
+# refresh time but use more connections and request-response streams.
+# Valid range: 1..=256.
+max_concurrent_room_inventory_probes = 16
+
+# Maximum locally published Kademlia content keys held in memory. The encrypted
+# provider catalogue remains durable on disk; this is an explicit in-memory cap.
+# Valid range: 1..=100000.
+max_kademlia_provided_keys = 16384
+
 [relay]
 # Enable this device as a Circuit Relay v2 server for Matrix-connected P2P sessions.
 # Disabled by default; offline startup has its own default-on setting below.
@@ -243,6 +267,12 @@ max_announced_relays = 3
 # 60-second window. libp2p also applies its built-in peer and IP rate limits.
 # Minimum 1; default 30 circuit requests per minute.
 circuits_per_minute = 30
+
+[matrix]
+# Automatically accept Matrix invitations addressed to this account.
+# false leaves invitations pending for deliberate room selection (default).
+# true restores the prior automatic-join behavior.
+auto_join_invites = false
 "#;
 
 impl AppConfig {
@@ -283,6 +313,12 @@ impl AppConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if !(1..=256).contains(&self.network.max_concurrent_room_inventory_probes) {
+            bail!("network.max_concurrent_room_inventory_probes must be between 1 and 256");
+        }
+        if !(1..=100_000).contains(&self.network.max_kademlia_provided_keys) {
+            bail!("network.max_kademlia_provided_keys must be between 1 and 100000");
+        }
         if self.network.listen_port == 0 {
             bail!("network.listen_port must be between 1 and 65535");
         }
@@ -364,6 +400,9 @@ mod tests {
         assert_eq!(config.network.max_idle_room_peer_connections, 32);
         assert_eq!(config.network.max_active_p2p_downloads, 4);
         assert_eq!(config.network.max_queued_p2p_downloads, 256);
+        assert_eq!(config.network.max_concurrent_room_inventory_probes, 16);
+        assert_eq!(config.network.max_kademlia_provided_keys, 16_384);
+        assert!(!config.matrix.auto_join_invites);
         assert!(!config.relay.server_enabled);
         assert!(config.relay.offline_server_enabled);
         assert_eq!(config.relay.max_reservations, 128);

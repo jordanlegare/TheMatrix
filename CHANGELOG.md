@@ -4,6 +4,20 @@ All notable changes to TheMatrix are documented here. Versions follow the reposi
 
 ## [Unreleased]
 
+### Large-room discovery and PQC scale
+
+- Raise hybrid PQC recipient capacity from 16 to 256 devices and send only the requesting device's envelope in live seed-inventory replies.
+- Paginate room-scoped relay directories in bounded 64-record pages up to a 16,384-record room limit; carry signed monotonic origin revisions and durable, expiring withdrawal tombstones.
+- Persist a per-device discovery-sequence journal before publishing each signed announcement, using the existing extensible capabilities array to preserve v1 signature compatibility.
+- Add periodic Kademlia routing-table refresh, configurable live inventory probe concurrency, and a bounded local provider-key MemoryStore.
+- Leave incoming Matrix invitations pending by default; automatic joining is opt-in in config.toml.
+- Support P2P v4 Matrix recovery by relaying the original recipient-encrypted manifest and authenticated ciphertext in bounded batches without downgrading to shared room keys.
+
+### Large-swarm validation
+
+- Add an opt-in stress feature excluded from normal CI compilation, with 10, 100, 1,000, and 10,000 virtual-room peer milestones, complete directory-page traversal, resource metrics, and a human-readable final report.
+- Add a configurable live libp2p stage for signed room snapshots, real provider inventory, encrypted transfer verification, identity-preserving restart recovery, and overnight resource/connection sampling with controlled peer restarts.
+
 ### Distributed relay directory API
 
 - Add a bounded REST/HTTP 1.1 relay-directory API transported over dedicated libp2p request-response substreams. TCP streams use the existing Noise + Yamux connection; QUIC uses native multiplexed streams.

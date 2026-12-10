@@ -15,7 +15,7 @@ use matrix_sdk::{
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::{io::{AsyncReadExt, AsyncWriteExt}, sync::{broadcast, Mutex}};
+use tokio::{io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt}, sync::{broadcast, Mutex}};
 use tracing::{info, warn};
 
 use crate::{
@@ -416,6 +416,20 @@ pub enum WirePacket {
         nonce_prefix_b64: String,
         recipient_envelopes: Vec<pqc::RecipientKeyEnvelope>,
     },
+    /// Matrix recovery carries the original public v4 envelope list and original
+    /// encrypted P2P chunks unchanged. Only recipients named in the manifest can
+    /// unwrap the file key; this does not downgrade to a shared room key.
+    MatrixFallbackV4Manifest { offer: FileOffer },
+    MatrixFallbackV4Chunk {
+        transfer_id: String,
+        index: u32,
+        ciphertext_b64: String,
+    },
+    MatrixFallbackV4ChunkBatch {
+        transfer_id: String,
+        first_index: u32,
+        ciphertext_chunks_b64: Vec<String>,
+    },
     Chunk {
         transfer_id: String,
         index: u32,
@@ -452,6 +466,7 @@ pub enum LegacyWirePacket {
 enum IncomingCipher {
     WholeFile { nonce: [u8; 12] },
     LegacyChunked { nonce_prefix: [u8; 4] },
+    P2pV4Chunked { nonce_prefix: [u8; 4] },
 }
 
 struct IncomingTransfer {
@@ -474,6 +489,8 @@ struct IncomingTransfer {
 #[derive(Clone)]
 pub struct PacketReceiver {
     downloads_dir: PathBuf,
+    pqc_identity: Option<Arc<pqc::PqcIdentity>>,
+    local_peer_id: Option<String>,
     transfers: Arc<Mutex<HashMap<String, IncomingTransfer>>>,
     reserved_bytes: Arc<AtomicU64>,
     auto_download: Arc<AtomicBool>,
@@ -488,11 +505,25 @@ impl PacketReceiver {
     ) -> Self {
         Self {
             downloads_dir,
+            pqc_identity: None,
+            local_peer_id: None,
             transfers: Arc::new(Mutex::new(HashMap::new())),
             reserved_bytes: Arc::new(AtomicU64::new(0)),
             auto_download: Arc::new(AtomicBool::new(auto_download)),
             transfer_updates,
         }
+    }
+
+    /// Install this device's existing P2P identity for recipient-scoped v4
+    /// Matrix recovery. The fallback manifest never carries a shared file key.
+    pub fn with_pqc_identity(
+        mut self,
+        identity: Arc<pqc::PqcIdentity>,
+        local_peer_id: String,
+    ) -> Self {
+        self.pqc_identity = Some(identity);
+        self.local_peer_id = Some(local_peer_id);
+        self
     }
 
     pub fn auto_download_enabled(&self) -> bool {
@@ -638,8 +669,86 @@ impl PacketReceiver {
         if !self.auto_download_enabled() {
             return Ok(());
         }
-        if body.len() > 64 * 1024 {
-            bail!("TheMatrix packet exceeds the 64 KiB message limit");
+        if body.len() > 1024 * 1024 {
+            bail!("TheMatrix packet exceeds the 1 MiB message limit");
+        }
+
+        if let Some(json) = body.strip_prefix(V4_PACKET_PREFIX) {
+            let packet: WirePacket = serde_json::from_str(json)
+                .context("invalid TheMatrix v4 packet JSON")?;
+            match packet {
+                WirePacket::MatrixFallbackV4Manifest { mut offer } => {
+                    if offer.protocol_version != 4 || offer.total_bytes > MATRIX_MAX_FILE_SIZE as u64 {
+                        bail!("invalid or oversized P2P v4 Matrix recovery manifest");
+                    }
+                    validate_file_offer(&offer)?;
+                    let identity = self.pqc_identity.as_ref()
+                        .context("recipient-scoped v4 recovery requires the local hybrid PQC identity")?;
+                    let peer_id = self.local_peer_id.as_deref()
+                        .context("recipient-scoped v4 recovery requires the local Peer ID")?;
+                    pqc::unwrap_offer_for_device(&mut offer, identity, peer_id)
+                        .context("this device is not an authorized recipient of the P2P v4 recovery manifest")?;
+                    let key = pqc::file_key_from_offer(&offer)?;
+                    let prefix_bytes = STANDARD.decode(&offer.nonce_b64)?;
+                    let nonce_prefix: [u8; 4] = prefix_bytes.try_into()
+                        .map_err(|_| anyhow::anyhow!("P2P v4 recovery nonce prefix must be four bytes"))?;
+                    let chunks = usize::try_from(offer.total_chunks)
+                        .context("P2P v4 recovery chunk count does not fit this platform")?;
+                    if chunks == 0 || chunks > MAX_CHUNKS {
+                        bail!("P2P v4 recovery chunk count exceeds the receiver limit");
+                    }
+                    let incoming = IncomingTransfer {
+                        transfer_id: offer.transfer_id.clone(),
+                        origin_room_id: origin_room_id.clone(),
+                        filename: offer.filename.clone(),
+                        total_bytes: offer.total_bytes,
+                        encrypted_bytes: offer.encrypted_bytes,
+                        total_chunks: chunks,
+                        expected_sha256: offer.sha256.clone(),
+                        key,
+                        cipher: IncomingCipher::P2pV4Chunked { nonce_prefix },
+                        buffer_len: usize::try_from(offer.total_bytes)
+                            .context("P2P v4 recovery file size does not fit this platform")?,
+                        buffer: None,
+                        received_chunks: vec![false; chunks],
+                        received_count: 0,
+                        received_bytes: 0,
+                    };
+                    let update = TransferProgress {
+                        transfer_id: offer.transfer_id.clone(),
+                        origin_room_id: origin_room_id.clone(),
+                        filename: offer.filename.clone(),
+                        direction: TransferDirection::Incoming,
+                        phase: TransferPhase::Transferring,
+                        completed_bytes: 0,
+                        total_bytes: offer.total_bytes,
+                        provider_count: None,
+                        sha256: None,
+                    };
+                    if self.register_incoming_transfer(incoming).await? {
+                        let _ = self.transfer_updates.send(update);
+                    }
+                }
+                WirePacket::MatrixFallbackV4Chunk { transfer_id, index, ciphertext_b64 } => {
+                    let chunks = vec![(index, STANDARD.decode(ciphertext_b64)?)];
+                    self.accept_v4_recovery_chunk_batch(transfer_id, chunks).await?;
+                }
+                WirePacket::MatrixFallbackV4ChunkBatch { transfer_id, first_index, ciphertext_chunks_b64 } => {
+                    if ciphertext_chunks_b64.is_empty() || ciphertext_chunks_b64.len() > 16 {
+                        bail!("P2P v4 Matrix recovery batch must contain between 1 and 16 chunks");
+                    }
+                    let chunks = ciphertext_chunks_b64.into_iter().enumerate()
+                        .map(|(offset, encoded)| {
+                            let index = first_index.checked_add(offset as u32)
+                                .context("P2P v4 recovery batch chunk index overflow")?;
+                            Ok((index, STANDARD.decode(encoded)?))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    self.accept_v4_recovery_chunk_batch(transfer_id, chunks).await?;
+                }
+                _ => return Ok(()),
+            }
+            return Ok(());
         }
 
         if let Some(json) = body.strip_prefix(PACKET_PREFIX) {
@@ -703,6 +812,13 @@ impl PacketReceiver {
                 WirePacket::ManifestV3 { .. } | WirePacket::ManifestV4 { .. } => {
                     // P2P v3/v4 manifests are dispatched by the DHT worker, not
                     // by the Matrix-message transfer receiver.
+                    return Ok(());
+                }
+                WirePacket::MatrixFallbackV4Manifest { .. }
+                | WirePacket::MatrixFallbackV4Chunk { .. }
+                | WirePacket::MatrixFallbackV4ChunkBatch { .. } => {
+                    // Recipient-scoped v4 recovery packets are accepted only
+                    // under the v4 packet prefix, never the legacy v2 prefix.
                     return Ok(());
                 }
                 WirePacket::Chunk {
@@ -894,6 +1010,40 @@ impl PacketReceiver {
         Ok(())
     }
 
+    async fn accept_v4_recovery_chunk_batch(
+        &self,
+        transfer_id: String,
+        chunks: Vec<(u32, Vec<u8>)>,
+    ) -> Result<()> {
+        let complete = {
+            let mut transfers = self.transfers.lock().await;
+            let Some(state) = transfers.get_mut(&transfer_id) else { return Ok(()); };
+            for (index, ciphertext) in chunks {
+                accept_v4_matrix_recovery_chunk(state, index, &ciphertext)?;
+            }
+            let _ = self.transfer_updates.send(TransferProgress {
+                transfer_id: state.transfer_id.clone(),
+                filename: state.filename.clone(),
+                direction: TransferDirection::Incoming,
+                phase: TransferPhase::Transferring,
+                completed_bytes: state.received_bytes,
+                total_bytes: state.total_bytes,
+                provider_count: None,
+                origin_room_id: state.origin_room_id.clone(),
+                sha256: None,
+            });
+            if state.received_count == state.total_chunks {
+                transfers.remove(&transfer_id)
+            } else {
+                None
+            }
+        };
+        if let Some(state) = complete {
+            self.finish_transfer(state).await?;
+        }
+        Ok(())
+    }
+
     async fn finish_transfer(&self, state: IncomingTransfer) -> Result<()> {
         let reserved_bytes = state.buffer_len as u64;
         let pending = TransferProgress {
@@ -946,9 +1096,9 @@ impl PacketReceiver {
                 );
                 decrypt_file_in_place(&state.key, &nonce, &aad, &mut bytes)?;
             }
-            IncomingCipher::LegacyChunked { .. } => {
-                // Protocol-v1 chunks were already authenticated and decrypted
-                // independently before they were stored above.
+            IncomingCipher::LegacyChunked { .. } | IncomingCipher::P2pV4Chunked { .. } => {
+                // Legacy and v4 recovery chunks were authenticated and decrypted
+                // independently before being stored in the receive buffer.
             }
         }
 
@@ -970,7 +1120,7 @@ impl PacketReceiver {
 fn default_file_offer_version() -> u8 { 2 }
 
 pub fn parse_p2p_offer(body: &str) -> Option<FileOffer> {
-    if body.len() > 64 * 1024 {
+    if body.len() > 1024 * 1024 {
         return None;
     }
     if let Some(json) = body.strip_prefix(V4_PACKET_PREFIX) {
@@ -1058,7 +1208,7 @@ pub fn parse_p2p_offer(body: &str) -> Option<FileOffer> {
 }
 
 pub fn file_manifest(body: &str) -> Option<(String, u64)> {
-    if body.len() > 64 * 1024 {
+    if body.len() > 1024 * 1024 {
         return None;
     }
     if let Some(json) = body.strip_prefix(V4_PACKET_PREFIX)
@@ -1086,6 +1236,39 @@ pub fn file_manifest(body: &str) -> Option<(String, u64)> {
         return Some((filename, total_bytes));
     }
     None
+}
+
+fn accept_v4_matrix_recovery_chunk(
+    state: &mut IncomingTransfer,
+    index: u32,
+    ciphertext: &[u8],
+) -> Result<bool> {
+    let IncomingCipher::P2pV4Chunked { nonce_prefix } = state.cipher else {
+        bail!("P2P v4 recovery chunk has no matching recipient-scoped manifest");
+    };
+    let index_usize = index as usize;
+    if index_usize >= state.total_chunks {
+        bail!("P2P v4 recovery chunk index is outside the manifest");
+    }
+    if state.received_chunks[index_usize] {
+        return Ok(state.received_count == state.total_chunks);
+    }
+    let offset = (index as u64).checked_mul(CHUNK_SIZE as u64)
+        .context("P2P v4 recovery plaintext offset overflow")?;
+    let plain_len = state.total_bytes.saturating_sub(offset)
+        .min(CHUNK_SIZE as u64) as usize;
+    if ciphertext.len() != plain_len + GCM_TAG_LEN {
+        bail!("P2P v4 recovery ciphertext chunk has an invalid length");
+    }
+    let nonce = nonce_for(nonce_prefix, index as u64);
+    let aad = aad_for_stream_chunk(
+        &state.transfer_id, state.total_bytes, state.total_chunks as u32,
+        &state.expected_sha256, index, plain_len,
+    );
+    let plaintext = decrypt_chunk(&state.key, &nonce, &aad, ciphertext)?;
+    let complete = store_transport_chunk(state, index_usize, plaintext, plain_len)?;
+    state.received_bytes = state.received_bytes.saturating_add(plain_len as u64);
+    Ok(complete)
 }
 
 fn store_transport_chunk(
@@ -1956,6 +2139,63 @@ async fn send_packet(room: &matrix_sdk::room::Room, packet: &WirePacket) -> Resu
 }
 
 
+/// Send an existing recipient-encrypted v4 snapshot through the encrypted
+/// Matrix room as a recovery transport. The ciphertext and recipient envelopes
+/// remain unchanged, so only the original recipients can decrypt it.
+pub async fn send_p2p_v4_matrix_fallback(
+    room: &matrix_sdk::room::Room,
+    offer: &FileOffer,
+    encrypted_snapshot: &Path,
+    updates: &TransferUpdateHub,
+) -> Result<()> {
+    if offer.protocol_version != 4 || offer.total_bytes > MATRIX_MAX_FILE_SIZE as u64 {
+        bail!("recipient-scoped Matrix recovery requires a P2P v4 file no larger than 512 MiB");
+    }
+    validate_file_offer(offer)?;
+    let metadata = tokio::fs::metadata(encrypted_snapshot).await
+        .context("inspect encrypted v4 snapshot for Matrix recovery")?;
+    if metadata.len() != offer.encrypted_bytes {
+        bail!("encrypted v4 snapshot length does not match its manifest");
+    }
+    send_packet_v4(room, &WirePacket::MatrixFallbackV4Manifest { offer: offer.clone() }).await?;
+    let mut input = tokio::fs::File::open(encrypted_snapshot).await
+        .context("open encrypted v4 snapshot for Matrix recovery")?;
+    const MATRIX_V4_RECOVERY_CHUNK_BATCH: u32 = 16;
+    let mut first_index = 0_u32;
+    while first_index < offer.total_chunks {
+        let end_index = first_index.saturating_add(MATRIX_V4_RECOVERY_CHUNK_BATCH).min(offer.total_chunks);
+        let mut ciphertext_chunks_b64 = Vec::with_capacity((end_index - first_index) as usize);
+        for index in first_index..end_index {
+            let (offset, encrypted_len, _) = p2p_chunk_bounds(offer, index)?;
+            input.seek(std::io::SeekFrom::Start(offset)).await
+                .context("seek encrypted v4 recovery chunk")?;
+            let mut ciphertext = vec![0_u8; encrypted_len];
+            input.read_exact(&mut ciphertext).await
+                .context("read encrypted v4 recovery chunk")?;
+            ciphertext_chunks_b64.push(STANDARD.encode(ciphertext));
+        }
+        send_packet_v4(room, &WirePacket::MatrixFallbackV4ChunkBatch {
+            transfer_id: offer.transfer_id.clone(),
+            first_index,
+            ciphertext_chunks_b64,
+        }).await.with_context(|| format!("send encrypted v4 Matrix recovery chunk batch beginning at {first_index}"))?;
+        let completed = (end_index as u64 * CHUNK_SIZE as u64).min(offer.total_bytes);
+        let _ = updates.send(TransferProgress {
+            transfer_id: offer.transfer_id.clone(),
+            origin_room_id: offer.origin_room_id.clone(),
+            filename: offer.filename.clone(),
+            direction: TransferDirection::Outgoing,
+            phase: TransferPhase::Transferring,
+            completed_bytes: completed,
+            total_bytes: offer.total_bytes,
+            provider_count: None,
+            sha256: None,
+        });
+        first_index = end_index;
+    }
+    Ok(())
+}
+
 async fn send_packet_v4(room: &matrix_sdk::room::Room, packet: &WirePacket) -> Result<()> {
     let json = serde_json::to_string(packet)?;
     let body = format!("{V4_PACKET_PREFIX}{json}");
@@ -2407,8 +2647,8 @@ mod tests {
             serde_json::to_string(&packet).expect("serialize maximum-sized v4 manifest"),
         );
         assert!(
-            body.len() <= 64 * 1024,
-            "maximum recipient manifest must fit the bounded Matrix room message",
+            body.len() <= 1024 * 1024,
+            "maximum recipient manifest must fit the bounded 1 MiB Matrix room message",
         );
     }
 
@@ -2677,6 +2917,110 @@ mod tests {
             2
         ).is_ok());
         assert!(validate_v2_manifest(0, 0, 1).is_err());
+    }
+
+
+    #[tokio::test]
+    async fn v4_matrix_recovery_keeps_recipient_scope_and_authenticates_original_chunks() {
+        let downloads = std::env::temp_dir()
+            .join(format!("thematrix-v4-matrix-recovery-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&downloads).await.expect("create test Downloads");
+        let identity = Arc::new(pqc::PqcIdentity::generate().expect("generate PQC identity"));
+        let recipient_peer_id = libp2p::PeerId::random().to_string();
+        let other_peer_id = libp2p::PeerId::random().to_string();
+        let plaintext = (0..(CHUNK_SIZE + 37))
+            .map(|index| (index % 251) as u8)
+            .collect::<Vec<_>>();
+        let digest = hex::encode(Sha256::digest(&plaintext));
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let (file_key, nonce_prefix) = generate_transfer_material().expect("generate v4 file key");
+        let total_bytes = plaintext.len() as u64;
+        let total_chunks = total_bytes.max(1).div_ceil(CHUNK_SIZE as u64) as u32;
+        let encrypted_bytes = total_bytes + u64::from(total_chunks) * GCM_TAG_LEN as u64;
+        let capability = [0x6d_u8; 32];
+        let mut offer = FileOffer {
+            protocol_version: 4,
+            transfer_id: transfer_id.clone(),
+            origin_room_id: None,
+            filename: "v4-matrix-recovery.bin".to_owned(),
+            total_bytes,
+            encrypted_bytes,
+            total_chunks,
+            sha256: digest.clone(),
+            key_b64: String::new(),
+            nonce_b64: STANDARD.encode(nonce_prefix),
+            capability_b64: String::new(),
+        };
+        let context = pqc::FileEnvelopeContext::from_offer(&offer, &recipient_peer_id)
+            .expect("create recipient-bound envelope context");
+        let envelope = pqc::create_recipient_envelope(
+            &context,
+            &identity.public_bundle(),
+            &file_key.0,
+            &capability,
+        ).expect("create recipient-specific hybrid PQC envelope");
+        offer.key_b64 = pqc::encode_recipient_envelopes(&[envelope])
+            .expect("encode recipient-specific envelope");
+        validate_file_offer(&offer).expect("validate public v4 offer");
+
+        let manifest_body = format!(
+            "{V4_PACKET_PREFIX}{}",
+            serde_json::to_string(&WirePacket::MatrixFallbackV4Manifest { offer: offer.clone() })
+                .expect("serialize recipient-scoped recovery manifest"),
+        );
+        let receiver = PacketReceiver::new(
+            downloads.clone(),
+            true,
+            TransferUpdateHub::new(16),
+        ).with_pqc_identity(identity.clone(), recipient_peer_id.clone());
+        receiver.accept_body(&manifest_body).await
+            .expect("recipient unwraps its v4 recovery manifest");
+
+        let mut ciphertext_chunks_b64 = Vec::new();
+        for index in 0..total_chunks {
+            let offset = index as usize * CHUNK_SIZE;
+            let end = (offset + CHUNK_SIZE).min(plaintext.len());
+            let chunk = &plaintext[offset..end];
+            let aad = aad_for_stream_chunk(
+                &transfer_id, total_bytes, total_chunks, &digest, index, chunk.len(),
+            );
+            let ciphertext = encrypt_chunk(
+                &file_key,
+                &nonce_for(nonce_prefix, index as u64),
+                &aad,
+                chunk,
+            ).expect("encrypt original v4 P2P chunk");
+            ciphertext_chunks_b64.push(STANDARD.encode(ciphertext));
+        }
+        let batch_body = format!(
+            "{V4_PACKET_PREFIX}{}",
+            serde_json::to_string(&WirePacket::MatrixFallbackV4ChunkBatch {
+                transfer_id: transfer_id.clone(),
+                first_index: 0,
+                ciphertext_chunks_b64,
+            }).expect("serialize encrypted recovery chunk batch"),
+        );
+        receiver.accept_body(&batch_body).await.expect("authenticate and store recovery chunk batch");
+        let installed = crate::download_store::find_verified_existing_file(
+            &downloads,
+            &offer.filename,
+            offer.total_bytes,
+            &offer.sha256,
+        ).await.expect("look for verified v4 recovery").expect("v4 recovery installed");
+        assert_eq!(tokio::fs::read(installed).await.expect("read recovered file"), plaintext);
+        receiver.set_auto_download(false).await;
+
+        let rejected_downloads = downloads.join("other-device");
+        tokio::fs::create_dir_all(&rejected_downloads).await.expect("create rejected-device Downloads");
+        let rejected = PacketReceiver::new(
+            rejected_downloads.clone(),
+            true,
+            TransferUpdateHub::new(8),
+        ).with_pqc_identity(identity, other_peer_id);
+        assert!(rejected.accept_body(&manifest_body).await.is_err(),
+            "a device without a recipient envelope must not start Matrix recovery");
+        rejected.set_auto_download(false).await;
+        tokio::fs::remove_dir_all(downloads).await.expect("remove v4 recovery test directory");
     }
 
     #[tokio::test]

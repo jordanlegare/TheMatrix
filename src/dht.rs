@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     io::ErrorKind,
     sync::{Arc, atomic::{AtomicBool, Ordering}},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
@@ -114,17 +114,14 @@ const SEED_INVENTORY_PROTOCOL: &str = "/thematrix/seed-inventory/1.0.0";
 const SEED_INVENTORY_PAGE_SIZE: usize = 64;
 const SEED_INVENTORY_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 const RELAY_DIRECTORY_SYNC_INTERVAL: Duration = Duration::from_secs(60);
+const KADEMLIA_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const MAX_PENDING_RELAY_DIRECTORY_REQUESTS: usize = 32;
-// Inventory discovery walks the signed room peer directory in small batches,
-// without turning the room overlay into an all-to-all connection mesh.
-const MAX_CONCURRENT_ROOM_INVENTORY_PROBES: usize = 4;
+// Inventory discovery walks the signed room peer directory in bounded batches.
 fn kademlia_memory_store(peer_id: libp2p::PeerId) -> MemoryStore {
-    // libp2p's default MemoryStore silently caps local provider keys at 1,024.
-    // TheMatrix already persists its provider catalogue and snapshots on disk;
-    // keep every locally seeded content key advertisable instead of imposing
-    // a second, unrelated in-memory ceiling.
+    // Keep a configurable, meaningful in-memory bound. The provider catalogue
+    // remains durable on disk and direct room inventory is independent of Kademlia.
     let config = kad::store::MemoryStoreConfig {
-        max_provided_keys: usize::MAX,
+        max_provided_keys: crate::config::current().network.max_kademlia_provided_keys,
         ..Default::default()
     };
     MemoryStore::with_config(peer_id, config)
@@ -671,6 +668,12 @@ fn announcement_addresses_with_direct_fallback(
     addresses
 }
 
+fn announcement_revision(announcement: &discovery::VerifiedAnnouncement) -> u64 {
+    discovery::announcement_sequence(&announcement.signed_announcement)
+        .filter(|sequence| *sequence > 0)
+        .unwrap_or_else(|| announcement.issued_at.saturating_mul(1_000_000_000))
+}
+
 fn request_relay_directory_sync(
     swarm: &mut libp2p::Swarm<Behaviour>,
     peer: libp2p::PeerId,
@@ -683,7 +686,11 @@ fn request_relay_directory_sync(
     {
         return;
     }
-    let request = relay_directory::build_http_request("GET", "/v1/relay-directory", "");
+    let request = relay_directory::build_http_request(
+        "GET",
+        &format!("/v1/relay-directory?cursor=0&tombstone_cursor=0&limit={}", relay_directory::MAX_DIRECTORY_PAGE_SIZE),
+        "",
+    );
     let request_id = swarm.behaviour_mut().relay_directory.send_request(&peer, request);
     pending.insert(request_id, peer);
     last_sync.insert(peer, Instant::now());
@@ -757,6 +764,25 @@ impl DhtHandle {
 
     pub fn is_relay_server_enabled(&self) -> bool {
         self.relay_server_enabled.load(Ordering::Acquire)
+    }
+
+    /// Apply a signed synthetic selected-room snapshot for the opt-in stress
+    /// harness. This uses the same RoomPeerUpdate path as Matrix sync, but does
+    /// not contact a homeserver or claim to simulate E2EE room history.
+    #[cfg(feature = "swarm-stress")]
+    pub async fn stress_apply_room_snapshot(
+        &self,
+        room_id: String,
+        announcements: Vec<discovery::VerifiedAnnouncement>,
+    ) -> Result<()> {
+        let (completed, acknowledged) = oneshot::channel();
+        self.commands.send(Command::RoomPeerUpdate(discovery::RoomPeerUpdate::Snapshot {
+            room_id,
+            announcements,
+            completed,
+        })).await.context("DHT worker is not running while applying stress room snapshot")?;
+        acknowledged.await.context("DHT worker stopped before applying stress room snapshot")?;
+        Ok(())
     }
 
     /// Stable libp2p identity for this worker.
@@ -2825,6 +2851,14 @@ async fn run_node(
             },
         )))
         .collect::<HashMap<_, _>>();
+    let relay_directory_tombstones_path = data_dir.join("relay-directory-tombstones.json");
+    let mut relay_directory_tombstones = match relay_directory::load_tombstones(&relay_directory_tombstones_path).await {
+        Ok(records) => records,
+        Err(error) => {
+            warn!(%error, "could not load signed relay-directory tombstones; starting with an empty journal");
+            HashMap::new()
+        }
+    };
     let mut pending_room_offers = Vec::<(FileOffer, u8, bool)>::new();
     let mut pending_room_discoveries = Vec::<FileOffer>::new();
     let mut bootstrap_addresses: HashMap<libp2p::PeerId, Vec<Multiaddr>> = HashMap::new();
@@ -3090,6 +3124,8 @@ async fn run_node(
     seed_inventory_timer.tick().await;
     let mut relay_directory_sync_timer = tokio::time::interval(RELAY_DIRECTORY_SYNC_INTERVAL);
     relay_directory_sync_timer.tick().await;
+    let mut kademlia_refresh_timer = tokio::time::interval(KADEMLIA_REFRESH_INTERVAL);
+    kademlia_refresh_timer.tick().await;
     let mut pending_relay_directory_requests =
         HashMap::<request_response::OutboundRequestId, libp2p::PeerId>::new();
     let mut last_relay_directory_sync = HashMap::<libp2p::PeerId, Instant>::new();
@@ -3229,6 +3265,14 @@ async fn run_node(
                     }
                 }
             }
+            _ = kademlia_refresh_timer.tick() => {
+                if !bootstrap_ids.is_empty() {
+                    match swarm.behaviour_mut().kademlia.bootstrap() {
+                        Ok(query_id) => info!(?query_id, known_bootstrap_peers = bootstrap_ids.len(), "started periodic Kademlia routing-table refresh"),
+                        Err(error) => tracing::debug!(%error, known_bootstrap_peers = bootstrap_ids.len(), "Kademlia refresh deferred because no routing-table peers are available"),
+                    }
+                }
+            }
             _ = relay_directory_sync_timer.tick() => {
                 if pending_relay_directory_requests.len() < MAX_PENDING_RELAY_DIRECTORY_REQUESTS {
                     let mut peers = active_room_peer_ids.iter()
@@ -3248,9 +3292,10 @@ async fn run_node(
             }
             _ = connection_snapshot_timer.tick() => {
                 let relay_records = active_room_id.as_deref()
-                    .map(|room_id| relay_directory::snapshot_for_room(
+                    .map(|room_id| relay_directory::snapshot_for_room_with_tombstones(
                         room_id,
                         &active_room_announcements,
+                        &relay_directory_tombstones.values().cloned().collect::<Vec<_>>(),
                         unix_time(),
                     ).records)
                     .unwrap_or_default();
@@ -3709,12 +3754,6 @@ async fn run_node(
                     }
                     Command::RequestMatrixFallback { offer } => {
                         let transfer_id = offer.transfer_id.clone();
-                        if offer.protocol_version == 4 {
-                            let _ = download_updates.send(format!(
-                                "P2P v4 transfer {transfer_id} requires its hybrid PQC P2P path and cannot fall back to a shared-key Matrix transfer."
-                            ));
-                            continue;
-                        }
                         if completed_transfer_ids.contains(&transfer_id)
                             || fallback_pending_ids.contains_key(&transfer_id)
                             || !matrix.as_ref().map(|controller| controller.auto_download_enabled()).unwrap_or(offline_auto_download)
@@ -5082,12 +5121,29 @@ async fn run_node(
                                 }
 
                                 let room_changed = active_room_id.as_deref() != Some(room_id.as_str());
+                                if room_changed {
+                                    relay_directory_tombstones.retain(|_, tombstone| tombstone.room_id == room_id);
+                                    if let Err(error) = relay_directory::save_tombstones(&relay_directory_tombstones_path, &relay_directory_tombstones).await {
+                                        warn!(%error, "could not persist tombstone room-scope reconciliation");
+                                    }
+                                }
                                 active_room_id = Some(room_id.clone());
                                 let _ = peer_directory.set_active_room_id(Some(&room_id));
                                 let _ = active_room_id_tx.send(Some(room_id.clone()));
                                 active_room_peer_ids.clear();
                                 active_room_peer_owners = next_peer_owners;
                                 active_room_announcements = next_peer_announcements;
+                                for announcement in active_room_announcements.values() {
+                                    let id = announcement.peer_id.clone();
+                                    if relay_directory_tombstones.get(&id).is_some_and(|tombstone| {
+                                        announcement_revision(announcement) > tombstone.sequence
+                                    }) {
+                                        relay_directory_tombstones.remove(&id);
+                                    }
+                                }
+                                if let Err(error) = relay_directory::save_tombstones(&relay_directory_tombstones_path, &relay_directory_tombstones).await {
+                                    warn!(%error, "could not persist relay-directory tombstone reconciliation");
+                                }
 
                                 // Apply the complete signed address list for every
                                 // currently announced and locally unblocked peer. The
@@ -5271,6 +5327,14 @@ async fn run_node(
 
                                 match announcement.kind {
                                     discovery::AnnouncementKind::Announce => {
+                                        if relay_directory_tombstones.get(&announcement.peer_id)
+                                            .is_some_and(|tombstone| announcement_revision(&announcement) > tombstone.sequence)
+                                        {
+                                            relay_directory_tombstones.remove(&announcement.peer_id);
+                                            if let Err(error) = relay_directory::save_tombstones(&relay_directory_tombstones_path, &relay_directory_tombstones).await {
+                                                warn!(%error, "could not persist relay-directory tombstone removal");
+                                            }
+                                        }
                                         // Keep the latest signed room state even when
                                         // local policy currently blocks its route. An
                                         // explicit unblock can restore this exact record
@@ -5344,6 +5408,41 @@ async fn run_node(
                                         if current_owner != Some(&announcement.matrix_user_id) {
                                             let _ = completed.send(());
                                             continue;
+                                        }
+                                        let sequence = announcement_revision(&announcement);
+                                        let current_announcement_revision = active_room_announcements
+                                            .get(&peer_id)
+                                            .map(announcement_revision)
+                                            .unwrap_or(0);
+                                        let current_tombstone_revision = relay_directory_tombstones
+                                            .get(&announcement.peer_id)
+                                            .map(|tombstone| tombstone.sequence)
+                                            .unwrap_or(0);
+                                        if sequence <= current_announcement_revision.max(current_tombstone_revision) {
+                                            tracing::debug!(
+                                                %peer_id,
+                                                sequence,
+                                                current_announcement_revision,
+                                                current_tombstone_revision,
+                                                "ignored stale or replayed signed peer withdrawal"
+                                            );
+                                            let _ = completed.send(());
+                                            continue;
+                                        }
+                                        if !announcement.signed_announcement.is_empty() {
+                                            relay_directory_tombstones.insert(announcement.peer_id.clone(), relay_directory::RelayDirectoryTombstone {
+                                                room_id: room_id.clone(),
+                                                peer_id: announcement.peer_id.clone(),
+                                                matrix_user_id: announcement.matrix_user_id.clone(),
+                                                issued_at: announcement.issued_at,
+                                                expires_at: announcement.expires_at,
+                                                sequence,
+                                                signed_announcement: announcement.signed_announcement.clone(),
+                                            });
+                                            relay_directory::prune_tombstones(&mut relay_directory_tombstones, unix_time());
+                                            if let Err(error) = relay_directory::save_tombstones(&relay_directory_tombstones_path, &relay_directory_tombstones).await {
+                                                warn!(%error, "could not persist signed relay-directory withdrawal");
+                                            }
                                         }
                                         info!(
                                             %room_id,
@@ -6938,9 +7037,10 @@ async fn run_node(
                                     matrix.is_none(),
                                 );
                                 let snapshot = active_room_id.as_deref().map(|room_id| {
-                                    relay_directory::snapshot_for_room(
+                                    relay_directory::snapshot_for_room_with_tombstones(
                                         room_id,
                                         &active_room_announcements,
+                                        &relay_directory_tombstones.values().cloned().collect::<Vec<_>>(),
                                         unix_time(),
                                     )
                                 });
@@ -6966,6 +7066,17 @@ async fn run_node(
 
                                 let parsed = match relay_directory::parse_http_response(&response) {
                                     Ok(parsed) if parsed.status == 200 => parsed,
+                                    Ok(parsed) if parsed.status == 409 => {
+                                        tracing::debug!(%peer, "relay directory changed between pages; restarting full snapshot pagination");
+                                        last_relay_directory_sync.remove(&peer);
+                                        request_relay_directory_sync(
+                                            &mut swarm,
+                                            peer,
+                                            &mut pending_relay_directory_requests,
+                                            &mut last_relay_directory_sync,
+                                        );
+                                        continue;
+                                    }
                                     Ok(parsed) => {
                                         tracing::debug!(
                                             %peer,
@@ -6989,9 +7100,25 @@ async fn run_node(
                                 let Some(room_id) = active_room_id.as_deref() else {
                                     continue;
                                 };
+                                let has_next_page = snapshot.next_cursor.is_some()
+                                    || snapshot.next_tombstone_cursor.is_some();
+                                let legacy_unpaged = snapshot.snapshot_id.is_empty() && !has_next_page;
+                                let snapshot_id_valid = (snapshot.snapshot_id.len() == 64
+                                    && snapshot.snapshot_id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                                    || legacy_unpaged;
+                                let page_size_valid = if legacy_unpaged {
+                                    snapshot.records.len() <= relay_directory::LEGACY_DIRECTORY_SNAPSHOT_LIMIT
+                                        && snapshot.tombstones.len() <= relay_directory::LEGACY_DIRECTORY_SNAPSHOT_LIMIT
+                                } else {
+                                    snapshot.records.len() <= relay_directory::MAX_DIRECTORY_PAGE_SIZE
+                                        && snapshot.tombstones.len() <= relay_directory::MAX_DIRECTORY_PAGE_SIZE
+                                };
                                 if snapshot.api_version != relay_directory::API_VERSION
                                     || snapshot.room_id != room_id
-                                    || snapshot.records.len() > relay_directory::MAX_DIRECTORY_RECORDS
+                                    || snapshot.total_records > relay_directory::MAX_DIRECTORY_RECORDS
+                                    || snapshot.total_tombstones > relay_directory::MAX_DIRECTORY_RECORDS
+                                    || !page_size_valid
+                                    || !snapshot_id_valid
                                 {
                                     tracing::warn!(
                                         %peer,
@@ -7003,8 +7130,12 @@ async fn run_node(
                                     continue;
                                 }
 
-                                let now = unix_time();
+                                let next_record_cursor = snapshot.next_cursor.unwrap_or(snapshot.total_records);
+                                let next_tombstone_cursor = snapshot.next_tombstone_cursor.unwrap_or(snapshot.total_tombstones);
+                                let snapshot_id = snapshot.snapshot_id.clone();
                                 let mut applied = 0usize;
+                                let mut changed_tombstones = false;
+                                let now = unix_time();
                                 let mut rejected = 0usize;
                                 for record in snapshot.records {
                                     if record.signed_announcement.len() > relay_directory::MAX_SIGNED_ANNOUNCEMENT_BYTES {
@@ -7030,13 +7161,17 @@ async fn run_node(
                                         && active_room_peer_owners.get(&origin_peer_id)
                                             .is_some_and(|user_id| user_id == &announcement.matrix_user_id)
                                         && !peer_directory.is_blocked(origin_id);
+                                    let origin_revision = announcement_revision(&announcement);
                                     let exact_record_match = announcement.kind == discovery::AnnouncementKind::Announce
                                         && announcement.capabilities.iter().any(|capability| capability == "relay")
                                         && announcement.peer_id == record.peer_id
                                         && announcement.matrix_user_id == record.matrix_user_id
                                         && announcement.issued_at == record.issued_at
                                         && announcement.expires_at == record.expires_at
-                                        && announcement.addresses == record.addresses;
+                                        && announcement.addresses == record.addresses
+                                        // Sequence zero identifies a legacy response shape; derive its
+                                        // revision from the original signed body for interoperability.
+                                        && (record.sequence == 0 || origin_revision == record.sequence);
                                     if !locally_authorized_origin
                                         || !exact_record_match
                                         || (matrix.is_some() && announcement.expires_at <= now)
@@ -7044,8 +7179,11 @@ async fn run_node(
                                         rejected += 1;
                                         continue;
                                     }
-                                    let is_newer = active_room_announcements.get(&origin_peer_id)
-                                        .is_none_or(|current| announcement.issued_at > current.issued_at);
+                                    let current_revision = active_room_announcements.get(&origin_peer_id)
+                                        .map(announcement_revision)
+                                        .or_else(|| relay_directory_tombstones.get(origin_id).map(|tombstone| tombstone.sequence))
+                                        .unwrap_or(0);
+                                    let is_newer = origin_revision > current_revision;
                                     if !is_newer {
                                         continue;
                                     }
@@ -7076,6 +7214,112 @@ async fn run_node(
                                         }
                                     }
                                 }
+                                for tombstone in snapshot.tombstones {
+                                    if tombstone.room_id != room_id
+                                        || tombstone.signed_announcement.len() > relay_directory::MAX_SIGNED_ANNOUNCEMENT_BYTES
+                                    {
+                                        rejected += 1;
+                                        continue;
+                                    }
+                                    let Some(announcement) = discovery::verify_announcement_details(
+                                        &tombstone.signed_announcement,
+                                        &tombstone.matrix_user_id,
+                                    ) else {
+                                        rejected += 1;
+                                        continue;
+                                    };
+                                    let Ok(origin_peer_id) = announcement.peer_id.parse::<libp2p::PeerId>() else {
+                                        rejected += 1;
+                                        continue;
+                                    };
+                                    let exact_tombstone = announcement.kind == discovery::AnnouncementKind::Withdraw
+                                        && announcement.peer_id == tombstone.peer_id
+                                        && announcement.matrix_user_id == tombstone.matrix_user_id
+                                        && announcement.issued_at == tombstone.issued_at
+                                        && announcement.expires_at == tombstone.expires_at
+                                        && announcement_revision(&announcement) == tombstone.sequence;
+                                    let locally_bound_owner = active_room_peer_owners.get(&origin_peer_id)
+                                        .is_some_and(|user_id| user_id == &tombstone.matrix_user_id);
+                                    let previous_revision = active_room_announcements.get(&origin_peer_id)
+                                        .map(announcement_revision)
+                                        .unwrap_or(0);
+                                    let previous_tombstone_revision = relay_directory_tombstones
+                                        .get(&tombstone.peer_id)
+                                        .map(|current| current.sequence)
+                                        .unwrap_or(0);
+                                    if !exact_tombstone || !locally_bound_owner
+                                        || tombstone.sequence <= previous_revision.max(previous_tombstone_revision)
+                                        || peer_directory.is_blocked(&tombstone.peer_id)
+                                    {
+                                        rejected += 1;
+                                        continue;
+                                    }
+                                    let withdrawn_peer = tombstone.peer_id.clone();
+                                    active_room_peer_ids.remove(&origin_peer_id);
+                                    active_room_peer_owners.remove(&origin_peer_id);
+                                    active_room_announcements.remove(&origin_peer_id);
+                                    room_seed_inventory_by_peer.remove(&origin_peer_id);
+                                    refreshing_seed_inventory_peers.remove(&origin_peer_id);
+                                    queued_seed_inventory_peers.retain(|candidate| *candidate != origin_peer_id);
+                                    queued_seed_inventory_peer_ids.remove(&origin_peer_id);
+                                    pending_seed_inventory_requests.retain(|_, (candidate, _)| *candidate != origin_peer_id);
+                                    if inventory_probe_peer_ids.remove(&origin_peer_id) {
+                                        completed_inventory_probe_peer_ids.insert(origin_peer_id);
+                                        let _ = swarm.disconnect_peer_id(origin_peer_id);
+                                    }
+                                    for failed_request in pending_requests_for_peer(
+                                        origin_peer_id,
+                                        &downloads,
+                                        &pending_requests,
+                                    ) {
+                                        retry_provider(
+                                            &mut swarm,
+                                            &mut downloads,
+                                            &mut pending_requests,
+                                            failed_request,
+                                            &retry_context,
+                                            "room peer withdrew its signed announcement",
+                                        );
+                                    }
+                                    for (_, found) in pending_discovery_queries.values_mut() {
+                                        found.remove(&origin_peer_id);
+                                    }
+                                    provider_peers_tx.send_modify(|snapshot| {
+                                        remove_provider_peer_from_snapshot(snapshot, &withdrawn_peer);
+                                    });
+                                    let _ = (BootstrapRouting {
+                                        swarm: &mut swarm,
+                                        peer_directory: &mut peer_directory,
+                                        bootstrap_ids: &mut bootstrap_ids,
+                                        dialing_peer_ids: &mut dialing_peer_ids,
+                                        bootstrap_addresses: &mut bootstrap_addresses,
+                                        relay_addresses: &mut relay_addresses,
+                                        relay_load_by_peer: &mut relay_load_by_peer,
+                                        relay_reservation_backoff: &mut relay_reservation_backoff,
+                                        relay_reservations: &mut relay_reservations,
+                                        accepted_relay_reservations: &mut accepted_relay_reservations,
+                                        active_relay_peer: &mut active_relay_peer,
+                                        active_relay_address: &mut active_relay_address,
+                                        relay_reservation_listeners: &mut relay_reservation_listeners,
+                                    }).withdraw_room_peer(origin_peer_id);
+                                    relay_directory_tombstones.insert(withdrawn_peer, tombstone);
+                                    relay_directory::prune_tombstones(&mut relay_directory_tombstones, now);
+                                    changed_tombstones = true;
+                                    applied += 1;
+                                }
+                                if changed_tombstones {
+                                    publish_room_seed_inventory(
+                                        &room_seed_inventory_tx,
+                                        &room_seed_inventory_by_peer,
+                                        &active_room_peer_ids,
+                                    );
+                                }
+                                if changed_tombstones
+                                    && let Err(error) = relay_directory::save_tombstones(&relay_directory_tombstones_path, &relay_directory_tombstones).await
+                                {
+                                    warn!(%error, %peer, "could not persist gossiped relay-directory tombstones");
+                                }
+
                                 if applied > 0
                                     && let Err(error) = peer_directory.save().await
                                 {
@@ -7083,8 +7327,20 @@ async fn run_node(
                                 }
                                 if applied > 0 || rejected > 0 {
                                     let _ = download_updates.send(format!(
-                                        "Relay directory sync from {peer}: applied {applied} newer signed relay records; rejected {rejected}."
+                                        "Relay directory sync from {peer}: applied {applied} signed record/tombstone updates; rejected {rejected}."
                                     ));
+                                }
+                                if has_next_page {
+                                    let next_request = relay_directory::build_http_request(
+                                        "GET",
+                                        &format!(
+                                            "/v1/relay-directory?cursor={next_record_cursor}&tombstone_cursor={next_tombstone_cursor}&limit={}&snapshot_id={snapshot_id}",
+                                            relay_directory::MAX_DIRECTORY_PAGE_SIZE,
+                                        ),
+                                        "",
+                                    );
+                                    let next_id = swarm.behaviour_mut().relay_directory.send_request(&peer, next_request);
+                                    pending_relay_directory_requests.insert(next_id, peer);
                                 }
                             }
                         }
@@ -7110,7 +7366,9 @@ async fn run_node(
                                     // libp2p connections. Kademlia publication is an additional
                                     // discovery path, not a prerequisite for a room peer to see
                                     // a file that this worker is already serving.
-                                    let offers = live_seed_offers(&provided_files);
+                                    let offers = live_seed_offers(&provided_files).into_iter()
+                                        .filter_map(|offer| pqc::filter_offer_for_recipient(&offer, &peer.to_string()).ok().flatten())
+                                        .collect::<Vec<_>>();
                                     let (start, end, next_cursor) = seed_inventory_page_bounds(
                                         offers.len(), request.cursor,
                                     );
@@ -7499,6 +7757,93 @@ fn restrict_data_directory_permissions(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Return this data directory's stable libp2p Peer ID. Matrix's encrypted
+/// fallback receiver uses the same identity as the P2P worker to select its
+/// recipient-specific PQC envelope.
+pub async fn local_peer_id(data_dir: &Path) -> Result<String> {
+    Ok(load_or_create_identity(data_dir).await?.public().to_peer_id().to_string())
+}
+
+/// Serialize sequence allocation within this process. The sequence file is
+/// atomically replaced and synced before a signed event is returned, so every
+/// announcement from this device has a durable, strictly increasing revision.
+static ANNOUNCEMENT_SEQUENCE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn next_persisted_announcement_sequence(data_dir: &Path) -> Result<u64> {
+    let _guard = ANNOUNCEMENT_SEQUENCE_LOCK.lock().await;
+    tokio::fs::create_dir_all(data_dir).await
+        .context("create peer data directory for discovery sequence")?;
+    let path = data_dir.join("discovery-sequence");
+    let (previous, committed_len) = match tokio::fs::read_to_string(&path).await {
+        Ok(contents) => {
+            // Keep only newline-terminated journal entries. A crash during the
+            // final append may leave a partial tail, which is discarded below.
+            let committed_len = if contents.ends_with('\n') {
+                contents.len()
+            } else {
+                contents.rfind('\n').map(|index| index + 1).unwrap_or(0)
+            };
+            let mut maximum = 0_u64;
+            for line in contents[..committed_len].lines() {
+                let value = line.trim().parse::<u64>()
+                    .context("persisted discovery-sequence journal contains an invalid committed line")?;
+                maximum = maximum.max(value);
+            }
+            (maximum, committed_len as u64)
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => (0, 0),
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    let wall_clock = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)
+        .context("system clock is before the Unix epoch")?.as_nanos())
+        .context("discovery sequence exceeds u64")?;
+    let sequence = wall_clock.max(previous.saturating_add(1));
+    let mut file = tokio::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).await
+        .with_context(|| format!("open durable sequence journal {}", path.display()))?;
+    file.set_len(committed_len).await.context("truncate an incomplete discovery-sequence journal tail")?;
+    file.seek(std::io::SeekFrom::Start(committed_len)).await
+        .context("seek to end of durable discovery-sequence journal")?;
+    let line = format!("{sequence}\n");
+    file.write_all(line.as_bytes()).await.context("append durable discovery sequence")?;
+    file.sync_all().await.context("sync durable discovery sequence")?;
+    drop(file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .context("restrict discovery sequence journal permissions")?;
+        std::fs::File::open(data_dir)
+            .and_then(|directory| directory.sync_all())
+            .context("sync peer data directory after discovery sequence update")?;
+    }
+    Ok(sequence)
+}
+
+/// Create and immediately verify a signed room announcement using the
+/// persistent identity of a stress node. This ensures the live-network
+/// harness exercises the exact origin signature parser used in production.
+#[cfg(feature = "swarm-stress")]
+pub async fn stress_create_signed_room_announcement(
+    data_dir: &Path,
+    matrix_user_id: &str,
+    addresses: Vec<String>,
+) -> Result<discovery::VerifiedAnnouncement> {
+    let identity = load_or_create_identity(data_dir).await?;
+    let sequence = next_persisted_announcement_sequence(data_dir).await?;
+    let body = discovery::create_announcement_with_pqc_and_relay_load_sequence(
+        &identity,
+        matrix_user_id,
+        "announce",
+        addresses,
+        false,
+        None,
+        None,
+        sequence,
+    ).context("create signed stress room announcement")?;
+    discovery::verify_announcement_details(&body, matrix_user_id)
+        .context("verify signed stress room announcement")
+}
+
 async fn load_or_create_identity(data_dir: &Path) -> Result<Keypair> {
     let path = data_dir.join("libp2p-identity.key");
     match tokio::fs::read(&path).await {
@@ -7686,7 +8031,8 @@ async fn publish_peer_announcement(
     relay_load: Option<discovery::RelayLoad>,
 ) -> Result<()> {
     let pqc_capability = (kind == "announce").then(|| pqc_identity.announcement_capability());
-    let message = discovery::create_announcement_with_pqc_and_relay_load(
+    let sequence = next_persisted_announcement_sequence(&matrix.data_dir()).await?;
+    let message = discovery::create_announcement_with_pqc_and_relay_load_sequence(
         identity,
         &matrix.user_id(),
         kind,
@@ -7694,6 +8040,7 @@ async fn publish_peer_announcement(
         relay_server_enabled,
         relay_load,
         pqc_capability.as_deref(),
+        sequence,
     )?;
     matrix.send_dht_announcement(&message).await
 }
@@ -9353,7 +9700,7 @@ fn drive_room_seed_inventory_queue(
     bootstrap_addresses: &HashMap<libp2p::PeerId, Vec<Multiaddr>>,
     probe_queue: &mut RoomSeedInventoryProbeQueue<'_>,
 ) {
-    while probe_queue.probing.len() < MAX_CONCURRENT_ROOM_INVENTORY_PROBES {
+    while probe_queue.probing.len() < crate::config::current().network.max_concurrent_room_inventory_probes {
         let connected_room_peers = swarm.connected_peers()
             .filter(|peer| active_room_peer_ids.contains(peer))
             .count();
@@ -9479,6 +9826,34 @@ mod tests {
     use sha2::Digest as _;
     use std::collections::{HashMap, HashSet};
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn durable_discovery_sequence_advances_and_survives_reloads() {
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-discovery-sequence-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.expect("create sequence test directory");
+        let first = next_persisted_announcement_sequence(&directory).await
+            .expect("allocate first durable sequence");
+        let second = next_persisted_announcement_sequence(&directory).await
+            .expect("reload and advance durable sequence");
+        assert!(second > first);
+
+        // Simulate a wall clock moving backwards: the persistent counter still
+        // advances beyond the last signed revision.
+        tokio::fs::write(directory.join("discovery-sequence"), format!("{second}\n"))
+            .await.expect("restore persisted counter value");
+        let third = next_persisted_announcement_sequence(&directory).await
+            .expect("advance beyond persisted sequence");
+        assert!(third > second);
+        let saved = tokio::fs::read_to_string(directory.join("discovery-sequence"))
+            .await.expect("read final durable sequence");
+        let saved_sequences = saved.lines()
+            .map(str::parse::<u64>)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .expect("parse persisted sequence journal");
+        assert_eq!(saved_sequences, vec![second, third]);
+        tokio::fs::remove_dir_all(directory).await.expect("remove sequence test directory");
+    }
 
     #[test]
     fn distributed_relay_selection_ranks_healthy_low_latency_routes_first() {

@@ -17,6 +17,8 @@ mod transfer;
 mod torrent;
 #[cfg(feature = "tui")]
 mod tui;
+#[cfg(feature = "swarm-stress")]
+mod stress;
 
 use anyhow::Context;
 use tracing_subscriber::EnvFilter;
@@ -41,13 +43,21 @@ fn main() -> anyhow::Result<()> {
 
     let mut launch_tui = false;
     let mut launch_offline_service = false;
+    #[cfg(feature = "swarm-stress")]
+    let mut launch_swarm_stress = false;
     for argument in std::env::args().skip(1) {
         match argument.as_str() {
             "--tui" => launch_tui = true,
             "--offline-service" => launch_offline_service = true,
+            "--swarm-stress" => {
+                #[cfg(feature = "swarm-stress")]
+                { launch_swarm_stress = true; }
+                #[cfg(not(feature = "swarm-stress"))]
+                anyhow::bail!("--swarm-stress is an opt-in developer workload; rebuild with --no-default-features --features swarm-stress");
+            }
             "--help" | "-h" => {
                 println!(
-                    "TheMatrix {}\n\nUsage: thematrix [--tui | --offline-service]\n\n  (no switch)       Launch the Iced desktop application\n  --tui             Launch the Ratatui terminal chat interface\n  --offline-service Run the cached offline P2P swarm without a UI until Ctrl+C\n",
+                    "TheMatrix {}\n\nUsage: thematrix [--tui | --offline-service | --swarm-stress]\n\n  (no switch)       Launch the Iced desktop application\n  --tui             Launch the Ratatui terminal chat interface\n  --offline-service Run the cached offline P2P swarm without a UI until Ctrl+C\n  --swarm-stress    Run opt-in staged 10/100/1000/10000-peer benchmarks and the live overnight P2P soak\n",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());
@@ -57,6 +67,10 @@ fn main() -> anyhow::Result<()> {
     }
     if launch_tui && launch_offline_service {
         anyhow::bail!("--tui and --offline-service are mutually exclusive");
+    }
+    #[cfg(feature = "swarm-stress")]
+    if launch_swarm_stress && (launch_tui || launch_offline_service) {
+        anyhow::bail!("--swarm-stress cannot be combined with --tui or --offline-service");
     }
 
     // Load the documented executable-adjacent file before constructing any
@@ -95,6 +109,16 @@ fn main() -> anyhow::Result<()> {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(log_filter)
             .try_init();
+    }
+
+    #[cfg(feature = "swarm-stress")]
+    if launch_swarm_stress {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .context("create Tokio runtime for local large-swarm stress")?;
+        runtime.block_on(stress::run())?;
+        return Ok(());
     }
 
     if launch_offline_service {

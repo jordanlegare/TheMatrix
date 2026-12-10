@@ -31,7 +31,7 @@ use tracing::{error, info, warn};
 use crate::{
     dht::{self, DhtHandle},
     discovery,
-    pqc::PqcPublicBundle,
+    pqc::{PqcIdentity, PqcPublicBundle},
     transfer::{self, PacketReceiver},
 };
 
@@ -263,11 +263,13 @@ impl MatrixController {
             .await
             .map(|value| value.trim().eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        let pqc_identity = Arc::new(PqcIdentity::load_or_create(&data_dir).await?);
+        let local_peer_id = crate::dht::local_peer_id(&data_dir).await?;
         let packet_receiver = PacketReceiver::new(
             downloads_dir.clone(),
             auto_download_enabled,
             transfer_updates.clone(),
-        );
+        ).with_pqc_identity(pqc_identity, local_peer_id);
         packet_receiver.register(
             &client,
             authorized_users.clone(),
@@ -395,6 +397,7 @@ impl MatrixController {
         // first sync as well as invitations that arrive while the app is running.
         let invite_active_room = room_id.clone();
         let invite_updates = room_updates.clone();
+        let auto_join_invites = crate::config::current().matrix.auto_join_invites;
         let joining_invites = Arc::new(RwLock::new(HashSet::<String>::new()));
         let invite_joining_invites = joining_invites.clone();
         client.add_event_handler(
@@ -402,6 +405,7 @@ impl MatrixController {
                 let active_room = invite_active_room.clone();
                 let updates = invite_updates.clone();
                 let joining_invites = invite_joining_invites.clone();
+                let auto_join = auto_join_invites;
                 async move {
                     let Some(own_user_id) = client.user_id() else {
                         return;
@@ -409,6 +413,10 @@ impl MatrixController {
                     if event.state_key != own_user_id
                         || event.content.membership != MembershipState::Invite
                     {
+                        return;
+                    }
+                    if !auto_join {
+                        info!(room_id = %room.room_id(), "Matrix invitation left pending because matrix.auto_join_invites is disabled");
                         return;
                     }
 
@@ -1009,6 +1017,15 @@ impl MatrixController {
         let room_id = origin_room_id.parse::<OwnedRoomId>()
             .context("Matrix fallback send has no valid origin room ID")?;
         self.ensure_room_members_authorized_without_switching_tracker(&room_id).await?;
+        let room = self.client.get_room(&room_id).context("originating fallback room is not available")?;
+        if offer.protocol_version == 4 {
+            return transfer::send_p2p_v4_matrix_fallback(
+                &room,
+                offer,
+                encrypted_snapshot,
+                &self.transfer_updates,
+            ).await;
+        }
         let plaintext = transfer::materialize_p2p_snapshot(
             &self.data_dir,
             offer,

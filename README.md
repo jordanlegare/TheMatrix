@@ -94,7 +94,7 @@ The default launch opens the desktop interface. The `--tui` switch selects the t
 
 TheMatrix keeps **one active room selected at a time** for peer discovery and room-scoped file inventory. A saved login session can be restored on the next launch, but you must select or join a room again before room-based peer discovery starts. Selecting another room replaces the active room's peer set; peers known only from the previous room are not treated as members of the newly selected room.
 
-Incoming Matrix room invitations are joined automatically, with retries if the homeserver temporarily rejects the join. The newly joined room becomes the active room. Joined members are added to this installation's local sender-authorization list. Because invitation acceptance is automatic, use Matrix-side invite controls and treat room membership as a trust decision; review the room before enabling automatic downloads.
+Incoming Matrix room invitations remain pending by default. Review the invite and join the room explicitly from the room picker; joining selects it as the active discovery room. Set `[matrix].auto_join_invites = true` in `config.toml` to restore automatic joining with retries. Joined members are added to this installation's local sender-authorization list.
 
 ## Finding and downloading files
 
@@ -170,6 +170,9 @@ The main settings are:
 | `network` | `max_idle_room_peer_connections` | `32` | Idle room-peer connections retained per device |
 | `network` | `max_active_p2p_downloads` | `4` | Active or starting P2P downloads per device |
 | `network` | `max_queued_p2p_downloads` | `256` | Waiting P2P downloads per device |
+| `network` | `max_concurrent_room_inventory_probes` | `16` | Concurrent live seed-inventory probes; higher values accelerate large-room enumeration |
+| `network` | `max_kademlia_provided_keys` | `16384` | Bounded locally published Kademlia content keys |
+| `matrix` | `auto_join_invites` | `false` | Automatically join invitations; false leaves them pending for manual review |
 | `relay` | `server_enabled` | `false` | Whether this device offers Circuit Relay v2 service in Matrix-connected sessions |
 | `relay` | `offline_server_enabled` | `true` | Whether offline P2P starts a local Circuit Relay v2 server automatically |
 | `relay` | `require_room_members` | `true` | Require cached selected-room trust or explicit bootstrap trust when restoring the offline relay allow-list |
@@ -196,7 +199,7 @@ The configuration file is stored beside the executable. Application state is sto
 - macOS: typically `~/Library/Application Support/thematrix`
 - Windows: the current user's local application-data directory
 
-Application data can include the Matrix session and cryptographic store, local authorization preferences, persistent libp2p and PQC identities, peer directory, encrypted file-serving snapshots, provider catalogue, pending-seed journal, and partial-download resume state. The `pending-download-seeds.json` outbox can temporarily contain legacy transfer secrets or this device's unwrapped v4 file key and capability while a completed download is waiting to become a provider. It is created with owner-only permissions on Unix. Protect the entire application-data directory as you would other account credentials and cryptographic material; do not sync or share its files independently. Back it up securely if you need to preserve the same device identity and recover existing state.
+Application data can include the Matrix session and cryptographic store, local authorization preferences, persistent libp2p and PQC identities, the fsynced discovery-sequence journal, peer directory, encrypted file-serving snapshots, provider catalogue, pending-seed journal, and partial-download resume state. The `pending-download-seeds.json` outbox can temporarily contain legacy transfer secrets or this device's unwrapped v4 file key and capability while a completed download is waiting to become a provider. It is created with owner-only permissions on Unix. Protect the entire application-data directory as you would other account credentials and cryptographic material; do not sync or share its files independently. Back it up securely if you need to preserve the same device identity and recover existing state.
 
 The libp2p identity is device-specific. Losing `libp2p-identity.key` creates a new Peer ID; do not copy the same identity key to multiple devices. Diagnostic exports may contain Matrix IDs, Peer IDs, IP addresses, room identifiers, and recent log messages. Review a report before sharing it.
 
@@ -204,9 +207,9 @@ The libp2p identity is device-specific. Losing `libp2p-identity.key` creates a n
 
 New P2P file shares use protocol v4. Each room peer advertises a device-specific X25519 public key and an ML-KEM-768 (NIST FIPS 203) public key in the existing peer-identity-signed Matrix announcement. The sender creates a separate key envelope for each eligible device. Each envelope combines ephemeral X25519 and ML-KEM-768 shared secrets, derives an AES-256-GCM wrapping key with HKDF-SHA-256, and encrypts that recipient's copy of the file key and P2P capability. The v4 room manifest carries the encrypted envelope list, not the raw file key or capability.
 
-File contents remain encrypted as independently authenticated 24 KiB AES-256-GCM chunks. The existing streaming, integrity-check, provider, resume, and seeding paths are reused. A v4 recipient must unwrap the envelope addressed to its own libp2p Peer ID before downloading; providers verify the recipient Peer ID and its envelope-specific capability commitment before serving chunks. V4 does not silently fall back to a shared-key or Matrix-media transfer.
+File contents remain encrypted as independently authenticated 24 KiB AES-256-GCM chunks. The existing streaming, integrity-check, provider, resume, and seeding paths are reused. A v4 recipient must unwrap the envelope addressed to its own libp2p Peer ID before downloading; providers verify the recipient Peer ID and its envelope-specific capability commitment before serving chunks. When P2P providers are unavailable, Matrix fallback can transport the original encrypted v4 manifest and chunks. Each receiving device still has to unwrap its own envelope; no shared room key or plaintext downgrade is used. Matrix recovery (including the recipient-scoped v4 encrypted path) remains limited to 512 MiB; larger transfers must use the native P2P data plane.
 
-For message-size and provider-inventory bounds, one v4 share currently supports up to 16 recipient devices. Every joined remote room member must be running a compatible version and have announced a supported PQC key bundle before a new v4 share can be sent. A member who joins after an offer was created is not retroactively added to that offer; share the file again to create a new transfer with an envelope for the new device. Existing v2/v3 offers remain readable for compatibility, but those legacy offers use their original room-visible key material and do not gain post-quantum protection retroactively.
+V4 manifests support up to 256 recipient devices, with a bounded 1 MiB Matrix packet size. Every joined remote room member must be running a compatible version and have announced a supported PQC key bundle before a new v4 share can be sent. Inventory replies expose only the requesting device's v4 envelope, reducing large-room response size. A member who joins after an offer was created is not retroactively added to that offer; share the file again to create a new transfer with an envelope for the new device. Existing v2/v3 offers remain readable for compatibility, but those legacy offers use their original room-visible key material and do not gain post-quantum protection retroactively.
 
 This is a post-quantum **file-key establishment** upgrade, not a complete post-quantum application migration. The existing Ed25519 peer-identity signature authenticates the announced public keys; ML-DSA signatures are not included in this stage. Matrix room E2EE and the libp2p Noise transport handshake are unchanged, so chat encryption and connection handshakes are not post-quantum as a result of protocol v4. The per-device ML-KEM decapsulation key is persistent local key material stored in the application data directory with restrictive Unix file permissions; this stage does not implement prekey rotation or post-compromise forward secrecy.
 
@@ -227,12 +230,12 @@ Endpoints are scoped to the server's currently selected room:
 | `GET` | `/v1/relays/{peer_id}/routes` | Separate direct and Circuit Relay routes |
 | `GET` | `/v1/relays/{peer_id}/health` | Inspect record validity and signed capacity freshness |
 | `GET` | `/v1/relay-directory` | Retrieve the room-scoped directory snapshot |
-| `GET` | `/v1/relay-directory?since={revision}` | Retrieve records newer than a known revision |
+| `GET` | `/v1/relay-directory?since={revision}` | Retrieve the full paginated authoritative snapshot (the scalar hint is accepted but not used to filter independent origins) |
 | `POST` | `/v1/relay-directory/sync` | Request a room-scoped incremental snapshot with JSON `room_id` and optional `since` |
 
-The client automatically requests directory snapshots from connected authorized room peers and repeats synchronization periodically. Only newer, cryptographically verified announcements from peers already present in the local Matrix membership snapshot can update routes or signed capacity telemetry. Health measurements remain local observations and are not trusted merely because a forwarding peer reports them.
+The client requests paginated directory snapshots from connected authorized room peers and follows every page. Each origin's signed announcement includes a durable per-device revision token; signed withdrawals are retained as bounded, room-scoped tombstones and gossiped like other directory records. The server returns the complete authoritative paginated snapshot even when a scalar `since` hint is supplied: a single number cannot express independent sequence watermarks from multiple origins, and filtering on it could lose a lower-valued origin update or removal. Receivers validate each original signature and require the origin Peer ID and Matrix user ID to match their own selected-room membership snapshot, then apply only revisions newer than the locally retained revision for that origin. The Kademlia worker also refreshes its routing table periodically. Health measurements remain local observations and are not trusted merely because a forwarding peer reports them.
 
-Directory snapshots are bounded to 256 records; HTTP request and response sizes, stream concurrency, and request timeouts are bounded. Expired records are not re-advertised. Offline mode can use the existing locally cached room authorization, but it does not turn stale cached announcements into fresh signed directory entries. Matrix reconnect reconciles the cache against current membership.
+Directory data is capped at 16,384 records per room and returned in pages of at most 64 records (and 64 tombstones). HTTP request and response sizes, stream concurrency, and request timeouts remain bounded. The Kademlia provider store is capped by `network.max_kademlia_provided_keys` rather than using an unbounded in-memory limit. Expired records are not re-advertised. Offline mode can use the existing locally cached room authorization, but it does not turn stale cached announcements into fresh signed directory entries. Matrix reconnect reconciles the cache against current membership.
 
 Example HTTP request message sent inside a libp2p stream:
 
@@ -249,7 +252,7 @@ This is HTTP/1.1 carried inside a private libp2p protocol, not a conventional br
 
 - Matrix end-to-end encryption protects room events from the homeserver, but not from room members or devices that can decrypt the room.
 - New v4 P2P manifests use recipient-specific hybrid X25519 + ML-KEM-768 envelopes; legacy v2/v3 manifests still carry the original shared file key and capability inside the encrypted room event.
-- Membership is a major trust boundary. Incoming Matrix invitations are automatically joined, and joined members are added to the local sender authorization list. Review your Matrix account's room-invitation exposure.
+- Membership is a major trust boundary. Incoming Matrix invitations remain pending by default; set `matrix.auto_join_invites = true` only when automatic acceptance is intentional. Joined members are added to the local sender authorization list.
 - Automatic downloads are **off by default**. Enable them only in rooms where you trust the senders and devices. Automatic downloading is a local preference, not a per-file approval prompt.
 - NAT traversal, direct connectivity, and relay use are best-effort. Host firewalls, double NAT, CGNAT, ISP filtering, and router-specific behavior can prevent direct P2P connections.
 - Room membership is not a promise of unlimited capacity. Each device has bounded connection, download, queue, CPU, memory, storage, and network resources. Matrix homeserver policies and other participants' availability also apply.
@@ -278,7 +281,7 @@ This is HTTP/1.1 carried inside a private libp2p protocol, not a conventional br
 
 ## Development and tests
 
-The repository's CI checks formatting, desktop and terminal compilation, unit tests, multi-process network integration, and Clippy:
+The repository's normal CI checks formatting, desktop and terminal compilation, unit tests, multi-process network integration, and Clippy. The long-running swarm stress workload is gated behind the opt-in `swarm-stress` Cargo feature and is not compiled or run by normal GitHub CI.
 
 ```sh
 cargo fmt --all
@@ -288,7 +291,7 @@ cargo test --features process-test --bins
 cargo clippy --all-targets --features process-test -- -D warnings
 ```
 
-The Docker-based multi-process P2P/NAT integration test has additional image build and runtime steps; see [`.github/workflows/ci.yml`](.github/workflows/ci.yml) for the exact CI workflow.
+The Docker-based multi-process P2P/NAT integration test has additional image build and runtime steps; see [`.github/workflows/ci.yml`](.github/workflows/ci.yml) for the exact CI workflow. For the overnight local swarm load test, see [Large-swarm stress testing](docs/large-swarm-stress.md).
 
 ## License
 

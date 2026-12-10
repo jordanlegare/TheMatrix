@@ -21,9 +21,9 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::{crypto::TransferKey, transfer::FileOffer};
 
 pub const PQC_KEY_CAPABILITY_PREFIX: &str = "pqc-hybrid-x25519-mlkem768-v1:";
-pub const MAX_RECIPIENT_ENVELOPES: usize = 16;
+pub const MAX_RECIPIENT_ENVELOPES: usize = 256;
 /// Bound the base64-encoded JSON envelope list before decoding or parsing it.
-pub const MAX_ENCODED_RECIPIENT_ENVELOPES_LEN: usize = 48 * 1024;
+pub const MAX_ENCODED_RECIPIENT_ENVELOPES_LEN: usize = 768 * 1024;
 const MAX_PQC_ANNOUNCEMENT_CAPABILITY_LEN: usize = 4_096;
 const IDENTITY_FILE: &str = "pqc-hybrid-identity-v1.key";
 const IDENTITY_FILE_LEN: usize = 96;
@@ -532,6 +532,24 @@ pub fn offer_has_recipient(offer: &FileOffer, recipient_peer_id: &str) -> Result
     Ok(envelopes.iter().any(|envelope| envelope.recipient_peer_id == recipient_peer_id))
 }
 
+/// Return a public offer containing only the envelope addressed to one device.
+/// This keeps live seed-inventory replies small even when the original room
+/// manifest contains hundreds of recipient envelopes.
+pub fn filter_offer_for_recipient(offer: &FileOffer, recipient_peer_id: &str) -> Result<Option<FileOffer>> {
+    if offer.protocol_version != 4 {
+        return Ok(Some(offer.clone()));
+    }
+    let envelopes = decode_recipient_envelopes(&offer.key_b64)?;
+    let mut matching = envelopes.into_iter().filter(|item| item.recipient_peer_id == recipient_peer_id);
+    let Some(envelope) = matching.next() else { return Ok(None); };
+    if matching.next().is_some() {
+        bail!("P2P v4 offer contains duplicate recipient envelopes for this device");
+    }
+    let mut filtered = offer.clone();
+    filtered.key_b64 = encode_recipient_envelopes(&[envelope])?;
+    Ok(Some(filtered))
+}
+
 pub fn capability_for_file_request(offer: &FileOffer) -> Result<String> {
     if offer.protocol_version == 4 {
         let (mut file_key, mut capability) = decode_local_secrets(&offer.capability_b64)?;
@@ -665,6 +683,14 @@ mod tests {
                 }
                 value
             }).collect::<Vec<_>>();
+        assert_eq!(excessive.len(), MAX_RECIPIENT_ENVELOPES + 1);
+        validate_recipient_envelopes(&excessive[..MAX_RECIPIENT_ENVELOPES])
+            .expect("the full supported 256-device envelope capacity must validate");
+        let encoded = encode_recipient_envelopes(&excessive[..MAX_RECIPIENT_ENVELOPES])
+            .expect("the full supported recipient set must fit the encoded envelope bound");
+        let decoded = decode_recipient_envelopes(&encoded)
+            .expect("the full supported recipient set must round-trip");
+        assert_eq!(decoded.len(), MAX_RECIPIENT_ENVELOPES);
         assert!(validate_recipient_envelopes(&excessive).is_err());
     }
 
@@ -703,6 +729,16 @@ mod tests {
         };
         assert!(offer_has_recipient(&offer, &recipient_peer).expect("check intended recipient"));
         assert!(!offer_has_recipient(&offer, &other_peer).expect("check unrelated device"));
+        let filtered = filter_offer_for_recipient(&offer, &recipient_peer)
+            .expect("filter device inventory offer")
+            .expect("intended recipient receives one envelope");
+        let filtered_envelopes = decode_recipient_envelopes(&filtered.key_b64)
+            .expect("decode filtered inventory envelope");
+        assert_eq!(filtered_envelopes.len(), 1);
+        assert_eq!(filtered_envelopes[0].recipient_peer_id, recipient_peer);
+        assert!(filter_offer_for_recipient(&offer, &other_peer)
+            .expect("filter unrelated device inventory")
+            .is_none());
     }
 
     #[test]

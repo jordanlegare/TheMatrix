@@ -7,20 +7,26 @@
 use std::{
     collections::HashMap,
     future::Future,
+    path::Path,
     io,
     pin::Pin,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use futures::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use anyhow::{Context, Result};
 use libp2p::{PeerId, StreamProtocol, request_response};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::discovery::{AnnouncementKind, RelayLoad, VerifiedAnnouncement};
 
 pub const PROTOCOL: &str = "/thematrix/relay-directory-http/1.0.0";
 pub const API_VERSION: u8 = 1;
-pub const MAX_DIRECTORY_RECORDS: usize = 256;
+pub const MAX_DIRECTORY_RECORDS: usize = 16_384;
+pub const MAX_DIRECTORY_PAGE_SIZE: usize = 64;
+/// Older v1 directory peers send one unpaged response capped at 256 records.
+pub const LEGACY_DIRECTORY_SNAPSHOT_LIMIT: usize = 256;
 pub const MAX_SIGNED_ANNOUNCEMENT_BYTES: usize = 16 * 1024;
 const MAX_HTTP_REQUEST_BYTES: usize = 32 * 1024;
 const MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -147,6 +153,9 @@ pub struct RelayDirectoryRecord {
     pub signed_announcement: String,
     pub issued_at: u64,
     pub expires_at: u64,
+    /// Origin-signed epoch-nanosecond revision; zero denotes a legacy v1 announcement.
+    #[serde(default)]
+    pub sequence: u64,
     pub addresses: Vec<String>,
     pub relay_load: Option<RelayLoad>,
 }
@@ -155,10 +164,37 @@ pub struct RelayDirectoryRecord {
 pub struct RelayDirectorySnapshot {
     pub api_version: u8,
     pub room_id: String,
-    /// Highest signed announcement issue time in this snapshot.
+    /// Highest durable origin revision included in this snapshot.
     pub revision: u64,
     pub generated_at: u64,
+    #[serde(default)]
+    pub total_records: usize,
+    #[serde(default)]
+    pub total_tombstones: usize,
+    #[serde(default)]
+    pub next_cursor: Option<usize>,
+    #[serde(default)]
+    pub next_tombstone_cursor: Option<usize>,
+    /// Hash of the complete sorted directory state. Follow-up pages must present
+    /// this token so concurrent room changes cannot shift offset pagination.
+    #[serde(default)]
+    pub snapshot_id: String,
     pub records: Vec<RelayDirectoryRecord>,
+    #[serde(default)]
+    pub tombstones: Vec<RelayDirectoryTombstone>,
+}
+
+/// A signed origin withdrawal retained after the live route is removed. Tombstones
+/// are room-scoped and expire with the original signed announcement lease.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelayDirectoryTombstone {
+    pub room_id: String,
+    pub peer_id: String,
+    pub matrix_user_id: String,
+    pub issued_at: u64,
+    pub expires_at: u64,
+    pub sequence: u64,
+    pub signed_announcement: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,12 +226,21 @@ struct RelayHealth {
     expires_at: u64,
 }
 
-/// Build a room-scoped directory from announcements that this node has already
-/// verified against Matrix. Withdrawals, expired records, records without relay
-/// opt-in, and old cached entries without the original signature are not gossiped.
+/// Build a room-scoped directory from verified announcements without tombstones.
+/// This compatibility helper is used by the focused relay-directory unit tests.
+#[cfg(test)]
 pub fn snapshot_for_room(
     room_id: &str,
     announcements: &HashMap<PeerId, VerifiedAnnouncement>,
+    now: u64,
+) -> RelayDirectorySnapshot {
+    snapshot_for_room_with_tombstones(room_id, announcements, &[], now)
+}
+
+pub fn snapshot_for_room_with_tombstones(
+    room_id: &str,
+    announcements: &HashMap<PeerId, VerifiedAnnouncement>,
+    tombstones: &[RelayDirectoryTombstone],
     now: u64,
 ) -> RelayDirectorySnapshot {
     let mut records = announcements.values()
@@ -213,19 +258,56 @@ pub fn snapshot_for_room(
             signed_announcement: announcement.signed_announcement.clone(),
             issued_at: announcement.issued_at,
             expires_at: announcement.expires_at,
+            sequence: crate::discovery::announcement_sequence(&announcement.signed_announcement)
+                .filter(|sequence| *sequence > 0)
+                .unwrap_or_else(|| announcement.issued_at.saturating_mul(1_000_000_000)),
             addresses: announcement.addresses.clone(),
             relay_load: announcement.relay_load,
         })
         .collect::<Vec<_>>();
     records.sort_by(|left, right| left.peer_id.cmp(&right.peer_id));
     records.truncate(MAX_DIRECTORY_RECORDS);
-    let revision = records.iter().map(|record| record.issued_at).max().unwrap_or(0);
+
+    let mut tombstones = tombstones.iter()
+        .filter(|tombstone| tombstone.room_id == room_id
+            && tombstone.expires_at > now
+            && tombstone.signed_announcement.len() <= MAX_SIGNED_ANNOUNCEMENT_BYTES)
+        .cloned()
+        .collect::<Vec<_>>();
+    tombstones.sort_by(|left, right| left.peer_id.cmp(&right.peer_id));
+    if tombstones.len() > MAX_DIRECTORY_RECORDS {
+        tombstones.drain(..tombstones.len() - MAX_DIRECTORY_RECORDS);
+    }
+
+    let revision = records.iter().map(|record| record.sequence)
+        .chain(tombstones.iter().map(|tombstone| tombstone.sequence))
+        .max().unwrap_or(0);
+    let mut hasher = Sha256::new();
+    for record in &records {
+        hasher.update((record.peer_id.len() as u64).to_be_bytes());
+        hasher.update(record.peer_id.as_bytes());
+        hasher.update((record.signed_announcement.len() as u64).to_be_bytes());
+        hasher.update(record.signed_announcement.as_bytes());
+    }
+    for tombstone in &tombstones {
+        hasher.update((tombstone.peer_id.len() as u64).to_be_bytes());
+        hasher.update(tombstone.peer_id.as_bytes());
+        hasher.update((tombstone.signed_announcement.len() as u64).to_be_bytes());
+        hasher.update(tombstone.signed_announcement.as_bytes());
+    }
+    let snapshot_id = hex::encode(hasher.finalize());
     RelayDirectorySnapshot {
         api_version: API_VERSION,
         room_id: room_id.to_owned(),
         revision,
         generated_at: now,
+        total_records: records.len(),
+        total_tombstones: tombstones.len(),
+        next_cursor: None,
+        next_tombstone_cursor: None,
+        snapshot_id,
         records,
+        tombstones,
     }
 }
 
@@ -343,11 +425,36 @@ fn json_response_without_fallback<T: Serialize>(status: u16, value: &T) -> Strin
     http_response(status, &body)
 }
 
-fn query_u64(path: &str, key: &str) -> Option<u64> {
+fn query_string(path: &str, key: &str) -> Option<String> {
     path.split_once('?')?.1.split('&').find_map(|pair| {
         let (name, value) = pair.split_once('=')?;
-        (name == key).then(|| value.parse::<u64>().ok()).flatten()
+        (name == key).then(|| value.to_owned())
     })
+}
+
+fn query_usize(path: &str, key: &str) -> Option<usize> {
+    path.split_once('?')?.1.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (name == key).then(|| value.parse::<usize>().ok()).flatten()
+    })
+}
+
+fn page_snapshot(mut snapshot: RelayDirectorySnapshot, path: &str) -> RelayDirectorySnapshot {
+    let record_start = query_usize(path, "cursor").unwrap_or(0).min(snapshot.records.len());
+    let tombstone_start = query_usize(path, "tombstone_cursor").unwrap_or(0).min(snapshot.tombstones.len());
+    let requested = query_usize(path, "limit").unwrap_or(MAX_DIRECTORY_PAGE_SIZE);
+    let limit = requested.clamp(1, MAX_DIRECTORY_PAGE_SIZE);
+    let record_end = record_start.saturating_add(limit).min(snapshot.records.len());
+    let tombstone_end = tombstone_start.saturating_add(limit).min(snapshot.tombstones.len());
+    let all_records = std::mem::take(&mut snapshot.records);
+    let all_tombstones = std::mem::take(&mut snapshot.tombstones);
+    snapshot.total_records = all_records.len();
+    snapshot.total_tombstones = all_tombstones.len();
+    snapshot.next_cursor = (record_end < all_records.len()).then_some(record_end);
+    snapshot.next_tombstone_cursor = (tombstone_end < all_tombstones.len()).then_some(tombstone_end);
+    snapshot.records = all_records[record_start..record_end].to_vec();
+    snapshot.tombstones = all_tombstones[tombstone_start..tombstone_end].to_vec();
+    snapshot
 }
 
 /// Serve one REST request. The caller must perform authenticated selected-room
@@ -364,21 +471,22 @@ pub fn handle_http_request(
         Ok(request) => request,
         Err(error) => return error_response(400, &error.to_string()),
     };
-    let Some(mut snapshot) = snapshot else {
+    let Some(snapshot) = snapshot else {
         return error_response(503, "no selected room is available for relay discovery");
     };
-    if snapshot.records.len() > MAX_DIRECTORY_RECORDS {
-        snapshot.records.truncate(MAX_DIRECTORY_RECORDS);
+    if let Some(expected_snapshot) = query_string(&request.path, "snapshot_id")
+        && expected_snapshot != snapshot.snapshot_id
+    {
+        return error_response(409, "relay directory changed during pagination; restart from cursor zero");
     }
-
     let route = request.path.split('?').next().unwrap_or_default();
     if request.method == "GET" && request.body.is_empty()
         && matches!(route, "/v1/relays" | "/v1/relay-directory")
     {
-        if let Some(since) = query_u64(&request.path, "since") {
-            snapshot.records.retain(|record| record.issued_at > since);
-        }
-        return json_response(200, &snapshot);
+        // A scalar since value cannot represent independent sequence watermarks
+        // for multiple peer origins. Return the authoritative full paginated room
+        // snapshot; consumers apply per-origin signed revisions idempotently.
+        return json_response(200, &page_snapshot(snapshot, &request.path));
     }
 
     if request.method == "POST" && route == "/v1/relay-directory/sync" {
@@ -389,8 +497,10 @@ pub fn handle_http_request(
         if sync.room_id != snapshot.room_id {
             return error_response(409, "requested room does not match the server's selected room");
         }
-        snapshot.records.retain(|record| record.issued_at > sync.since);
-        return json_response(200, &snapshot);
+        // Keep accepting the legacy scalar hint, but never use it to suppress
+        // records from another origin or a tombstone whose counter is lower.
+        let _client_revision_hint = sync.since;
+        return json_response(200, &page_snapshot(snapshot, &request.path));
     }
 
     if request.method == "GET" && request.body.is_empty() {
@@ -443,6 +553,72 @@ pub fn handle_http_request(
     error_response(404, "unknown relay-directory endpoint")
 }
 
+/// Load durable signed withdrawal tombstones for the current node.
+pub async fn load_tombstones(path: &Path) -> Result<HashMap<String, RelayDirectoryTombstone>> {
+    match tokio::fs::read(path).await {
+        Ok(bytes) => {
+            let records: Vec<RelayDirectoryTombstone> = serde_json::from_slice(&bytes)
+                .with_context(|| format!("decode relay-directory tombstones at {}", path.display()))?;
+            let mut records = records.into_iter()
+                .map(|record| (record.peer_id.clone(), record))
+                .collect::<HashMap<_, _>>();
+            prune_tombstones(&mut records, unix_time_secs());
+            Ok(records)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+        Err(error) => Err(error).with_context(|| format!("read relay-directory tombstones at {}", path.display())),
+    }
+}
+
+/// Prune expired withdrawals and retain only the newest bounded set in memory.
+/// The caller persists after pruning so memory and disk expose the same journal.
+pub fn prune_tombstones(
+    records: &mut HashMap<String, RelayDirectoryTombstone>,
+    now: u64,
+) {
+    records.retain(|_, record| record.expires_at > now);
+    if records.len() <= MAX_DIRECTORY_RECORDS {
+        return;
+    }
+    let mut oldest = records.iter()
+        .map(|(peer_id, record)| (peer_id.clone(), record.sequence))
+        .collect::<Vec<_>>();
+    oldest.sort_by_key(|(_, sequence)| *sequence);
+    let remove_count = records.len() - MAX_DIRECTORY_RECORDS;
+    for (peer_id, _) in oldest.into_iter().take(remove_count) {
+        records.remove(&peer_id);
+    }
+}
+
+/// Persist bounded tombstones atomically. Only signed origin withdrawals are
+/// stored; local Matrix membership revocations are enforced independently.
+pub async fn save_tombstones(path: &Path, records: &HashMap<String, RelayDirectoryTombstone>) -> Result<()> {
+    let mut values = records.values()
+        .filter(|record| record.expires_at > unix_time_secs())
+        .cloned()
+        .collect::<Vec<_>>();
+    values.sort_by(|left, right| left.peer_id.cmp(&right.peer_id));
+    if values.len() > MAX_DIRECTORY_RECORDS {
+        values.drain(..values.len() - MAX_DIRECTORY_RECORDS);
+    }
+    let bytes = serde_json::to_vec(&values).context("serialize relay-directory tombstones")?;
+    let temporary = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(&temporary).await
+        .with_context(|| format!("create relay-directory tombstone journal {}", temporary.display()))?;
+    use tokio::io::AsyncWriteExt;
+    if let Err(error) = async { file.write_all(&bytes).await?; file.sync_all().await }.await {
+        drop(file);
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(error).context("write relay-directory tombstone journal");
+    }
+    drop(file);
+    if let Err(error) = tokio::fs::rename(&temporary, path).await {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(error).with_context(|| format!("install relay-directory tombstones at {}", path.display()));
+    }
+    Ok(())
+}
+
 fn unix_time_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|duration| duration.as_secs()).unwrap_or_default()
 }
@@ -459,17 +635,24 @@ mod tests {
         RelayDirectorySnapshot {
             api_version: API_VERSION,
             room_id: "!room:example.org".to_owned(),
-            revision: 42,
+            revision: 42_000_000_000,
             generated_at: 42,
+            total_records: 1,
+            total_tombstones: 0,
+            next_cursor: None,
+            next_tombstone_cursor: None,
+            snapshot_id: "fixture-snapshot".to_owned(),
             records: vec![RelayDirectoryRecord {
                 peer_id: peer.to_string(),
                 matrix_user_id: "@relay:example.org".to_owned(),
                 signed_announcement: "THEMATRIX_DISCOVERY/1 signed-fixture".to_owned(),
                 issued_at: 42,
                 expires_at: 900,
+                sequence: 42_000_000_000,
                 addresses: vec![address],
                 relay_load: None,
             }],
+            tombstones: Vec::new(),
         }
     }
 
@@ -531,8 +714,35 @@ mod tests {
     }
 
     #[test]
-    fn sync_requires_the_selected_room_and_filters_newer_records() {
+    fn snapshot_token_rejects_mixed_pages_after_directory_changes() {
         let snapshot = fixture_snapshot();
+        let response = handle_http_request(
+            &build_http_request(
+                "GET",
+                "/v1/relay-directory?cursor=64&snapshot_id=stale-snapshot-token",
+                "",
+            ),
+            true,
+            Some(snapshot),
+        );
+        assert_eq!(parse_http_response(&response).expect("parse stale page response").status, 409);
+    }
+
+    #[test]
+    fn revision_hints_never_drop_other_origin_records_or_signed_withdrawals() {
+        let mut snapshot = fixture_snapshot();
+        let withdrawn_peer = PeerId::random();
+        snapshot.tombstones.push(RelayDirectoryTombstone {
+            room_id: snapshot.room_id.clone(),
+            peer_id: withdrawn_peer.to_string(),
+            matrix_user_id: "@withdrawn:example.org".to_owned(),
+            issued_at: 41,
+            expires_at: 900,
+            sequence: 41_000_000_000,
+            signed_announcement: "THEMATRIX_DISCOVERY/1 signed-withdrawal-fixture".to_owned(),
+        });
+        snapshot.total_tombstones = 1;
+
         let mismatch = handle_http_request(
             &build_http_request("POST", "/v1/relay-directory/sync", r#"{"room_id":"!other:example.org"}"#),
             true,
@@ -540,16 +750,146 @@ mod tests {
         );
         assert_eq!(parse_http_response(&mismatch).expect("parse room conflict").status, 409);
 
-        let since = handle_http_request(
-            &build_http_request("GET", "/v1/relay-directory?since=42", ""),
+        // The scalar hint is higher than this origin's revision. Both its
+        // record and lower-sequence tombstone must still be returned.
+        let response = handle_http_request(
+            &build_http_request("GET", "/v1/relay-directory?since=42000000000", ""),
             true,
             Some(snapshot),
         );
-        let parsed = parse_http_response(&since).expect("parse incremental sync");
-        let decoded: RelayDirectorySnapshot = serde_json::from_str(&parsed.body).expect("decode delta");
+        let parsed = parse_http_response(&response).expect("parse authoritative snapshot");
+        let decoded: RelayDirectorySnapshot = serde_json::from_str(&parsed.body).expect("decode snapshot");
         assert_eq!(parsed.status, 200);
-        assert!(decoded.records.is_empty());
-        assert_eq!(decoded.revision, 42);
+        assert_eq!(decoded.records.len(), 1);
+        assert_eq!(decoded.tombstones.len(), 1);
+        assert_eq!(decoded.revision, 42_000_000_000);
+    }
+
+
+    #[tokio::test]
+    async fn signed_withdrawal_tombstones_survive_restart_and_expire() {
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-relay-tombstones-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.expect("create tombstone test directory");
+        let path = directory.join("relay-directory-tombstones.json");
+        let now = unix_time_secs();
+        let peer_id = PeerId::random().to_string();
+        let tombstone = RelayDirectoryTombstone {
+            room_id: "!tombstones:example.org".to_owned(),
+            peer_id: peer_id.clone(),
+            matrix_user_id: "@departed:example.org".to_owned(),
+            issued_at: now,
+            expires_at: now.saturating_add(600),
+            sequence: now.saturating_mul(1_000_000_000).saturating_add(1),
+            signed_announcement: "original-signed-withdrawal".to_owned(),
+        };
+        let records = HashMap::from([(peer_id.clone(), tombstone.clone())]);
+        save_tombstones(&path, &records).await.expect("persist signed withdrawal tombstone");
+
+        let mut reloaded = load_tombstones(&path).await.expect("reload tombstone journal");
+        assert_eq!(reloaded.get(&peer_id), Some(&tombstone));
+        reloaded.get_mut(&peer_id).expect("tombstone exists").expires_at = now.saturating_sub(1);
+        prune_tombstones(&mut reloaded, now);
+        assert!(reloaded.is_empty(), "expired revocations must be pruned");
+        save_tombstones(&path, &reloaded).await.expect("persist pruned journal");
+        assert!(load_tombstones(&path).await.expect("reload pruned journal").is_empty());
+        tokio::fs::remove_dir_all(&directory).await.expect("remove tombstone test directory");
+    }
+
+    #[test]
+    fn pagination_rejects_a_directory_that_changed_after_the_first_page() {
+        let original = fixture_snapshot();
+        let mut changed = original.clone();
+        changed.snapshot_id = "changed-snapshot".to_owned();
+        let response = handle_http_request(
+            &build_http_request(
+                "GET",
+                &format!(
+                    "/v1/relay-directory?cursor=64&tombstone_cursor=0&limit=64&snapshot_id={}",
+                    original.snapshot_id,
+                ),
+                "",
+            ),
+            true,
+            Some(changed),
+        );
+        assert_eq!(
+            parse_http_response(&response).expect("parse changed-snapshot response").status,
+            409,
+            "the client must restart pagination instead of mixing different directory snapshots",
+        );
+    }
+
+    #[test]
+    fn paginated_directory_covers_more_than_the_old_256_record_limit_and_tombstones() {
+        let now = unix_time_secs();
+        let room_id = "!large-room:example.org";
+        let mut announcements = HashMap::new();
+        for index in 0..513_u64 {
+            let peer = PeerId::random();
+            let announcement = VerifiedAnnouncement {
+                matrix_user_id: format!("@relay{index}:example.org"),
+                peer_id: peer.to_string(),
+                kind: AnnouncementKind::Announce,
+                addresses: vec![format!("/ip4/192.0.2.10/tcp/4001/p2p/{peer}")],
+                capabilities: vec!["kad".to_owned(), "relay".to_owned()],
+                issued_at: now,
+                expires_at: now + 900,
+                relay_load: None,
+                signed_announcement: format!("signed-announcement-{index}"),
+            };
+            announcements.insert(peer, announcement);
+        }
+        let tombstones = (0..129_u64).map(|index| {
+            let peer = PeerId::random();
+            RelayDirectoryTombstone {
+                room_id: room_id.to_owned(),
+                peer_id: peer.to_string(),
+                matrix_user_id: format!("@withdrawn{index}:example.org"),
+                issued_at: now,
+                expires_at: now + 900,
+                sequence: (now + index + 1).saturating_mul(1_000_000_000),
+                signed_announcement: format!("signed-withdrawal-{index}"),
+            }
+        }).collect::<Vec<_>>();
+        let snapshot = snapshot_for_room_with_tombstones(room_id, &announcements, &tombstones, now);
+        assert_eq!(snapshot.total_records, 513);
+        assert_eq!(snapshot.total_tombstones, 129);
+
+        let mut record_cursor = 0usize;
+        let mut tombstone_cursor = 0usize;
+        let mut records_seen = 0usize;
+        let mut tombstones_seen = 0usize;
+        loop {
+            let path = format!("/v1/relay-directory?cursor={record_cursor}&tombstone_cursor={tombstone_cursor}&limit=64&snapshot_id={}", snapshot.snapshot_id);
+            let response = handle_http_request(
+                &build_http_request("GET", &path, ""),
+                true,
+                Some(snapshot.clone()),
+            );
+            let parsed = parse_http_response(&response).expect("parse paginated snapshot");
+            assert_eq!(parsed.status, 200);
+            let page: RelayDirectorySnapshot = serde_json::from_str(&parsed.body).expect("decode page");
+            assert!(page.records.len() <= 64);
+            assert!(page.tombstones.len() <= 64);
+            records_seen += page.records.len();
+            tombstones_seen += page.tombstones.len();
+            match page.next_cursor {
+                Some(next) => record_cursor = next,
+                None => record_cursor = snapshot.total_records,
+            }
+            match page.next_tombstone_cursor {
+                Some(next) => tombstone_cursor = next,
+                None => tombstone_cursor = snapshot.total_tombstones,
+            }
+            if record_cursor >= snapshot.total_records
+                && tombstone_cursor >= snapshot.total_tombstones
+            {
+                break;
+            }
+        }
+        assert_eq!(records_seen, 513);
+        assert_eq!(tombstones_seen, 129);
     }
 
     #[test]

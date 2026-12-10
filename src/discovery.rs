@@ -12,6 +12,23 @@ const VERSION: u8 = 1;
 pub const ANNOUNCEMENT_TTL_SECS: u64 = 15 * 60;
 const MAX_CLOCK_SKEW_SECS: u64 = 60;
 
+fn unix_sequence() -> Result<u64> {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH)
+        .context("system clock is before Unix epoch")?.as_nanos();
+    u64::try_from(nanos).context("Unix epoch nanosecond sequence exceeds u64")
+}
+
+/// Extract the persistent per-announcement revision token. The signed payload
+/// authenticates this value; old v1 announcements return zero.
+pub fn announcement_sequence(body: &str) -> Option<u64> {
+    let json = body.strip_prefix(ANNOUNCEMENT_PREFIX)?;
+    let envelope: SignedAnnouncement = serde_json::from_str(json).ok()?;
+    envelope.payload.capabilities.iter().find_map(|capability| {
+        capability.strip_prefix(ANNOUNCEMENT_SEQUENCE_CAPABILITY_PREFIX)
+            .and_then(|value| value.parse::<u64>().ok())
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AnnouncementPayload {
     protocol: String,
@@ -108,6 +125,7 @@ impl RelayLoad {
 }
 
 const RELAY_LOAD_CAPABILITY_PREFIX: &str = "relay-load-v1:";
+const ANNOUNCEMENT_SEQUENCE_CAPABILITY_PREFIX: &str = "announcement-sequence-v1:";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SignedAnnouncement {
@@ -158,13 +176,46 @@ pub fn create_announcement_with_pqc_and_relay_load(
     relay_load: Option<RelayLoad>,
     pqc_capability: Option<&str>,
 ) -> Result<String> {
+    create_announcement_with_pqc_and_relay_load_sequence(
+        identity,
+        matrix_user_id,
+        kind,
+        addresses,
+        relay_server_enabled,
+        relay_load,
+        pqc_capability,
+        unix_sequence()?,
+    )
+}
+
+/// Build a signed announcement with a caller-supplied durable per-origin
+/// sequence. Production uses the sequence journal beside the device identity;
+/// the convenience wrappers above use a high-resolution timestamp for tests
+/// and legacy callers that do not own a persistent application data directory.
+// Keep the signed announcement's explicit fields visible at call sites; this
+// mirrors the payload fields and avoids hiding signature inputs in a mutable builder.
+#[allow(clippy::too_many_arguments)]
+pub fn create_announcement_with_pqc_and_relay_load_sequence(
+    identity: &Keypair,
+    matrix_user_id: &str,
+    kind: &str,
+    addresses: Vec<String>,
+    relay_server_enabled: bool,
+    relay_load: Option<RelayLoad>,
+    pqc_capability: Option<&str>,
+    sequence: u64,
+) -> Result<String> {
     let now = unix_time()?;
     let public_key = identity.public();
     let peer_id = public_key.to_peer_id();
+    if sequence == 0 {
+        bail!("signed announcement sequence must be greater than zero");
+    }
     let mut capabilities = vec![
         "kad".to_owned(),
         "file-transfer".to_owned(),
         "quic".to_owned(),
+        format!("{ANNOUNCEMENT_SEQUENCE_CAPABILITY_PREFIX}{sequence}"),
     ];
     if relay_server_enabled {
         capabilities.push("relay".to_owned());
@@ -412,15 +463,51 @@ fn unix_time() -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        create_announcement, create_announcement_with_relay_load,
+        announcement_sequence, create_announcement, create_announcement_with_relay_load,
         create_announcement_with_pqc_and_relay_load,
+        create_announcement_with_pqc_and_relay_load_sequence,
         verify_announcement_details, AnnouncementKind, RelayLoad,
         SignedAnnouncement, ANNOUNCEMENT_PREFIX, ANNOUNCEMENT_TTL_SECS,
-        STANDARD, SUPPORTED_CAPABILITIES,
+        STANDARD, SUPPORTED_CAPABILITIES, ANNOUNCEMENT_SEQUENCE_CAPABILITY_PREFIX,
     };
     use base64::Engine as _;
     use libp2p::identity::Keypair;
 
+
+    #[test]
+    fn durable_sequence_is_signed_inside_the_extensible_capability_list() {
+        let identity = Keypair::generate_ed25519();
+        let peer_id = identity.public().to_peer_id();
+        let user_id = "@sequence:example.org";
+        let address = format!("/ip4/203.0.113.22/tcp/4001/p2p/{peer_id}");
+        let sequence = 1_234_567_890_123_456_789_u64;
+        let body = create_announcement_with_pqc_and_relay_load_sequence(
+            &identity,
+            user_id,
+            "announce",
+            vec![address],
+            false,
+            None,
+            None,
+            sequence,
+        ).expect("create sequenced signed announcement");
+
+        // The signed v1 JSON schema is unchanged. Older clients know the
+        // capabilities array and can verify it even without interpreting this
+        // additional capability string.
+        let envelope: serde_json::Value = serde_json::from_str(
+            body.strip_prefix(ANNOUNCEMENT_PREFIX).expect("announcement prefix"),
+        ).expect("decode signed envelope");
+        assert!(envelope["payload"].get("sequence").is_none());
+        let sequence_capability = format!("{ANNOUNCEMENT_SEQUENCE_CAPABILITY_PREFIX}{sequence}");
+        assert!(envelope["payload"]["capabilities"].as_array().unwrap().iter()
+            .any(|item| item.as_str() == Some(sequence_capability.as_str())));
+
+        let verified = verify_announcement_details(&body, user_id)
+            .expect("verify announcement using unchanged v1 payload shape");
+        assert_eq!(verified.peer_id, peer_id.to_string());
+        assert_eq!(announcement_sequence(&body), Some(sequence));
+    }
 
     #[test]
     fn hybrid_pqc_public_keys_are_carried_by_the_existing_signed_peer_announcement() {

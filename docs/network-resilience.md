@@ -17,6 +17,10 @@ The cache is bounded to 2,000 peer records and 16 addresses per peer. Address re
 
 The DHT worker restores unexpired addresses when it starts. While the worker remains running, loss of Matrix sync does not stop the libp2p swarm: existing connections and cached peer retries continue independently. When Matrix sync resumes, signed announcements refresh addresses and signed withdrawals remove unblocked peers. A blocked peer's policy record is retained across withdrawals and restarts.
 
+Each production peer announcement receives a strictly increasing per-device sequence from the fsynced append-only discovery-sequence journal in the application data directory. The next revision is greater than both the prior persisted value and the current wall-clock nanosecond value, so a wall-clock rollback or process restart cannot make a later announcement appear older. The complete sequence is included in the origin's signed announcement before it is published.
+
+The Kademlia routing table is explicitly refreshed on a five-minute timer when bootstrap peers are known. Locally published content keys use the bounded `network.max_kademlia_provided_keys` MemoryStore limit (default 16,384); the encrypted provider catalogue and snapshots remain persistent on disk. Large-room live seed inventory uses a configurable `network.max_concurrent_room_inventory_probes` limit (default 16, maximum 256) rather than a fixed four-peer probe window.
+
 A signed announcement from a sender who is currently joined in the selected room and authorized on this installation is recorded locally as **room-trusted**. This is the automatic trust applied to invitees after they join and publish a valid peer announcement. It allows automatic dialing without a manual bootstrap entry, but is not a permanent local bootstrap override: it remains bounded by the signed room lease and current membership. Room switches, membership withdrawals, and lease expiry revoke room-scoped routes; a local block always overrides room trust. Only a manually added bootstrap peer is trusted independently of room membership.
 
 **Offline startup:** the sign-in window offers **Start offline P2P**. It starts the persistent libp2p identity, restores the cached peer directory and provider snapshots, and reconnects to cached peers without Matrix credentials or a selected room. Offline startup enables a bounded Circuit Relay v2 server by default (`relay.offline_server_enabled = true`), allowing peers that already know this node's address to reserve it as a relay even while Matrix is unavailable. The Network window can be used to add a copied bootstrap multiaddress.
@@ -97,7 +101,9 @@ When the receiver exhausts provider discovery retries or all providers fail, it 
 
 A sender fulfills a request only when its local provider registry still contains that transfer ID and encrypted snapshot. The sender reconstructs plaintext into a temporary owner-only directory, authenticates each v3 chunk (or authenticates the legacy v2 whole-file ciphertext), verifies the complete plaintext SHA-256, and then re-encrypts it using the existing Matrix v2 transfer format. The Matrix manifest reuses the original transfer ID so the receiver's normal Matrix packet receiver can complete the fallback without creating a second logical transfer.
 
-Matrix v2 remains capped at 512 MiB. The receiver does not request Matrix fallback for larger files, and the sender checks the cap again before reconstruction. A fallback handoff is recorded locally so room-history replay does not restart the failed P2P attempt after a restart. The transfer can only be fulfilled while the sender retains the original provider snapshot; otherwise the sender reports a local fallback failure.
+Legacy v2/v3 Matrix media fallback remains capped at 512 MiB. The receiver does not request Matrix fallback for larger legacy files, and the sender checks the cap again before reconstructing plaintext. A fallback handoff is recorded locally so room-history replay does not restart a failed P2P attempt after a restart. The transfer can only be fulfilled while the sender retains the original provider snapshot; otherwise the sender reports a local fallback failure.
+
+P2P v4 also supports Matrix recovery up to the same 512 MiB ceiling, but does not reconstruct plaintext or downgrade to shared room keys. The sender forwards the original recipient-encrypted v4 manifest and original authenticated ciphertext chunks in bounded 16-chunk Matrix batches. A recipient must unwrap the envelope addressed to its own libp2p Peer ID before accepting any recovery chunk; a device without an envelope is not authorized to recover the transfer.
 
 ## Relay service resource policy
 
@@ -143,12 +149,14 @@ Endpoints are scoped to the server's currently selected room:
 | `GET` | `/v1/relays/{peer_id}/routes` | Separate direct and Circuit Relay routes |
 | `GET` | `/v1/relays/{peer_id}/health` | Inspect record validity and signed capacity freshness |
 | `GET` | `/v1/relay-directory` | Retrieve the room-scoped directory snapshot |
-| `GET` | `/v1/relay-directory?since={revision}` | Retrieve records newer than a known revision |
-| `POST` | `/v1/relay-directory/sync` | Request a room-scoped incremental snapshot with JSON `room_id` and optional `since` |
+| `GET` | `/v1/relay-directory?since={revision}` | Retrieve the full paginated authoritative snapshot; the legacy scalar hint is accepted but not used to filter independent origins |
+| `POST` | `/v1/relay-directory/sync` | Request the full room-scoped paginated snapshot with JSON `room_id` and an optional legacy scalar hint |
 
-The client automatically requests directory snapshots from connected authorized room peers and repeats synchronization periodically. Only newer, cryptographically verified announcements from peers already present in the local Matrix membership snapshot can update routes or signed capacity telemetry. Health measurements remain local observations and are not trusted merely because a forwarding peer reports them.
+The client requests paginated snapshots from connected authorized room peers and follows each page using a content-derived snapshot ID. If the directory changes mid-pagination, the server returns HTTP 409 and the client restarts from the first page rather than mixing different revisions. Each origin announcement carries a signed per-device sequence token; the receiver compares it only with the locally retained revision for that origin. Signed withdrawals are persisted as bounded room-scoped tombstones, forwarded in later directory pages, and applied only after validating the origin signature and matching the origin Peer ID and Matrix user ID against the receiver's own selected-room membership mapping. Kademlia routing-table refresh runs periodically when bootstrap peers are known.
 
-Directory snapshots are bounded to 256 records; HTTP request and response sizes, stream concurrency, and request timeouts are bounded. Expired records are not re-advertised. Offline mode can use the existing locally cached room authorization, but it does not turn stale cached announcements into fresh signed directory entries. Matrix reconnect reconciles the cache against current membership.
+A scalar `since` timestamp cannot represent independent sequence watermarks from hundreds or thousands of origin peers. The API accepts it for compatibility but returns the authoritative full paginated snapshot; clients perform idempotent per-origin revision comparisons. Health measurements remain local observations and are not trusted merely because a forwarding peer reports them.
+
+The directory is bounded to 16,384 live relay records and 16,384 retained tombstones per room, served in pages of at most 64 records and 64 tombstones. HTTP request and response sizes, stream concurrency, and request timeouts remain bounded. The local Kademlia provider-key cache is independently bounded by `network.max_kademlia_provided_keys`; durable provider metadata and direct room inventory remain separate. Expired records and tombstones are pruned. Offline mode can use the existing locally cached room authorization, but it does not turn stale cached announcements into fresh signed directory entries. Matrix reconnect reconciles the cache against current membership.
 
 Example HTTP request message sent inside a libp2p stream:
 
@@ -232,3 +240,8 @@ This is a deliberate offline availability override, not a lease renewal: the cac
 The inventory contains files currently registered as libp2p providers and exposed by the live seed-inventory protocol, not files merely mentioned in Matrix room history. Inventory responses are paginated; downloads can combine multiple room seeders and continue using Kademlia provider discovery. Verified completed downloads remain registered for automatic seeding.
 
 For compatibility, peer-cache entries written before the room ID, Matrix sender, and signed room-expiry fields existed cannot safely be treated as members of a selected room. They remain fail-closed for offline room inventory until a Matrix-connected room snapshot repopulates their verified room binding.
+
+
+## Large-swarm protocol state
+
+The relay directory is room-scoped, capped at 16,384 live records and returned in pages of up to 64 records. Peer-originated announcement revisions are carried inside the original signed discovery envelope at nanosecond resolution. Signed withdrawals are retained as bounded tombstones so other authorized peers can remove stale relay routes even when their pages are fetched later. The receiver verifies the origin signature and matches the Peer ID and Matrix user ID against its own current selected-room membership before applying either an announcement or withdrawal. The normal CI suite tests directory pagination beyond 256 entries; the opt-in local load test also measures synthetic 4K+ page serialization.
