@@ -7102,15 +7102,22 @@ async fn run_node(
                                 };
                                 let has_next_page = snapshot.next_cursor.is_some()
                                     || snapshot.next_tombstone_cursor.is_some();
+                                let legacy_unpaged = snapshot.snapshot_id.is_empty() && !has_next_page;
                                 let snapshot_id_valid = (snapshot.snapshot_id.len() == 64
                                     && snapshot.snapshot_id.bytes().all(|byte| byte.is_ascii_hexdigit()))
-                                    || (!has_next_page && snapshot.snapshot_id.is_empty());
+                                    || legacy_unpaged;
+                                let page_size_valid = if legacy_unpaged {
+                                    snapshot.records.len() <= relay_directory::LEGACY_DIRECTORY_SNAPSHOT_LIMIT
+                                        && snapshot.tombstones.len() <= relay_directory::LEGACY_DIRECTORY_SNAPSHOT_LIMIT
+                                } else {
+                                    snapshot.records.len() <= relay_directory::MAX_DIRECTORY_PAGE_SIZE
+                                        && snapshot.tombstones.len() <= relay_directory::MAX_DIRECTORY_PAGE_SIZE
+                                };
                                 if snapshot.api_version != relay_directory::API_VERSION
                                     || snapshot.room_id != room_id
                                     || snapshot.total_records > relay_directory::MAX_DIRECTORY_RECORDS
                                     || snapshot.total_tombstones > relay_directory::MAX_DIRECTORY_RECORDS
-                                    || snapshot.records.len() > relay_directory::MAX_DIRECTORY_PAGE_SIZE
-                                    || snapshot.tombstones.len() > relay_directory::MAX_DIRECTORY_PAGE_SIZE
+                                    || !page_size_valid
                                     || !snapshot_id_valid
                                 {
                                     tracing::warn!(
