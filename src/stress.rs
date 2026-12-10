@@ -1175,6 +1175,15 @@ async fn run_control_plane_scenarios(
     let omitted_peer = graph[client_index].iter().copied()
         .find(|peer| *peer != 0)
         .context("client has no second neighbor for membership churn test")?;
+    let omitted_peer_id = nodes[omitted_peer].handle.local_peer_id().to_owned();
+    let trust_before = nodes[client_index].handle
+        .stress_peer_trust_level(omitted_peer_id.clone()).await
+        .context("inspect omitted peer trust before signed membership withdrawal")?;
+    if trust_before != Some(crate::peer_manager::TrustLevel::RoomTrusted) {
+        bail!(
+            "membership-withdrawal scenario requires a room-only peer, but {omitted_peer_id} had trust {trust_before:?}; do not use explicit bootstrap trust for room neighbors"
+        );
+    }
     let mut reduced = Vec::new();
     for peer in graph[client_index].iter().copied().filter(|peer| *peer != omitted_peer) {
         let user_id = format!("@thematrix-stress-{}:example.org", nodes[peer].index);
@@ -1189,15 +1198,6 @@ async fn run_control_plane_scenarios(
         STRESS_ROOM_ID.to_owned(),
         reduced,
     ).await.context("apply reduced room membership snapshot")?;
-    let omitted_peer_id = nodes[omitted_peer].handle.local_peer_id().to_owned();
-    let trust_before = nodes[client_index].handle
-        .stress_peer_trust_level(omitted_peer_id.clone()).await
-        .context("inspect omitted peer trust before signed membership withdrawal")?;
-    if trust_before != Some(crate::peer_manager::TrustLevel::RoomTrusted) {
-        bail!(
-            "membership-withdrawal scenario requires a room-only peer, but {omitted_peer_id} had trust {trust_before:?}; do not use explicit bootstrap trust for room neighbors"
-        );
-    }
     timeout(Duration::from_secs(30), async {
         loop {
             if !nodes[client_index].handle.connected_peer_ids().contains(&omitted_peer_id) {
