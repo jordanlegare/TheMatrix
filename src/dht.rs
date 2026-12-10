@@ -7711,8 +7711,20 @@ async fn next_persisted_announcement_sequence(data_dir: &Path) -> Result<u64> {
         .context("create peer data directory for discovery sequence")?;
     let path = data_dir.join("discovery-sequence");
     let previous = match tokio::fs::read_to_string(&path).await {
-        Ok(contents) => contents.trim().parse::<u64>()
-            .context("persisted discovery-sequence file is not a valid unsigned integer")?,
+        Ok(contents) => {
+            let lines = contents.lines().collect::<Vec<_>>();
+            let mut maximum = 0_u64;
+            for (index, line) in lines.iter().enumerate() {
+                match line.trim().parse::<u64>() {
+                    Ok(value) => maximum = maximum.max(value),
+                    // A crash during the final append can leave a partial tail;
+                    // earlier newline-terminated revisions remain authoritative.
+                    Err(_) if index + 1 == lines.len() && !contents.ends_with('\\n') => break,
+                    Err(error) => return Err(error).context("persisted discovery-sequence journal contains an invalid committed line"),
+                }
+            }
+            maximum
+        }
         Err(error) if error.kind() == ErrorKind::NotFound => 0,
         Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
     };
@@ -7720,37 +7732,21 @@ async fn next_persisted_announcement_sequence(data_dir: &Path) -> Result<u64> {
         .context("system clock is before the Unix epoch")?.as_nanos())
         .context("discovery sequence exceeds u64")?;
     let sequence = wall_clock.max(previous.saturating_add(1));
-    let temporary = path.with_extension(format!("sequence.{}.tmp", uuid::Uuid::new_v4()));
-    let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(&temporary).await
-        .with_context(|| format!("create durable sequence journal {}", temporary.display()))?;
-    let result: Result<()> = async {
-        file.write_all(sequence.to_string().as_bytes()).await
-            .context("write durable discovery sequence")?;
-        file.sync_all().await.context("sync durable discovery sequence")?;
-        Ok(())
-    }.await;
-    if let Err(error) = result {
-        drop(file);
-        let _ = tokio::fs::remove_file(&temporary).await;
-        return Err(error);
-    }
+    let mut file = tokio::fs::OpenOptions::new().create(true).append(true).open(&path).await
+        .with_context(|| format!("open durable sequence journal {}", path.display()))?;
+    let line = format!("{sequence}\\n");
+    file.write_all(line.as_bytes()).await.context("append durable discovery sequence")?;
+    file.sync_all().await.context("sync durable discovery sequence")?;
     drop(file);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Err(error) = std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600)) {
-            let _ = tokio::fs::remove_file(&temporary).await;
-            return Err(error).context("restrict discovery sequence journal permissions");
-        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .context("restrict discovery sequence journal permissions")?;
+        std::fs::File::open(data_dir)
+            .and_then(|directory| directory.sync_all())
+            .context("sync peer data directory after discovery sequence update")?;
     }
-    if let Err(error) = tokio::fs::rename(&temporary, &path).await {
-        let _ = tokio::fs::remove_file(&temporary).await;
-        return Err(error).with_context(|| format!("install durable sequence journal {}", path.display()));
-    }
-    #[cfg(unix)]
-    std::fs::File::open(data_dir)
-        .and_then(|directory| directory.sync_all())
-        .context("sync peer data directory after discovery sequence update")?;
     Ok(sequence)
 }
 
@@ -9775,7 +9771,7 @@ mod tests {
 
         // Simulate a wall clock moving backwards: the persistent counter still
         // advances beyond the last signed revision.
-        tokio::fs::write(directory.join("discovery-sequence"), second.to_string())
+        tokio::fs::write(directory.join("discovery-sequence"), format!("{second}\\n"))
             .await.expect("restore persisted counter value");
         let third = next_persisted_announcement_sequence(&directory).await
             .expect("advance beyond persisted sequence");
