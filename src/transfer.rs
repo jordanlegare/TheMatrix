@@ -814,6 +814,13 @@ impl PacketReceiver {
                     // by the Matrix-message transfer receiver.
                     return Ok(());
                 }
+                WirePacket::MatrixFallbackV4Manifest { .. }
+                | WirePacket::MatrixFallbackV4Chunk { .. }
+                | WirePacket::MatrixFallbackV4ChunkBatch { .. } => {
+                    // Recipient-scoped v4 recovery packets are accepted only
+                    // under the v4 packet prefix, never the legacy v2 prefix.
+                    return Ok(());
+                }
                 WirePacket::Chunk {
                     transfer_id,
                     index,
