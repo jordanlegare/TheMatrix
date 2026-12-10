@@ -7656,6 +7656,13 @@ fn restrict_data_directory_permissions(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Return this data directory's stable libp2p Peer ID. Matrix's encrypted
+/// fallback receiver uses the same identity as the P2P worker to select its
+/// recipient-specific PQC envelope.
+pub async fn local_peer_id(data_dir: &Path) -> Result<String> {
+    Ok(load_or_create_identity(data_dir).await?.public().to_peer_id().to_string())
+}
+
 async fn load_or_create_identity(data_dir: &Path) -> Result<Keypair> {
     let path = data_dir.join("libp2p-identity.key");
     match tokio::fs::read(&path).await {
