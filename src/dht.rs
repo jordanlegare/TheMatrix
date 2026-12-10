@@ -373,6 +373,8 @@ pub struct DhtHandle {
     relay_server_reservations: watch::Receiver<usize>,
     #[cfg(feature = "swarm-stress")]
     relay_server_circuits: watch::Receiver<usize>,
+    #[cfg(feature = "swarm-stress")]
+    worker_state_counts: watch::Receiver<StressWorkerStateCounts>,
     downloads_dir: PathBuf,
 }
 
@@ -396,6 +398,28 @@ pub struct PeerHealth {
 /// Cheap per-worker counters exported only in the opt-in stress build.
 #[cfg(feature = "swarm-stress")]
 #[derive(Debug, Clone, Copy, Default)]
+pub struct StressWorkerStateCounts {
+    pub local_seed_records: usize,
+    pub active_downloads: usize,
+    pub pending_file_requests: usize,
+    pub pending_offer_queries: usize,
+    pub pending_discovery_queries: usize,
+    pub queued_download_offers: usize,
+    pub pending_room_offers: usize,
+    pub pending_room_discoveries: usize,
+    pub completed_transfer_receipts: usize,
+    pub pending_provider_queries: usize,
+    pub published_provider_records: usize,
+    pub pending_relay_directory_requests: usize,
+    pub pending_seed_inventory_requests: usize,
+    pub fallback_sends_inflight: usize,
+    pub fallback_sends_queued: usize,
+    pub relay_reservation_listeners: usize,
+    pub dialing_peers: usize,
+    pub active_room_members: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
 pub struct StressResourceCounts {
     pub connected_peers: usize,
     pub peer_health_records: usize,
@@ -408,6 +432,7 @@ pub struct StressResourceCounts {
     pub relay_client_reservations: usize,
     pub relay_server_reservations: usize,
     pub relay_server_circuits: usize,
+    pub private_worker_state: StressWorkerStateCounts,
 }
 
 const RELAY_THROUGHPUT_MAX_AGE_SECS: u64 = 5 * 60;
@@ -929,6 +954,7 @@ impl DhtHandle {
             relay_client_reservations: *self.relay_client_reservations.borrow(),
             relay_server_reservations: *self.relay_server_reservations.borrow(),
             relay_server_circuits: *self.relay_server_circuits.borrow(),
+            private_worker_state: *self.worker_state_counts.borrow(),
         }
     }
 
@@ -1238,6 +1264,8 @@ async fn start_worker(
     let (relay_server_reservations_tx, relay_server_reservations_rx) = watch::channel(0usize);
     #[cfg(feature = "swarm-stress")]
     let (relay_server_circuits_tx, relay_server_circuits_rx) = watch::channel(0usize);
+    #[cfg(feature = "swarm-stress")]
+    let (worker_state_counts_tx, worker_state_counts_rx) = watch::channel(StressWorkerStateCounts::default());
 
     if let Some(controller) = matrix.as_ref() {
         spawn_matrix_bridges(controller.clone(), tx.clone());
@@ -1290,6 +1318,8 @@ async fn start_worker(
                 relay_server_reservations_tx: relay_server_reservations_tx.clone(),
                 #[cfg(feature = "swarm-stress")]
                 relay_server_circuits_tx: relay_server_circuits_tx.clone(),
+                #[cfg(feature = "swarm-stress")]
+                worker_state_counts_tx: worker_state_counts_tx.clone(),
                 download_updates: worker_updates.clone(),
                 transfer_updates: worker_transfer_updates.clone(),
                 remote_recipient_updates: worker_remote_recipient_updates.clone(),
@@ -1342,6 +1372,8 @@ async fn start_worker(
         relay_server_reservations: relay_server_reservations_rx,
         #[cfg(feature = "swarm-stress")]
         relay_server_circuits: relay_server_circuits_rx,
+        #[cfg(feature = "swarm-stress")]
+        worker_state_counts: worker_state_counts_rx,
         downloads_dir: handle_downloads_dir,
     })
 }
@@ -2334,6 +2366,8 @@ struct WorkerChannels {
     relay_server_reservations_tx: watch::Sender<usize>,
     #[cfg(feature = "swarm-stress")]
     relay_server_circuits_tx: watch::Sender<usize>,
+    #[cfg(feature = "swarm-stress")]
+    worker_state_counts_tx: watch::Sender<StressWorkerStateCounts>,
     download_updates: broadcast::Sender<String>,
     transfer_updates: transfer::TransferUpdateHub,
     remote_recipient_updates: broadcast::Sender<RemoteRecipientProgress>,
@@ -2800,6 +2834,8 @@ async fn run_node(
         relay_server_reservations_tx,
         #[cfg(feature = "swarm-stress")]
         relay_server_circuits_tx,
+        #[cfg(feature = "swarm-stress")]
+        worker_state_counts_tx,
         download_updates,
         transfer_updates,
         remote_recipient_updates,
@@ -3559,6 +3595,29 @@ async fn run_node(
                 let _ = peer_health_tx.send(peer_health_by_id.clone());
             }
             _ = peer_cache_timer.tick() => {
+                #[cfg(feature = "swarm-stress")]
+                {
+                    let _ = worker_state_counts_tx.send(StressWorkerStateCounts {
+                        local_seed_records: provided_files.len(),
+                        active_downloads: downloads.len(),
+                        pending_file_requests: pending_requests.len(),
+                        pending_offer_queries: pending_offer_queries.len(),
+                        pending_discovery_queries: pending_discovery_queries.len(),
+                        queued_download_offers: queued_download_offers.len(),
+                        pending_room_offers: pending_room_offers.len(),
+                        pending_room_discoveries: pending_room_discoveries.len(),
+                        completed_transfer_receipts: completed_transfer_ids.len(),
+                        pending_provider_queries: pending_provider_queries.len(),
+                        published_provider_records: published_providers.len(),
+                        pending_relay_directory_requests: pending_relay_directory_requests.len(),
+                        pending_seed_inventory_requests: pending_seed_inventory_requests.len(),
+                        fallback_sends_inflight: fallback_inflight.len(),
+                        fallback_sends_queued: pending_fallback_sends.len(),
+                        relay_reservation_listeners: relay_reservation_listeners.len(),
+                        dialing_peers: dialing_peer_ids.len(),
+                        active_room_members: active_room_peer_ids.len(),
+                    });
+                }
                 #[cfg(feature = "swarm-stress")]
                 {
                     let _ = relay_client_reservations_tx.send(relay_reservations.len());
