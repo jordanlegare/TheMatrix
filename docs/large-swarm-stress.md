@@ -96,7 +96,7 @@ The optional RSS ceiling is intentionally unset by default because acceptable me
 The runner writes:
 
 - `milestones.csv`: virtual 10/100/1,000/10,000 peer directory/topology metrics and before/after host resources.
-- `live-soak.csv`: connection degree, inventory/seed/provider counts, relay reservation/circuit counters, transfer status row count, RSS and RSS growth, anonymous and file-backed RSS, virtual size, cgroup memory (when cgroup v2 is mounted), high-water RSS, open file descriptors, thread count, and process CPU ticks.
+- `live-soak.csv`: connection degree, inventory/seed/provider counts, active downloads, pending file requests, offer/discovery queries, queued offers, completed-transfer receipt count, pending provider publication, relay-directory and seed-inventory requests, fallback queue/in-flight counts, relay reservation/circuit counters, transfer status row count, RSS and RSS growth, anonymous and file-backed RSS, virtual size, cgroup memory (when cgroup v2 is mounted), high-water RSS, open file descriptors, thread count, and process CPU ticks.
 - `milestones.md`: configuration, outcomes, and resource metric interpretation.
 - `live-peer-*/`: per-node data directories, persisted libp2p identities, downloaded test data, and provider snapshots.
 
