@@ -7208,6 +7208,10 @@ async fn run_node(
                                 &peer_id, matrix.is_some(), &active_room_peer_ids, &peer_directory,
                             ) {
                                 let mut learned_addresses = 0usize;
+                                // Direct addresses for a confirmed HOP peer are
+                                // retained only as relay-control endpoints in strict
+                                // mode; circuit addresses remain normal peer routes.
+                                let mut identified_relay_base: Option<Multiaddr> = None;
                                 for mut address in info.listen_addrs {
                                     if let Some(Protocol::P2p(address_peer)) = address.iter().last() {
                                         if address_peer != peer_id { continue; }
@@ -7234,6 +7238,13 @@ async fn run_node(
                                     {
                                         continue;
                                     }
+                                    let is_circuit = is_relay_circuit_address(&address);
+                                    if !is_circuit && remote_supports_relay && identified_relay_base.is_none() {
+                                        identified_relay_base = Some(address.clone());
+                                    }
+                                    if crate::config::relay_only_mode_enabled() && !is_circuit {
+                                        continue;
+                                    }
                                     let addresses = bootstrap_addresses.entry(peer_id).or_default();
                                     if !addresses.contains(&address) {
                                         addresses.push(address.clone());
@@ -7252,11 +7263,14 @@ async fn run_node(
                                 // through Identify before enrolling it as an upstream
                                 // relay in the offline cached topology.
                                 if remote_supports_relay {
-                                    if let Some(relay_base) = bootstrap_addresses.get(&peer_id)
-                                        .and_then(|addresses| addresses.iter().find(|address| {
-                                            !address.iter().any(|protocol| protocol == Protocol::P2pCircuit)
+                                    if let Some(relay_base) = identified_relay_base.clone()
+                                        .or_else(|| relay_addresses.get(&peer_id).cloned().and_then(|mut address| {
+                                            let _ = address.pop();
+                                            Some(address)
                                         }))
-                                        .cloned()
+                                        .or_else(|| bootstrap_addresses.get(&peer_id)
+                                            .and_then(|addresses| addresses.iter().find(|address| !is_relay_circuit_address(address)))
+                                            .cloned())
                                     {
                                         let relay_address = relay_base.with(Protocol::P2p(peer_id));
                                         let changed = relay_addresses
@@ -7300,6 +7314,17 @@ async fn run_node(
                                         peer_id,
                                     );
                                     info!(%peer_id, "Identify did not advertise Circuit Relay v2 HOP support; removed it from upstream relay candidates");
+                                }
+                                if crate::config::relay_only_mode_enabled() && !remote_supports_relay {
+                                    let direct_connections = peer_connection_routes.get(&peer_id)
+                                        .map(|routes| routes.iter()
+                                            .filter_map(|(connection_id, (relayed, _))| (!*relayed).then_some(*connection_id))
+                                            .collect::<Vec<_>>())
+                                        .unwrap_or_default();
+                                    for connection_id in direct_connections {
+                                        info!(%peer_id, ?connection_id, "closing identified non-relay direct connection under relay-only policy");
+                                        let _ = swarm.close_connection(connection_id);
+                                    }
                                 }
                             }
                             // Identify observations are candidates. AutoNAT, not an IP lookup
