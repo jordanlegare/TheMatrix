@@ -832,6 +832,7 @@ enum Command {
     CompletedDownloadSeedingFinished { transfer_id: String, success: bool },
     DiscoverProviders { offer: FileOffer },
     RefreshRoomSeedInventory,
+    #[cfg(feature = "swarm-stress")]
     RefreshRoomSeedInventoryFromPeer {
         peer_id: libp2p::PeerId,
         completed: oneshot::Sender<Result<()>>,
@@ -1023,6 +1024,7 @@ impl DhtHandle {
     /// Refresh the live seed catalogue from one currently authorized room peer.
     /// If it is temporarily disconnected, the bounded inventory-probe queue will
     /// dial it using its verified room announcement address.
+    #[cfg(feature = "swarm-stress")]
     pub async fn refresh_room_seed_inventory_from_peer(&self, peer_id: String) -> Result<()> {
         let peer_id = peer_id.parse::<libp2p::PeerId>()
             .context("invalid Peer ID while refreshing a room seed inventory")?;
@@ -4606,6 +4608,7 @@ async fn run_node(
                             },
                         );
                     }
+                    #[cfg(feature = "swarm-stress")]
                     Command::RefreshRoomSeedInventoryFromPeer { peer_id, completed } => {
                         let result: Result<()> = (|| {
                             if !peer_has_current_room_authorization(
@@ -6650,15 +6653,15 @@ async fn run_node(
                                 &mut pending_seed_inventory_requests,
                                 &mut refreshing_seed_inventory_peers,
                             );
-                            if inventory_probe_peer_ids.remove(&peer_id) {
-                                if !completed_inventory_probe_peer_ids.contains(&peer_id) {
-                                    room_seed_inventory_by_peer.remove(&peer_id);
-                                    publish_room_seed_inventory(
-                                        &room_seed_inventory_tx,
-                                        &room_seed_inventory_by_peer,
-                                        &active_room_peer_ids,
-                                    );
-                                }
+                            if inventory_probe_peer_ids.remove(&peer_id)
+                                && !completed_inventory_probe_peer_ids.contains(&peer_id)
+                            {
+                                room_seed_inventory_by_peer.remove(&peer_id);
+                                publish_room_seed_inventory(
+                                    &room_seed_inventory_tx,
+                                    &room_seed_inventory_by_peer,
+                                    &active_room_peer_ids,
+                                );
                             }
                             drive_room_seed_inventory_queue(
                                 &mut swarm,
