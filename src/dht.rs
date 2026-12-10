@@ -399,6 +399,7 @@ pub struct PeerHealth {
 pub struct StressResourceCounts {
     pub connected_peers: usize,
     pub peer_health_records: usize,
+    pub healthy_peers: usize,
     pub seeded_files: usize,
     pub provider_transfer_entries: usize,
     pub room_seed_inventory_entries: usize,
@@ -918,6 +919,8 @@ impl DhtHandle {
         StressResourceCounts {
             connected_peers: self.connected_peer_ids.borrow().len(),
             peer_health_records: self.peer_health.borrow().len(),
+            healthy_peers: self.peer_health.borrow().values()
+                .filter(|health| health.status == PeerHealthStatus::Healthy).count(),
             seeded_files: self.seeded_files.borrow().len(),
             provider_transfer_entries: self.provider_peers.borrow().len(),
             room_seed_inventory_entries: self.room_seed_inventory.borrow().len(),
@@ -2766,6 +2769,12 @@ async fn run_node(
         provider_peers_tx,
         room_seed_inventory_tx,
         relay_directory_records_tx,
+        #[cfg(feature = "swarm-stress")]
+        relay_client_reservations_tx,
+        #[cfg(feature = "swarm-stress")]
+        relay_server_reservations_tx,
+        #[cfg(feature = "swarm-stress")]
+        relay_server_circuits_tx,
         download_updates,
         transfer_updates,
         remote_recipient_updates,
