@@ -686,6 +686,11 @@ mod tests {
         assert_eq!(excessive.len(), MAX_RECIPIENT_ENVELOPES + 1);
         validate_recipient_envelopes(&excessive[..MAX_RECIPIENT_ENVELOPES])
             .expect("the full supported 256-device envelope capacity must validate");
+        let encoded = encode_recipient_envelopes(&excessive[..MAX_RECIPIENT_ENVELOPES])
+            .expect("the full supported recipient set must fit the encoded envelope bound");
+        let decoded = decode_recipient_envelopes(&encoded)
+            .expect("the full supported recipient set must round-trip");
+        assert_eq!(decoded.len(), MAX_RECIPIENT_ENVELOPES);
         assert!(validate_recipient_envelopes(&excessive).is_err());
     }
 
