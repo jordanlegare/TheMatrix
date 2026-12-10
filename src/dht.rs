@@ -3607,7 +3607,7 @@ async fn run_node(
                         queued_download_offers: queued_download_offers.len(),
                         pending_room_offers: pending_room_offers.len(),
                         pending_room_discoveries: pending_room_discoveries.len(),
-                        completed_transfer_receipts: completed_transfer_ids.len(),
+                        completed_transfer_receipts: completed_transfer_ids.ids.len(),
                         pending_provider_queries: pending_provider_queries.len(),
                         published_provider_records: published_providers.len(),
                         pending_relay_directory_requests: pending_relay_directory_requests.len(),
