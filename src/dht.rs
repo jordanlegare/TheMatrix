@@ -2302,12 +2302,14 @@ fn peer_is_allowed_in_active_overlay(
             || peer_has_current_room_authorization(peer_id, active_room_peer_ids, peer_directory, !matrix_attached))
 }
 
-/// Matrix-connected sessions may release a short-lived inventory-only
-/// connection after probing. Offline mode instead treats cached, previously
-/// authorized room peers as the persistent routing fabric: dropping them after
-/// the probe causes reconnect churn and tears down upstream relay reservations.
-fn should_keep_inventory_probe_connection(matrix_attached: bool) -> bool {
-    !matrix_attached
+/// Retain authenticated room peers in the configured idle working set after
+/// inventory probing. Only release Matrix-connected probe sessions when the
+/// room connection cap is already exceeded; offline mode keeps cached peers.
+fn should_keep_inventory_probe_connection(
+    matrix_attached: bool,
+    connected_room_peers: usize,
+) -> bool {
+    !matrix_attached || connected_room_peers <= room_peer_connection_limit()
 }
 
 fn schedule_room_seed_inventory_probe_disconnect(
@@ -3897,7 +3899,10 @@ async fn run_node(
                     }
                     let used_by_download = downloads.values()
                         .any(|download| download.providers.contains(&peer_id));
-                    if used_by_download || should_keep_inventory_probe_connection(matrix.is_some()) {
+                    let connected_room_peers = swarm.connected_peers()
+                        .filter(|peer| active_room_peer_ids.contains(peer))
+                        .count();
+                    if used_by_download || should_keep_inventory_probe_connection(matrix.is_some(), connected_room_peers) {
                         inventory_probe_peer_ids.remove(&peer_id);
                         if !bootstrap_ids.contains(&peer_id) {
                             bootstrap_ids.push(peer_id);
@@ -7231,9 +7236,12 @@ async fn run_node(
                         }
                         // Inbound-first peers with an admitted directory record are
                         // bootstrap candidates too, not just peers we dialed ourselves.
+                        let connected_room_peers = swarm.connected_peers()
+                            .filter(|peer| active_room_peer_ids.contains(peer))
+                            .count();
                         if peer_directory.records().any(|record| record.peer_id == peer_id.to_string())
                             && (!inventory_probe_peer_ids.contains(&peer_id)
-                                || should_keep_inventory_probe_connection(matrix.is_some()))
+                                || should_keep_inventory_probe_connection(matrix.is_some(), connected_room_peers))
                             && !bootstrap_ids.contains(&peer_id)
                         {
                             bootstrap_ids.push(peer_id);
@@ -9002,7 +9010,10 @@ async fn run_node(
                                             if inventory_probe_peer_ids.contains(&peer) {
                                                 let used_by_download = downloads.values()
                                                     .any(|download| download.providers.contains(&peer));
-                                                if used_by_download || should_keep_inventory_probe_connection(matrix.is_some()) {
+                                                let connected_room_peers = swarm.connected_peers()
+                                                    .filter(|candidate| active_room_peer_ids.contains(candidate))
+                                                    .count();
+                                                if used_by_download || should_keep_inventory_probe_connection(matrix.is_some(), connected_room_peers) {
                                                     inventory_probe_peer_ids.remove(&peer);
                                                     pending_inventory_probe_disconnects.remove(&peer);
                                                     if !bootstrap_ids.contains(&peer) {
@@ -9078,7 +9089,10 @@ async fn run_node(
                             refreshing_seed_inventory_peers.remove(&peer);
                             let was_probe = inventory_probe_peer_ids.contains(&peer);
                             room_seed_inventory_by_peer.remove(&peer);
-                            if was_probe && !should_keep_inventory_probe_connection(matrix.is_some()) {
+                            let connected_room_peers = swarm.connected_peers()
+                                .filter(|candidate| active_room_peer_ids.contains(candidate))
+                                .count();
+                            if was_probe && !should_keep_inventory_probe_connection(matrix.is_some(), connected_room_peers) {
                                 schedule_room_seed_inventory_probe_disconnect(
                                     &mut pending_inventory_probe_disconnects,
                                     peer,
@@ -9086,6 +9100,10 @@ async fn run_node(
                                 );
                             } else if was_probe {
                                 inventory_probe_peer_ids.remove(&peer);
+                                pending_inventory_probe_disconnects.remove(&peer);
+                                if !bootstrap_ids.contains(&peer) {
+                                    bootstrap_ids.push(peer);
+                                }
                             }
                             publish_room_seed_inventory(
                                 &room_seed_inventory_tx,
@@ -14260,14 +14278,23 @@ mod tests {
     }
 
     #[test]
-    fn offline_room_inventory_probes_keep_the_peer_connection_as_a_swarm_route() {
+    fn inventory_probe_connections_are_retained_within_the_bounded_working_set() {
+        let limit = room_peer_connection_limit();
         assert!(
-            should_keep_inventory_probe_connection(false),
+            should_keep_inventory_probe_connection(false, limit + 1),
             "offline mode must retain cached room peers after their inventory probe"
         );
         assert!(
-            !should_keep_inventory_probe_connection(true),
-            "Matrix-connected mode may still release an inventory-only probe connection"
+            should_keep_inventory_probe_connection(true, 1),
+            "Matrix-connected mode should keep a successful peer warm while below the idle connection cap"
+        );
+        assert!(
+            should_keep_inventory_probe_connection(true, limit),
+            "the configured maximum number of idle room-peer connections may remain warm"
+        );
+        assert!(
+            !should_keep_inventory_probe_connection(true, limit + 1),
+            "Matrix-connected mode must release inventory-only peers once the idle working set is over capacity"
         );
     }
 
