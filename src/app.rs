@@ -133,6 +133,8 @@ pub enum Message {
     AutoDownloadChanged(bool),
     AutoDownloadSaved(Result<bool, String>),
     RelayModeChanged(bool),
+    RelayOnlyModeChanged(bool),
+    RelayOnlyModeApplied { enabled: bool, result: Result<(), String> },
     AuthorizeOnly,
     Authorized(Result<String, String>),
     InviteClicked,
@@ -191,6 +193,7 @@ pub struct App {
     dht_error_reported: bool,
     auto_download: bool,
     relay_mode: bool,
+    relay_only_mode: bool,
     modal: Modal,
     composer_popup: ComposerPopup,
     event_log: Vec<String>,
@@ -259,6 +262,7 @@ impl Default for App {
             dht_error_reported: false,
             auto_download: false,
             relay_mode: crate::config::current().relay.server_enabled,
+            relay_only_mode: crate::config::relay_only_mode_enabled(),
             modal: Modal::None,
             composer_popup: ComposerPopup::None,
             event_log: vec!["Application started. Sign in to connect to Matrix.".to_owned()],
@@ -912,6 +916,39 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             } else {
                 "Relay mode disabled. This device will not accept Circuit Relay reservations.".to_owned()
             });
+        }
+        Message::RelayOnlyModeChanged(enabled) => {
+            match crate::config::set_relay_only_mode(enabled) {
+                Ok(()) => {
+                    state.relay_only_mode = enabled;
+                    let description = if enabled {
+                        "Relay-only mode enabled: ordinary room-peer routes will use signed Circuit Relay v2 circuits."
+                    } else {
+                        "Relay-only mode disabled: direct TCP/QUIC is preferred, with immediate signed relay fallback after a failed dial."
+                    };
+                    if let Some(dht) = state.dht.clone() {
+                        state.set_status(format!("{description} Applying to the running P2P worker…"));
+                        return Task::perform(
+                            async move { dht.set_relay_only_mode(enabled).await.map_err(|error| format!("{error:#}")) },
+                            move |result| Message::RelayOnlyModeApplied { enabled, result },
+                        );
+                    }
+                    state.set_status(format!("{description} Saved to config.toml; it will apply when P2P starts."));
+                }
+                Err(error) => {
+                    state.set_status(format!("Could not save relay.only_mode to config.toml; the previous routing policy remains active: {error:#}"));
+                }
+            }
+        }
+        Message::RelayOnlyModeApplied { enabled, result } => {
+            match result {
+                Ok(()) => state.set_status(if enabled {
+                    "Relay-only mode is active. Room peers without an available signed circuit route will remain disconnected.".to_owned()
+                } else {
+                    "Direct-first routing is active. Known signed Circuit Relay v2 routes are retried immediately after outbound dial failures.".to_owned()
+                }),
+                Err(error) => state.set_status(format!("Could not apply relay-only mode to the running P2P worker: {error}")),
+            }
         }
         Message::HomeserverChanged(value) => state.homeserver = value,
         Message::UsernameChanged(value) => state.username = value,
@@ -2602,6 +2639,12 @@ fn network_view(state: &App) -> Element<'_, Message> {
                     .then_some(Message::StartOfflineP2p)),
             button("Close").on_press(Message::CloseNetwork),
         ],
+        row![
+            checkbox(state.relay_only_mode)
+                .label("Relay-only mode · use signed Circuit Relay v2 paths for room peers")
+                .on_toggle(Message::RelayOnlyModeChanged),
+        ].spacing(8),
+        text("When enabled, direct room-peer sessions are closed and reconnects use signed circuit routes only. Direct transport to upstream relay servers remains necessary for reservation control. This setting is saved to config.toml.").size(10),
         text("Your advertised bootstrap address · select and copy").size(12),
         text_input("No verified local address advertised yet", &state.bootstrap_address_copy_field)
             .on_input(Message::BootstrapAddressCopyFieldChanged),

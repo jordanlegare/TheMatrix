@@ -59,6 +59,14 @@ max_kademlia_provided_keys = 16384
 # can still reserve and use another peer's relay.
 server_enabled = false
 
+# Restrict outbound room-peer routing to signed Circuit Relay v2 routes only.
+# false (default) keeps direct TCP/QUIC preferred and immediately retries a
+# known signed relay-circuit route if an outbound direct dial fails. true uses
+# circuit addresses for room peers; a direct transport to upstream relay servers
+# is still required to create and maintain Circuit Relay v2 reservations.
+# The Iced Network panel can change this setting live and persists it here.
+only_mode = false
+
 # Enable Circuit Relay v2 serving when starting P2P without Matrix.
 # Defaults to true so cached peers can automatically use this node as a relay.
 # With require_room_members = true, only unexpired previously signed room peers
