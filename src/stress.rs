@@ -1651,6 +1651,42 @@ async fn run_forced_relay_circuit(
     receiver_applied.context("apply receiver's relay-hop and circuit-only peer routes")?;
     client_applied.context("apply client's reciprocal circuit-only receiver route")?;
 
+    // A circuit destination must hold its own reservation at the selected
+    // relay. The client's reservation is what supplies its advertised circuit
+    // address; the receiver needs a separate accepted reservation as well.
+    let reservation_check = timeout(Duration::from_secs(45), async {
+        loop {
+            let client_reservation = nodes[client_index].handle
+                .stress_relay_reservation_state(relay_peer_id.clone()).await?;
+            let receiver_reservation = nodes[receiver_index].handle
+                .stress_relay_reservation_state(relay_peer_id.clone()).await?;
+            if client_reservation.accepted && receiver_reservation.accepted {
+                return Ok(());
+            }
+            for index in [client_index, upstream_relay_index, receiver_index] {
+                if let Some(error) = nodes[index].handle.worker_error() {
+                    bail!("relay fixture worker {index} stopped while reserving both circuit endpoints: {error}");
+                }
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    }).await;
+    match reservation_check {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return Err(error),
+        Err(_) => {
+            let client_reservation = nodes[client_index].handle
+                .stress_relay_reservation_state(relay_peer_id.clone()).await?;
+            let receiver_reservation = nodes[receiver_index].handle
+                .stress_relay_reservation_state(relay_peer_id.clone()).await?;
+            let relay_server_reservations = nodes[upstream_relay_index].handle
+                .stress_resource_counts().relay_server_reservations;
+            bail!(
+                "selected relay did not accept reservations from both circuit endpoints within 45s: relay={relay_peer_id}, client={client_peer_id} client_state={client_reservation:?}, receiver={receiver_peer_id} receiver_state={receiver_reservation:?}, relay_server_accepted_reservations={relay_server_reservations}"
+            );
+        }
+    }
+
     // Fail fast with the exact missing authorization rather than waiting for
     // a circuit dial that the room-membership gate will correctly reject.
     for (owner_index, member_index, relationship) in [
