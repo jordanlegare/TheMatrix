@@ -827,22 +827,26 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
             bail!("restarted peer recovered only {recovered_connections}/{min_degree} neighbor connections");
         }
 
+        drop(payload);
+        let control_plane_summary = run_control_plane_scenarios(&mut nodes, &graph).await
+            .context("signed room churn / peer block-unblock control-plane scenarios failed")?;
         let soak_summary = run_live_soak(
             &mut nodes,
             &graph,
             settings,
             &transfer_id,
             &provider_id,
+            &source,
         ).await.context("overnight live overlay/resource soak failed")?;
         let _ = nodes[0].handle.stop_seeding(transfer_id.clone()).await;
         let _ = tokio::fs::remove_file(source).await;
         let _ = tokio::fs::remove_file(snapshot).await;
 
         Ok(format!(
-            "PASS: {} live libp2p nodes over {}; sparse overlay {} aggregate connections; {} encrypted transfers completed, {:.2} aggregate MiB/s; restarted peer {} retained Peer ID and recovered {}/{} neighbors. Overnight soak: {}",
-            nodes.len(), settings.transport.to_uppercase(), actual_connections,
+            "PASS: {} live libp2p nodes over {}; sparse overlay {} aggregate connections; relay-server roles {}; {} encrypted transfers completed, {:.2} aggregate MiB/s; restarted peer {} retained Peer ID and recovered {}/{} neighbors. Control plane: {}. Overnight soak: {}",
+            nodes.len(), settings.transport.to_uppercase(), actual_connections, settings.relay_nodes,
             finished.len(), throughput, restart_index, recovered_connections, min_degree,
-            soak_summary,
+            control_plane_summary, soak_summary,
         ))
     }.await;
 
@@ -854,12 +858,258 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
     result
 }
 
+async fn wait_for_transfer_phase(
+    nodes: &[StressNode],
+    consumer_indexes: &[usize],
+    transfer_id: &str,
+    expected: TransferPhase,
+    timeout_duration: Duration,
+) -> Result<()> {
+    timeout(timeout_duration, async {
+        loop {
+            let all_match = consumer_indexes.iter().all(|index| {
+                nodes[*index].handle.stress_transfer_phase(transfer_id) == Some(expected)
+            });
+            if all_match { return; }
+            for index in consumer_indexes {
+                if let Some(error) = nodes[*index].handle.worker_error() {
+                    bail!("worker {} stopped while waiting for transfer {transfer_id}: {error}", nodes[*index].index);
+                }
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    }).await.with_context(|| format!(
+        "timed out waiting for transfer {transfer_id} to reach {expected:?}"
+    ))?;
+    Ok(())
+}
+
+/// Repeatedly exercises the real provider registration -> room-authorized
+/// download -> verification -> automatic-seed handoff -> StopSeeding lifecycle.
+/// One cycle deliberately cancels and manually retries one client transfer.
+async fn run_repeated_transfer_cycle(
+    nodes: &mut [StressNode],
+    settings: &Settings,
+    source_path: &PathBuf,
+    cycle: usize,
+) -> Result<()> {
+    let payload = tokio::fs::read(source_path).await
+        .with_context(|| format!("read reusable stress payload for cycle {cycle}"))?;
+    let transfer_id = format!("thematrix-soak-{cycle}-{}", uuid::Uuid::new_v4());
+    let filename = format!("thematrix-soak-{cycle:04}.bin");
+    let offer = build_offer(transfer_id.clone(), filename.clone(), &payload)
+        .with_context(|| format!("build encrypted repeated-transfer offer for cycle {cycle}"))?;
+    let snapshot = transfer::create_downloaded_provider_snapshot(
+        &nodes[0].data_dir,
+        &offer,
+        source_path,
+    ).await.context("create repeated-cycle encrypted provider snapshot")?;
+    nodes[0].handle.advertise_file(offer.clone(), snapshot.clone()).await
+        .context("register repeated-cycle source as a live provider")?;
+    let provider_id = nodes[0].handle.local_peer_id().to_owned();
+    let consumers = (1..=settings.transfer_clients).collect::<Vec<_>>();
+
+    for index in &consumers {
+        nodes[*index].handle.download_offer_from_room_peers(
+            offer.clone(),
+            STRESS_ROOM_ID.to_owned(),
+            vec![provider_id.clone()],
+        ).await.with_context(|| format!("start cycle {cycle} room-authorized download on peer {index}"))?;
+    }
+
+    // A live cancellation exercises the active/queued cleanup path. Manual retry
+    // is intentionally submitted with the same transfer ID so the suppression
+    // marker and authenticated resume state are both tested.
+    if cycle == 0 {
+        sleep(Duration::from_millis(75)).await;
+        let cancelled = nodes[consumers[0]].handle.cancel_download(transfer_id.clone()).await
+            .context("cancel first repeated-cycle transfer")?;
+        if !cancelled {
+            bail!("cycle {cycle}: cancellation did not find the just-started transfer");
+        }
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if nodes[consumers[0]].handle.stress_transfer_phase(&transfer_id)
+                    == Some(TransferPhase::Cancelled)
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        }).await.context("cancelled transfer never published its terminal status")?;
+        nodes[consumers[0]].handle.download_offer_from_room_peers(
+            offer.clone(),
+            STRESS_ROOM_ID.to_owned(),
+            vec![provider_id.clone()],
+        ).await.context("manually retry cancelled transfer")?;
+    }
+
+    timeout(Duration::from_secs(300), async {
+        loop {
+            let mut all_terminal = true;
+            for index in &consumers {
+                match nodes[*index].handle.stress_transfer_phase(&transfer_id) {
+                    Some(TransferPhase::Complete) => {}
+                    Some(TransferPhase::Failed | TransferPhase::DiscoveryFailed | TransferPhase::Unavailable) => {
+                        bail!(
+                            "cycle {cycle}: consumer {index} entered terminal failure phase {:?}",
+                            nodes[*index].handle.stress_transfer_phase(&transfer_id)
+                        );
+                    }
+                    _ => all_terminal = false,
+                }
+            }
+            if all_terminal { return; }
+            sleep(Duration::from_millis(100)).await;
+        }
+    }).await.with_context(|| format!("cycle {cycle}: encrypted transfers did not complete"))?;
+
+    for index in &consumers {
+        let installed = crate::download_store::find_verified_existing_file(
+            &nodes[*index].downloads_dir,
+            &filename,
+            offer.total_bytes,
+            &offer.sha256,
+        ).await.context("verify repeated-cycle downloaded file")?
+            .with_context(|| format!("cycle {cycle}: verified download missing on peer {index}"))?;
+        let downloaded = tokio::fs::read(&installed).await
+            .context("read repeated-cycle downloaded file for byte comparison")?;
+        if downloaded != payload {
+            bail!("cycle {cycle}: peer {index} received bytes that differ from the source");
+        }
+    }
+
+    // The production behavior under test is that completed downloads become
+    // providers automatically. Wait for each handoff before stopping the seed.
+    timeout(Duration::from_secs(45), async {
+        loop {
+            let all_seeded = consumers.iter().all(|index| {
+                nodes[*index].handle.seeded_files().iter()
+                    .any(|seed| seed.transfer_id == transfer_id)
+            });
+            if all_seeded { return; }
+            sleep(Duration::from_millis(100)).await;
+        }
+    }).await.with_context(|| format!("cycle {cycle}: automatic seed handoff did not complete"))?;
+
+    for index in &consumers {
+        let stopped = nodes[*index].handle.stop_seeding(transfer_id.clone()).await
+            .with_context(|| format!("stop auto-seed on consumer {index} after cycle {cycle}"))?;
+        if !stopped {
+            bail!("cycle {cycle}: consumer {index} did not unregister its automatic seed");
+        }
+        if let Some(installed) = crate::download_store::find_verified_existing_file(
+            &nodes[*index].downloads_dir,
+            &filename,
+            offer.total_bytes,
+            &offer.sha256,
+        ).await? {
+            tokio::fs::remove_file(installed).await
+                .context("remove temporary repeated-cycle plaintext after seeding test")?;
+        }
+    }
+    if !nodes[0].handle.stop_seeding(transfer_id.clone()).await
+        .context("remove repeated-cycle source provider")?
+    {
+        bail!("cycle {cycle}: source provider did not unregister its seed");
+    }
+    // Snapshot deletion is performed by StopSeeding; this is a defensive cleanup
+    // for a failed registration path and is harmless when the file is absent.
+    if tokio::fs::try_exists(&snapshot).await.unwrap_or(false) {
+        tokio::fs::remove_file(&snapshot).await.context("remove repeated-cycle provider snapshot")?;
+    }
+    drop(payload);
+    Ok(())
+}
+
+async fn run_control_plane_scenarios(
+    nodes: &mut [StressNode],
+    graph: &[HashSet<usize>],
+) -> Result<String> {
+    if nodes.len() < 3 || !graph.get(1).is_some_and(|neighbors| neighbors.contains(&0)) {
+        bail!("control-plane stress scenarios require peer 1 to have peer 0 as a direct neighbor");
+    }
+    let client_index = 1usize;
+    let provider_id = nodes[0].handle.local_peer_id().to_owned();
+
+    // Exercise local block/unblock decisions and confirm the worker reports the
+    // exact policy state before waiting for the room-authorized reconnect.
+    nodes[client_index].handle.set_peer_blocked(provider_id.clone(), true).await
+        .context("block room peer in the production peer-directory path")?;
+    if !nodes[client_index].handle.blocked_peer_ids().contains(&provider_id) {
+        bail!("block-peer action returned successfully but the blocked-peer watch snapshot did not update");
+    }
+    nodes[client_index].handle.set_peer_blocked(provider_id.clone(), false).await
+        .context("unblock room peer in the production peer-directory path")?;
+    timeout(Duration::from_secs(60), async {
+        loop {
+            if nodes[client_index].handle.connected_peer_ids().contains(&provider_id) {
+                return;
+            }
+            if let Some(error) = nodes[client_index].handle.worker_error() {
+                bail!("client worker stopped while reconnecting after unblock: {error}");
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    }).await.context("room-authorized peer did not reconnect after unblock")?;
+
+    // Apply a real signed membership snapshot that temporarily omits one
+    // neighbor, then restore it. This tests the same DHT room-reconciliation
+    // command used by the Matrix bridge without pretending to run a homeserver.
+    let omitted_peer = graph[client_index].iter().copied()
+        .find(|peer| *peer != 0)
+        .context("client has no second neighbor for membership churn test")?;
+    let mut reduced = Vec::new();
+    for peer in graph[client_index].iter().copied().filter(|peer| *peer != omitted_peer) {
+        let user_id = format!("@thematrix-stress-{}:example.org", nodes[peer].index);
+        reduced.push(dht::stress_create_signed_room_announcement(
+            &nodes[peer].data_dir,
+            &user_id,
+            vec![nodes[peer].address.clone()],
+            nodes[peer].relay_server,
+        ).await.context("sign reduced membership snapshot announcement")?);
+    }
+    nodes[client_index].handle.stress_apply_room_snapshot(
+        STRESS_ROOM_ID.to_owned(),
+        reduced,
+    ).await.context("apply reduced room membership snapshot")?;
+
+    let mut restored = Vec::new();
+    for peer in graph[client_index].iter().copied() {
+        let user_id = format!("@thematrix-stress-{}:example.org", nodes[peer].index);
+        restored.push(dht::stress_create_signed_room_announcement(
+            &nodes[peer].data_dir,
+            &user_id,
+            vec![nodes[peer].address.clone()],
+            nodes[peer].relay_server,
+        ).await.context("sign restored membership snapshot announcement")?);
+    }
+    nodes[client_index].handle.stress_apply_room_snapshot(
+        STRESS_ROOM_ID.to_owned(),
+        restored,
+    ).await.context("restore full room membership snapshot")?;
+    timeout(Duration::from_secs(60), async {
+        loop {
+            let connected = nodes[client_index].handle.connected_peer_ids();
+            if graph[client_index].iter().all(|peer| {
+                connected.contains(nodes[*peer].handle.local_peer_id())
+            }) {
+                return;
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    }).await.context("client did not recover its sparse room neighbors after membership restoration")?;
+
+    Ok(format!("block/unblock + signed room-member removal/restoration exercised on client node {client_index}"))
+}
+
 async fn run_live_soak(
     nodes: &mut [StressNode],
     graph: &[HashSet<usize>],
     settings: &Settings,
     expected_seed_transfer_id: &str,
     expected_seed_peer_id: &str,
+    reusable_source_path: &PathBuf,
 ) -> Result<String> {
     if nodes.is_empty() || nodes.len() != graph.len() {
         bail!("live soak requires a non-empty peer set and matching sparse topology");
@@ -873,7 +1123,7 @@ async fn run_live_soak(
         .with_context(|| format!("create live soak CSV {}", settings.soak_csv_output.display()))?);
     writeln!(
         csv,
-        "sample,elapsed_secs,event,node_count,total_connections,min_degree,average_degree,max_degree,inventory_entries,seeded_files,relay_directory_records,healthy_peers,transfer_status_rows,rss_mib,rss_high_water_mib,open_fds,cpu_ticks"
+        "sample,elapsed_secs,event,node_count,relay_role_nodes,total_connections,min_degree,average_degree,max_degree,inventory_entries,seeded_files,provider_transfer_entries,relay_directory_records,healthy_peers,transfer_status_rows,relay_client_reservations,relay_server_reservations,relay_server_circuits,rss_mib,rss_growth_mib,anonymous_rss_mib,anonymous_growth_mib,file_rss_mib,virtual_size_mib,cgroup_memory_mib,rss_high_water_mib,open_fds,threads,cpu_ticks"
     )?;
     csv.flush()?;
 
@@ -885,6 +1135,9 @@ async fn run_live_soak(
     } else {
         Some(Duration::from_secs(settings.restart_every_secs))
     };
+    let mut next_activity = (settings.activity_interval_secs > 0)
+        .then_some(Duration::from_secs(settings.activity_interval_secs));
+    let mut activity_cycles = 0usize;
     let mut sample = 0_u64;
     let mut restarts = 0_u64;
     let mut min_degree_seen = usize::MAX;
@@ -894,10 +1147,13 @@ async fn run_live_soak(
     let mut zero_degree_streak = 0_u64;
     let mut max_zero_degree_streak = 0_u64;
     let mut next_restart_index = 0usize;
+    let mut memory_baseline: Option<ResourceSnapshot> = None;
+    let mut over_budget_streak = 0usize;
 
     println!(
-        "[OVERNIGHT SOAK] {} live Swarms for {} hours; sample every {}s; restart every {}s (0 disables)",
+        "[OVERNIGHT SOAK] {} live Swarms for {} hours; sample every {}s; restart every {}s; periodic transfer actions every {}s",
         nodes.len(), settings.soak_hours, settings.sample_secs, settings.restart_every_secs,
+        settings.activity_interval_secs,
     );
 
     while started.elapsed() < duration {
@@ -931,8 +1187,6 @@ async fn run_live_soak(
             wait_for_overlay(nodes, graph).await
                 .context("sparse overlay did not recover after soak restart")?;
             if index == 0 {
-                // The original provider must restore the durable encrypted seed
-                // catalogue, not merely its peer identity and network routes.
                 timeout(Duration::from_secs(30), async {
                     loop {
                         let restored = nodes[0].handle.seeded_files().iter()
@@ -963,49 +1217,53 @@ async fn run_live_soak(
             restarts = restarts.saturating_add(1);
             next_restart_index = next_restart_index.saturating_add(1);
             next_restart = Some(restart_at + Duration::from_secs(settings.restart_every_secs));
-            writeln!(
-                csv,
-                "{},{},restart,{},{},,,,,,,,,,,,",
-                sample,
-                started.elapsed().as_secs(),
-                nodes.len(),
-                0,
-            )?;
+            writeln!(csv, "{},{},restart,{},{},,,,,,,,,,,,,,,,,,,,,,,,,",
+                sample, started.elapsed().as_secs(), nodes.len(), settings.relay_nodes)?;
             csv.flush()?;
         }
 
-        for node in nodes.iter() {
-            node.handle.refresh_room_seed_inventory().await
-                .with_context(|| format!("refresh live inventory from node {}", node.index))?;
+        if let Some(activity_at) = next_activity
+            && started.elapsed() >= activity_at
+            && activity_cycles < settings.transfer_cycles
+        {
+            run_repeated_transfer_cycle(nodes, settings, reusable_source_path, activity_cycles)
+                .await.with_context(|| format!("periodic transfer/seed lifecycle action {}", activity_cycles + 1))?;
+            activity_cycles += 1;
+            next_activity = Some(activity_at + Duration::from_secs(settings.activity_interval_secs));
         }
 
-        let resources = ResourceSnapshot::capture();
+        // Count-only snapshots avoid allocating and sorting whole peer, inventory,
+        // seed, relay-directory and transfer-progress collections on every sample.
         let mut total_connections = 0usize;
         let mut min_degree = usize::MAX;
         let mut max_degree = 0usize;
         let mut inventory_entries = 0usize;
         let mut seeded_files = 0usize;
+        let mut provider_entries = 0usize;
         let mut relay_records = 0usize;
         let mut healthy_peers = 0usize;
         let mut transfer_rows = 0usize;
+        let mut client_reservations = 0usize;
+        let mut server_reservations = 0usize;
+        let mut server_circuits = 0usize;
         for (index, node) in nodes.iter().enumerate() {
-            let degree = node.handle.connected_peer_ids().len();
-            total_connections = total_connections.saturating_add(degree);
-            min_degree = min_degree.min(degree);
-            max_degree = max_degree.max(degree);
-            inventory_entries = inventory_entries.saturating_add(node.handle.room_seed_inventory().len());
-            seeded_files = seeded_files.saturating_add(node.handle.seeded_files().len());
-            relay_records = relay_records.saturating_add(node.handle.relay_directory_records().len());
-            healthy_peers = healthy_peers.saturating_add(
-                node.handle.peer_health().values()
-                    .filter(|health| health.status == dht::PeerHealthStatus::Healthy)
-                    .count(),
-            );
-            transfer_rows = transfer_rows.saturating_add(node.handle.transfer_status_snapshot().len());
-            if degree < graph[index].len() {
+            let counts = node.handle.stress_resource_counts();
+            total_connections = total_connections.saturating_add(counts.connected_peers);
+            min_degree = min_degree.min(counts.connected_peers);
+            max_degree = max_degree.max(counts.connected_peers);
+            inventory_entries = inventory_entries.saturating_add(counts.room_seed_inventory_entries);
+            seeded_files = seeded_files.saturating_add(counts.seeded_files);
+            provider_entries = provider_entries.saturating_add(counts.provider_transfer_entries);
+            relay_records = relay_records.saturating_add(counts.relay_directory_records);
+            healthy_peers = healthy_peers.saturating_add(counts.peer_health_records);
+            transfer_rows = transfer_rows.saturating_add(counts.transfer_status_rows);
+            client_reservations = client_reservations.saturating_add(counts.relay_client_reservations);
+            server_reservations = server_reservations.saturating_add(counts.relay_server_reservations);
+            server_circuits = server_circuits.saturating_add(counts.relay_server_circuits);
+            if counts.connected_peers < graph[index].len() {
                 tracing::debug!(
                     node = index,
-                    actual_degree = degree,
+                    actual_degree = counts.connected_peers,
                     expected_degree = graph[index].len(),
                     "live soak observed a sparse-overlay degree reduction"
                 );
@@ -1025,27 +1283,73 @@ async fn run_live_soak(
         degree_sum = degree_sum.saturating_add(total_connections as u128);
         degree_samples = degree_samples.saturating_add(nodes.len() as u128);
         sample = sample.saturating_add(1);
+
+        let resources = ResourceSnapshot::capture();
+        if sample == 1 {
+            memory_baseline = Some(resources);
+        }
+        let rss_growth = memory_baseline.and_then(|baseline| {
+            Some(resources.rss_mib? - baseline.rss_mib?)
+        });
+        let anonymous_growth = memory_baseline.and_then(|baseline| {
+            Some(resources.anonymous_rss_mib? - baseline.anonymous_rss_mib?)
+        });
+        if let (Some(limit), Some(growth)) = (settings.max_rss_growth_mib, rss_growth) {
+            if sample > 5 && growth > limit {
+                over_budget_streak = over_budget_streak.saturating_add(1);
+            } else {
+                over_budget_streak = 0;
+            }
+        }
         let elapsed = started.elapsed().as_secs();
         writeln!(
             csv,
-            "{sample},{elapsed},sample,{},{total_connections},{min_degree},{:.3},{max_degree},{inventory_entries},{seeded_files},{relay_records},{healthy_peers},{transfer_rows},{},{},{},{:?}",
+            "{sample},{elapsed},sample,{},{},{total_connections},{min_degree},{:.3},{max_degree},{inventory_entries},{seeded_files},{provider_entries},{relay_records},{healthy_peers},{transfer_rows},{client_reservations},{server_reservations},{server_circuits},{},{},{},{},{},{},{},{},{},{},{:?}",
             nodes.len(),
+            settings.relay_nodes,
             total_connections as f64 / nodes.len() as f64,
-            resources.rss_mib.map(|value| format!("{value:.2}")).unwrap_or_default(),
-            resources.high_water_rss_mib.map(|value| format!("{value:.2}")).unwrap_or_default(),
-            resources.open_fds.map(|value| value.to_string()).unwrap_or_default(),
+            resources.rss_mib.map(|v| format!("{v:.2}")).unwrap_or_default(),
+            rss_growth.map(|v| format!("{v:.2}")).unwrap_or_default(),
+            resources.anonymous_rss_mib.map(|v| format!("{v:.2}")).unwrap_or_default(),
+            anonymous_growth.map(|v| format!("{v:.2}")).unwrap_or_default(),
+            resources.file_rss_mib.map(|v| format!("{v:.2}")).unwrap_or_default(),
+            resources.virtual_size_mib.map(|v| format!("{v:.2}")).unwrap_or_default(),
+            resources.cgroup_memory_mib.map(|v| format!("{v:.2}")).unwrap_or_default(),
+            resources.high_water_rss_mib.map(|v| format!("{v:.2}")).unwrap_or_default(),
+            resources.open_fds.map(|v| v.to_string()).unwrap_or_default(),
+            resources.threads.map(|v| v.to_string()).unwrap_or_default(),
             resources.cpu_ticks,
         )?;
         csv.flush()?;
+
         if sample == 1 || sample % 10 == 0 {
             println!(
-                "[OVERNIGHT SOAK] sample={sample} elapsed={}h{}m min_degree={min_degree} avg_degree={:.2} inventory={inventory_entries} seeded={seeded_files} relay_records={relay_records} rss_mib={}",
+                "[OVERNIGHT SOAK] sample={sample} elapsed={}h{}m degree={:.2} inventory={inventory_entries} seeds={seeded_files} provider_rows={provider_entries} relays={server_reservations}/{server_circuits} RSS={} MiB anon_growth={} MiB",
                 elapsed / 3600,
                 (elapsed % 3600) / 60,
                 total_connections as f64 / nodes.len() as f64,
-                resources.rss_mib.map(|value| format!("{value:.1}")).unwrap_or_else(|| "n/a".to_owned()),
+                resources.rss_mib.map(|v| format!("{v:.1}")).unwrap_or_else(|| "n/a".to_owned()),
+                anonymous_growth.map(|v| format!("{v:.1}")).unwrap_or_else(|| "n/a".to_owned()),
             );
         }
+
+        if settings.max_rss_growth_mib.is_some()
+            && over_budget_streak >= settings.max_growth_consecutive_samples
+        {
+            bail!(
+                "sustained RSS growth exceeded {:.1} MiB for {} consecutive samples; baseline RSS {:?}, current RSS {:?}, anonymous growth {:?}, provider entries {}, transfers {}, open FDs {:?}; inspect {}",
+                settings.max_rss_growth_mib.unwrap_or_default(),
+                settings.max_growth_consecutive_samples,
+                memory_baseline.and_then(|baseline| baseline.rss_mib),
+                resources.rss_mib,
+                anonymous_growth,
+                provider_entries,
+                transfer_rows,
+                resources.open_fds,
+                settings.soak_csv_output.display(),
+            );
+        }
+
         let remaining = duration.saturating_sub(started.elapsed());
         sleep(sample_interval.min(remaining)).await;
     }
@@ -1055,8 +1359,6 @@ async fn run_live_soak(
     } else {
         degree_sum as f64 / degree_samples as f64
     };
-    // A single sample can catch a transient connection transition. Fail only
-    // if a node remains completely isolated for three consecutive sample windows.
     if max_zero_degree_streak >= 3 {
         bail!(
             "overnight soak observed a zero-degree peer for {} consecutive samples ({} total); inspect {}",
@@ -1067,23 +1369,26 @@ async fn run_live_soak(
     }
     writeln!(
         csv,
-        "{},{},complete,{},{},{},{:.3},,,,,,,,,,",
+        "{},{},complete,{},{},,{:.3},,,,,,,,,,,,,,,,,,,,,,",
         sample,
         started.elapsed().as_secs(),
         nodes.len(),
-        degree_sum,
-        min_degree_seen,
+        settings.relay_nodes,
         average_degree,
     )?;
     csv.flush()?;
     Ok(format!(
-        "{}h, {} samples, {} controlled restarts, minimum per-node degree {}, mean per-node degree {:.2}, {} zero-degree samples; CSV {}",
+        "{}h, {} samples, {} controlled restarts, {} periodic transfer/auto-seed/cancel cycles, minimum per-node degree {}, mean per-node degree {:.2}, {} zero-degree samples, client relay reservations {}, server reservations {}, circuits {}; CSV {}",
         settings.soak_hours,
         sample,
         restarts,
+        activity_cycles,
         min_degree_seen,
         average_degree,
         zero_degree_samples,
+        client_reservations,
+        server_reservations,
+        server_circuits,
         settings.soak_csv_output.display(),
     ))
 }
