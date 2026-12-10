@@ -22,7 +22,7 @@ THEMATRIX_STRESS_FILE_MIB=8 \
 THEMATRIX_STRESS_HOURS=8 \
 THEMATRIX_STRESS_SAMPLE_SECS=30 \
 THEMATRIX_STRESS_RESTART_EVERY_SECS=1800 \
-cargo run --no-default-features --features swarm-stress -- --swarm-stress
+cargo run --release --no-default-features --features swarm-stress -- --swarm-stress
 ~~~
 
 This runs the four virtual scale milestones first, followed by a live 10-node P2P stage and an eight-hour soak. It samples every 30 seconds and restarts a different live node every 30 minutes. Each restart must preserve the node's Peer ID and restore the configured sparse overlay before the run continues.
