@@ -832,6 +832,10 @@ enum Command {
     CompletedDownloadSeedingFinished { transfer_id: String, success: bool },
     DiscoverProviders { offer: FileOffer },
     RefreshRoomSeedInventory,
+    RefreshRoomSeedInventoryFromPeer {
+        peer_id: libp2p::PeerId,
+        completed: oneshot::Sender<Result<()>>,
+    },
     DownloadOffer { offer: FileOffer, attempt: u8, manual: bool },
     DownloadOfferFromRoomPeers {
         offer: FileOffer,
@@ -1014,6 +1018,18 @@ impl DhtHandle {
     pub async fn refresh_room_seed_inventory(&self) -> Result<()> {
         self.commands.send(Command::RefreshRoomSeedInventory).await
             .context("DHT worker is not running while refreshing the room seed inventory")
+    }
+
+    /// Refresh the live seed catalogue from one currently authorized room peer.
+    /// If it is temporarily disconnected, the bounded inventory-probe queue will
+    /// dial it using its verified room announcement address.
+    pub async fn refresh_room_seed_inventory_from_peer(&self, peer_id: String) -> Result<()> {
+        let peer_id = peer_id.parse::<libp2p::PeerId>()
+            .context("invalid Peer ID while refreshing a room seed inventory")?;
+        let (completed, result) = oneshot::channel();
+        self.commands.send(Command::RefreshRoomSeedInventoryFromPeer { peer_id, completed }).await
+            .context("DHT worker is not running while refreshing a room peer seed inventory")?;
+        result.await.context("DHT worker stopped before scheduling a targeted room seed inventory refresh")?
     }
 
     /// Return a terminal worker error to the loopback-only stress harness.
@@ -4589,6 +4605,55 @@ async fn run_node(
                                 dialing: &mut dialing_peer_ids,
                             },
                         );
+                    }
+                    Command::RefreshRoomSeedInventoryFromPeer { peer_id, completed } => {
+                        let result: Result<()> = (|| {
+                            if !peer_has_current_room_authorization(
+                                &peer_id,
+                                &active_room_peer_ids,
+                                &peer_directory,
+                                matrix.is_none(),
+                            ) {
+                                bail!("peer {peer_id} is not authorized in the active room");
+                            }
+
+                            // Keep this operation scoped to the requested provider.
+                            // Broad refreshes are still used for room-wide inventory
+                            // sweeps, but a UI/stress retry for one known peer should
+                            // not fan out another full request set to every neighbor.
+                            if swarm.is_connected(&peer_id) {
+                                request_room_seed_inventory(
+                                    &mut swarm,
+                                    peer_id,
+                                    &mut pending_seed_inventory_requests,
+                                    &mut refreshing_seed_inventory_peers,
+                                    &mut last_seed_inventory_refresh,
+                                );
+                            } else if !inventory_probe_peer_ids.contains(&peer_id)
+                                && !dialing_peer_ids.contains(&peer_id)
+                                && queued_seed_inventory_peer_ids.insert(peer_id)
+                            {
+                                if !bootstrap_addresses.contains_key(&peer_id) {
+                                    queued_seed_inventory_peer_ids.remove(&peer_id);
+                                    bail!("authorized peer {peer_id} has no verified dial address for inventory refresh");
+                                }
+                                queued_seed_inventory_peers.push_back(peer_id);
+                            }
+
+                            drive_room_seed_inventory_queue(
+                                &mut swarm,
+                                &active_room_peer_ids,
+                                &bootstrap_addresses,
+                                &mut RoomSeedInventoryProbeQueue {
+                                    queue: &mut queued_seed_inventory_peers,
+                                    queued: &mut queued_seed_inventory_peer_ids,
+                                    probing: &mut inventory_probe_peer_ids,
+                                    dialing: &mut dialing_peer_ids,
+                                },
+                            );
+                            Ok(())
+                        })();
+                        let _ = completed.send(result);
                     }
                     Command::DiscoverProviders { mut offer } => {
                         if let Err(error) = unwrap_v4_offer_for_local_device(
