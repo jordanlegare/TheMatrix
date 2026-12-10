@@ -8,6 +8,7 @@ use std::{
     net::TcpListener,
     path::PathBuf,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    collections::HashSet,
 };
 
 use anyhow::{Context, Result, bail};
@@ -34,6 +35,7 @@ struct NodeSpec {
     downloads_dir: PathBuf,
 }
 
+#[derive(Clone)]
 struct StressNode {
     index: usize,
     port: u16,
@@ -153,7 +155,7 @@ async fn connect_sparse_overlay(nodes: &[StressNode], fanout: usize) -> Result<(
             nodes[target].handle.add_bootstrap_address(nodes[index].address.clone()).await?;
         }
     }
-    let expected = fanout.min(nodes.len() - 1);
+    let expected = (fanout.saturating_mul(2)).min(nodes.len() - 1);
     timeout(Duration::from_secs(180), async {
         loop {
             let connected = nodes.iter()
@@ -194,7 +196,7 @@ fn build_offer(transfer_id: String, filename: String, bytes: &[u8]) -> Result<Fi
     Ok(offer)
 }
 
-async fn transfer_round(nodes: &[StressNode], round: u64, clients: usize, file_mib: usize)
+async fn transfer_round(nodes: Vec<StressNode>, round: u64, clients: usize, file_mib: usize)
     -> Result<(usize, usize, f64)>
 {
     let seed = &nodes[0];
@@ -225,6 +227,7 @@ async fn transfer_round(nodes: &[StressNode], round: u64, clients: usize, file_m
     }
     let mut completed = 0usize;
     let mut failed = 0usize;
+    let mut finished = HashSet::new();
     let deadline = Instant::now() + Duration::from_secs(180);
     while completed + failed < started.len() && Instant::now() < deadline {
         for index in &started {
@@ -331,10 +334,15 @@ pub async fn run() -> Result<()> {
         .with_context(|| format!("create stress CSV {}", settings.output.display()))?);
     csv_line(&mut writer, "utc_epoch,elapsed_seconds,peer_count,connections_total,connections_min,connections_avg,connections_max,seed_count,transfer_round,transfer_completed,transfer_failed,transfer_mib_per_second,directory_records,directory_pages,directory_benchmark_ms,rss_mib,restarted_node")?;
 
+    let mut used_ports = HashSet::new();
     let specs = (0..settings.peers).map(|index| -> Result<NodeSpec> {
+        let port = loop {
+            let candidate = free_tcp_port()?;
+            if used_ports.insert(candidate) { break candidate; }
+        };
         Ok(NodeSpec {
             index,
-            port: free_tcp_port()?,
+            port,
             data_dir: settings.root.join(format!("peer-{index:04}/data")),
             downloads_dir: settings.root.join(format!("peer-{index:04}/downloads")),
         })
@@ -364,6 +372,8 @@ pub async fn run() -> Result<()> {
     let mut last_transfer = (0usize, 0usize, 0.0f64);
     let mut restarted_node = -1isize;
     let mut round_task: Option<tokio::task::JoinHandle<Result<(usize, usize, f64)>>> = None;
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
 
     loop {
         tokio::select! {
@@ -386,24 +396,24 @@ pub async fn run() -> Result<()> {
                     "large-swarm stress sample");
             }
             _ = sleep_until(deadline) => break,
-            _ = tokio::signal::ctrl_c() => {
+            _ = &mut ctrl_c => {
                 tracing::warn!("stress run interrupted by Ctrl+C; writing final metrics and shutting down nodes");
                 break;
             }
             _ = sleep_until(next_transfer), if round_task.is_none() => {
                 transfer_round_id = transfer_round_id.saturating_add(1);
-                let nodes_ref = &nodes;
+                let nodes_snapshot = nodes.clone();
                 let round = transfer_round_id;
                 let clients = settings.transfer_clients.min(nodes.len() - 1);
                 let file_mib = settings.file_mib;
                 // The round runs as a tracked task so connection sampling and
                 // restart scheduling continue while transfers are active.
                 round_task = Some(tokio::spawn(async move {
-                    transfer_round(nodes_ref, round, clients, file_mib).await
+                    transfer_round(nodes_snapshot, round, clients, file_mib).await
                 }));
                 next_transfer = Instant::now() + settings.transfer_interval;
             }
-            _ = sleep_until(next_restart), if settings.restart_interval.as_secs() > 0 => {
+            _ = sleep_until(next_restart), if settings.restart_interval.as_secs() > 0 && round_task.is_none() => {
                 let index = (transfer_round_id as usize) % nodes.len();
                 nodes[index].handle.shutdown().await
                     .with_context(|| format!("shutdown stress node {index} for restart"))?;
