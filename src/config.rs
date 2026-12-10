@@ -503,6 +503,14 @@ mod tests {
         invalid_inventory_interval.network.seed_inventory_refresh_interval_secs = 2;
         assert!(invalid_inventory_interval.validate().is_err());
 
+        let mut invalid_directory_batch = AppConfig::default();
+        invalid_directory_batch.network.max_pending_relay_directory_requests = 0;
+        assert!(invalid_directory_batch.validate().is_err());
+
+        let mut invalid_cache_flush_interval = AppConfig::default();
+        invalid_cache_flush_interval.network.peer_directory_save_interval_secs = 0;
+        assert!(invalid_cache_flush_interval.validate().is_err());
+
         let mut invalid_topology = AppConfig::default();
         invalid_topology.relay.max_announced_relays = 5;
         assert!(invalid_topology.validate().is_err());
