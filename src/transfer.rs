@@ -2969,12 +2969,13 @@ mod tests {
         receiver.accept_body(&manifest_body).await
             .expect("recipient unwraps its v4 recovery manifest");
 
+        let mut ciphertext_chunks_b64 = Vec::new();
         for index in 0..total_chunks {
             let offset = index as usize * CHUNK_SIZE;
             let end = (offset + CHUNK_SIZE).min(plaintext.len());
             let chunk = &plaintext[offset..end];
             let aad = aad_for_stream_chunk(
-                &transfer_id, total_bytes, total_chunks, &digest, index, chunk.len(),
+                &transfer_id, total_bytes, total_chunks, &digest, 0 + index, chunk.len(),
             );
             let ciphertext = encrypt_chunk(
                 &file_key,
@@ -2982,16 +2983,17 @@ mod tests {
                 &aad,
                 chunk,
             ).expect("encrypt original v4 P2P chunk");
-            let body = format!(
-                "{V4_PACKET_PREFIX}{}",
-                serde_json::to_string(&WirePacket::MatrixFallbackV4Chunk {
-                    transfer_id: transfer_id.clone(),
-                    index,
-                    ciphertext_b64: STANDARD.encode(ciphertext),
-                }).expect("serialize encrypted recovery chunk"),
-            );
-            receiver.accept_body(&body).await.expect("authenticate and store recovery chunk");
+            ciphertext_chunks_b64.push(STANDARD.encode(ciphertext));
         }
+        let batch_body = format!(
+            "{V4_PACKET_PREFIX}{}",
+            serde_json::to_string(&WirePacket::MatrixFallbackV4ChunkBatch {
+                transfer_id: transfer_id.clone(),
+                first_index: 0,
+                ciphertext_chunks_b64,
+            }).expect("serialize encrypted recovery chunk batch"),
+        );
+        receiver.accept_body(&batch_body).await.expect("authenticate and store recovery chunk batch");
         let installed = crate::download_store::find_verified_existing_file(
             &downloads,
             &offer.filename,
