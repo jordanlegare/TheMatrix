@@ -524,8 +524,12 @@ pub fn handle_http_request(
 pub async fn load_tombstones(path: &Path) -> Result<HashMap<String, RelayDirectoryTombstone>> {
     match tokio::fs::read(path).await {
         Ok(bytes) => {
-            let records: Vec<RelayDirectoryTombstone> = serde_json::from_slice(&bytes)
+            let mut records: Vec<RelayDirectoryTombstone> = serde_json::from_slice(&bytes)
                 .with_context(|| format!("decode relay-directory tombstones at {}", path.display()))?;
+            if records.len() > MAX_DIRECTORY_RECORDS {
+                records.sort_by_key(|record| record.sequence);
+                records.drain(..records.len() - MAX_DIRECTORY_RECORDS);
+            }
             Ok(records.into_iter().map(|record| (record.peer_id.clone(), record)).collect())
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
