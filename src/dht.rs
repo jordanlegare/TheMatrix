@@ -8096,6 +8096,7 @@ pub async fn stress_create_signed_room_announcement(
     data_dir: &Path,
     matrix_user_id: &str,
     addresses: Vec<String>,
+    relay_server_enabled: bool,
 ) -> Result<discovery::VerifiedAnnouncement> {
     let identity = load_or_create_identity(data_dir).await?;
     let sequence = next_persisted_announcement_sequence(data_dir).await?;
@@ -8104,7 +8105,7 @@ pub async fn stress_create_signed_room_announcement(
         matrix_user_id,
         "announce",
         addresses,
-        false,
+        relay_server_enabled,
         None,
         None,
         sequence,
