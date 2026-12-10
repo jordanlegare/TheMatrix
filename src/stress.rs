@@ -676,6 +676,59 @@ async fn wait_for_restored_seed_in_neighbor_inventories(
     }
 }
 
+async fn live_seed_inventory_diagnostics(
+    nodes: &[StressNode],
+    missing_consumers: &[usize],
+    provider_id: &str,
+    transfer_id: &str,
+    digest: &str,
+) -> String {
+    let source_registered = nodes[0].handle.seeded_files().iter()
+        .any(|seed| seed.transfer_id == transfer_id);
+    let source_counts = nodes[0].handle.stress_resource_counts();
+    let mut consumer_states = Vec::with_capacity(missing_consumers.len());
+
+    for index in missing_consumers {
+        let node = &nodes[*index];
+        let connected = node.handle.connected_peer_ids().contains(provider_id);
+        let consumer_room = node.handle.active_room_id();
+        let consumer_trust = node.handle.stress_peer_trust_level(provider_id.to_owned()).await
+            .map(|trust| format!("{trust:?}"))
+            .unwrap_or_else(|error| format!("error:{error:#}"));
+        let provider_trust = nodes[0].handle.stress_peer_trust_level(
+            node.handle.local_peer_id().to_owned()
+        ).await
+            .map(|trust| format!("{trust:?}"))
+            .unwrap_or_else(|error| format!("error:{error:#}"));
+        let counts = node.handle.stress_resource_counts();
+        let inventory_rows = node.handle.room_seed_inventory().into_iter()
+            .filter(|entry| entry.offer.sha256 == digest)
+            .map(|entry| format!(
+                "transfer={} providers={:?}",
+                entry.offer.transfer_id,
+                entry.provider_peer_ids,
+            ))
+            .collect::<Vec<_>>();
+
+        consumer_states.push(format!(
+            "peer={index} peer_id={} connected_to_provider={connected} active_room={consumer_room:?} consumer_trust_for_provider={consumer_trust} provider_trust_for_consumer={provider_trust} active_room_members={} room_inventory_entries={} pending_inventory_requests={} matching_digest_rows={inventory_rows:?} worker_error={:?}",
+            node.handle.local_peer_id(),
+            counts.private_worker_state.active_room_members,
+            counts.room_seed_inventory_entries,
+            counts.private_worker_state.pending_seed_inventory_requests,
+            node.handle.worker_error(),
+        ));
+    }
+
+    format!(
+        "source_seed_registered={source_registered} source_local_seed_records={} source_published_provider_records={} source_worker_error={:?}; missing_consumer_states=[{}]",
+        source_counts.private_worker_state.local_seed_records,
+        source_counts.private_worker_state.published_provider_records,
+        nodes[0].handle.worker_error(),
+        consumer_states.join("; "),
+    )
+}
+
 fn build_offer(transfer_id: String, filename: String, bytes: &[u8]) -> Result<FileOffer> {
     let digest = hex::encode(Sha256::digest(bytes));
     let (key, nonce_prefix) = crypto::generate_transfer_material()?;
@@ -821,20 +874,30 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
                 break;
             }
             if Instant::now() >= inventory_deadline {
+                let diagnostics = live_seed_inventory_diagnostics(
+                    &nodes,
+                    &missing_consumers,
+                    &provider_id,
+                    &transfer_id,
+                    &offer.sha256,
+                ).await;
                 bail!(
-                    "live peers did not enumerate the actual libp2p seed inventory within 60 seconds; consumers still missing provider {provider_id}: {missing_consumers:?}"
+                    "live peers did not enumerate the actual libp2p seed inventory within 60 seconds; consumers still missing provider {provider_id}: {missing_consumers:?}; {diagnostics}"
                 );
             }
-            // Connections start their own inventory probe. That first probe may
-            // have been sent before the new seed was registered, so explicitly
-            // refresh missing consumers until they report the live libp2p offer.
-            // Each explicit refresh supersedes any older in-flight empty result.
+            // The automatic connection probe may have happened before the new
+            // seed was registered. Refresh only the known source peer rather than
+            // fanning a full inventory request set out across every room neighbor
+            // on each retry. The DHT worker deduplicates while a request is live;
+            // if the peer is disconnected, it queues a bounded authorized probe.
             if Instant::now() >= next_inventory_refresh {
                 for index in &missing_consumers {
-                    nodes[*index].handle.refresh_room_seed_inventory().await
-                        .with_context(|| format!("refresh live seed inventory on consumer node {index}"))?;
+                    nodes[*index].handle.refresh_room_seed_inventory_from_peer(provider_id.clone()).await
+                        .with_context(|| format!(
+                            "refresh live seed inventory on consumer node {index} from provider {provider_id}"
+                        ))?;
                 }
-                next_inventory_refresh = Instant::now() + Duration::from_secs(15);
+                next_inventory_refresh = Instant::now() + Duration::from_secs(3);
             }
             sleep(Duration::from_millis(250)).await;
         }
