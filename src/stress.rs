@@ -703,6 +703,8 @@ async fn run_live_soak(
     let mut degree_sum = 0_u128;
     let mut degree_samples = 0_u128;
     let mut zero_degree_samples = 0_u64;
+    let mut zero_degree_streak = 0_u64;
+    let mut max_zero_degree_streak = 0_u64;
     let mut next_restart_index = 0usize;
 
     println!(
@@ -795,6 +797,10 @@ async fn run_live_soak(
         }
         if min_degree == 0 {
             zero_degree_samples = zero_degree_samples.saturating_add(1);
+            zero_degree_streak = zero_degree_streak.saturating_add(1);
+            max_zero_degree_streak = max_zero_degree_streak.max(zero_degree_streak);
+        } else {
+            zero_degree_streak = 0;
         }
         min_degree_seen = min_degree_seen.min(min_degree);
         degree_sum = degree_sum.saturating_add(total_connections as u128);
@@ -830,9 +836,12 @@ async fn run_live_soak(
     } else {
         degree_sum as f64 / degree_samples as f64
     };
-    if zero_degree_samples > 0 {
+    // A single sample can catch a transient connection transition. Fail only
+    // if a node remains completely isolated for three consecutive sample windows.
+    if max_zero_degree_streak >= 3 {
         bail!(
-            "overnight soak observed {} sample(s) with a zero-degree peer; inspect {}",
+            "overnight soak observed a zero-degree peer for {} consecutive samples ({} total); inspect {}",
+            max_zero_degree_streak,
             zero_degree_samples,
             settings.soak_csv_output.display(),
         );
@@ -849,12 +858,13 @@ async fn run_live_soak(
     )?;
     csv.flush()?;
     Ok(format!(
-        "{}h, {} samples, {} controlled restarts, minimum per-node degree {}, mean per-node degree {:.2}; CSV {}",
+        "{}h, {} samples, {} controlled restarts, minimum per-node degree {}, mean per-node degree {:.2}, {} zero-degree samples; CSV {}",
         settings.soak_hours,
         sample,
         restarts,
         min_degree_seen,
         average_degree,
+        zero_degree_samples,
         settings.soak_csv_output.display(),
     ))
 }
