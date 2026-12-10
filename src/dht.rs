@@ -7115,6 +7115,7 @@ async fn run_node(
                                         && active_room_peer_owners.get(&origin_peer_id)
                                             .is_some_and(|user_id| user_id == &announcement.matrix_user_id)
                                         && !peer_directory.is_blocked(origin_id);
+                                    let origin_revision = announcement_revision(&announcement);
                                     let exact_record_match = announcement.kind == discovery::AnnouncementKind::Announce
                                         && announcement.capabilities.iter().any(|capability| capability == "relay")
                                         && announcement.peer_id == record.peer_id
@@ -7122,7 +7123,9 @@ async fn run_node(
                                         && announcement.issued_at == record.issued_at
                                         && announcement.expires_at == record.expires_at
                                         && announcement.addresses == record.addresses
-                                        && announcement_revision(&announcement) == record.sequence;
+                                        // Sequence zero identifies a legacy response shape; derive its
+                                        // revision from the original signed body for interoperability.
+                                        && (record.sequence == 0 || origin_revision == record.sequence);
                                     if !locally_authorized_origin
                                         || !exact_record_match
                                         || (matrix.is_some() && announcement.expires_at <= now)
@@ -7134,7 +7137,7 @@ async fn run_node(
                                         .map(announcement_revision)
                                         .or_else(|| relay_directory_tombstones.get(origin_id).map(|tombstone| tombstone.sequence))
                                         .unwrap_or(0);
-                                    let is_newer = record.sequence > current_revision;
+                                    let is_newer = origin_revision > current_revision;
                                     if !is_newer {
                                         continue;
                                     }
