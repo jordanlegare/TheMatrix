@@ -2863,6 +2863,108 @@ mod tests {
         assert!(validate_v2_manifest(0, 0, 1).is_err());
     }
 
+
+    #[tokio::test]
+    async fn v4_matrix_recovery_keeps_recipient_scope_and_authenticates_original_chunks() {
+        let downloads = std::env::temp_dir()
+            .join(format!("thematrix-v4-matrix-recovery-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&downloads).await.expect("create test Downloads");
+        let identity = Arc::new(pqc::PqcIdentity::generate().expect("generate PQC identity"));
+        let recipient_peer_id = libp2p::PeerId::random().to_string();
+        let other_peer_id = libp2p::PeerId::random().to_string();
+        let plaintext = (0..(CHUNK_SIZE + 37))
+            .map(|index| (index % 251) as u8)
+            .collect::<Vec<_>>();
+        let digest = hex::encode(Sha256::digest(&plaintext));
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let (file_key, nonce_prefix) = generate_transfer_material().expect("generate v4 file key");
+        let total_bytes = plaintext.len() as u64;
+        let total_chunks = total_bytes.max(1).div_ceil(CHUNK_SIZE as u64) as u32;
+        let encrypted_bytes = total_bytes + u64::from(total_chunks) * GCM_TAG_LEN as u64;
+        let capability = [0x6d_u8; 32];
+        let mut offer = FileOffer {
+            protocol_version: 4,
+            transfer_id: transfer_id.clone(),
+            origin_room_id: None,
+            filename: "v4-matrix-recovery.bin".to_owned(),
+            total_bytes,
+            encrypted_bytes,
+            total_chunks,
+            sha256: digest.clone(),
+            key_b64: String::new(),
+            nonce_b64: STANDARD.encode(nonce_prefix),
+            capability_b64: String::new(),
+        };
+        let context = pqc::FileEnvelopeContext::from_offer(&offer, &recipient_peer_id)
+            .expect("create recipient-bound envelope context");
+        let envelope = pqc::create_recipient_envelope(
+            &context,
+            &identity.public_bundle(),
+            &file_key.0,
+            &capability,
+        ).expect("create recipient-specific hybrid PQC envelope");
+        offer.key_b64 = pqc::encode_recipient_envelopes(&[envelope])
+            .expect("encode recipient-specific envelope");
+        validate_file_offer(&offer).expect("validate public v4 offer");
+
+        let manifest_body = format!(
+            "{V4_PACKET_PREFIX}{}",
+            serde_json::to_string(&WirePacket::MatrixFallbackV4Manifest { offer: offer.clone() })
+                .expect("serialize recipient-scoped recovery manifest"),
+        );
+        let mut receiver = PacketReceiver::new(
+            downloads.clone(),
+            true,
+            TransferUpdateHub::new(16),
+        ).with_pqc_identity(identity.clone(), recipient_peer_id.clone());
+        receiver.accept_body(&manifest_body).await
+            .expect("recipient unwraps its v4 recovery manifest");
+
+        for index in 0..total_chunks {
+            let offset = index as usize * CHUNK_SIZE;
+            let end = (offset + CHUNK_SIZE).min(plaintext.len());
+            let chunk = &plaintext[offset..end];
+            let aad = aad_for_stream_chunk(
+                &transfer_id, total_bytes, total_chunks, &digest, index, chunk.len(),
+            );
+            let ciphertext = encrypt_chunk(
+                &file_key,
+                &nonce_for(nonce_prefix, index as u64),
+                &aad,
+                chunk,
+            ).expect("encrypt original v4 P2P chunk");
+            let body = format!(
+                "{V4_PACKET_PREFIX}{}",
+                serde_json::to_string(&WirePacket::MatrixFallbackV4Chunk {
+                    transfer_id: transfer_id.clone(),
+                    index,
+                    ciphertext_b64: STANDARD.encode(ciphertext),
+                }).expect("serialize encrypted recovery chunk"),
+            );
+            receiver.accept_body(&body).await.expect("authenticate and store recovery chunk");
+        }
+        let installed = crate::download_store::find_verified_existing_file(
+            &downloads,
+            &offer.filename,
+            offer.total_bytes,
+            &offer.sha256,
+        ).await.expect("look for verified v4 recovery").expect("v4 recovery installed");
+        assert_eq!(tokio::fs::read(installed).await.expect("read recovered file"), plaintext);
+        receiver.set_auto_download(false).await;
+
+        let rejected_downloads = downloads.join("other-device");
+        tokio::fs::create_dir_all(&rejected_downloads).await.expect("create rejected-device Downloads");
+        let rejected = PacketReceiver::new(
+            rejected_downloads.clone(),
+            true,
+            TransferUpdateHub::new(8),
+        ).with_pqc_identity(identity, other_peer_id);
+        assert!(rejected.accept_body(&manifest_body).await.is_err(),
+            "a device without a recipient envelope must not start Matrix recovery");
+        rejected.set_auto_download(false).await;
+        tokio::fs::remove_dir_all(downloads).await.expect("remove v4 recovery test directory");
+    }
+
     #[tokio::test]
     async fn completed_v2_and_v3_downloads_can_be_republished_as_provider_snapshots() {
         let directory = std::env::temp_dir()
