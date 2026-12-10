@@ -861,7 +861,8 @@ impl DhtHandle {
             .context("DHT worker is not running while refreshing the room seed inventory")
     }
 
-    /// Return a terminal worker error, if the background DHT worker has stopped.
+    /// Return a terminal worker error to the loopback-only stress harness.
+    #[cfg(feature = "swarm-stress")]
     pub fn worker_error(&self) -> Option<String> {
         self.errors.borrow().clone()
     }
@@ -2590,6 +2591,9 @@ fn relay_server_config(
     config
 }
 
+// The worker owns several independent channels and state domains; keeping
+// the listener-only startup toggle explicit avoids mixing it into production config.
+#[allow(clippy::too_many_arguments)]
 async fn run_node(
     listen_port: u16,
     mut matrix: Option<MatrixController>,
