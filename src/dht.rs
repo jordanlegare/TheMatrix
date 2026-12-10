@@ -7167,7 +7167,6 @@ async fn run_node(
                             // example, a NAT mapping expires). Try the stored signed
                             // circuit route immediately instead of waiting for backoff.
                             if !endpoint.is_relayed()
-                                && !crate::config::relay_only_mode_enabled()
                                 && !swarm.is_connected(&peer_id)
                                 && !dialing_peer_ids.contains(&peer_id)
                                 && peer_is_allowed_in_active_overlay(
