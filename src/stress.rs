@@ -558,13 +558,23 @@ async fn apply_signed_room_views(nodes: &[StressNode], graph: &[HashSet<usize>])
 async fn wait_for_overlay(nodes: &[StressNode], graph: &[HashSet<usize>]) -> Result<()> {
     timeout(Duration::from_secs(180), async {
         loop {
-            let all_ready = nodes.iter().enumerate().all(|(index, node)| {
-                node.handle.connected_peer_ids().len() >= graph[index].len()
-            });
-            if all_ready { return; }
+            let mut all_ready = true;
+            for (index, node) in nodes.iter().enumerate() {
+                let connected = node.handle.connected_peer_ids();
+                let missing = graph[index].iter().any(|neighbor| {
+                    !connected.contains(nodes[*neighbor].handle.local_peer_id())
+                });
+                if missing {
+                    all_ready = false;
+                    if let Some(error) = node.handle.worker_error() {
+                        bail!("live stress node {index} stopped while forming its sparse overlay: {error}");
+                    }
+                }
+            }
+            if all_ready { return Ok(()); }
             sleep(Duration::from_millis(500)).await;
         }
-    }).await.context("live libp2p overlay did not reach expected sparse connection degree")?;
+    }).await.context("live libp2p overlay did not reach every expected sparse-neighbor connection")??;
     Ok(())
 }
 
@@ -1040,6 +1050,14 @@ async fn run_control_plane_scenarios(
     if !nodes[client_index].handle.blocked_peer_ids().contains(&provider_id) {
         bail!("block-peer action returned successfully but the blocked-peer watch snapshot did not update");
     }
+    timeout(Duration::from_secs(30), async {
+        loop {
+            if !nodes[client_index].handle.connected_peer_ids().contains(&provider_id) {
+                return;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    }).await.context("blocked peer remained connected after local block action")?;
     nodes[client_index].handle.set_peer_blocked(provider_id.clone(), false).await
         .context("unblock room peer in the production peer-directory path")?;
     timeout(Duration::from_secs(60), async {
