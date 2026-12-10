@@ -938,6 +938,16 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
     result
 }
 
+fn has_partial_in_flight_progress(
+    progress: &transfer::TransferProgress,
+    pending_requests: usize,
+) -> bool {
+    progress.phase == TransferPhase::Transferring
+        && progress.completed_bytes > 0
+        && progress.completed_bytes < progress.total_bytes
+        && pending_requests > 0
+}
+
 fn repeated_cycle_diagnostics(
     nodes: &[StressNode],
     consumers: &[usize],
@@ -1088,10 +1098,7 @@ async fn run_repeated_transfer_cycle(
                 let progress = nodes[consumers[0]].handle.stress_transfer_progress(&transfer_id);
                 let state = nodes[consumers[0]].handle.stress_resource_counts().private_worker_state;
                 if let Some(progress) = progress.as_ref()
-                    && progress.phase == TransferPhase::Transferring
-                    && progress.completed_bytes > 0
-                    && progress.completed_bytes < progress.total_bytes
-                    && state.pending_file_requests > 0
+                    && has_partial_in_flight_progress(progress, state.pending_file_requests)
                 {
                     return Ok(progress.completed_bytes);
                 }
@@ -2158,6 +2165,33 @@ pub async fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_checkpoint_requires_partial_verified_progress_and_in_flight_work() {
+        let mut progress = transfer::TransferProgress {
+            transfer_id: "stress-cancel-checkpoint".to_owned(),
+            origin_room_id: Some(STRESS_ROOM_ID.to_owned()),
+            filename: "checkpoint.bin".to_owned(),
+            direction: transfer::TransferDirection::Incoming,
+            phase: TransferPhase::Transferring,
+            completed_bytes: 0,
+            total_bytes: 100,
+            provider_count: Some(1),
+            sha256: None,
+        };
+        assert!(!has_partial_in_flight_progress(&progress, 1));
+
+        progress.completed_bytes = 50;
+        assert!(!has_partial_in_flight_progress(&progress, 0));
+        assert!(has_partial_in_flight_progress(&progress, 1));
+
+        progress.completed_bytes = progress.total_bytes;
+        assert!(!has_partial_in_flight_progress(&progress, 1));
+
+        progress.completed_bytes = 50;
+        progress.phase = TransferPhase::Cancelled;
+        assert!(!has_partial_in_flight_progress(&progress, 1));
+    }
 
     #[test]
     fn restored_seed_inventory_targets_only_direct_sparse_room_neighbors() {
