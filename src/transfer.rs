@@ -354,12 +354,14 @@ impl TransferUpdateHub {
     }
 
     /// Return the current number of retained transfer rows without cloning them.
+    #[cfg(feature = "swarm-stress")]
     pub fn retained_len(&self) -> usize {
         self.latest.lock().map(|latest| latest.len()).unwrap_or_default()
     }
 
     /// Return the latest retained status for one transfer without cloning the
-    /// complete bounded snapshot. Used by the stress harness and targeted UI polling.
+    /// complete bounded snapshot. Used by the stress harness.
+    #[cfg(feature = "swarm-stress")]
     pub fn latest_for(&self, transfer_id: &str) -> Option<TransferProgress> {
         self.latest.lock().ok().and_then(|latest| {
             latest.iter()
