@@ -7844,9 +7844,10 @@ async fn run_node(
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(request_response::Event::Message { peer, message, .. })) => {
                         match message {
                             request_response::Message::Request { request, channel, .. } => {
-                                let response = if peer_has_current_room_authorization(
+                                let requester_authorized = peer_has_current_room_authorization(
                                     &peer, &active_room_peer_ids, &peer_directory, matrix.is_none(),
-                                ) {
+                                );
+                                let response = if requester_authorized {
                                     // Live inventory is exchanged directly over authenticated
                                     // libp2p connections. Kademlia publication is an additional
                                     // discovery path, not a prerequisite for a room peer to see
@@ -7857,12 +7858,24 @@ async fn run_node(
                                     let (start, end, next_cursor) = seed_inventory_page_bounds(
                                         offers.len(), request.cursor,
                                     );
+                                    tracing::debug!(
+                                        %peer,
+                                        cursor = request.cursor,
+                                        page_offers = end.saturating_sub(start),
+                                        local_seed_offers = offers.len(),
+                                        "serving authorized live room seed inventory request"
+                                    );
                                     SeedInventoryResponse {
                                         offers: offers[start..end].to_vec(),
                                         next_cursor,
                                         error: None,
                                     }
                                 } else {
+                                    tracing::warn!(
+                                        %peer,
+                                        active_room_id = ?peer_directory.active_room_id(),
+                                        "refusing live room seed inventory request from an unauthorized peer"
+                                    );
                                     SeedInventoryResponse {
                                         offers: Vec::new(),
                                         next_cursor: None,
@@ -7873,12 +7886,10 @@ async fn run_node(
                             }
                             request_response::Message::Response { request_id, response } => {
                                 if let Some((expected_peer, cursor)) = pending_seed_inventory_requests.remove(&request_id) {
-                                    if expected_peer == peer
-                                        && peer_has_current_room_authorization(
-                                            &peer, &active_room_peer_ids, &peer_directory, matrix.is_none(),
-                                        )
-                                        && response.error.is_none()
-                                    {
+                                    let peer_authorized = peer_has_current_room_authorization(
+                                        &peer, &active_room_peer_ids, &peer_directory, matrix.is_none(),
+                                    );
+                                    if expected_peer == peer && peer_authorized && response.error.is_none() {
                                         let entries = room_seed_inventory_by_peer.entry(peer).or_default();
                                         if cursor == 0 {
                                             entries.clear();
@@ -7931,6 +7942,13 @@ async fn run_node(
                                             );
                                         }
                                     } else {
+                                        tracing::warn!(
+                                            %peer,
+                                            %expected_peer,
+                                            peer_authorized,
+                                            remote_error = ?response.error,
+                                            "discarding live room seed inventory response because peer identity or room authorization did not validate"
+                                        );
                                         refreshing_seed_inventory_peers.remove(&peer);
                                         room_seed_inventory_by_peer.remove(&peer);
                                         publish_room_seed_inventory(
