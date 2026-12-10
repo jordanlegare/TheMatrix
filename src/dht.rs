@@ -5337,7 +5337,16 @@ async fn run_node(
                                         dialing: &mut dialing_peer_ids,
                                     },
                                 );
-                                peer_directory_dirty = true;
+                                // This complete Matrix-authenticated room snapshot can
+                                // revoke cached members. Persist it immediately because offline
+                                // startup uses this snapshot as its selected-room authorization cache.
+                                match peer_directory.save().await {
+                                    Ok(()) => peer_directory_dirty = false,
+                                    Err(error) => {
+                                        peer_directory_dirty = true;
+                                        warn!(%error, "could not immediately persist the authoritative active Matrix room snapshot");
+                                    }
+                                }
                                 if removed_connection {
                                     let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
                                     let _ = peer_connection_details_tx.send(peer_connection_details.clone());
