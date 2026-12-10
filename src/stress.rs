@@ -692,8 +692,16 @@ pub async fn run() -> Result<()> {
     let settings = Settings::from_env()?;
     fs::create_dir_all(&settings.root)
         .with_context(|| format!("create stress data root {}", settings.root.display()))?;
-    if let Some(parent) = settings.csv_output.parent() { fs::create_dir_all(parent)?; }
-    if let Some(parent) = settings.report_output.parent() { fs::create_dir_all(parent)?; }
+    if let Some(parent) = settings.csv_output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    if let Some(parent) = settings.report_output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
     let mut csv = BufWriter::new(File::create(&settings.csv_output)
         .with_context(|| format!("create milestone CSV {}", settings.csv_output.display()))?);
     csv_header(&mut csv)?;
@@ -701,6 +709,7 @@ pub async fn run() -> Result<()> {
         SCALE_MILESTONES, settings.live_nodes, settings.transport.to_uppercase());
 
     let mut milestones = Vec::with_capacity(SCALE_MILESTONES.len());
+    let mut live_summary = None;
     for peers in SCALE_MILESTONES {
         println!("\nStarting {}-peer directory/topology milestone...", peers);
         let metrics = benchmark_scale_milestone(peers, settings.fanout)
@@ -708,13 +717,21 @@ pub async fn run() -> Result<()> {
         print_milestone(&metrics);
         csv_milestone(&mut csv, &metrics)?;
         milestones.push(metrics);
+
+        // Couple the first virtual tier to a real, independently identified
+        // libp2p swarm. After that validation passes, continue the virtual
+        // directory/topology stages without opening thousands of OS sockets.
+        if peers == 10 {
+            println!("\n[STRESS LIVE STAGE] 10-peer tier passed. Starting real libp2p inventory, encrypted transfer, and restart validation...");
+            let summary = run_live_network_test(&settings).await
+                .context("live libp2p overlay/transfer/restart validation failed at the 10-peer stage")?;
+            println!("\n[LIVE NETWORK: PASS] {summary}");
+            live_summary = Some(summary);
+        }
     }
 
-    println!("\n[STRESS MILESTONE: PASS] 10,000 virtual peers paginated and reconciled successfully. Starting live libp2p transfer/restart validation...");
-    let live_summary = run_live_network_test(&settings).await
-        .context("live libp2p overlay/transfer/restart validation failed after the virtual 10,000-peer stage")?;
-    println!("\n[LIVE NETWORK: PASS] {live_summary}");
-
+    println!("\n[STRESS MILESTONE: PASS] 10,000 virtual peers paginated and reconciled successfully. Building the final human-readable report.");
+    let live_summary = live_summary.context("the required live libp2p validation did not run")?;
     let report = report_text(&milestones, &live_summary, &settings);
     fs::write(&settings.report_output, &report)
         .with_context(|| format!("write final stress report {}", settings.report_output.display()))?;
