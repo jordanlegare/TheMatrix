@@ -203,6 +203,7 @@ enum ProcessTestCommand {
     Bootstrap { address: String },
     Download { offer: transfer::FileOffer },
     Snapshot,
+    NetworkSnapshot,
     Shutdown,
 }
 
@@ -330,6 +331,19 @@ async fn run_process_test_worker() -> anyhow::Result<()> {
                         emit_process_test_event(serde_json::json!({
                             "type":"download_requested",
                             "transfer_id":offer.transfer_id
+                        }));
+                    }
+                    ProcessTestCommand::NetworkSnapshot => {
+                        let mut connected = handle.connected_peer_ids().into_iter().collect::<Vec<_>>();
+                        connected.sort();
+                        emit_process_test_event(serde_json::json!({
+                            "type": "network_snapshot",
+                            "local_peer_id": handle.local_peer_id(),
+                            "connected_peer_count": connected.len(),
+                            "connected_peer_ids": connected,
+                            "seeded_file_count": handle.seeded_files().len(),
+                            "room_seeded_file_count": handle.room_seed_inventory().len(),
+                            "relay_directory_record_count": handle.relay_directory_records().len(),
                         }));
                     }
                     ProcessTestCommand::Snapshot => {
