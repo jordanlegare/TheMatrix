@@ -7710,31 +7710,36 @@ async fn next_persisted_announcement_sequence(data_dir: &Path) -> Result<u64> {
     tokio::fs::create_dir_all(data_dir).await
         .context("create peer data directory for discovery sequence")?;
     let path = data_dir.join("discovery-sequence");
-    let previous = match tokio::fs::read_to_string(&path).await {
+    let (previous, committed_len) = match tokio::fs::read_to_string(&path).await {
         Ok(contents) => {
-            let lines = contents.lines().collect::<Vec<_>>();
+            // Keep only newline-terminated journal entries. A crash during the
+            // final append may leave a partial tail, which is discarded below.
+            let committed_len = if contents.ends_with('\n') {
+                contents.len()
+            } else {
+                contents.rfind('\n').map(|index| index + 1).unwrap_or(0)
+            };
             let mut maximum = 0_u64;
-            for (index, line) in lines.iter().enumerate() {
-                match line.trim().parse::<u64>() {
-                    Ok(value) => maximum = maximum.max(value),
-                    // A crash during the final append can leave a partial tail;
-                    // earlier newline-terminated revisions remain authoritative.
-                    Err(_) if index + 1 == lines.len() && !contents.ends_with('\\n') => break,
-                    Err(error) => return Err(error).context("persisted discovery-sequence journal contains an invalid committed line"),
-                }
+            for line in contents[..committed_len].lines() {
+                let value = line.trim().parse::<u64>()
+                    .context("persisted discovery-sequence journal contains an invalid committed line")?;
+                maximum = maximum.max(value);
             }
-            maximum
+            (maximum, committed_len as u64)
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => 0,
+        Err(error) if error.kind() == ErrorKind::NotFound => (0, 0),
         Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
     };
     let wall_clock = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)
         .context("system clock is before the Unix epoch")?.as_nanos())
         .context("discovery sequence exceeds u64")?;
     let sequence = wall_clock.max(previous.saturating_add(1));
-    let mut file = tokio::fs::OpenOptions::new().create(true).append(true).open(&path).await
+    let mut file = tokio::fs::OpenOptions::new().create(true).write(true).open(&path).await
         .with_context(|| format!("open durable sequence journal {}", path.display()))?;
-    let line = format!("{sequence}\\n");
+    file.set_len(committed_len).await.context("truncate an incomplete discovery-sequence journal tail")?;
+    file.seek(std::io::SeekFrom::Start(committed_len)).await
+        .context("seek to end of durable discovery-sequence journal")?;
+    let line = format!("{sequence}\n");
     file.write_all(line.as_bytes()).await.context("append durable discovery sequence")?;
     file.sync_all().await.context("sync durable discovery sequence")?;
     drop(file);
@@ -9771,7 +9776,7 @@ mod tests {
 
         // Simulate a wall clock moving backwards: the persistent counter still
         // advances beyond the last signed revision.
-        tokio::fs::write(directory.join("discovery-sequence"), format!("{second}\\n"))
+        tokio::fs::write(directory.join("discovery-sequence"), format!("{second}\n"))
             .await.expect("restore persisted counter value");
         let third = next_persisted_announcement_sequence(&directory).await
             .expect("advance beyond persisted sequence");
