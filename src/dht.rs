@@ -4636,10 +4636,11 @@ async fn run_node(
                                 // peer's orphaned request/dedup state before queueing
                                 // a new bounded probe.
                                 if !dialing_peer_ids.contains(&peer_id) {
-                                    pending_seed_inventory_requests.retain(
-                                        |_, (known, _)| *known != peer_id,
+                                    clear_room_seed_inventory_peer_requests(
+                                        &peer_id,
+                                        &mut pending_seed_inventory_requests,
+                                        &mut refreshing_seed_inventory_peers,
                                     );
-                                    refreshing_seed_inventory_peers.remove(&peer_id);
                                     inventory_probe_peer_ids.remove(&peer_id);
                                 }
                                 if !inventory_probe_peer_ids.contains(&peer_id)
@@ -6644,9 +6645,10 @@ async fn run_node(
                             // inventory-probe connections; otherwise a normal
                             // overlay peer can remain marked "refreshing" after
                             // its request stream has been torn down.
-                            refreshing_seed_inventory_peers.remove(&peer_id);
-                            pending_seed_inventory_requests.retain(
-                                |_, (peer, _)| *peer != peer_id,
+                            clear_room_seed_inventory_peer_requests(
+                                &peer_id,
+                                &mut pending_seed_inventory_requests,
+                                &mut refreshing_seed_inventory_peers,
                             );
                             if inventory_probe_peer_ids.remove(&peer_id) {
                                 if !completed_inventory_probe_peer_ids.contains(&peer_id) {
@@ -10213,6 +10215,15 @@ fn supersede_room_seed_inventory_requests<K: Eq + std::hash::Hash>(
     refreshing.retain(|peer| !room_peer_ids.contains(peer));
 }
 
+fn clear_room_seed_inventory_peer_requests<K>(
+    peer_id: &libp2p::PeerId,
+    pending: &mut HashMap<K, (libp2p::PeerId, u32)>,
+    refreshing: &mut HashSet<libp2p::PeerId>,
+) {
+    pending.retain(|_, (peer, _)| peer != peer_id);
+    refreshing.remove(peer_id);
+}
+
 struct RoomSeedInventoryProbeQueue<'a> {
     queue: &'a mut VecDeque<libp2p::PeerId>,
     queued: &'a mut HashSet<libp2p::PeerId>,
@@ -10415,6 +10426,29 @@ mod tests {
             .expect("parse persisted sequence journal");
         assert_eq!(saved_sequences, vec![second, third]);
         tokio::fs::remove_dir_all(directory).await.expect("remove sequence test directory");
+    }
+
+    #[test]
+    fn final_peer_disconnect_clears_only_that_peers_pending_inventory_state() {
+        let disconnected = libp2p::PeerId::random();
+        let retained = libp2p::PeerId::random();
+        let mut pending = HashMap::from([
+            (1_u8, (disconnected, 0_u32)),
+            (2_u8, (retained, 0_u32)),
+            (3_u8, (disconnected, 128_u32)),
+        ]);
+        let mut refreshing = HashSet::from([disconnected, retained]);
+
+        clear_room_seed_inventory_peer_requests(
+            &disconnected,
+            &mut pending,
+            &mut refreshing,
+        );
+
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending.get(&2), Some(&(retained, 0)));
+        assert!(!refreshing.contains(&disconnected));
+        assert!(refreshing.contains(&retained));
     }
 
     #[test]
