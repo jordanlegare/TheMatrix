@@ -882,6 +882,9 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
         drop(payload);
         let control_plane_summary = run_control_plane_scenarios(&mut nodes, &graph).await
             .context("signed room churn / peer block-unblock control-plane scenarios failed")?;
+        let forced_relay_summary = run_forced_relay_circuit(&mut nodes, &graph, settings).await
+            .context("forced Circuit Relay v2 data-path scenario failed")?;
+        let relay_summary = format!("{relay_summary}; {forced_relay_summary}");
         let soak_summary = run_live_soak(
             &mut nodes,
             &graph,
@@ -1230,6 +1233,116 @@ fn write_soak_event_row(
     writeln!(writer, "{}", fields.join(","))?;
     writer.flush()?;
     Ok(())
+}
+
+/// Verify that a client can actually be reached through a relay circuit,
+/// not merely that a reservation was accepted. The receiver's direct connection
+/// is deliberately closed after its room record is replaced by a circuit-only
+/// signed address; the receiver must then reconnect with is_relayed=true.
+async fn run_forced_relay_circuit(
+    nodes: &mut [StressNode],
+    graph: &[HashSet<usize>],
+    settings: &Settings,
+) -> Result<String> {
+    if settings.relay_nodes == 0
+        || crate::config::current().relay.max_client_reservations == 0
+    {
+        return Ok("skipped: relay server roles or client reservation capacity disabled".to_owned());
+    }
+
+    let client_index = nodes.iter().enumerate().find_map(|(index, node)| {
+        (!node.relay_server
+            && graph[index].iter().any(|peer| nodes[*peer].relay_server))
+            .then_some(index)
+    }).context("no ordinary client has a direct edge to a relay server")?;
+    let upstream_relay_index = graph[client_index].iter().copied()
+        .find(|peer| nodes[*peer].relay_server)
+        .context("selected relay client has no relay-server neighbor")?;
+    let receiver_index = graph[client_index].iter().copied()
+        .find(|peer| *peer != upstream_relay_index)
+        .context("selected relay client has no separate receiver neighbor")?;
+
+    let client_peer_id = nodes[client_index].handle.local_peer_id().to_owned();
+    let relay_peer_id = nodes[upstream_relay_index].handle.local_peer_id().to_owned();
+    let mut address_watch = nodes[client_index].handle.subscribe_bootstrap_address();
+    let circuit_address = timeout(Duration::from_secs(90), async {
+        loop {
+            let accepted = nodes[client_index].handle.stress_resource_counts()
+                .private_worker_state.accepted_client_relay_reservations;
+            let address = address_watch.borrow().clone();
+            if accepted > 0
+                && let Some(address) = address
+                && address.contains("/p2p-circuit/")
+            {
+                return Ok(address);
+            }
+            if let Some(error) = nodes[client_index].handle.worker_error() {
+                bail!("relay client worker stopped before reservation acceptance: {error}");
+            }
+            address_watch.changed().await.context("relay client bootstrap-address watch closed")?;
+        }
+    }).await.context(
+        "relay client never exposed an accepted /p2p-circuit address; inspect reservation admission and relay topology selection"
+    )??;
+    if !circuit_address.contains(&relay_peer_id.to_string()) {
+        bail!("selected relay route {circuit_address} does not name expected upstream relay {relay_peer_id}");
+    }
+
+    let mut snapshot = Vec::with_capacity(graph[receiver_index].len());
+    for peer in graph[receiver_index].iter().copied() {
+        let addresses = if peer == client_index {
+            vec![circuit_address.clone()]
+        } else {
+            vec![nodes[peer].address.clone()]
+        };
+        let user_id = format!("@thematrix-stress-{}:example.org", nodes[peer].index);
+        snapshot.push(dht::stress_create_signed_room_announcement(
+            &nodes[peer].data_dir,
+            &user_id,
+            addresses,
+            nodes[peer].relay_server,
+        ).await.context("sign relay-only room announcement for receiver")?);
+    }
+    nodes[receiver_index].handle.stress_apply_room_snapshot(
+        STRESS_ROOM_ID.to_owned(),
+        snapshot,
+    ).await.context("replace direct peer address with signed relay-only route")?;
+    nodes[receiver_index].handle.stress_disconnect_peer(client_peer_id.clone()).await
+        .context("close direct connection before relay-only redial")?;
+
+    timeout(Duration::from_secs(90), async {
+        loop {
+            let relayed = nodes[receiver_index].handle.peer_connection_details()
+                .get(&client_peer_id).is_some_and(|(is_relayed, _)| *is_relayed);
+            if relayed { return; }
+            if let Some(error) = nodes[receiver_index].handle.worker_error() {
+                bail!("relay receiver worker stopped during circuit reconnection: {error}");
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+    }).await.context(
+        "receiver failed to reconnect through the circuit-only address; inspect relay reservation, address reconciliation, circuit admission, and endpoint route classification"
+    )?;
+
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let observed = nodes[upstream_relay_index].handle.stress_resource_counts().relay_server_circuits;
+            if observed > 0 { return observed; }
+            sleep(Duration::from_millis(100)).await;
+        }
+    }).await.context(
+        "upstream relay server did not observe a live circuit after receiver reconnection"
+    )?;
+
+    let circuits = nodes[upstream_relay_index].handle.stress_resource_counts().relay_server_circuits;
+    apply_signed_room_views(nodes, graph).await
+        .context("restore direct signed room addresses after relay-circuit scenario")?;
+    wait_for_overlay(nodes, graph).await
+        .context("direct sparse overlay did not recover after relay-circuit scenario")?;
+
+    Ok(format!(
+        "PASS: client {client_index} was re-dialed by peer {receiver_index} through relay {upstream_relay_index}; server observed {circuits} active circuit(s)"
+    ))
 }
 
 async fn run_live_soak(
