@@ -25,6 +25,8 @@ jobs:
         run: cargo check --no-default-features --features swarm-stress --all-targets
       - name: Test sparse overnight inventory neighbor selection
         run: cargo test --no-default-features --features swarm-stress --bin thematrix stress::tests::restored_seed_inventory_targets_only_direct_sparse_room_neighbors
+      - name: Test stress-node startup readiness and batching
+        run: cargo test --no-default-features --features swarm-stress --bin thematrix stress::startup_tests
       - name: Unit tests
         run: cargo test --features process-test --bins
       - name: Build process and NAT integration images
