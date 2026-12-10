@@ -21,6 +21,8 @@ jobs:
         run: cargo check --all-targets --features process-test
       - name: Compile terminal-only frontend (without Iced)
         run: cargo check --no-default-features --features tui --all-targets
+      - name: Compile opt-in large-swarm stress runner
+        run: cargo check --no-default-features --features swarm-stress --all-targets
       - name: Unit tests
         run: cargo test --features process-test --bins
       - name: Build process and NAT integration images
