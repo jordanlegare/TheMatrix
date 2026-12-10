@@ -5386,6 +5386,10 @@ async fn run_node(
                                         }
                                     }
                                     discovery::AnnouncementKind::Withdraw => {
+                                        if current_owner != Some(&announcement.matrix_user_id) {
+                                            let _ = completed.send(());
+                                            continue;
+                                        }
                                         if !announcement.signed_announcement.is_empty() {
                                             let sequence = announcement_revision(&announcement);
                                             if sequence > 0 {
@@ -5402,10 +5406,6 @@ async fn run_node(
                                                     warn!(%error, "could not persist signed relay-directory withdrawal");
                                                 }
                                             }
-                                        }
-                                        if current_owner != Some(&announcement.matrix_user_id) {
-                                            let _ = completed.send(());
-                                            continue;
                                         }
                                         info!(
                                             %room_id,
