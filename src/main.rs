@@ -17,6 +17,8 @@ mod transfer;
 mod torrent;
 #[cfg(feature = "tui")]
 mod tui;
+#[cfg(feature = "swarm-stress")]
+mod stress;
 
 use anyhow::Context;
 use tracing_subscriber::EnvFilter;
