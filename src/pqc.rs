@@ -721,6 +721,16 @@ mod tests {
         };
         assert!(offer_has_recipient(&offer, &recipient_peer).expect("check intended recipient"));
         assert!(!offer_has_recipient(&offer, &other_peer).expect("check unrelated device"));
+        let filtered = filter_offer_for_recipient(&offer, &recipient_peer)
+            .expect("filter device inventory offer")
+            .expect("intended recipient receives one envelope");
+        let filtered_envelopes = decode_recipient_envelopes(&filtered.key_b64)
+            .expect("decode filtered inventory envelope");
+        assert_eq!(filtered_envelopes.len(), 1);
+        assert_eq!(filtered_envelopes[0].recipient_peer_id, recipient_peer);
+        assert!(filter_offer_for_recipient(&offer, &other_peer)
+            .expect("filter unrelated device inventory")
+            .is_none());
     }
 
     #[test]
