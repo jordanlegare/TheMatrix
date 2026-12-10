@@ -1,74 +1,70 @@
-# Staged large-swarm stress and performance report
+# Large-swarm and overnight stress testing
 
-The staged load runner is deliberately opt-in. The `swarm-stress` Cargo feature is not in the default feature set, and the normal GitHub CI workflow does not enable it. Regular format, desktop/terminal compilation, unit tests, multi-process NAT tests and Clippy therefore do not compile or run the stress harness.
+The staged stress runner is an opt-in developer workload. It is part of the application binary only when Cargo feature swarm-stress is enabled.
 
-## Run the 10 → 100 → 1,000 → 10,000 test
+The runner has two distinct test classes:
 
-From the repository root on Linux (Rust 1.96 or newer):
+1. **Virtual scale milestones:** 10, 100, 1,000, and 10,000 synthetic room peers exercise the production relay-directory serializer, bounded HTTP page handler, snapshot consistency token, signed-record layout, tombstone pagination, and sparse topology invariants. These peers are virtual records; they are not 10,000 OS processes or live network sockets.
+2. **Live libp2p stage:** starts a configurable number of independent production Swarm instances with separate persistent Peer IDs and peer directories. It applies signed room peer snapshots, discovers actual live seed inventory, downloads and verifies an encrypted v3 transfer, checks restart identity persistence and neighbor recovery, then runs the live overlay for the requested overnight duration.
 
-```bash
-THEMATRIX_STRESS_LIVE_NODES=10 THEMATRIX_STRESS_FANOUT=3 THEMATRIX_STRESS_TRANSFER_CLIENTS=3 THEMATRIX_STRESS_FILE_MIB=1 THEMATRIX_STRESS_TRANSPORT=tcp THEMATRIX_STRESS_DIR=./thematrix-stress-run THEMATRIX_STRESS_OUTPUT=./thematrix-stress-run/milestones.csv THEMATRIX_STRESS_REPORT=./thematrix-stress-run/milestones.md cargo run --release --no-default-features --features swarm-stress -- --swarm-stress
-```
+The large-swarm module is guarded with #[cfg(feature = "swarm-stress")]. Normal GitHub CI runs with process-test and does not enable swarm-stress, so the staged benchmark is not compiled or run by the standard CI jobs. Release builds also omit this feature.
 
-The runner completes these virtual-size milestones in order: **10, 100, 1,000, 10,000**. At each completed tier it prints a `STRESS MILESTONE: PASS` line and immediately flushes a row to the CSV. The line reports peer count, sparse graph edges and degree distribution, record/tombstone counts, page count, serialized bytes, elapsed time, record throughput, RSS/high-water memory, open descriptors and CPU ticks.
+## Run overnight on Linux
 
-At the 10-peer tier it also starts real libp2p workers and validates signed room snapshots, actual live provider inventory, encrypted file transfer, payload digest, and identity-preserving restart/reconnection. After this live check passes, it continues the virtual 100, 1,000 and 10,000 tiers.
+Run from the repository root:
 
-It stops on the first failed tier or live-network stage. A partial CSV remains available on failure. Immediately after the 10,000 tier succeeds, it writes the final Markdown report and exits; it does not continue running overnight.
+~~~sh
+THEMATRIX_STRESS_LIVE_NODES=10 \
+THEMATRIX_STRESS_FANOUT=3 \
+THEMATRIX_STRESS_TRANSPORT=tcp \
+THEMATRIX_STRESS_TRANSFER_CLIENTS=3 \
+THEMATRIX_STRESS_FILE_MIB=8 \
+THEMATRIX_STRESS_HOURS=8 \
+THEMATRIX_STRESS_SAMPLE_SECS=30 \
+THEMATRIX_STRESS_RESTART_EVERY_SECS=1800 \
+cargo run --no-default-features --features swarm-stress -- --swarm-stress
+~~~
 
-Default output locations:
+This runs the four virtual scale milestones first, followed by a live 10-node P2P stage and an eight-hour soak. It samples every 30 seconds and restarts a different live node every 30 minutes. Each restart must preserve the node's Peer ID and restore the configured sparse overlay before the run continues.
 
-- Human-readable report: `./thematrix-stress-run/milestones.md`
-- Machine-readable metrics: `./thematrix-stress-run/milestones.csv`
-- Persistent live-node test state: `./thematrix-stress-run/live-peer-NNNN/`
+Run the live stage over QUIC instead of TCP by setting THEMATRIX_STRESS_TRANSPORT=quic. The virtual scale tiers run in either mode.
 
-## What the 10,000-peer stage means
+## Tune the live test
 
-The 10/100/1,000/10,000 sizes are **virtual room-member populations**, not 10,000 OS processes, machines or live libp2p sockets. Each virtual tier:
+| Environment variable | Default | Valid range / meaning |
+|---|---:|---|
+| THEMATRIX_STRESS_LIVE_NODES | 10 | 2..=256 live libp2p Swarms in one process |
+| THEMATRIX_STRESS_FANOUT | 3 | 1..=8 sparse forward links per node; must be less than live node count |
+| THEMATRIX_STRESS_TRANSPORT | tcp | tcp or quic for the live stage |
+| THEMATRIX_STRESS_TRANSFER_CLIENTS | 3 | 1..=fanout direct consumers that receive the encrypted test file |
+| THEMATRIX_STRESS_FILE_MIB | 1 | 1..=32 encrypted test file size in MiB |
+| THEMATRIX_STRESS_HOURS | 8 | 1..=168 live soak duration |
+| THEMATRIX_STRESS_SAMPLE_SECS | 30 | 1..=3600 seconds between samples |
+| THEMATRIX_STRESS_RESTART_EVERY_SECS | 1800 | Restart interval; 0 disables periodic restarts |
+| THEMATRIX_STRESS_DIR | ./thematrix-stress-run | Directory for live peer state and output files |
+| THEMATRIX_STRESS_OUTPUT | milestones.csv under stress dir | Virtual milestone CSV |
+| THEMATRIX_STRESS_REPORT | milestones.md beside milestone CSV | Final Markdown report |
+| THEMATRIX_STRESS_SOAK_OUTPUT | live-soak.csv under stress dir | Per-sample live soak CSV |
 
-1. Creates unique Peer IDs and Matrix user IDs with relay-capable announcement-shaped records.
-2. Builds a sparse ring/chord graph and verifies that every virtual member is reachable from the graph.
-3. Builds a production room-scoped relay-directory snapshot containing a 10% tombstone population.
-4. Fetches all records and tombstones through the production bounded HTTP handler in 64-entry pages, checking snapshot-token continuity, page bounds, cursor progress, duplicates and full coverage.
+Start with the default 10 live nodes. Increase THEMATRIX_STRESS_LIVE_NODES gradually (for example 16, 32, then 64) after checking available RAM, CPU, disk, and file-descriptor headroom. These are independent Swarms in one OS process—not independent OS processes—and the virtual 10,000-peer tier must not be mistaken for 10,000 live sockets.
 
-Synthetic signature-shaped strings are used to measure directory retention, snapshot hashing, serialization, page traversal and memory. They are **not cryptographically verified**. Real signature verification is exercised separately by the live 10-peer stage using announcements signed by each worker's persistent libp2p identity.
+To run only a short one-hour smoke soak before an overnight run, set THEMATRIX_STRESS_HOURS=1. To avoid node restarts, set THEMATRIX_STRESS_RESTART_EVERY_SECS=0.
 
-## Live libp2p stage
+## Output and interpretation
 
-The live stage defaults to 10 production DHT workers and can be raised to 256. Each worker has its own persistent identity, data directory, peer directory, download directory and listener port. The stage runs the workers inside one operating-system process and one Tokio runtime; it is a real multi-Swarm socket test, but not a separate-OS-process test.
+The runner writes:
 
-It applies real signed room-peer announcements through the DHT room-snapshot path, verifies direct peers appear in actual libp2p seed inventory, transfers a v3 encrypted file to direct room-authorized peers, verifies the received bytes and SHA-256, and restarts one worker to confirm its Peer ID and neighbor reconvergence are preserved.
+- milestones.csv: virtual 10/100/1,000/10,000 peer directory/topology metrics, page counts, response bytes, elapsed time, records per second, and host process resource measurements.
+- live-soak.csv: periodic live connection degree, inventory and seed counts, relay-directory record counts, healthy peer counts, transfer-state count, RSS, high-water RSS, open file descriptors, and CPU ticks.
+- milestones.md: a final report combining virtual milestones, live encrypted transfer throughput, identity-preserving restart, and overnight soak results.
+- live-peer-*/: per-node data directories, persisted libp2p identities, downloaded test data, and provider snapshots.
 
-The existing Docker multi-process CI suite remains the separate-process transport test. Neither the 10,000 virtual-member stage nor the live 10-node stage simulates a Matrix homeserver, encrypted room history or public-Internet/CGNAT behavior.
+The live swarm is considered failed if a node's Peer ID changes after restart, the sparse overlay cannot be restored, encrypted transfer fails content verification, or a sample observes a peer with zero connected neighbors. A temporary reduction below the target graph degree is recorded for analysis; a zero-degree observation fails the run.
 
-## Resource measurements
+Linux resource measurements come from /proc. RSS and high-water RSS describe the process hosting all live Swarms, not an isolated memory measurement per Swarm. Open FDs are process-wide. CPU ticks are raw user+system jiffies. Other operating systems report these /proc metrics as unavailable.
 
-On Linux each virtual tier records:
+The live throughput result is loopback performance on the machine running the test. It is useful for comparing code changes on the same hardware/build, but it does not forecast Internet throughput, NAT traversal success, CGNAT behavior, or relay throughput. The virtual 10,000-peer milestone validates bounded directory processing and pagination, not 10,000 live nodes.
 
-- Current RSS (`VmRSS`) and process high-water RSS (`VmHWM`).
-- Process open descriptor count (`/proc/self/fd`).
-- Raw user+system CPU ticks from `/proc/self/stat`.
-- Elapsed time, total HTTP response bytes, page count and directory records/second.
+## Safe operation
 
-CPU ticks are raw kernel jiffies, not seconds; tick rates vary by kernel. On non-Linux systems, `/proc` measurements are reported as unavailable. RSS deltas include allocator behavior. Compare runs on the same machine, operating system, transport and release build.
-
-The live-stage summary records actual worker count, selected dial transport, aggregate direct connections, completed encrypted transfers, aggregate loopback MiB/s and restart reconvergence. Loopback throughput is not a forecast of public Internet throughput.
-
-## Optional settings
-
-| Variable | Default | Meaning |
-| --- | ---: | --- |
-| `THEMATRIX_STRESS_LIVE_NODES` | `10` | Real live Swarm workers; 2–256 |
-| `THEMATRIX_STRESS_FANOUT` | `3` | Sparse graph forward-neighbor parameter; 1–8 and less than the live node count |
-| `THEMATRIX_STRESS_TRANSFER_CLIENTS` | `3` | Direct-neighbor consumers for the encrypted transfer; 1–fanout |
-| `THEMATRIX_STRESS_FILE_MIB` | `1` | Live encrypted transfer test file; 1–32 MiB |
-| `THEMATRIX_STRESS_TRANSPORT` | `tcp` | Multiaddr type used for live overlay dialing: `tcp` or `quic` |
-| `THEMATRIX_STRESS_DIR` | `./thematrix-stress-run` | Root for per-node identity and transfer state |
-| `THEMATRIX_STRESS_OUTPUT` | `<stress-dir>/milestones.csv` | CSV metrics path |
-| `THEMATRIX_STRESS_REPORT` | `<csv-path>.md` | Final report path |
-
-To increase only the live socket workload after the default run is stable, repeat with `THEMATRIX_STRESS_LIVE_NODES=32` (fanout and transfer clients must stay within their allowed range). The 10,000 virtual-member tier always runs regardless of live worker count.
-
-## Before running
-
-Use a dedicated stress directory. Do not point it at your regular TheMatrix application-data directory. The runner chooses distinct ephemeral ports and stores identities and provider state under the stress root; reserve sufficient disk space, file descriptors and RAM. Delete that stress directory between campaigns when fresh peer identities are required.
+Keep the machine on AC power, prevent automatic sleep, and monitor CPU, RAM, file descriptors, and disk consumption. Use a dedicated test directory; the runner does not log in to Matrix or use production room data, but it does open real local TCP/UDP listeners and creates persistent identities and encrypted test files. Preserve the CSV and Markdown outputs before deleting the stress directory.
