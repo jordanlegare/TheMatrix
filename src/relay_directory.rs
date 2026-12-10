@@ -579,17 +579,23 @@ mod tests {
         RelayDirectorySnapshot {
             api_version: API_VERSION,
             room_id: "!room:example.org".to_owned(),
-            revision: 42,
+            revision: 42_000_000_000,
             generated_at: 42,
+            total_records: 1,
+            total_tombstones: 0,
+            next_cursor: None,
+            next_tombstone_cursor: None,
             records: vec![RelayDirectoryRecord {
                 peer_id: peer.to_string(),
                 matrix_user_id: "@relay:example.org".to_owned(),
                 signed_announcement: "THEMATRIX_DISCOVERY/1 signed-fixture".to_owned(),
                 issued_at: 42,
                 expires_at: 900,
+                sequence: 42_000_000_000,
                 addresses: vec![address],
                 relay_load: None,
             }],
+            tombstones: Vec::new(),
         }
     }
 
@@ -670,6 +676,79 @@ mod tests {
         assert_eq!(parsed.status, 200);
         assert!(decoded.records.is_empty());
         assert_eq!(decoded.revision, 42);
+    }
+
+
+    #[test]
+    fn paginated_directory_covers_more_than_the_old_256_record_limit_and_tombstones() {
+        let now = unix_time_secs();
+        let room_id = "!large-room:example.org";
+        let mut announcements = HashMap::new();
+        for index in 0..513_u64 {
+            let peer = PeerId::random();
+            let announcement = VerifiedAnnouncement {
+                matrix_user_id: format!("@relay{index}:example.org"),
+                peer_id: peer.to_string(),
+                kind: AnnouncementKind::Announce,
+                addresses: vec![format!("/ip4/192.0.2.10/tcp/4001/p2p/{peer}")],
+                capabilities: vec!["kad".to_owned(), "relay".to_owned()],
+                issued_at: now,
+                expires_at: now + 900,
+                relay_load: None,
+                signed_announcement: format!("signed-announcement-{index}"),
+            };
+            announcements.insert(peer, announcement);
+        }
+        let tombstones = (0..129_u64).map(|index| {
+            let peer = PeerId::random();
+            RelayDirectoryTombstone {
+                room_id: room_id.to_owned(),
+                peer_id: peer.to_string(),
+                matrix_user_id: format!("@withdrawn{index}:example.org"),
+                issued_at: now,
+                expires_at: now + 900,
+                sequence: (now + index + 1).saturating_mul(1_000_000_000),
+                signed_announcement: format!("signed-withdrawal-{index}"),
+            }
+        }).collect::<Vec<_>>();
+        let snapshot = snapshot_for_room_with_tombstones(room_id, &announcements, &tombstones, now);
+        assert_eq!(snapshot.total_records, 513);
+        assert_eq!(snapshot.total_tombstones, 129);
+
+        let mut record_cursor = 0usize;
+        let mut tombstone_cursor = 0usize;
+        let mut records_seen = 0usize;
+        let mut tombstones_seen = 0usize;
+        loop {
+            let path = format!("/v1/relay-directory?cursor={record_cursor}&tombstone_cursor={tombstone_cursor}&limit=64");
+            let response = handle_http_request(
+                &build_http_request("GET", &path, ""),
+                true,
+                Some(snapshot.clone()),
+            );
+            let parsed = parse_http_response(&response).expect("parse paginated snapshot");
+            assert_eq!(parsed.status, 200);
+            let page: RelayDirectorySnapshot = serde_json::from_str(&parsed.body).expect("decode page");
+            assert!(page.records.len() <= 64);
+            assert!(page.tombstones.len() <= 64);
+            records_seen += page.records.len();
+            tombstones_seen += page.tombstones.len();
+            match page.next_cursor {
+                Some(next) => record_cursor = next,
+                None => record_cursor = snapshot.total_records,
+            }
+            match page.next_tombstone_cursor {
+                Some(next) => tombstone_cursor = next,
+                None => tombstone_cursor = snapshot.total_tombstones,
+            }
+            if record_cursor >= snapshot.total_records
+                && tombstone_cursor >= snapshot.total_tombstones
+            {
+                break;
+            }
+        }
+        assert_eq!(records_seen, 513);
+        assert_eq!(tombstones_seen, 129);
     }
 
     #[test]
