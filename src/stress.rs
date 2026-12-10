@@ -225,7 +225,7 @@ fn synthetic_announcement(index: usize, now: u64) -> (PeerId, VerifiedAnnounceme
         relay_load: None,
         // Synthetic placeholders measure directory capacity and serialization.
         // They are not crypto-valid; the real-node phase verifies signed messages.
-        signed_announcement: format!("THEMATRIX_DISCOVERY/1 {}", "s".repeat(768)),
+        signed_announcement: format!("THEMATRIX_DISCOVERY/1 {}", "s".repeat(2_048)),
     };
     (peer, announcement)
 }
@@ -253,7 +253,7 @@ fn benchmark_scale_milestone(peer_count: usize, fanout: usize) -> Result<Milesto
             issued_at: now,
             expires_at: now + 900,
             sequence: (now + index as u64 + 1).saturating_mul(1_000_000_000),
-            signed_announcement: format!("THEMATRIX_DISCOVERY/1 {}", "w".repeat(768)),
+            signed_announcement: format!("THEMATRIX_DISCOVERY/1 {}", "w".repeat(2_048)),
         }
     }).collect::<Vec<_>>();
 
