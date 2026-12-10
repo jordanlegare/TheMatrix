@@ -1048,7 +1048,19 @@ pub(crate) async fn start_stress_offline_with_downloads_dir(
     data_dir: PathBuf,
     downloads_dir: PathBuf,
 ) -> Result<DhtHandle> {
-    start_worker(listen_port, None, data_dir, downloads_dir, false, false, true).await
+    // Match the production offline entry point: stress nodes must exercise the
+    // configured offline relay policy instead of advertising HOP while the
+    // runtime admission gate is hard-disabled.
+    let relay_server_enabled = crate::config::current().relay.offline_server_enabled;
+    start_worker(
+        listen_port,
+        None,
+        data_dir,
+        downloads_dir,
+        false,
+        relay_server_enabled,
+        true,
+    ).await
 }
 
 /// Start the offline worker with an explicit download destination.
@@ -6713,16 +6725,28 @@ async fn run_node(
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::RelayServer(event)) => {
                         match &event {
                             relay::Event::ReservationReqDenied { src_peer_id, status } => {
-                                let settings = &crate::config::current().relay;
-                                warn!(
-                                    %src_peer_id,
-                                    ?status,
-                                    observed_active_reservations = relay_load_tracker.reservations.len(),
-                                    max_reservations = settings.max_reservations,
-                                    max_reservations_per_peer = settings.max_reservations_per_peer,
-                                    reservations_per_minute = settings.reservations_per_minute,
-                                    "incoming Circuit Relay v2 reservation denied; check global capacity, per-peer capacity, and reservation rate limits"
-                                );
+                                if !relay_server_enabled {
+                                    // The pre-armed HOP behaviour still receives requests while
+                                    // offline relay serving is intentionally disabled. Its gate
+                                    // maps this expected rejection to ResourceLimitExceeded.
+                                    tracing::debug!(
+                                        %src_peer_id,
+                                        ?status,
+                                        "incoming Circuit Relay v2 reservation rejected while relay serving is disabled"
+                                    );
+                                } else {
+                                    let settings = &crate::config::current().relay;
+                                    warn!(
+                                        %src_peer_id,
+                                        ?status,
+                                        relay_serving_enabled = true,
+                                        observed_active_reservations = relay_load_tracker.reservations.len(),
+                                        max_reservations = settings.max_reservations,
+                                        max_reservations_per_peer = settings.max_reservations_per_peer,
+                                        reservations_per_minute = settings.reservations_per_minute,
+                                        "incoming Circuit Relay v2 reservation denied; check global capacity, per-peer capacity, and reservation rate limits"
+                                    );
+                                }
                             }
                             _ => info!(?event, "Circuit Relay v2 server event"),
                         }
