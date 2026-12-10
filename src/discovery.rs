@@ -460,8 +460,9 @@ fn unix_time() -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        create_announcement, create_announcement_with_relay_load,
+        announcement_sequence, create_announcement, create_announcement_with_relay_load,
         create_announcement_with_pqc_and_relay_load,
+        create_announcement_with_pqc_and_relay_load_sequence,
         verify_announcement_details, AnnouncementKind, RelayLoad,
         SignedAnnouncement, ANNOUNCEMENT_PREFIX, ANNOUNCEMENT_TTL_SECS,
         STANDARD, SUPPORTED_CAPABILITIES,
@@ -469,6 +470,40 @@ mod tests {
     use base64::Engine as _;
     use libp2p::identity::Keypair;
 
+
+    #[test]
+    fn durable_sequence_is_signed_inside_the_extensible_capability_list() {
+        let identity = Keypair::generate_ed25519();
+        let peer_id = identity.public().to_peer_id();
+        let user_id = "@sequence:example.org";
+        let address = format!("/ip4/203.0.113.22/tcp/4001/p2p/{peer_id}");
+        let sequence = 1_234_567_890_123_456_789_u64;
+        let body = create_announcement_with_pqc_and_relay_load_sequence(
+            &identity,
+            user_id,
+            "announce",
+            vec![address],
+            false,
+            None,
+            None,
+            sequence,
+        ).expect("create sequenced signed announcement");
+
+        // The signed v1 JSON schema is unchanged. Older clients know the
+        // capabilities array and can verify it even without interpreting this
+        // additional capability string.
+        let envelope: serde_json::Value = serde_json::from_str(
+            body.strip_prefix(ANNOUNCEMENT_PREFIX).expect("announcement prefix"),
+        ).expect("decode signed envelope");
+        assert!(envelope["payload"].get("sequence").is_none());
+        assert!(envelope["payload"]["capabilities"].as_array().unwrap().iter()
+            .any(|item| item.as_str() == Some(&format!("{ANNOUNCEMENT_SEQUENCE_CAPABILITY_PREFIX}{sequence}"))));
+
+        let verified = verify_announcement_details(&body, user_id)
+            .expect("verify announcement using unchanged v1 payload shape");
+        assert_eq!(verified.peer_id, peer_id.to_string());
+        assert_eq!(announcement_sequence(&body), Some(sequence));
+    }
 
     #[test]
     fn hybrid_pqc_public_keys_are_carried_by_the_existing_signed_peer_announcement() {
