@@ -7726,7 +7726,6 @@ async fn next_persisted_announcement_sequence(data_dir: &Path) -> Result<u64> {
     let result: Result<()> = async {
         file.write_all(sequence.to_string().as_bytes()).await
             .context("write durable discovery sequence")?;
-        file.write_all(b"\\n").await.context("terminate durable discovery sequence")?;
         file.sync_all().await.context("sync durable discovery sequence")?;
         Ok(())
     }.await;
@@ -9762,6 +9761,30 @@ mod tests {
     use sha2::Digest as _;
     use std::collections::{HashMap, HashSet};
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn durable_discovery_sequence_advances_and_survives_reloads() {
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-discovery-sequence-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.expect("create sequence test directory");
+        let first = next_persisted_announcement_sequence(&directory).await
+            .expect("allocate first durable sequence");
+        let second = next_persisted_announcement_sequence(&directory).await
+            .expect("reload and advance durable sequence");
+        assert!(second > first);
+
+        // Simulate a wall clock moving backwards: the persistent counter still
+        // advances beyond the last signed revision.
+        tokio::fs::write(directory.join("discovery-sequence"), second.to_string())
+            .await.expect("restore persisted counter value");
+        let third = next_persisted_announcement_sequence(&directory).await
+            .expect("advance beyond persisted sequence");
+        assert!(third > second);
+        let saved = tokio::fs::read_to_string(directory.join("discovery-sequence"))
+            .await.expect("read final durable sequence");
+        assert_eq!(saved.parse::<u64>().expect("parse sequence file"), third);
+        tokio::fs::remove_dir_all(directory).await.expect("remove sequence test directory");
+    }
 
     #[test]
     fn distributed_relay_selection_ranks_healthy_low_latency_routes_first() {
