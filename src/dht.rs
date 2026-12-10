@@ -150,7 +150,7 @@ const RECIPIENT_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 const SEED_INVENTORY_PROTOCOL: &str = "/thematrix/seed-inventory/1.0.0";
 const SEED_INVENTORY_PAGE_SIZE: usize = 64;
 const SEED_INVENTORY_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-#[cfg(any(feature = "swarm-stress", test))]
+#[cfg(feature = "swarm-stress")]
 const SEED_INVENTORY_STALE_REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 const KADEMLIA_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 // Inventory discovery walks the signed room peer directory in bounded batches.
