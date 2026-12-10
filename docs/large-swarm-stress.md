@@ -33,6 +33,27 @@ cargo run --release --no-default-features --features swarm-stress -- --swarm-str
 
 Run the live stage over QUIC by setting `THEMATRIX_STRESS_TRANSPORT=quic`. The 10,000-peer virtual directory milestones run in either mode. Start with 10 live nodes and increase gradually after checking RAM, CPU, disk, and file-descriptor headroom. The supported maximum remains 256 live workers in one process.
 
+### Large local soak matching a 256-worker run
+
+For a higher-capacity local test, use a dedicated directory and keep the machine awake:
+
+```sh
+THEMATRIX_STRESS_LIVE_NODES=256 \
+THEMATRIX_STRESS_FANOUT=8 \
+THEMATRIX_STRESS_TRANSPORT=tcp \
+THEMATRIX_STRESS_TRANSFER_CLIENTS=8 \
+THEMATRIX_STRESS_RELAY_NODES=16 \
+THEMATRIX_STRESS_FILE_MIB=15 \
+THEMATRIX_STRESS_TRANSFER_CYCLES=8 \
+THEMATRIX_STRESS_ACTIVITY_INTERVAL_SECS=900 \
+THEMATRIX_STRESS_HOURS=8 \
+THEMATRIX_STRESS_SAMPLE_SECS=30 \
+THEMATRIX_STRESS_RESTART_EVERY_SECS=7200 \
+cargo run --release --no-default-features --features swarm-stress -- --swarm-stress
+```
+
+This runs 256 production Swarm workers in one process, symmetric sparse links, eight direct consumers per repeated transfer, 16 explicitly configured relay-server-role workers, and eight transfer/seed lifecycle cycles spaced at 15-minute intervals. Adjust the relay-server role count and activity cadence to the limits of the local machine and the relay settings under test. It is not 256 independent OS processes or machines.
+
 ## Role and action coverage
 
 The first `THEMATRIX_STRESS_RELAY_NODES` workers run with the real relay-server runtime enabled and advertise the signed `relay` capability. Remaining workers run as ordinary clients. All workers use the same production DHT worker implementation; role differences are explicit runtime configuration, not mock relay records.
@@ -112,7 +133,7 @@ The live stage deliberately starts offline DHT workers with synthetic signed roo
 
 All live listeners are loopback-only and external IP discovery/UPnP are disabled. This does not reproduce real WAN routes, CGNAT, NAT mapping behavior, firewall policy, packet loss, multi-homed routing, router UPnP firmware, Internet relay placement, or independent-host clock/network differences. TCP and QUIC are real libp2p transports here, but over loopback.
 
-The virtual 10,000-peer milestone validates directory size and pagination, not 10,000 live peers. The 256-node live stage has 256 independent Swarms in one process, not 256 OS processes or 256 physical devices. See [Stress failure diagnosis and patch guidance](stress-diagnostics.md) for evidence interpretation and known limitations.
+The stage does not exercise BitTorrent torrent import/announce/peer-session pause-resume and removal flows, or the TUI/Iced presentation layer and window lifecycle. Those need their own integration fixtures and process/UI tests; this DHT swarm workload must not be treated as coverage for them.\n\nThe virtual 10,000-peer milestone validates directory size and pagination, not 10,000 live peers. The 256-node live stage has 256 independent Swarms in one process, not 256 OS processes or 256 physical devices. See [Stress failure diagnosis and patch guidance](stress-diagnostics.md) for evidence interpretation and known limitations.
 
 ## Safe operation
 
