@@ -1586,7 +1586,7 @@ async fn run_live_soak(
             let state = counts.private_worker_state;
             writeln!(
                 worker_csv,
-                "{sample},{worker_elapsed},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                "{sample},{worker_elapsed},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 node.index,
                 node.handle.local_peer_id(),
                 if node.relay_server { "relay-server" } else { "client" },
