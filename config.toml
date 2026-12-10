@@ -42,6 +42,16 @@ max_active_p2p_downloads = 4
 # not a room-wide limit. Valid range: 1..=1000000.
 max_queued_p2p_downloads = 256
 
+# Concurrent live seed-inventory probes. More probes shorten large-room
+# refresh time but use more connections and request-response streams.
+# Valid range: 1..=256.
+max_concurrent_room_inventory_probes = 16
+
+# Maximum locally published Kademlia provider keys held in memory. The encrypted
+# provider catalogue remains durable on disk; this is an explicit in-memory cap.
+# Valid range: 1..=100000.
+max_kademlia_provided_keys = 16384
+
 [relay]
 # Enable this device as a Circuit Relay v2 server for Matrix-connected P2P sessions.
 # Disabled by default; offline startup has its own default-on setting below.
@@ -111,3 +121,9 @@ max_announced_relays = 3
 # 60-second window. libp2p also applies its built-in peer and IP rate limits.
 # Minimum 1; default 30 circuit requests per minute.
 circuits_per_minute = 30
+
+[matrix]
+# Automatically accept Matrix invitations addressed to this account.
+# false leaves invitations pending for deliberate room selection (default).
+# true restores the prior automatic-join behavior.
+auto_join_invites = false
