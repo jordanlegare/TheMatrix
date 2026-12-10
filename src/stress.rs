@@ -1641,7 +1641,7 @@ async fn run_forced_relay_circuit(
     );
     relay_applied.context("apply temporary room authorization at relay server")?;
     receiver_applied.context("apply receiver's relay-hop and circuit-only peer routes")?;
-    client_applied.context("apply client's reciprocal circuit-only receiver route")?;
+    client_applied.context("apply client's temporary relay-room authorization view")?;
 
     // The client is the circuit destination. Its accepted reservation provides
     // the /p2p-circuit address that the receiver (the dialer) will use. A dialer
