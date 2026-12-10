@@ -766,6 +766,36 @@ mod tests {
     }
 
 
+    #[tokio::test]
+    async fn signed_withdrawal_tombstones_survive_restart_and_expire() {
+        let directory = std::env::temp_dir()
+            .join(format!("thematrix-relay-tombstones-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&directory).await.expect("create tombstone test directory");
+        let path = directory.join("relay-directory-tombstones.json");
+        let now = unix_time_secs();
+        let peer_id = PeerId::random().to_string();
+        let tombstone = RelayDirectoryTombstone {
+            room_id: "!tombstones:example.org".to_owned(),
+            peer_id: peer_id.clone(),
+            matrix_user_id: "@departed:example.org".to_owned(),
+            issued_at: now,
+            expires_at: now.saturating_add(600),
+            sequence: now.saturating_mul(1_000_000_000).saturating_add(1),
+            signed_announcement: "original-signed-withdrawal".to_owned(),
+        };
+        let records = HashMap::from([(peer_id.clone(), tombstone.clone())]);
+        save_tombstones(&path, &records).await.expect("persist signed withdrawal tombstone");
+
+        let mut reloaded = load_tombstones(&path).await.expect("reload tombstone journal");
+        assert_eq!(reloaded.get(&peer_id), Some(&tombstone));
+        reloaded.get_mut(&peer_id).expect("tombstone exists").expires_at = now.saturating_sub(1);
+        prune_tombstones(&mut reloaded, now);
+        assert!(reloaded.is_empty(), "expired revocations must be pruned");
+        save_tombstones(&path, &reloaded).await.expect("persist pruned journal");
+        assert!(load_tombstones(&path).await.expect("reload pruned journal").is_empty());
+        tokio::fs::remove_dir_all(&directory).await.expect("remove tombstone test directory");
+    }
+
     #[test]
     fn pagination_rejects_a_directory_that_changed_after_the_first_page() {
         let original = fixture_snapshot();
