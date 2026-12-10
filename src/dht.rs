@@ -461,6 +461,10 @@ pub struct StressPeerDialAddressState {
     /// Complete addresses including the destination /p2p/<peer-id> component.
     pub effective_addresses: Vec<String>,
     pub rejected_identify_addresses: usize,
+    /// Direct or wrong-relay connections that completed after a forced route was installed.
+    pub rejected_connection_endpoints: usize,
+    /// Whether the DHT worker currently has a dial attempt outstanding for this peer.
+    pub dialing: bool,
 }
 
 #[cfg(feature = "swarm-stress")]
@@ -1867,6 +1871,38 @@ fn stress_forced_route_allows_address(
     allowed_addresses: Option<&[Multiaddr]>,
 ) -> bool {
     allowed_addresses.is_none_or(|allowed| allowed.contains(address))
+}
+
+/// Validate an established endpoint as well as its original dial candidate.
+///
+/// A dial can be in flight before the forced route pin is installed. Filtering
+/// address learning and future dial candidates is not enough to prevent that
+/// old direct dial from completing after the fixture disconnects the old link.
+/// The empty client-side pin intentionally means "do not dial outbound"; it
+/// still accepts an incoming relayed connection. A non-empty receiver pin
+/// accepts only a relayed connection through the selected relay identity.
+#[cfg(any(feature = "swarm-stress", test))]
+fn stress_forced_route_allows_connection(
+    is_relayed: bool,
+    remote_address: &Multiaddr,
+    allowed_addresses: Option<&[Multiaddr]>,
+) -> bool {
+    let Some(allowed) = allowed_addresses else {
+        return true;
+    };
+    if !is_relayed {
+        return false;
+    }
+    if allowed.is_empty() {
+        return true;
+    }
+
+    let Some(actual_relay) = relay_peer_from_multiaddr(remote_address) else {
+        return false;
+    };
+    allowed.iter().any(|address| {
+        relay_peer_from_multiaddr(address) == Some(actual_relay)
+    })
 }
 
 struct SharedFile {
@@ -3359,6 +3395,8 @@ async fn run_node(
     let mut stress_forced_peer_dial_addresses = HashMap::<libp2p::PeerId, Vec<Multiaddr>>::new();
     #[cfg(feature = "swarm-stress")]
     let mut stress_rejected_identify_addresses = HashMap::<libp2p::PeerId, usize>::new();
+    #[cfg(feature = "swarm-stress")]
+    let mut stress_rejected_connection_endpoints = HashMap::<libp2p::PeerId, usize>::new();
     // Direct bootstrap peers can provide relay reservations. A relayed peer
     // address is a valid DHT route but must not be mistaken for a relay server.
     let mut relay_addresses: HashMap<libp2p::PeerId, Multiaddr> = HashMap::new();
@@ -4961,9 +4999,11 @@ async fn run_node(
                             if forced {
                                 stress_forced_peer_dial_addresses.insert(peer_id, effective_addresses);
                                 stress_rejected_identify_addresses.insert(peer_id, 0);
+                                stress_rejected_connection_endpoints.insert(peer_id, 0);
                             } else {
                                 stress_forced_peer_dial_addresses.remove(&peer_id);
                                 stress_rejected_identify_addresses.remove(&peer_id);
+                                stress_rejected_connection_endpoints.remove(&peer_id);
                             }
                             Ok(())
                         })();
@@ -4982,6 +5022,9 @@ async fn run_node(
                             effective_addresses,
                             rejected_identify_addresses: stress_rejected_identify_addresses
                                 .get(&peer_id).copied().unwrap_or(0),
+                            rejected_connection_endpoints: stress_rejected_connection_endpoints
+                                .get(&peer_id).copied().unwrap_or(0),
+                            dialing: dialing_peer_ids.contains(&peer_id),
                         });
                     }
                     #[cfg(feature = "swarm-stress")]
@@ -6819,6 +6862,31 @@ async fn run_node(
                         established_in,
                         ..
                     } => {
+                        #[cfg(feature = "swarm-stress")]
+                        if let Some(allowed_addresses) = stress_forced_peer_dial_addresses.get(&peer_id)
+                            && !stress_forced_route_allows_connection(
+                                endpoint.is_relayed(),
+                                endpoint.get_remote_address(),
+                                Some(allowed_addresses.as_slice()),
+                            )
+                        {
+                            let rejected = stress_rejected_connection_endpoints.entry(peer_id).or_default();
+                            *rejected = rejected.saturating_add(1);
+                            dialing_peer_ids.remove(&peer_id);
+                            warn!(
+                                %peer_id,
+                                ?connection_id,
+                                relayed = endpoint.is_relayed(),
+                                remote_address = %endpoint.get_remote_address(),
+                                rejected_connection_endpoints = *rejected,
+                                "closed connection established outside the forced stress relay route; it may have been dialing before the pin was installed"
+                            );
+                            // Close only this connection. The peer may already have a
+                            // valid relay circuit, which must not be torn down with a
+                            // stale direct connection.
+                            let _ = swarm.close_connection(connection_id);
+                            continue;
+                        }
                         dialing_peer_ids.remove(&peer_id);
                         if endpoint.is_relayed()
                             && let Some(relay_peer_id) =
@@ -11233,6 +11301,37 @@ mod tests {
         assert!(!stress_forced_route_allows_address(&direct, Some(&no_outbound_routes)));
         assert!(!stress_forced_route_allows_address(&circuit, Some(&no_outbound_routes)));
         assert!(stress_forced_route_allows_address(&direct, None));
+    }
+
+    #[test]
+    fn forced_stress_route_rejects_late_direct_and_wrong_relay_connections() {
+        let selected_relay = libp2p::PeerId::random();
+        let other_relay = libp2p::PeerId::random();
+        let destination = libp2p::PeerId::random();
+        let selected_route = format!(
+            "/ip4/127.0.0.1/tcp/41002/p2p/{selected_relay}/p2p-circuit"
+        ).parse::<Multiaddr>().unwrap();
+        let selected_remote = format!(
+            "/ip4/127.0.0.1/tcp/41002/p2p/{selected_relay}/p2p-circuit/p2p/{destination}"
+        ).parse::<Multiaddr>().unwrap();
+        let wrong_remote = format!(
+            "/ip4/127.0.0.1/tcp/41003/p2p/{other_relay}/p2p-circuit/p2p/{destination}"
+        ).parse::<Multiaddr>().unwrap();
+        let direct_remote = format!(
+            "/ip4/127.0.0.1/tcp/41004/p2p/{destination}"
+        ).parse::<Multiaddr>().unwrap();
+        let allowed = vec![selected_route];
+
+        assert!(stress_forced_route_allows_connection(true, &selected_remote, Some(&allowed)));
+        assert!(!stress_forced_route_allows_connection(false, &direct_remote, Some(&allowed)));
+        assert!(!stress_forced_route_allows_connection(true, &wrong_remote, Some(&allowed)));
+
+        // An empty pin suppresses this endpoint's outbound dials but must still
+        // permit the incoming relay circuit initiated by the other endpoint.
+        let no_outbound_routes = Vec::new();
+        assert!(!stress_forced_route_allows_connection(false, &direct_remote, Some(&no_outbound_routes)));
+        assert!(stress_forced_route_allows_connection(true, &selected_remote, Some(&no_outbound_routes)));
+        assert!(stress_forced_route_allows_connection(false, &direct_remote, None));
     }
 
     #[test]
