@@ -46,7 +46,8 @@ Completed-transfer receipts are intentionally capped at 10,000 in the production
 | Download completes but provider-peer row remains | `src/dht.rs` completion, retry, cancel and provider snapshot handling; `DhtHandle::provider_peers` | Remove transfer-keyed UI metadata on every terminal path and add a repeated-cycle regression test |
 | Downloaded file is not automatically seeded | `src/dht.rs` completed-download seeding queue, `spawn_completed_download_seeding`, `ProviderCatalog`; `src/download_store.rs` | Verify plaintext file identity/hash, durable seed-journal transition, provider snapshot creation, registration acknowledgement and cleanup on failure |
 | StopSeeding leaves an encrypted provider snapshot | `src/dht.rs` StopSeeding and `ProviderCatalog` unregister; filesystem path cleanup | Remove catalogue and Kademlia advertisement first, then remove only the owned encrypted snapshot; never remove the verified plaintext download |
-| Relay client never reserves an upstream relay | `src/dht.rs` `BootstrapRouting`, relay candidate capability/load filtering, reservation retry timer and `ListenerClosed` handling | The local harness now asserts a non-relay client reservation and matching server acceptance. Check signed relay capability, relay load, capacity, admission, backoff and client reservation limit; distinguish a request attempt from accepted reservation |
+| Relay client never reserves an upstream relay | `src/dht.rs` `BootstrapRouting`, relay candidate capability/load filtering, reservation retry timer and `ListenerClosed` handling | The live stage asserts a non-relay client reservation and server acceptance. Check signed relay capability, relay load, capacity, admission, backoff and client reservation limit; distinguish a pending listener from an accepted reservation |
+| Forced relay-only reconnection does not report `is_relayed=true` | `src/dht.rs` `relay_circuit_address`, `refresh_relay_topology`, client reservation accepted event, receiver room snapshot replacement, stress-only disconnect command and connection endpoint metadata | Confirm selected relay peer appears in the signed circuit address; inspect reservation admission, `/p2p-circuit` address assembly, `NewConnection` endpoint metadata and stale direct-address removal. The harness requires the receiver to reconnect over the selected relay and the server to count a circuit |
 | Relay server rejects a reservation/circuit | `src/dht.rs` relay server configuration/runtime gate and `RelayLoadTracker`; `config.toml` relay limits | Correlate denial status with global/per-peer capacity and rate limits; preserve the expected distinction between disabled relay service and genuine enabled-service denials |
 | Restart loses identity, seed, or room links | `src/dht.rs` shutdown, startup restore, `ProviderCatalog`, peer directory, signed announcement sequence persistence | Confirm shutdown acknowledgement, persisted identity, provider snapshot catalogue, room authorization and reconnect/inventory recovery |
 | Matrix attach/detach path fails | `src/matrix.rs` Matrix sync/room membership handlers; `src/app.rs` lifecycle; `src/dht.rs` AttachMatrix/DetachMatrix | Use Matrix SDK integration tests with a real test homeserver; the loopback stress runner does not simulate Matrix |
@@ -58,11 +59,11 @@ The relay-server role is an actual production relay behavior running on the sele
 
 However:
 
-- A reservation accepted by a server does not mean a transfer used that relay.
+- A reservation accepted by a server does not mean a file transfer used that relay.
+- The live scenario now replaces one receiver's signed address for an adjacent client with the client's `/p2p-circuit` route, closes the established direct connection, and requires the new connection metadata to report `is_relayed=true`. The selected upstream server must also report an active circuit.
+- This proves that the tested client-to-receiver connection traversed a relay circuit; it does **not** prove that the encrypted file-transfer payload was carried through that circuit. The normal transfer cycles run after the direct sparse topology has been restored.
 - A server circuit count is evidence of relay circuit events, not an aggregate forwarded-byte counter.
-- The live topology also advertises direct loopback routes, so libp2p can prefer a direct path.
-- A run with zero relay circuits has not demonstrated relay-carried file transfer, even when the relay servers are enabled.
-- The stage does not force an address-only relayed route or simulate public NAT. Use the Docker NAT/process integration suite and external-host testing for those properties.
+- The relay path remains loopback-only and does not simulate public NAT. Use the Docker NAT/process integration suite and external-host testing for public-path behavior.
 
 ## Reproducing a memory-growth issue with a profiler
 
@@ -101,7 +102,7 @@ These are not covered by the offline loopback stress mode:
 
 1. **Matrix session behavior:** real login, room E2EE, invites, joins, sync event pagination, Matrix fallback file transfer and Matrix pause/resume. Use Matrix SDK integration tests with a controlled homeserver.
 2. **Public network behavior:** CGNAT, symmetric NAT, firewall traversal, UPnP/router behavior, public address discovery, packet loss, path MTU and multi-homed hosts. Use multi-process NAT-router tests and real machines on separate networks.
-3. **Forced relay-only transfer:** the live role stage enables Relay v2 service, advertises relay-capable peers and records actual Relay v2 events, but it does not remove all direct addresses to force every file transfer through a relay circuit.
+3. **Relayed file payload:** the live stage does force one connection through a relay-only signed route and verifies a relayed endpoint plus a live server circuit. It does not currently run the encrypted file-transfer workload over that relay-only connection or measure forwarded bytes.
 4. **Physical scale:** 256 is the maximum live-worker count in this one-process harness; 10,000 is virtual directory/topology scale. This is not a distributed 10,000-machine experiment.
 5. **Heap ownership:** RSS and collection counts cannot identify the allocation call site. Use Heaptrack/Massif and a narrowed regression test before changing production collection policies.
 
