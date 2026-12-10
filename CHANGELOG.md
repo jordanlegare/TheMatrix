@@ -16,7 +16,7 @@ All notable changes to TheMatrix are documented here. Versions follow the reposi
 ### Large-swarm validation
 
 - Add an opt-in stress feature excluded from normal CI compilation, with 10, 100, 1,000, and 10,000 virtual-room peer milestones, complete directory-page traversal, resource metrics, and a human-readable final report.
-- Add a separate small live libp2p stage that validates signed peer snapshots, live provider inventory, encrypted transfer, and identity-preserving restart recovery.
+- Add a configurable live libp2p stage for signed room snapshots, real provider inventory, encrypted transfer verification, identity-preserving restart recovery, and overnight resource/connection sampling with controlled peer restarts.
 
 ### Distributed relay directory API
 
