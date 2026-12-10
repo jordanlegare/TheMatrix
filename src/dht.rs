@@ -4219,6 +4219,16 @@ async fn run_node(
                         let _ = completed.send(Ok(cancelled));
                     }
                     Command::RefreshRoomSeedInventory => {
+                        // An automatic probe may have started as soon as the
+                        // connection came up, before a newly registered seed was
+                        // available. Explicit refresh must supersede that stale
+                        // request instead of being discarded by the in-flight
+                        // de-duplication guard in request_room_seed_inventory.
+                        supersede_room_seed_inventory_requests(
+                            &active_room_peer_ids,
+                            &mut pending_seed_inventory_requests,
+                            &mut refreshing_seed_inventory_peers,
+                        );
                         schedule_room_seed_inventory_refresh(
                             &mut swarm,
                             &active_room_peer_ids,
@@ -7474,30 +7484,34 @@ async fn run_node(
                         }
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(request_response::Event::OutboundFailure { peer, request_id, error, .. })) => {
-                        pending_seed_inventory_requests.remove(&request_id);
-                        refreshing_seed_inventory_peers.remove(&peer);
-                        let was_probe = inventory_probe_peer_ids.remove(&peer);
-                        room_seed_inventory_by_peer.remove(&peer);
-                        if was_probe && !should_keep_inventory_probe_connection(matrix.is_some()) {
-                            let _ = swarm.disconnect_peer_id(peer);
+                        // A manually superseded request can still fail later. Do
+                        // not let that stale failure clear the state or inventory
+                        // belonging to the newer request for the same peer.
+                        if pending_seed_inventory_requests.remove(&request_id).is_some() {
+                            refreshing_seed_inventory_peers.remove(&peer);
+                            let was_probe = inventory_probe_peer_ids.remove(&peer);
+                            room_seed_inventory_by_peer.remove(&peer);
+                            if was_probe && !should_keep_inventory_probe_connection(matrix.is_some()) {
+                                let _ = swarm.disconnect_peer_id(peer);
+                            }
+                            publish_room_seed_inventory(
+                                &room_seed_inventory_tx,
+                                &room_seed_inventory_by_peer,
+                                &active_room_peer_ids,
+                            );
+                            tracing::debug!(%peer, %error, "room seed inventory request failed");
+                            drive_room_seed_inventory_queue(
+                                &mut swarm,
+                                &active_room_peer_ids,
+                                &bootstrap_addresses,
+                                &mut RoomSeedInventoryProbeQueue {
+                                    queue: &mut queued_seed_inventory_peers,
+                                    queued: &mut queued_seed_inventory_peer_ids,
+                                    probing: &mut inventory_probe_peer_ids,
+                                    dialing: &mut dialing_peer_ids,
+                                },
+                            );
                         }
-                        publish_room_seed_inventory(
-                            &room_seed_inventory_tx,
-                            &room_seed_inventory_by_peer,
-                            &active_room_peer_ids,
-                        );
-                        tracing::debug!(%peer, %error, "room seed inventory request failed");
-                        drive_room_seed_inventory_queue(
-                            &mut swarm,
-                            &active_room_peer_ids,
-                            &bootstrap_addresses,
-                            &mut RoomSeedInventoryProbeQueue {
-                                queue: &mut queued_seed_inventory_peers,
-                                queued: &mut queued_seed_inventory_peer_ids,
-                                probing: &mut inventory_probe_peer_ids,
-                                dialing: &mut dialing_peer_ids,
-                            },
-                        );
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(_)) => {}
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::FileTransfer(request_response::Event::Message { peer, connection_id, message })) => {
@@ -9655,6 +9669,19 @@ fn request_room_seed_inventory(
         SeedInventoryRequest { cursor: 0 },
     );
     pending.insert(request_id, (peer_id, 0));
+}
+
+/// Forget older inventory requests for peers in the selected room before
+/// an explicit refresh. The underlying streams may still complete, but their
+/// request IDs are no longer tracked, so stale replies cannot win over a fresh
+/// catalogue. Clearing disconnected peers also makes them eligible for re-dial.
+fn supersede_room_seed_inventory_requests<K: Eq + std::hash::Hash>(
+    room_peer_ids: &HashSet<libp2p::PeerId>,
+    pending: &mut HashMap<K, (libp2p::PeerId, u32)>,
+    refreshing: &mut HashSet<libp2p::PeerId>,
+) {
+    pending.retain(|_, (peer, _)| !room_peer_ids.contains(peer));
+    refreshing.retain(|peer| !room_peer_ids.contains(peer));
 }
 
 struct RoomSeedInventoryProbeQueue<'a> {
@@ -12364,6 +12391,29 @@ mod tests {
             identified_peer_is_relay_candidate(&hop, false, true),
             "operator-added bootstrap relays remain eligible without a room capability"
         );
+    }
+
+    #[test]
+    fn explicit_inventory_refresh_supersedes_only_selected_room_requests() {
+        let first = libp2p::PeerId::random();
+        let second = libp2p::PeerId::random();
+        let other_room_peer = libp2p::PeerId::random();
+        let mut pending = HashMap::from([
+            (1_u64, (first, 0_u32)),
+            (2_u64, (first, 64_u32)),
+            (3_u64, (second, 0_u32)),
+            (4_u64, (other_room_peer, 0_u32)),
+        ]);
+        let mut refreshing = HashSet::from([first, second, other_room_peer]);
+
+        supersede_room_seed_inventory_requests(
+            &HashSet::from([first, second]),
+            &mut pending,
+            &mut refreshing,
+        );
+
+        assert_eq!(pending, HashMap::from([(4_u64, (other_room_peer, 0_u32))]));
+        assert_eq!(refreshing, HashSet::from([other_room_peer]));
     }
 
     #[test]

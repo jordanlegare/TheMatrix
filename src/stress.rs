@@ -563,22 +563,36 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
 
         let provider_id = nodes[0].handle.local_peer_id().to_owned();
         let consumers = (1..=settings.transfer_clients).collect::<Vec<_>>();
-        for index in &consumers {
-            nodes[*index].handle.refresh_room_seed_inventory().await
-                .with_context(|| format!("request live seed inventory from connected room peers on node {index}"))?;
-        }
-        timeout(Duration::from_secs(30), async {
-            loop {
-                let inventory_ready = consumers.iter().all(|index| {
-                    nodes[*index].handle.room_seed_inventory().iter().any(|entry| {
-                        entry.offer.sha256 == offer.sha256
-                            && entry.provider_peer_ids.iter().any(|peer| peer == &provider_id)
-                    })
-                });
-                if inventory_ready { return; }
-                sleep(Duration::from_millis(250)).await;
+        let inventory_deadline = Instant::now() + Duration::from_secs(60);
+        let mut next_inventory_refresh = Instant::now();
+        loop {
+            let missing_consumers = consumers.iter().copied().filter(|index| {
+                !nodes[*index].handle.room_seed_inventory().iter().any(|entry| {
+                    entry.offer.sha256 == offer.sha256
+                        && entry.provider_peer_ids.iter().any(|peer| peer == &provider_id)
+                })
+            }).collect::<Vec<_>>();
+            if missing_consumers.is_empty() {
+                break;
             }
-        }).await.context("live peers did not enumerate the actual libp2p seed inventory")?;
+            if Instant::now() >= inventory_deadline {
+                bail!(
+                    "live peers did not enumerate the actual libp2p seed inventory within 60 seconds; consumers still missing provider {provider_id}: {missing_consumers:?}"
+                );
+            }
+            // Connections start their own inventory probe. That first probe may
+            // have been sent before the new seed was registered, so explicitly
+            // refresh missing consumers until they report the live libp2p offer.
+            // Each explicit refresh supersedes any older in-flight empty result.
+            if Instant::now() >= next_inventory_refresh {
+                for index in &missing_consumers {
+                    nodes[*index].handle.refresh_room_seed_inventory().await
+                        .with_context(|| format!("refresh live seed inventory on consumer node {index}"))?;
+                }
+                next_inventory_refresh = Instant::now() + Duration::from_secs(15);
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
         let download_started = Instant::now();
         for index in &consumers {
             nodes[*index].handle.download_offer_from_room_peers(
