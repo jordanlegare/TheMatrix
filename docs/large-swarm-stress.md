@@ -80,7 +80,7 @@ The live scenarios exercise these supported operations:
 
 The soak no longer sends an explicit inventory-refresh command to every worker on every sample. Initial discovery and restart recovery may still refresh missing inventories. During the soak, each DHT worker's own configured inventory timer drives normal refresh.
 
-The repeated transfer cycle deliberately uses a fresh transfer ID each time. Its first run cancels one consumer's transfer and then retries it manually. Every successful consumer must auto-seed the completed file before the harness stops that seed. This checks lifecycle cleanup that a one-transfer-only smoke test would miss.
+The repeated transfer cycle deliberately uses a fresh transfer ID each time. Its first run waits until one consumer has received at least one verified chunk while additional file requests remain in flight; it then cancels and retries that same transfer ID. This avoids treating the UI's initial `Transferring` status (published when requests are queued) as evidence that data has arrived. The test waits for the cancellation marker to clear into a new active/queued state, and reports each consumer's phase, verified byte count, provider rows, source connectivity, active download/request/query/queue counts and worker error if the 300-second completion deadline expires. It then checks that completed-transfer provider metadata is removed, every consumer automatically becomes a seed, and StopSeeding removes temporary provider snapshots without deleting user files.
 
 ### Relay-specific interpretation
 
