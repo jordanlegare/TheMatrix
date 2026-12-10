@@ -846,6 +846,11 @@ enum Command {
     SetPeerBlocked { peer_id: String, blocked: bool, completed: oneshot::Sender<Result<()>> },
     #[cfg(feature = "swarm-stress")]
     StressDisconnectPeer { peer_id: String, completed: oneshot::Sender<Result<()>> },
+    #[cfg(feature = "swarm-stress")]
+    StressPeerTrustLevel {
+        peer_id: String,
+        completed: oneshot::Sender<Result<Option<crate::peer_manager::TrustLevel>>>,
+    },
     RequestMatrixFallback { offer: FileOffer },
     MatrixTransferUpdate(transfer::TransferProgress),
     FallbackRequested { transfer_id: String, sender: String, room_id: String },
@@ -1041,6 +1046,20 @@ impl DhtHandle {
         self.commands.send(Command::StressDisconnectPeer { peer_id, completed }).await
             .context("DHT worker is not running while forcing a stress connection transition")?;
         result.await.context("DHT worker stopped before confirming the stress disconnect")?
+    }
+
+    /// Inspect a peer's local trust level for room-withdrawal regression tests.
+    /// This is deliberately stress-only; production admission and trust policy
+    /// remain owned by the DHT worker.
+    #[cfg(feature = "swarm-stress")]
+    pub async fn stress_peer_trust_level(
+        &self,
+        peer_id: String,
+    ) -> Result<Option<crate::peer_manager::TrustLevel>> {
+        let (completed, result) = oneshot::channel();
+        self.commands.send(Command::StressPeerTrustLevel { peer_id, completed }).await
+            .context("DHT worker is not running while inspecting stress peer trust")?;
+        result.await.context("DHT worker stopped before reporting stress peer trust")?
     }
 
     pub async fn attach_matrix(&self, matrix: MatrixController) -> Result<()> {
@@ -6144,6 +6163,18 @@ async fn run_node(
                             swarm.disconnect_peer_id(peer_id);
                             Ok(())
                         }.await;
+                        let _ = completed.send(result);
+                    }
+                    #[cfg(feature = "swarm-stress")]
+                    Command::StressPeerTrustLevel { peer_id, completed } => {
+                        let result: Result<Option<crate::peer_manager::TrustLevel>> = (|| {
+                            let peer_id = peer_id.parse::<libp2p::PeerId>()
+                                .context("invalid Peer ID in stress trust-inspection command")?;
+                            let peer_id = peer_id.to_string();
+                            Ok(peer_directory.records()
+                                .find(|record| record.peer_id == peer_id)
+                                .map(|record| record.trust))
+                        })();
                         let _ = completed.send(result);
                     }
                     Command::DetachMatrix { completed } => {
