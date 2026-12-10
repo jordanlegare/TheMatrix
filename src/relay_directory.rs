@@ -7,12 +7,14 @@
 use std::{
     collections::HashMap,
     future::Future,
+    path::Path,
     io,
     pin::Pin,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use futures::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use anyhow::{Context, Result};
 use libp2p::{PeerId, StreamProtocol, request_response};
 use serde::{Deserialize, Serialize};
 
@@ -177,6 +179,7 @@ pub struct RelayDirectoryTombstone {
     pub peer_id: String,
     pub matrix_user_id: String,
     pub issued_at: u64,
+    pub expires_at: u64,
     pub sequence: u64,
     pub signed_announcement: String,
 }
@@ -254,6 +257,7 @@ pub fn snapshot_for_room_with_tombstones(
 
     let mut tombstones = tombstones.iter()
         .filter(|tombstone| tombstone.room_id == room_id
+            && tombstone.expires_at > now
             && tombstone.signed_announcement.len() <= MAX_SIGNED_ANNOUNCEMENT_BYTES)
         .cloned()
         .collect::<Vec<_>>();
@@ -514,6 +518,45 @@ pub fn handle_http_request(
         return error_response(405, "only GET and POST are supported");
     }
     error_response(404, "unknown relay-directory endpoint")
+}
+
+/// Load durable signed withdrawal tombstones for the current node.
+pub async fn load_tombstones(path: &Path) -> Result<HashMap<String, RelayDirectoryTombstone>> {
+    match tokio::fs::read(path).await {
+        Ok(bytes) => {
+            let records: Vec<RelayDirectoryTombstone> = serde_json::from_slice(&bytes)
+                .with_context(|| format!("decode relay-directory tombstones at {}", path.display()))?;
+            Ok(records.into_iter().map(|record| (record.peer_id.clone(), record)).collect())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+        Err(error) => Err(error).with_context(|| format!("read relay-directory tombstones at {}", path.display())),
+    }
+}
+
+/// Persist bounded tombstones atomically. Only signed origin withdrawals are
+/// stored; local Matrix membership revocations are enforced independently.
+pub async fn save_tombstones(path: &Path, records: &HashMap<String, RelayDirectoryTombstone>) -> Result<()> {
+    let mut values = records.values().cloned().collect::<Vec<_>>();
+    values.sort_by(|left, right| left.peer_id.cmp(&right.peer_id));
+    if values.len() > MAX_DIRECTORY_RECORDS {
+        values.drain(..values.len() - MAX_DIRECTORY_RECORDS);
+    }
+    let bytes = serde_json::to_vec(&values).context("serialize relay-directory tombstones")?;
+    let temporary = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(&temporary).await
+        .with_context(|| format!("create relay-directory tombstone journal {}", temporary.display()))?;
+    use tokio::io::AsyncWriteExt;
+    if let Err(error) = async { file.write_all(&bytes).await?; file.sync_all().await }.await {
+        drop(file);
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(error).context("write relay-directory tombstone journal");
+    }
+    drop(file);
+    if let Err(error) = tokio::fs::rename(&temporary, path).await {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(error).with_context(|| format!("install relay-directory tombstones at {}", path.display()));
+    }
+    Ok(())
 }
 
 fn unix_time_secs() -> u64 {
