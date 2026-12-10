@@ -1280,10 +1280,42 @@ fn write_soak_event_row(
     Ok(())
 }
 
+/// Build a complete, origin-signed room view for a selected set of stress peers.
+/// Address overrides let a scenario force one peer through a specific relay route
+/// without changing the production room-announcement or admission code.
+async fn signed_stress_room_snapshot(
+    nodes: &[StressNode],
+    peer_indexes: impl IntoIterator<Item = usize>,
+    address_overrides: &HashMap<usize, Vec<String>>,
+) -> Result<Vec<VerifiedAnnouncement>> {
+    let mut peer_indexes = peer_indexes.into_iter().collect::<Vec<_>>();
+    peer_indexes.sort_unstable();
+    peer_indexes.dedup();
+
+    let mut snapshot = Vec::with_capacity(peer_indexes.len());
+    for peer_index in peer_indexes {
+        let peer = nodes.get(peer_index)
+            .with_context(|| format!("stress room snapshot references missing peer {peer_index}"))?;
+        let addresses = address_overrides.get(&peer_index).cloned()
+            .unwrap_or_else(|| vec![peer.address.clone()]);
+        if addresses.is_empty() {
+            bail!("stress room snapshot for peer {peer_index} has no dial addresses");
+        }
+        let user_id = format!("@thematrix-stress-{}:example.org", peer.index);
+        snapshot.push(dht::stress_create_signed_room_announcement(
+            &peer.data_dir,
+            &user_id,
+            addresses,
+            peer.relay_server,
+        ).await.with_context(|| format!("sign stress room announcement for peer {peer_index}"))?);
+    }
+    Ok(snapshot)
+}
+
 /// Verify that a client can actually be reached through a relay circuit,
-/// not merely that a reservation was accepted. The receiver's direct connection
-/// is deliberately closed after its room record is replaced by a circuit-only
-/// signed address; the receiver must then reconnect with is_relayed=true.
+/// not merely that a reservation was accepted. All three participants must
+/// authorize one another: both circuit endpoints must be room members at the
+/// relay, and the receiver must authorize the relay as a transport hop.
 async fn run_forced_relay_circuit(
     nodes: &mut [StressNode],
     graph: &[HashSet<usize>],
@@ -1343,41 +1375,148 @@ async fn run_forced_relay_circuit(
         .find(|peer| *peer != upstream_relay_index)
         .context("selected relay client has no distinct receiver peer")?;
 
-    let mut snapshot = Vec::with_capacity(graph[receiver_index].len());
-    for peer in graph[receiver_index].iter().copied() {
-        let addresses = if peer == client_index {
-            vec![circuit_address.clone()]
-        } else {
-            vec![nodes[peer].address.clone()]
-        };
-        let user_id = format!("@thematrix-stress-{}:example.org", nodes[peer].index);
-        snapshot.push(dht::stress_create_signed_room_announcement(
-            &nodes[peer].data_dir,
-            &user_id,
-            addresses,
-            nodes[peer].relay_server,
-        ).await.context("sign relay-only room announcement for receiver")?);
-    }
-    nodes[receiver_index].handle.stress_apply_room_snapshot(
-        STRESS_ROOM_ID.to_owned(),
-        snapshot,
-    ).await.context("replace direct peer address with signed relay-only route")?;
-    nodes[receiver_index].handle.stress_disconnect_peer(client_peer_id.clone()).await
-        .context("close direct connection before relay-only redial")?;
+    let relay_peer_id = nodes[upstream_relay_index].handle.local_peer_id().to_owned();
+    let receiver_peer_id = nodes[receiver_index].handle.local_peer_id().to_owned();
+    let mut receiver_circuit_address: libp2p::Multiaddr = nodes[upstream_relay_index].address
+        .parse().context("parse selected relay server's direct stress address")?;
+    receiver_circuit_address.push(libp2p::multiaddr::Protocol::P2pCircuit);
+    receiver_circuit_address.push(libp2p::multiaddr::Protocol::P2p(
+        receiver_peer_id.parse().context("parse receiver Peer ID for its circuit route")?,
+    ));
 
-    timeout(Duration::from_secs(90), async {
+    // The normal stress overlay intentionally gives each worker only its
+    // sparse neighbors, while the production room policy requires the relay
+    // server to recognize BOTH circuit endpoints as members of the same room.
+    // Temporarily add only the missing route participants to these three
+    // signed room views. This mirrors the full membership snapshot a real
+    // Matrix room delivers without making the entire stress graph all-to-all.
+    let relay_members = graph[upstream_relay_index].iter().copied()
+        .chain(std::iter::once(receiver_index));
+    let receiver_members = graph[receiver_index].iter().copied()
+        .chain(std::iter::once(upstream_relay_index));
+    let client_members = graph[client_index].iter().copied()
+        .chain(std::iter::once(upstream_relay_index));
+
+    let receiver_overrides = HashMap::from([
+        (client_index, vec![circuit_address.clone()]),
+    ]);
+    let client_overrides = HashMap::from([
+        (receiver_index, vec![receiver_circuit_address.to_string()]),
+    ]);
+    let no_address_overrides = HashMap::new();
+    let relay_snapshot = signed_stress_room_snapshot(
+        nodes, relay_members, &no_address_overrides,
+    ).await.context("build relay server's temporary signed room authorization view")?;
+    let receiver_snapshot = signed_stress_room_snapshot(
+        nodes, receiver_members, &receiver_overrides,
+    ).await.context("build receiver's temporary circuit-only signed room view")?;
+    let client_snapshot = signed_stress_room_snapshot(
+        nodes, client_members, &client_overrides,
+    ).await.context("build client's reciprocal circuit-only signed room view")?;
+
+    let (relay_applied, receiver_applied, client_applied) = tokio::join!(
+        nodes[upstream_relay_index].handle.stress_apply_room_snapshot(
+            STRESS_ROOM_ID.to_owned(), relay_snapshot,
+        ),
+        nodes[receiver_index].handle.stress_apply_room_snapshot(
+            STRESS_ROOM_ID.to_owned(), receiver_snapshot,
+        ),
+        nodes[client_index].handle.stress_apply_room_snapshot(
+            STRESS_ROOM_ID.to_owned(), client_snapshot,
+        ),
+    );
+    relay_applied.context("apply temporary room authorization at relay server")?;
+    receiver_applied.context("apply receiver's relay-hop and circuit-only peer routes")?;
+    client_applied.context("apply client's reciprocal circuit-only receiver route")?;
+
+    // Fail fast with the exact missing authorization rather than waiting for
+    // a circuit dial that the room-membership gate will correctly reject.
+    for (owner_index, member_index, relationship) in [
+        (upstream_relay_index, client_index, "relay -> client endpoint"),
+        (upstream_relay_index, receiver_index, "relay -> receiver endpoint"),
+        (receiver_index, upstream_relay_index, "receiver -> relay hop"),
+        (receiver_index, client_index, "receiver -> client endpoint"),
+        (client_index, upstream_relay_index, "client -> relay hop"),
+        (client_index, receiver_index, "client -> receiver endpoint"),
+    ] {
+        let trust = nodes[owner_index].handle
+            .stress_peer_trust_level(nodes[member_index].handle.local_peer_id().to_owned())
+            .await
+            .with_context(|| format!("inspect signed room trust for {relationship}"))?;
+        if trust != Some(crate::peer_manager::TrustLevel::RoomTrusted) {
+            bail!(
+                "forced relay precondition failed: {relationship} is not room-authorized (observed trust {trust:?}); participants client={client_index}, relay={upstream_relay_index}, receiver={receiver_index}"
+            );
+        }
+    }
+
+    // Wait until both endpoints and the relay have the required direct
+    // control-plane links before forcing the data path through the circuit.
+    timeout(Duration::from_secs(30), async {
         loop {
-            let relayed = nodes[receiver_index].handle.peer_connection_details()
-                .get(&client_peer_id).is_some_and(|(is_relayed, _)| *is_relayed);
-            if relayed { return Ok(()); }
-            if let Some(error) = nodes[receiver_index].handle.worker_error() {
-                bail!("relay receiver worker stopped during circuit reconnection: {error}");
+            let client_links = nodes[client_index].handle.connected_peer_ids();
+            let relay_links = nodes[upstream_relay_index].handle.connected_peer_ids();
+            let receiver_links = nodes[receiver_index].handle.connected_peer_ids();
+            if client_links.contains(&relay_peer_id)
+                && client_links.contains(&receiver_peer_id)
+                && relay_links.contains(&client_peer_id)
+                && relay_links.contains(&receiver_peer_id)
+                && receiver_links.contains(&client_peer_id)
+                && receiver_links.contains(&relay_peer_id)
+            {
+                return Ok(());
             }
-            sleep(Duration::from_millis(200)).await;
+            for index in [client_index, upstream_relay_index, receiver_index] {
+                if let Some(error) = nodes[index].handle.worker_error() {
+                    bail!("relay fixture worker {index} stopped before circuit setup: {error}");
+                }
+            }
+            sleep(Duration::from_millis(100)).await;
         }
     }).await.context(
-        "receiver failed to reconnect through the circuit-only address; inspect relay reservation, address reconciliation, circuit admission, and endpoint route classification"
+        "relay fixture did not establish its authorized client/relay/receiver control-plane links"
     )??;
+
+    // Both endpoint room records now point at circuit-only routes. This prevents
+    // the client from winning a race by re-dialing the receiver over its old
+    // direct address after the receiver closes the existing direct connection.
+    nodes[receiver_index].handle.stress_disconnect_peer(client_peer_id.clone()).await
+        .context("close direct endpoint connection before relay-only redial")?;
+
+    let reconnect = timeout(Duration::from_secs(90), async {
+        loop {
+            let receiver_relayed = nodes[receiver_index].handle.peer_connection_details()
+                .get(&client_peer_id).is_some_and(|(is_relayed, _)| *is_relayed);
+            let client_relayed = nodes[client_index].handle.peer_connection_details()
+                .get(&receiver_peer_id).is_some_and(|(is_relayed, _)| *is_relayed);
+            if receiver_relayed && client_relayed { return Ok(()); }
+            for index in [client_index, upstream_relay_index, receiver_index] {
+                if let Some(error) = nodes[index].handle.worker_error() {
+                    bail!("relay path worker {index} stopped during circuit reconnection: {error}");
+                }
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    }).await;
+    if reconnect.is_err() {
+        let receiver_links = nodes[receiver_index].handle.connected_peer_ids()
+            .into_iter().collect::<Vec<_>>();
+        let client_links = nodes[client_index].handle.connected_peer_ids()
+            .into_iter().collect::<Vec<_>>();
+        let relay_links = nodes[upstream_relay_index].handle.connected_peer_ids()
+            .into_iter().collect::<Vec<_>>();
+        let relay_counts = nodes[upstream_relay_index].handle.stress_resource_counts();
+        let receiver_route = nodes[receiver_index].handle.peer_connection_details()
+            .get(&client_peer_id).copied();
+        let client_route = nodes[client_index].handle.peer_connection_details()
+            .get(&receiver_peer_id).copied();
+        bail!(
+            "receiver failed to reconnect through the circuit-only address within 90s; client node={client_index} ({client_peer_id}) route={client_route:?}, relay node={upstream_relay_index} ({relay_peer_id}) links={relay_links:?} accepted_reservations={} active_circuits={}, receiver node={receiver_index} ({receiver_peer_id}) route={receiver_route:?} links={receiver_links:?}, client links={client_links:?}; inspect receiver's relay-hop authorization, relay server admission, and circuit request events",
+            relay_counts.private_worker_state.accepted_client_relay_reservations,
+            relay_counts.relay_server_circuits,
+        );
+    }
+    reconnect.context("forced relay circuit reconnection timed out")??;
 
     timeout(Duration::from_secs(30), async {
         loop {
@@ -1386,7 +1525,7 @@ async fn run_forced_relay_circuit(
             sleep(Duration::from_millis(100)).await;
         }
     }).await.context(
-        "upstream relay server did not observe a live circuit after receiver reconnection"
+        "upstream relay server did not observe a live circuit after both endpoints reported relayed routes"
     )?;
 
     let circuits = nodes[upstream_relay_index].handle.stress_resource_counts().relay_server_circuits;
@@ -1396,7 +1535,7 @@ async fn run_forced_relay_circuit(
         .context("direct sparse overlay did not recover after relay-circuit scenario")?;
 
     Ok(format!(
-        "PASS: client {client_index} was re-dialed by peer {receiver_index} through relay {upstream_relay_index}; server observed {circuits} active circuit(s)"
+        "PASS: client {client_index} and receiver {receiver_index} reconnected through relay {upstream_relay_index}; both endpoints report relayed routes and server observed {circuits} active circuit(s); temporary room authorization restored to sparse membership"
     ))
 }
 
