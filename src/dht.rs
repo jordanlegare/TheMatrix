@@ -8188,7 +8188,14 @@ async fn run_node(
                             &peer,
                             Instant::now(),
                         );
-                        if pending_seed_inventory_reciprocals.remove(&request_id) == Some(peer) {
+                        if pending_seed_inventory_reciprocals.remove(&request_id) == Some(peer)
+                            && peer_has_current_room_authorization(
+                                &peer,
+                                &active_room_peer_ids,
+                                &peer_directory,
+                                matrix.is_none(),
+                            )
+                        {
                             tracing::debug!(%peer, ?request_id, "starting reciprocal room seed inventory request after the inbound response was flushed");
                             request_room_seed_inventory(
                                 &mut swarm,
@@ -8981,9 +8988,11 @@ async fn run_node(
                                     }
                                 };
                                 let response_offer_count = response.offers.len();
-                                let should_start_reciprocal = response.error.is_none()
-                                    && response.next_cursor.is_none()
-                                    && !should_initiate_room_seed_inventory(swarm.local_peer_id(), &peer);
+                                let should_start_reciprocal = should_start_reciprocal_room_seed_inventory(
+                                    swarm.local_peer_id(),
+                                    &peer,
+                                    &response,
+                                );
                                 match swarm.behaviour_mut().seed_inventory.send_response(channel, response) {
                                     Ok(()) => {
                                         if should_start_reciprocal {
@@ -11338,6 +11347,16 @@ fn should_initiate_room_seed_inventory(
     // The higher ID opens the first stream; the other endpoint sends its request
     // only after its response to that first request has been flushed.
     local_peer_id.to_bytes() > remote_peer_id.to_bytes()
+}
+
+fn should_start_reciprocal_room_seed_inventory(
+    local_peer_id: &libp2p::PeerId,
+    remote_peer_id: &libp2p::PeerId,
+    response: &SeedInventoryResponse,
+) -> bool {
+    response.error.is_none()
+        && response.next_cursor.is_none()
+        && !should_initiate_room_seed_inventory(local_peer_id, remote_peer_id)
 }
 
 fn request_room_seed_inventory(
@@ -14495,5 +14514,38 @@ mod room_seed_inventory_handshake_tests {
 
         assert!(should_initiate_room_seed_inventory(&initiator, &responder));
         assert!(!should_initiate_room_seed_inventory(&responder, &initiator));
+
+        let final_page = SeedInventoryResponse {
+            offers: Vec::new(),
+            next_cursor: None,
+            error: None,
+        };
+        assert!(should_start_reciprocal_room_seed_inventory(
+            &responder,
+            &initiator,
+            &final_page,
+        ));
+
+        let next_page = SeedInventoryResponse {
+            offers: Vec::new(),
+            next_cursor: Some(64),
+            error: None,
+        };
+        assert!(!should_start_reciprocal_room_seed_inventory(
+            &responder,
+            &initiator,
+            &next_page,
+        ), "do not start the reverse exchange before pagination completes");
+
+        let denied = SeedInventoryResponse {
+            offers: Vec::new(),
+            next_cursor: None,
+            error: Some("not authorized".to_owned()),
+        };
+        assert!(!should_start_reciprocal_room_seed_inventory(
+            &responder,
+            &initiator,
+            &denied,
+        ), "an authorization error must not trigger reciprocal traffic");
     }
 }
