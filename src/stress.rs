@@ -848,7 +848,7 @@ async fn run_live_soak(
     }
     writeln!(
         csv,
-        "{},{},complete,{},{},{},{:.3},,,,,,,,,,,",
+        "{},{},complete,{},{},{},{:.3},,,,,,,,,,",
         sample,
         started.elapsed().as_secs(),
         nodes.len(),
