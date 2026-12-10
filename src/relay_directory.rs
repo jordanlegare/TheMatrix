@@ -226,17 +226,6 @@ struct RelayHealth {
     expires_at: u64,
 }
 
-/// Build a room-scoped directory from announcements that this node has already
-/// verified against Matrix. Withdrawals, expired records, records without relay
-/// opt-in, and old cached entries without the original signature are not gossiped.
-pub fn snapshot_for_room(
-    room_id: &str,
-    announcements: &HashMap<PeerId, VerifiedAnnouncement>,
-    now: u64,
-) -> RelayDirectorySnapshot {
-    snapshot_for_room_with_tombstones(room_id, announcements, &[], now)
-}
-
 pub fn snapshot_for_room_with_tombstones(
     room_id: &str,
     announcements: &HashMap<PeerId, VerifiedAnnouncement>,
@@ -471,7 +460,7 @@ pub fn handle_http_request(
         Ok(request) => request,
         Err(error) => return error_response(400, &error.to_string()),
     };
-    let Some(mut snapshot) = snapshot else {
+    let Some(snapshot) = snapshot else {
         return error_response(503, "no selected room is available for relay discovery");
     };
     if let Some(expected_snapshot) = query_string(&request.path, "snapshot_id")
