@@ -1403,8 +1403,9 @@ async fn run_forced_relay_circuit(
     let client_overrides = HashMap::from([
         (receiver_index, vec![receiver_circuit_address.to_string()]),
     ]);
+    let no_address_overrides = HashMap::new();
     let relay_snapshot = signed_stress_room_snapshot(
-        nodes, relay_members, &HashMap::new(),
+        nodes, relay_members, &no_address_overrides,
     ).await.context("build relay server's temporary signed room authorization view")?;
     let receiver_snapshot = signed_stress_room_snapshot(
         nodes, receiver_members, &receiver_overrides,
