@@ -59,7 +59,7 @@ The runner writes:
 - milestones.md: a final report combining virtual milestones, live encrypted transfer throughput, identity-preserving restart, and overnight soak results.
 - live-peer-*/: per-node data directories, persisted libp2p identities, downloaded test data, and provider snapshots.
 
-The live swarm is considered failed if a node's Peer ID changes after restart, the sparse overlay cannot be restored, encrypted transfer fails content verification, or a sample observes a peer with zero connected neighbors. A temporary reduction below the target graph degree is recorded for analysis; a zero-degree observation fails the run.
+The live swarm is considered failed if a node's Peer ID changes after restart, the sparse overlay cannot be restored, encrypted transfer fails content verification, or any peer remains at zero connected neighbors for three consecutive sample windows. A temporary reduction below the target graph degree is recorded for analysis; an isolated sample is tolerated so brief connection transitions do not fail an otherwise healthy run.
 
 Linux resource measurements come from /proc. RSS and high-water RSS describe the process hosting all live Swarms, not an isolated memory measurement per Swarm. Open FDs are process-wide. CPU ticks are raw user+system jiffies. Other operating systems report these /proc metrics as unavailable.
 
