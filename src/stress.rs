@@ -33,6 +33,7 @@ struct NodeSpec {
     port: u16,
     data_dir: PathBuf,
     downloads_dir: PathBuf,
+    transport: String,
 }
 
 #[derive(Clone)]
@@ -48,6 +49,7 @@ struct Settings {
     peers: usize,
     hours: u64,
     fanout: usize,
+    transport: String,
     transfer_clients: usize,
     file_mib: usize,
     transfer_interval: Duration,
@@ -62,6 +64,7 @@ impl Settings {
         let peers = number("THEMATRIX_STRESS_PEERS", 32usize)?;
         let hours = number("THEMATRIX_STRESS_HOURS", 8u64)?;
         let fanout = number("THEMATRIX_STRESS_FANOUT", 3usize)?;
+        let transport = env::var("THEMATRIX_STRESS_TRANSPORT").unwrap_or_else(|_| "tcp".to_owned());
         let transfer_clients = number("THEMATRIX_STRESS_TRANSFER_CLIENTS", 8usize)?;
         let file_mib = number("THEMATRIX_STRESS_FILE_MIB", 4usize)?;
         let transfer_interval = Duration::from_secs(
@@ -84,6 +87,9 @@ impl Settings {
         if fanout == 0 || fanout > 16 || fanout >= peers {
             bail!("THEMATRIX_STRESS_FANOUT must be between 1 and 16 and less than peer count");
         }
+        if !matches!(transport.as_str(), "tcp" | "quic") {
+            bail!("THEMATRIX_STRESS_TRANSPORT must be either tcp or quic");
+        }
         if transfer_clients == 0 || transfer_clients >= peers {
             bail!("THEMATRIX_STRESS_TRANSFER_CLIENTS must be between 1 and peer count - 1");
         }
@@ -94,7 +100,7 @@ impl Settings {
             bail!("THEMATRIX_STRESS_DIRECTORY_RECORDS must be between 1 and {}", relay_directory::MAX_DIRECTORY_RECORDS);
         }
         Ok(Self {
-            peers, hours, fanout, transfer_clients, file_mib, transfer_interval,
+            peers, hours, fanout, transport, transfer_clients, file_mib, transfer_interval,
             restart_interval, directory_records, root, output,
         })
     }
@@ -123,7 +129,11 @@ async fn start_node(spec: NodeSpec) -> Result<StressNode> {
         false,
     ).await.with_context(|| format!("start stress swarm node {}", spec.index))?;
     let peer_id = handle.local_peer_id().to_owned();
-    let address = format!("/ip4/127.0.0.1/tcp/{}/p2p/{peer_id}", spec.port);
+    let address = if spec.transport == "quic" {
+        format!("/ip4/127.0.0.1/udp/{}/quic-v1/p2p/{peer_id}", spec.port)
+    } else {
+        format!("/ip4/127.0.0.1/tcp/{}/p2p/{peer_id}", spec.port)
+    };
     Ok(StressNode { index: spec.index, port: spec.port, address, data_dir: spec.data_dir, handle })
 }
 
@@ -345,6 +355,7 @@ pub async fn run() -> Result<()> {
             port,
             data_dir: settings.root.join(format!("peer-{index:04}/data")),
             downloads_dir: settings.root.join(format!("peer-{index:04}/downloads")),
+            transport: settings.transport.clone(),
         })
     }).collect::<Result<Vec<_>>>()?;
     let starts = specs.into_iter().map(start_node).collect::<Vec<_>>();
@@ -422,6 +433,7 @@ pub async fn run() -> Result<()> {
                     port: nodes[index].port,
                     data_dir: nodes[index].data_dir.clone(),
                     downloads_dir: settings.root.join(format!("peer-{index:04}/downloads")),
+                    transport: settings.transport.clone(),
                 };
                 let replacement = start_node(spec).await?;
                 nodes[index] = replacement;
