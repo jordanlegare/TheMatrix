@@ -548,6 +548,22 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
 
         let provider_id = nodes[0].handle.local_peer_id().to_owned();
         let consumers = (1..=settings.transfer_clients).collect::<Vec<_>>();
+        for index in &consumers {
+            nodes[*index].handle.refresh_room_seed_inventory().await
+                .with_context(|| format!("request live seed inventory from connected room peers on node {index}"))?;
+        }
+        timeout(Duration::from_secs(30), async {
+            loop {
+                let inventory_ready = consumers.iter().all(|index| {
+                    nodes[*index].handle.room_seed_inventory().iter().any(|entry| {
+                        entry.offer.sha256 == offer.sha256
+                            && entry.provider_peer_ids.iter().any(|peer| peer == &provider_id)
+                    })
+                });
+                if inventory_ready { return; }
+                sleep(Duration::from_millis(250)).await;
+            }
+        }).await.context("live peers did not enumerate the actual libp2p seed inventory")?;
         let download_started = Instant::now();
         for index in &consumers {
             nodes[*index].handle.download_offer_from_room_peers(
