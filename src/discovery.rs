@@ -178,6 +178,32 @@ pub fn create_announcement_with_pqc_and_relay_load(
     relay_load: Option<RelayLoad>,
     pqc_capability: Option<&str>,
 ) -> Result<String> {
+    create_announcement_with_pqc_and_relay_load_sequence(
+        identity,
+        matrix_user_id,
+        kind,
+        addresses,
+        relay_server_enabled,
+        relay_load,
+        pqc_capability,
+        unix_sequence()?,
+    )
+}
+
+/// Build a signed announcement with a caller-supplied durable per-origin
+/// sequence. Production uses the sequence journal beside the device identity;
+/// the convenience wrappers above use a high-resolution timestamp for tests
+/// and legacy callers that do not own a persistent application data directory.
+pub fn create_announcement_with_pqc_and_relay_load_sequence(
+    identity: &Keypair,
+    matrix_user_id: &str,
+    kind: &str,
+    addresses: Vec<String>,
+    relay_server_enabled: bool,
+    relay_load: Option<RelayLoad>,
+    pqc_capability: Option<&str>,
+    sequence: u64,
+) -> Result<String> {
     let now = unix_time()?;
     let public_key = identity.public();
     let peer_id = public_key.to_peer_id();
@@ -218,7 +244,7 @@ pub fn create_announcement_with_pqc_and_relay_load(
         capabilities,
         issued_at: now,
         expires_at: now.saturating_add(ANNOUNCEMENT_TTL_SECS),
-        sequence: unix_sequence()?,
+        sequence,
     };
     let bytes = serde_json::to_vec(&payload).context("could not serialize peer announcement")?;
     let signature = identity.sign(&bytes).context("could not sign peer announcement")?;
