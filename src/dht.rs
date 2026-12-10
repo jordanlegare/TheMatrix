@@ -4022,6 +4022,13 @@ async fn run_node(
                     let addresses = stress_forced_peer_dial_addresses.get(&peer_id)
                         .cloned()
                         .unwrap_or(addresses);
+                    // An empty stress pin means the peer must not initiate a
+                    // competing connection in this one-way circuit scenario.
+                    if stress_forced_peer_dial_addresses.contains_key(&peer_id)
+                        && addresses.is_empty()
+                    {
+                        continue;
+                    }
                     if peer_id == *swarm.local_peer_id()
                         || swarm.is_connected(&peer_id)
                         || dialing_peer_ids.contains(&peer_id)
