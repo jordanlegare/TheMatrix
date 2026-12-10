@@ -226,6 +226,17 @@ struct RelayHealth {
     expires_at: u64,
 }
 
+/// Build a room-scoped directory from verified announcements without tombstones.
+/// This compatibility helper is used by the focused relay-directory unit tests.
+#[cfg(test)]
+pub fn snapshot_for_room(
+    room_id: &str,
+    announcements: &HashMap<PeerId, VerifiedAnnouncement>,
+    now: u64,
+) -> RelayDirectorySnapshot {
+    snapshot_for_room_with_tombstones(room_id, announcements, &[], now)
+}
+
 pub fn snapshot_for_room_with_tombstones(
     room_id: &str,
     announcements: &HashMap<PeerId, VerifiedAnnouncement>,
