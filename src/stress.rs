@@ -488,6 +488,60 @@ async fn wait_for_overlay(nodes: &[StressNode], graph: &[HashSet<usize>]) -> Res
     Ok(())
 }
 
+/// Return only the peers with a direct edge to this peer in the sparse room
+/// overlay. Live room inventories are exchanged with authorized direct peers,
+/// not flooded through the whole connected component.
+fn sparse_room_neighbor_indexes(graph: &[HashSet<usize>], peer_index: usize) -> Vec<usize> {
+    let mut neighbors = graph.get(peer_index)
+        .map(|indexes| indexes.iter().copied().collect::<Vec<_>>())
+        .unwrap_or_default();
+    neighbors.sort_unstable();
+    neighbors
+}
+
+/// Wait for a restored local seed to be advertised by each direct room
+/// neighbor. Repeat explicit refreshes so transient request failures and stale
+/// in-flight probes cannot turn a healthy restored seed into a false failure.
+async fn wait_for_restored_seed_in_neighbor_inventories(
+    nodes: &[StressNode],
+    neighbor_indexes: &[usize],
+    transfer_id: &str,
+    provider_peer_id: &str,
+) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut next_refresh = Instant::now();
+
+    loop {
+        let missing_neighbors = neighbor_indexes.iter().copied().filter(|index| {
+            !nodes[*index].handle.room_seed_inventory().iter().any(|entry| {
+                entry.offer.transfer_id == transfer_id
+                    && entry.provider_peer_ids.iter().any(|peer| peer == provider_peer_id)
+            })
+        }).collect::<Vec<_>>();
+
+        if missing_neighbors.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "restored seed {transfer_id} from provider {provider_peer_id} was not visible to direct room neighbors; expected neighbors {neighbor_indexes:?}, still missing {missing_neighbors:?}"
+            );
+        }
+
+        if Instant::now() >= next_refresh {
+            for index in &missing_neighbors {
+                nodes[*index].handle.refresh_room_seed_inventory().await
+                    .with_context(|| format!(
+                        "refresh room seed inventory from direct neighbor {index} after provider restart"
+                    ))?;
+            }
+            next_refresh = Instant::now() + Duration::from_secs(15);
+        }
+
+        sleep(Duration::from_millis(250)).await;
+    }
+}
+
 fn build_offer(transfer_id: String, filename: String, bytes: &[u8]) -> Result<FileOffer> {
     let digest = hex::encode(Sha256::digest(bytes));
     let (key, nonce_prefix) = crypto::generate_transfer_material()?;
@@ -776,22 +830,21 @@ async fn run_live_soak(
                 if nodes[0].handle.local_peer_id() != expected_seed_peer_id {
                     bail!("original seeder changed Peer ID while restoring its durable seed");
                 }
-                for node in nodes.iter().skip(1) {
-                    node.handle.refresh_room_seed_inventory().await
-                        .context("refresh room inventory after original seeder restart")?;
+                let expected_neighbors = sparse_room_neighbor_indexes(graph, 0);
+                if expected_neighbors.is_empty() {
+                    bail!("restarted original seeder has no direct room neighbors in the configured sparse topology");
                 }
-                timeout(Duration::from_secs(30), async {
-                    loop {
-                        let visible_everywhere = nodes.iter().skip(1).all(|node| {
-                            node.handle.room_seed_inventory().iter().any(|entry| {
-                                entry.offer.transfer_id == expected_seed_transfer_id
-                                    && entry.provider_peer_ids.iter().any(|peer| peer == expected_seed_peer_id)
-                            })
-                        });
-                        if visible_everywhere { break; }
-                        sleep(Duration::from_millis(250)).await;
-                    }
-                }).await.context("restored seeder did not reappear in all neighboring live inventories")?;
+                wait_for_restored_seed_in_neighbor_inventories(
+                    nodes,
+                    &expected_neighbors,
+                    expected_seed_transfer_id,
+                    expected_seed_peer_id,
+                ).await.with_context(|| {
+                    format!(
+                        "restored seeder did not reappear in direct neighboring live inventories {:?}",
+                        expected_neighbors,
+                    )
+                })?;
             }
             restarts = restarts.saturating_add(1);
             next_restart_index = next_restart_index.saturating_add(1);
@@ -1004,4 +1057,25 @@ pub async fn run() -> Result<()> {
     println!("Final report written to {}", settings.report_output.display());
     println!("Milestone CSV written to {}", settings.csv_output.display());
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restored_seed_inventory_targets_only_direct_sparse_room_neighbors() {
+        let graph = build_sparse_topology(10, 3);
+        let neighbors = sparse_room_neighbor_indexes(&graph, 0);
+
+        assert_eq!(neighbors, vec![1, 2, 3, 7, 8, 9]);
+        for neighbor in &neighbors {
+            assert!(graph[*neighbor].contains(&0), "sparse graph must be symmetric");
+        }
+        for non_neighbor in [4, 5, 6] {
+            assert!(!graph[non_neighbor].contains(&0));
+            assert!(!neighbors.contains(&non_neighbor));
+        }
+    }
 }
