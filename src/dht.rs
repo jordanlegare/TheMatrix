@@ -481,6 +481,13 @@ fn record_relay_throughput(
     });
 }
 
+fn prune_relay_throughput_samples(
+    samples: &mut HashMap<libp2p::PeerId, RelayThroughputSample>,
+    active_relays: &HashMap<libp2p::PeerId, Multiaddr>,
+) {
+    samples.retain(|peer_id, _| active_relays.contains_key(peer_id));
+}
+
 /// Extract the relay server's Peer ID from a relayed circuit multiaddress.
 fn relay_peer_from_multiaddr(address: &Multiaddr) -> Option<libp2p::PeerId> {
     let mut last_peer = None;
@@ -3356,6 +3363,10 @@ async fn run_node(
                 let relay_slots = relay_client_reservation_limit()
                     .saturating_sub(relay_reservations.len());
                 relay_reservation_backoff.retain(|peer_id, _| relay_addresses.contains_key(peer_id));
+                // Throughput is only useful while a peer remains an eligible relay.
+                // Expired samples are ignored by scoring, but without pruning the
+                // keys themselves accumulate across room membership churn.
+                prune_relay_throughput_samples(&mut relay_throughput_by_peer, &relay_addresses);
                 let mut retry_peers: Vec<(libp2p::PeerId, Multiaddr)> = relay_addresses
                     .iter()
                     .filter(|(peer_id, _)| {
@@ -3476,6 +3487,7 @@ async fn run_node(
                         info!(%peer_id, "Matrix peer announcement lease expired; revoking peer route");
                         expired_peer_ids.push(peer_id);
                         active_room_peer_ids.remove(&peer_id);
+                        last_seed_inventory_refresh.remove(&peer_id);
                         room_seed_inventory_by_peer.remove(&peer_id);
                         refreshing_seed_inventory_peers.remove(&peer_id);
                         queued_seed_inventory_peers.retain(|peer| *peer != peer_id);
@@ -3534,6 +3546,7 @@ async fn run_node(
                 };
                 for peer_id in &expired_room_peers {
                     active_room_peer_ids.remove(peer_id);
+                    last_seed_inventory_refresh.remove(peer_id);
                     // Explicit bootstrap trust may keep a generic route alive,
                     // but it must never outlive the signed room capability.
                     if !peer_directory.is_trusted(&peer_id.to_string()) {
@@ -4306,6 +4319,7 @@ async fn run_node(
                                 .find(|(offer, _, _)| offer.transfer_id == transfer_id)
                                 .map(|(offer, _, _)| offer.clone());
                         }
+                        room_seed_providers_by_transfer.remove(&transfer_id);
                         pending_offer_queries.retain(|_, (offer, _, _)| offer.transfer_id != transfer_id);
                         pending_discovery_queries.retain(|_, (offer, _)| offer.transfer_id != transfer_id);
                         pending_room_offers.retain(|(offer, _, _)| offer.transfer_id != transfer_id);
@@ -4721,6 +4735,7 @@ async fn run_node(
                             || pending_offer_queries.values().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id)
                             || pending_room_offers.iter().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id)
                         {
+                            room_seed_providers_by_transfer.remove(&offer.transfer_id);
                             continue;
                         }
                         if active_download_slots_used(&downloads, &pending_offer_queries, &pending_room_offers)
@@ -4910,7 +4925,7 @@ async fn run_node(
                             provider_count: None,
                             sha256: None,
                         });
-                        if let Some((seed_room_id, room_providers)) = room_seed_providers_by_transfer.get(&offer.transfer_id)
+                        if let Some((seed_room_id, room_providers)) = room_seed_providers_by_transfer.remove(&offer.transfer_id)
                             && active_room_id.as_deref() == Some(seed_room_id.as_str())
                         {
                             let direct_providers = room_providers.iter().copied()
@@ -5086,6 +5101,7 @@ async fn run_node(
                                     // Explicit bootstraps still pass the local-trust
                                     // branch of peer_is_allowed_in_active_overlay.
                                     active_room_id = None;
+                                    last_seed_inventory_refresh.clear();
                                     active_room_peer_ids.clear();
                                     room_seed_inventory_by_peer.clear();
                                     refreshing_seed_inventory_peers.clear();
@@ -5367,6 +5383,7 @@ async fn run_node(
                                 connected_to_bootstrap =
                                     bootstrap_ids.iter().any(|known| swarm.is_connected(known));
                                 if room_changed {
+                                    last_seed_inventory_refresh.clear();
                                     room_seed_inventory_by_peer.clear();
                                     refreshing_seed_inventory_peers.clear();
                                     queued_seed_inventory_peers.clear();
@@ -5380,6 +5397,7 @@ async fn run_node(
                                     room_seed_inventory_by_peer.retain(|peer, _| active_room_peer_ids.contains(peer));
                                     refreshing_seed_inventory_peers.retain(|peer| active_room_peer_ids.contains(peer));
                                     pending_seed_inventory_requests.retain(|_, (peer, _)| active_room_peer_ids.contains(peer));
+                                    last_seed_inventory_refresh.retain(|peer, _| active_room_peer_ids.contains(peer));
                                 }
                                 publish_room_seed_inventory(
                                     &room_seed_inventory_tx,
@@ -5596,6 +5614,7 @@ async fn run_node(
                                             "received signed Matrix peer withdrawal"
                                         );
                                         active_room_peer_ids.remove(&peer_id);
+                                        last_seed_inventory_refresh.remove(&peer_id);
                                         room_seed_inventory_by_peer.remove(&peer_id);
                                         refreshing_seed_inventory_peers.remove(&peer_id);
                                         queued_seed_inventory_peers.retain(|peer| *peer != peer_id);
@@ -6233,6 +6252,10 @@ async fn run_node(
                     }
                     libp2p::swarm::SwarmEvent::OutgoingConnectionError { peer_id: Some(peer_id), error, .. } => {
                         dialing_peer_ids.remove(&peer_id);
+                        // A room transition can mark an in-flight probe as
+                        // intentionally completed before its dial fails. Consume
+                        // that marker here because no ConnectionClosed event follows.
+                        completed_inventory_probe_peer_ids.remove(&peer_id);
                         if inventory_probe_peer_ids.remove(&peer_id) {
                             refreshing_seed_inventory_peers.remove(&peer_id);
                             pending_seed_inventory_requests.retain(|_, (peer, _)| *peer != peer_id);
@@ -10282,6 +10305,32 @@ mod tests {
         record_relay_throughput(&mut samples, relay_peer, 4_000, Duration::from_secs(1), 500);
         assert_eq!(samples[&relay_peer].bytes_per_second, 4_000,
             "expired samples must not distort a new route measurement");
+    }
+
+    #[test]
+    fn relay_throughput_samples_are_pruned_when_a_relay_leaves_the_directory() {
+        let active_peer = libp2p::PeerId::random();
+        let departed_peer = libp2p::PeerId::random();
+        let mut samples = HashMap::new();
+        samples.insert(active_peer, RelayThroughputSample {
+            bytes_per_second: 10,
+            sampled_at: 100,
+        });
+        samples.insert(departed_peer, RelayThroughputSample {
+            bytes_per_second: 20,
+            sampled_at: 100,
+        });
+        let mut active_relays = HashMap::new();
+        active_relays.insert(
+            active_peer,
+            "/ip4/127.0.0.1/tcp/4001".parse::<Multiaddr>().unwrap(),
+        );
+
+        prune_relay_throughput_samples(&mut samples, &active_relays);
+
+        assert_eq!(samples.len(), 1);
+        assert!(samples.contains_key(&active_peer));
+        assert!(!samples.contains_key(&departed_peer));
     }
 
     #[test]
