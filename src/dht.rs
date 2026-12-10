@@ -5409,21 +5409,38 @@ async fn run_node(
                                             let _ = completed.send(());
                                             continue;
                                         }
+                                        let sequence = announcement_revision(&announcement);
+                                        let current_announcement_revision = active_room_announcements
+                                            .get(&peer_id)
+                                            .map(announcement_revision)
+                                            .unwrap_or(0);
+                                        let current_tombstone_revision = relay_directory_tombstones
+                                            .get(&announcement.peer_id)
+                                            .map(|tombstone| tombstone.sequence)
+                                            .unwrap_or(0);
+                                        if sequence <= current_announcement_revision.max(current_tombstone_revision) {
+                                            tracing::debug!(
+                                                %peer_id,
+                                                sequence,
+                                                current_announcement_revision,
+                                                current_tombstone_revision,
+                                                "ignored stale or replayed signed peer withdrawal"
+                                            );
+                                            let _ = completed.send(());
+                                            continue;
+                                        }
                                         if !announcement.signed_announcement.is_empty() {
-                                            let sequence = announcement_revision(&announcement);
-                                            if sequence > 0 {
-                                                relay_directory_tombstones.insert(announcement.peer_id.clone(), relay_directory::RelayDirectoryTombstone {
-                                                    room_id: room_id.clone(),
-                                                    peer_id: announcement.peer_id.clone(),
-                                                    matrix_user_id: announcement.matrix_user_id.clone(),
-                                                    issued_at: announcement.issued_at,
-                                                    expires_at: announcement.expires_at,
-                                                    sequence,
-                                                    signed_announcement: announcement.signed_announcement.clone(),
-                                                });
-                                                if let Err(error) = relay_directory::save_tombstones(&relay_directory_tombstones_path, &relay_directory_tombstones).await {
-                                                    warn!(%error, "could not persist signed relay-directory withdrawal");
-                                                }
+                                            relay_directory_tombstones.insert(announcement.peer_id.clone(), relay_directory::RelayDirectoryTombstone {
+                                                room_id: room_id.clone(),
+                                                peer_id: announcement.peer_id.clone(),
+                                                matrix_user_id: announcement.matrix_user_id.clone(),
+                                                issued_at: announcement.issued_at,
+                                                expires_at: announcement.expires_at,
+                                                sequence,
+                                                signed_announcement: announcement.signed_announcement.clone(),
+                                            });
+                                            if let Err(error) = relay_directory::save_tombstones(&relay_directory_tombstones_path, &relay_directory_tombstones).await {
+                                                warn!(%error, "could not persist signed relay-directory withdrawal");
                                             }
                                         }
                                         info!(
