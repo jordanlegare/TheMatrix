@@ -425,6 +425,11 @@ pub enum WirePacket {
         index: u32,
         ciphertext_b64: String,
     },
+    MatrixFallbackV4ChunkBatch {
+        transfer_id: String,
+        first_index: u32,
+        ciphertext_chunks_b64: Vec<String>,
+    },
     Chunk {
         transfer_id: String,
         index: u32,
@@ -725,52 +730,21 @@ impl PacketReceiver {
                     }
                 }
                 WirePacket::MatrixFallbackV4Chunk { transfer_id, index, ciphertext_b64 } => {
-                    let ciphertext = STANDARD.decode(ciphertext_b64)?;
-                    let complete = {
-                        let mut transfers = self.transfers.lock().await;
-                        let Some(state) = transfers.get_mut(&transfer_id) else { return Ok(()); };
-                        let IncomingCipher::P2pV4Chunked { nonce_prefix } = state.cipher else {
-                            bail!("P2P v4 recovery chunk has no matching recipient-scoped manifest");
-                        };
-                        let index_usize = index as usize;
-                        if index_usize >= state.total_chunks {
-                            bail!("P2P v4 recovery chunk index is outside the manifest");
-                        }
-                        if state.received_chunks[index_usize] {
-                            None
-                        } else {
-                            let offset = (index as u64).checked_mul(CHUNK_SIZE as u64)
-                                .context("P2P v4 recovery plaintext offset overflow")?;
-                            let plain_len = state.total_bytes.saturating_sub(offset)
-                                .min(CHUNK_SIZE as u64) as usize;
-                            if ciphertext.len() != plain_len + GCM_TAG_LEN {
-                                bail!("P2P v4 recovery ciphertext chunk has an invalid length");
-                            }
-                            let nonce = nonce_for(nonce_prefix, index as u64);
-                            let aad = aad_for_stream_chunk(
-                                &state.transfer_id, state.total_bytes, state.total_chunks as u32,
-                                &state.expected_sha256, index, plain_len,
-                            );
-                            let plaintext = decrypt_chunk(&state.key, &nonce, &aad, &ciphertext)?;
-                            let complete = store_transport_chunk(state, index_usize, plaintext, plain_len)?;
-                            state.received_bytes = state.received_bytes.saturating_add(plain_len as u64);
-                            let _ = self.transfer_updates.send(TransferProgress {
-                                transfer_id: state.transfer_id.clone(),
-                                filename: state.filename.clone(),
-                                direction: TransferDirection::Incoming,
-                                phase: TransferPhase::Transferring,
-                                completed_bytes: state.received_bytes,
-                                total_bytes: state.total_bytes,
-                                provider_count: None,
-                                origin_room_id: state.origin_room_id.clone(),
-                                sha256: None,
-                            });
-                            complete
-                        }
-                    };
-                    if let Some(state) = complete {
-                        self.finish_transfer(state).await?;
+                    let chunks = vec![(index, STANDARD.decode(ciphertext_b64)?)];
+                    self.accept_v4_recovery_chunk_batch(transfer_id, chunks).await?;
+                }
+                WirePacket::MatrixFallbackV4ChunkBatch { transfer_id, first_index, ciphertext_chunks_b64 } => {
+                    if ciphertext_chunks_b64.is_empty() || ciphertext_chunks_b64.len() > 16 {
+                        bail!("P2P v4 Matrix recovery batch must contain between 1 and 16 chunks");
                     }
+                    let chunks = ciphertext_chunks_b64.into_iter().enumerate()
+                        .map(|(offset, encoded)| {
+                            let index = first_index.checked_add(offset as u32)
+                                .context("P2P v4 recovery batch chunk index overflow")?;
+                            Ok((index, STANDARD.decode(encoded)?))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    self.accept_v4_recovery_chunk_batch(transfer_id, chunks).await?;
                 }
                 _ => return Ok(()),
             }
@@ -1029,6 +1003,40 @@ impl PacketReceiver {
         Ok(())
     }
 
+    async fn accept_v4_recovery_chunk_batch(
+        &self,
+        transfer_id: String,
+        chunks: Vec<(u32, Vec<u8>)>,
+    ) -> Result<()> {
+        let complete = {
+            let mut transfers = self.transfers.lock().await;
+            let Some(state) = transfers.get_mut(&transfer_id) else { return Ok(()); };
+            for (index, ciphertext) in chunks {
+                accept_v4_matrix_recovery_chunk(state, index, &ciphertext)?;
+            }
+            let _ = self.transfer_updates.send(TransferProgress {
+                transfer_id: state.transfer_id.clone(),
+                filename: state.filename.clone(),
+                direction: TransferDirection::Incoming,
+                phase: TransferPhase::Transferring,
+                completed_bytes: state.received_bytes,
+                total_bytes: state.total_bytes,
+                provider_count: None,
+                origin_room_id: state.origin_room_id.clone(),
+                sha256: None,
+            });
+            if state.received_count == state.total_chunks {
+                transfers.remove(&transfer_id)
+            } else {
+                None
+            }
+        };
+        if let Some(state) = complete {
+            self.finish_transfer(state).await?;
+        }
+        Ok(())
+    }
+
     async fn finish_transfer(&self, state: IncomingTransfer) -> Result<()> {
         let reserved_bytes = state.buffer_len as u64;
         let pending = TransferProgress {
@@ -1221,6 +1229,39 @@ pub fn file_manifest(body: &str) -> Option<(String, u64)> {
         return Some((filename, total_bytes));
     }
     None
+}
+
+fn accept_v4_matrix_recovery_chunk(
+    state: &mut IncomingTransfer,
+    index: u32,
+    ciphertext: &[u8],
+) -> Result<bool> {
+    let IncomingCipher::P2pV4Chunked { nonce_prefix } = state.cipher else {
+        bail!("P2P v4 recovery chunk has no matching recipient-scoped manifest");
+    };
+    let index_usize = index as usize;
+    if index_usize >= state.total_chunks {
+        bail!("P2P v4 recovery chunk index is outside the manifest");
+    }
+    if state.received_chunks[index_usize] {
+        return Ok(state.received_count == state.total_chunks);
+    }
+    let offset = (index as u64).checked_mul(CHUNK_SIZE as u64)
+        .context("P2P v4 recovery plaintext offset overflow")?;
+    let plain_len = state.total_bytes.saturating_sub(offset)
+        .min(CHUNK_SIZE as u64) as usize;
+    if ciphertext.len() != plain_len + GCM_TAG_LEN {
+        bail!("P2P v4 recovery ciphertext chunk has an invalid length");
+    }
+    let nonce = nonce_for(nonce_prefix, index as u64);
+    let aad = aad_for_stream_chunk(
+        &state.transfer_id, state.total_bytes, state.total_chunks as u32,
+        &state.expected_sha256, index, plain_len,
+    );
+    let plaintext = decrypt_chunk(&state.key, &nonce, &aad, ciphertext)?;
+    let complete = store_transport_chunk(state, index_usize, plaintext, plain_len)?;
+    state.received_bytes = state.received_bytes.saturating_add(plain_len as u64);
+    Ok(complete)
 }
 
 fn store_transport_chunk(
@@ -2112,19 +2153,26 @@ pub async fn send_p2p_v4_matrix_fallback(
     send_packet_v4(room, &WirePacket::MatrixFallbackV4Manifest { offer: offer.clone() }).await?;
     let mut input = tokio::fs::File::open(encrypted_snapshot).await
         .context("open encrypted v4 snapshot for Matrix recovery")?;
-    for index in 0..offer.total_chunks {
-        let (offset, encrypted_len, _) = p2p_chunk_bounds(offer, index)?;
-        input.seek(std::io::SeekFrom::Start(offset)).await
-            .context("seek encrypted v4 recovery chunk")?;
-        let mut ciphertext = vec![0_u8; encrypted_len];
-        input.read_exact(&mut ciphertext).await
-            .context("read encrypted v4 recovery chunk")?;
-        send_packet_v4(room, &WirePacket::MatrixFallbackV4Chunk {
+    const MATRIX_V4_RECOVERY_CHUNK_BATCH: u32 = 16;
+    let mut first_index = 0_u32;
+    while first_index < offer.total_chunks {
+        let end_index = first_index.saturating_add(MATRIX_V4_RECOVERY_CHUNK_BATCH).min(offer.total_chunks);
+        let mut ciphertext_chunks_b64 = Vec::with_capacity((end_index - first_index) as usize);
+        for index in first_index..end_index {
+            let (offset, encrypted_len, _) = p2p_chunk_bounds(offer, index)?;
+            input.seek(std::io::SeekFrom::Start(offset)).await
+                .context("seek encrypted v4 recovery chunk")?;
+            let mut ciphertext = vec![0_u8; encrypted_len];
+            input.read_exact(&mut ciphertext).await
+                .context("read encrypted v4 recovery chunk")?;
+            ciphertext_chunks_b64.push(STANDARD.encode(ciphertext));
+        }
+        send_packet_v4(room, &WirePacket::MatrixFallbackV4ChunkBatch {
             transfer_id: offer.transfer_id.clone(),
-            index,
-            ciphertext_b64: STANDARD.encode(ciphertext),
-        }).await.with_context(|| format!("send encrypted v4 Matrix recovery chunk {index}"))?;
-        let completed = ((index as u64 + 1) * CHUNK_SIZE as u64).min(offer.total_bytes);
+            first_index,
+            ciphertext_chunks_b64,
+        }).await.with_context(|| format!("send encrypted v4 Matrix recovery chunk batch beginning at {first_index}"))?;
+        let completed = (end_index as u64 * CHUNK_SIZE as u64).min(offer.total_bytes);
         let _ = updates.send(TransferProgress {
             transfer_id: offer.transfer_id.clone(),
             origin_room_id: offer.origin_room_id.clone(),
@@ -2136,6 +2184,7 @@ pub async fn send_p2p_v4_matrix_fallback(
             provider_count: None,
             sha256: None,
         });
+        first_index = end_index;
     }
     Ok(())
 }
