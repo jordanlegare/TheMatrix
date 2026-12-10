@@ -61,9 +61,13 @@ struct Settings {
     transport: String,
     transfer_clients: usize,
     file_mib: usize,
+    soak_hours: u64,
+    sample_secs: u64,
+    restart_every_secs: u64,
     root: PathBuf,
     csv_output: PathBuf,
     report_output: PathBuf,
+    soak_csv_output: PathBuf,
 }
 
 impl Settings {
@@ -73,12 +77,17 @@ impl Settings {
         let transport = env::var("THEMATRIX_STRESS_TRANSPORT").unwrap_or_else(|_| "tcp".to_owned());
         let transfer_clients = number("THEMATRIX_STRESS_TRANSFER_CLIENTS", 3usize)?;
         let file_mib = number("THEMATRIX_STRESS_FILE_MIB", 1usize)?;
+        let soak_hours = number("THEMATRIX_STRESS_HOURS", 8_u64)?;
+        let sample_secs = number("THEMATRIX_STRESS_SAMPLE_SECS", 30_u64)?;
+        let restart_every_secs = number("THEMATRIX_STRESS_RESTART_EVERY_SECS", 1_800_u64)?;
         let root = PathBuf::from(env::var("THEMATRIX_STRESS_DIR")
             .unwrap_or_else(|_| "./thematrix-stress-run".to_owned()));
         let csv_output = PathBuf::from(env::var("THEMATRIX_STRESS_OUTPUT")
             .unwrap_or_else(|_| root.join("milestones.csv").to_string_lossy().into_owned()));
         let report_output = PathBuf::from(env::var("THEMATRIX_STRESS_REPORT")
             .unwrap_or_else(|_| csv_output.with_extension("md").to_string_lossy().into_owned()));
+        let soak_csv_output = PathBuf::from(env::var("THEMATRIX_STRESS_SOAK_OUTPUT")
+            .unwrap_or_else(|_| root.join("live-soak.csv").to_string_lossy().into_owned()));
 
         if !(2..=256).contains(&live_nodes) {
             bail!("THEMATRIX_STRESS_LIVE_NODES must be between 2 and 256");
@@ -95,13 +104,19 @@ impl Settings {
         if file_mib == 0 || file_mib > 32 {
             bail!("THEMATRIX_STRESS_FILE_MIB must be between 1 and 32");
         }
+        if !(1..=168).contains(&soak_hours) {
+            bail!("THEMATRIX_STRESS_HOURS must be between 1 and 168");
+        }
+        if !(1..=3_600).contains(&sample_secs) {
+            bail!("THEMATRIX_STRESS_SAMPLE_SECS must be between 1 and 3600");
+        }
         Ok(Self {
-            live_nodes, fanout, transport, transfer_clients, file_mib, root,
-            csv_output, report_output,
+            live_nodes, fanout, transport, transfer_clients, file_mib,
+            soak_hours, sample_secs, restart_every_secs, root,
+            csv_output, report_output, soak_csv_output,
         })
     }
 }
-
 fn number<T: std::str::FromStr>(name: &str, default: T) -> Result<T> {
     match env::var(name) {
         Ok(value) => value.parse().map_err(|_| anyhow::anyhow!("{name} has invalid numeric value {value:?}")),
