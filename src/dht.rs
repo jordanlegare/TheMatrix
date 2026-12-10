@@ -4068,6 +4068,8 @@ async fn run_node(
                 );
             }
             _ = seed_inventory_timer.tick() => {
+                #[cfg(feature = "swarm-stress")]
+                stress_seed_inventory_peer_counters.retain(|peer, _| active_room_peer_ids.contains(peer));
                 schedule_room_seed_inventory_refresh(
                     &mut swarm,
                     &active_room_peer_ids,
