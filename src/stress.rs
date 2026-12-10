@@ -594,7 +594,7 @@ async fn wait_for_relay_reservations(
     timeout(Duration::from_secs(60), async {
         loop {
             let client_reservations = nodes[relay_client_index]
-                .handle.stress_resource_counts().relay_client_reservations;
+                .handle.stress_resource_counts().private_worker_state.accepted_client_relay_reservations;
             let server_reservations = nodes.iter()
                 .map(|node| node.handle.stress_resource_counts().relay_server_reservations)
                 .sum::<usize>();
@@ -611,7 +611,7 @@ async fn wait_for_relay_reservations(
     }).await.context("ordinary client did not obtain an upstream Circuit Relay v2 reservation from a configured relay server")?
         .map(|(client_reservations, server_reservations)| {
             format!(
-                "client node {relay_client_index} holds {client_reservations} upstream reservation(s); relay servers report {server_reservations} accepted reservation(s)"
+                "client node {relay_client_index} has {client_reservations} accepted upstream reservation(s); relay servers report {server_reservations} accepted reservation(s)"
             )
         })
 }
@@ -1201,7 +1201,7 @@ async fn run_control_plane_scenarios(
     Ok(format!("block/unblock + signed room-member removal/restoration exercised on client node {client_index}"))
 }
 
-const SOAK_CSV_COLUMN_COUNT: usize = 47;
+const SOAK_CSV_COLUMN_COUNT: usize = 48;
 
 fn write_soak_event_row(
     writer: &mut BufWriter<File>,
@@ -1247,7 +1247,7 @@ async fn run_live_soak(
         .with_context(|| format!("create live soak CSV {}", settings.soak_csv_output.display()))?);
     writeln!(
         csv,
-        "sample,elapsed_secs,event,node_count,relay_role_nodes,total_connections,min_degree,average_degree,max_degree,inventory_entries,seeded_files,provider_transfer_entries,relay_directory_records,healthy_peers,transfer_status_rows,local_seed_records,active_downloads,pending_file_requests,pending_offer_queries,pending_discovery_queries,queued_download_offers,pending_room_offers,pending_room_discoveries,completed_transfer_receipts,pending_provider_queries,published_provider_records,pending_relay_directory_requests,pending_seed_inventory_requests,fallback_sends_inflight,fallback_sends_queued,relay_reservation_listeners,dialing_peers,active_room_members,relay_client_reservations,relay_server_reservations,relay_server_circuits,rss_mib,rss_growth_mib,anonymous_rss_mib,anonymous_growth_mib,file_rss_mib,virtual_size_mib,cgroup_memory_mib,rss_high_water_mib,open_fds,threads,cpu_ticks"
+        "sample,elapsed_secs,event,node_count,relay_role_nodes,total_connections,min_degree,average_degree,max_degree,inventory_entries,seeded_files,provider_transfer_entries,relay_directory_records,healthy_peers,transfer_status_rows,local_seed_records,active_downloads,pending_file_requests,pending_offer_queries,pending_discovery_queries,queued_download_offers,pending_room_offers,pending_room_discoveries,completed_transfer_receipts,pending_provider_queries,published_provider_records,pending_relay_directory_requests,pending_seed_inventory_requests,fallback_sends_inflight,fallback_sends_queued,relay_reservation_listeners,accepted_client_relay_reservations,dialing_peers,active_room_members,relay_client_reservations,relay_server_reservations,relay_server_circuits,rss_mib,rss_growth_mib,anonymous_rss_mib,anonymous_growth_mib,file_rss_mib,virtual_size_mib,cgroup_memory_mib,rss_high_water_mib,open_fds,threads,cpu_ticks"
     )?;
     csv.flush()?;
 
@@ -1472,12 +1472,13 @@ async fn run_live_soak(
         let fallback_sends_inflight = private_state.fallback_sends_inflight;
         let fallback_sends_queued = private_state.fallback_sends_queued;
         let relay_reservation_listeners = private_state.relay_reservation_listeners;
+        let accepted_client_relay_reservations = private_state.accepted_client_relay_reservations;
         let dialing_peers = private_state.dialing_peers;
         let active_room_members = private_state.active_room_members;
         let elapsed = started.elapsed().as_secs();
         writeln!(
             csv,
-            "{sample},{elapsed},sample,{},{},{total_connections},{min_degree},{:.3},{max_degree},{inventory_entries},{seeded_files},{provider_entries},{relay_records},{healthy_peers},{transfer_rows},{local_seed_records},{active_downloads},{pending_file_requests},{pending_offer_queries},{pending_discovery_queries},{queued_download_offers},{pending_room_offers},{pending_room_discoveries},{completed_transfer_receipts},{pending_provider_queries},{published_provider_records},{pending_relay_directory_requests},{pending_seed_inventory_requests},{fallback_sends_inflight},{fallback_sends_queued},{relay_reservation_listeners},{dialing_peers},{active_room_members},{client_reservations},{server_reservations},{server_circuits},{},{},{},{},{},{},{},{},{},{},{:?}",
+            "{sample},{elapsed},sample,{},{},{total_connections},{min_degree},{:.3},{max_degree},{inventory_entries},{seeded_files},{provider_entries},{relay_records},{healthy_peers},{transfer_rows},{local_seed_records},{active_downloads},{pending_file_requests},{pending_offer_queries},{pending_discovery_queries},{queued_download_offers},{pending_room_offers},{pending_room_discoveries},{completed_transfer_receipts},{pending_provider_queries},{published_provider_records},{pending_relay_directory_requests},{pending_seed_inventory_requests},{fallback_sends_inflight},{fallback_sends_queued},{relay_reservation_listeners},{accepted_client_relay_reservations},{dialing_peers},{active_room_members},{client_reservations},{server_reservations},{server_circuits},{},{},{},{},{},{},{},{},{},{},{:?}",
             nodes.len(),
             settings.relay_nodes,
             total_connections as f64 / nodes.len() as f64,
