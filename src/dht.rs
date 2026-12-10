@@ -2865,11 +2865,25 @@ impl BootstrapRouting<'_> {
             let dial_addresses = routing_parsed.iter()
                 .map(|(_, address)| address.clone())
                 .collect::<Vec<_>>();
-            let dial_opts = libp2p::swarm::dial_opts::DialOpts::peer_id(peer_id)
+            #[cfg(feature = "swarm-stress")]
+            let forced_route = self.stress_forced_peer_dial_addresses.contains_key(&peer_id);
+            #[cfg(not(feature = "swarm-stress"))]
+            let forced_route = false;
+            if forced_route && dial_addresses.is_empty() {
+                // An empty pin means this worker is not allowed to initiate
+                // the connection; the other endpoint owns the one-way dial.
+                return Ok(Some(peer_id));
+            }
+            let dial_builder = libp2p::swarm::dial_opts::DialOpts::peer_id(peer_id)
                 .condition(libp2p::swarm::dial_opts::PeerCondition::Disconnected)
-                .addresses(dial_addresses)
-                .extend_addresses_through_behaviour()
-                .build();
+                .addresses(dial_addresses);
+            let dial_opts = if forced_route {
+                // Do not let behaviour address providers append a direct route
+                // outside the stress-only circuit allowlist.
+                dial_builder.build()
+            } else {
+                dial_builder.extend_addresses_through_behaviour().build()
+            };
             match self.swarm.dial(dial_opts) {
                 Ok(_) => {
                     self.peer_directory.mark_dialing(&peer_id.to_string(), now);
