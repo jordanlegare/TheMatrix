@@ -548,8 +548,10 @@ async fn apply_signed_room_views(nodes: &[StressNode], graph: &[HashSet<usize>])
     for (index, node) in nodes.iter().enumerate() {
         let mut neighbors = Vec::with_capacity(graph[index].len());
         for neighbor in &graph[index] {
-            node.handle.add_bootstrap_address(nodes[*neighbor].address.clone()).await
-                .with_context(|| format!("add live neighbor {} to peer {index}", neighbor))?;
+            // Do not use add_bootstrap_address here: that creates a durable
+            // operator-trusted exception which correctly survives room leave.
+            // These edges must be admitted and dialed only from the signed room
+            // snapshot so the membership-withdrawal scenario tests real policy.
             neighbors.push(announcements[*neighbor].clone());
         }
         node.handle.stress_apply_room_snapshot(STRESS_ROOM_ID.to_owned(), neighbors).await
@@ -723,6 +725,23 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
                 },
                 reservation,
             ));
+        }
+
+        // Each stress invocation creates a fresh room-membership experiment.
+        // Earlier harness versions used AddBootstrap for every neighbor, which
+        // persisted explicit operator trust in peer-directory.json. That trust
+        // intentionally survives room withdrawal, so remove only this test
+        // cache before startup. Keep identity keys and provider seed snapshots:
+        // controlled restarts within this run must still prove their durability.
+        for (spec, _) in &batch_specs {
+            let peer_directory = spec.data_dir.join("peer-directory.json");
+            match fs::remove_file(&peer_directory) {
+                Ok(()) => tracing::debug!(path = %peer_directory.display(), "cleared prior stress peer-directory cache"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).with_context(|| format!(
+                    "clear prior stress peer-directory cache {}", peer_directory.display()
+                )),
+            }
         }
 
         let batch_indexes = batch_specs.iter().map(|(spec, _)| spec.index).collect::<Vec<_>>();
@@ -1171,6 +1190,14 @@ async fn run_control_plane_scenarios(
         reduced,
     ).await.context("apply reduced room membership snapshot")?;
     let omitted_peer_id = nodes[omitted_peer].handle.local_peer_id().to_owned();
+    let trust_before = nodes[client_index].handle
+        .stress_peer_trust_level(omitted_peer_id.clone()).await
+        .context("inspect omitted peer trust before signed membership withdrawal")?;
+    if trust_before != Some(crate::peer_manager::TrustLevel::RoomTrusted) {
+        bail!(
+            "membership-withdrawal scenario requires a room-only peer, but {omitted_peer_id} had trust {trust_before:?}; do not use explicit bootstrap trust for room neighbors"
+        );
+    }
     timeout(Duration::from_secs(30), async {
         loop {
             if !nodes[client_index].handle.connected_peer_ids().contains(&omitted_peer_id) {
@@ -1182,6 +1209,12 @@ async fn run_control_plane_scenarios(
             sleep(Duration::from_millis(100)).await;
         }
     }).await.context("removed room member remained connected after signed membership withdrawal")??;
+    let trust_after = nodes[client_index].handle
+        .stress_peer_trust_level(omitted_peer_id.clone()).await
+        .context("inspect peer trust after signed membership withdrawal")?;
+    if trust_after.is_some() {
+        bail!("withdrawn room member {omitted_peer_id} still has a peer-directory trust record: {trust_after:?}");
+    }
 
     let mut restored = Vec::new();
     for peer in graph[client_index].iter().copied() {
@@ -1208,8 +1241,14 @@ async fn run_control_plane_scenarios(
             sleep(Duration::from_millis(250)).await;
         }
     }).await.context("client did not recover its sparse room neighbors after membership restoration")?;
+    let restored_trust = nodes[client_index].handle
+        .stress_peer_trust_level(omitted_peer_id.clone()).await
+        .context("inspect peer trust after signed membership restoration")?;
+    if restored_trust != Some(crate::peer_manager::TrustLevel::RoomTrusted) {
+        bail!("restored room member {omitted_peer_id} did not return to room-only trust: {restored_trust:?}");
+    }
 
-    Ok(format!("block/unblock + signed room-member removal/restoration exercised on client node {client_index}"))
+    Ok(format!("block/unblock + signed room-member removal/restoration exercised on client node {client_index}; omitted peer {omitted_peer_id} transitioned RoomTrusted -> absent -> RoomTrusted"))
 }
 
 const SOAK_CSV_COLUMN_COUNT: usize = 48;
