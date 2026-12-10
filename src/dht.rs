@@ -114,17 +114,14 @@ const SEED_INVENTORY_PROTOCOL: &str = "/thematrix/seed-inventory/1.0.0";
 const SEED_INVENTORY_PAGE_SIZE: usize = 64;
 const SEED_INVENTORY_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 const RELAY_DIRECTORY_SYNC_INTERVAL: Duration = Duration::from_secs(60);
+const KADEMLIA_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const MAX_PENDING_RELAY_DIRECTORY_REQUESTS: usize = 32;
-// Inventory discovery walks the signed room peer directory in small batches,
-// without turning the room overlay into an all-to-all connection mesh.
-const MAX_CONCURRENT_ROOM_INVENTORY_PROBES: usize = 4;
+// Inventory discovery walks the signed room peer directory in bounded batches.
 fn kademlia_memory_store(peer_id: libp2p::PeerId) -> MemoryStore {
-    // libp2p's default MemoryStore silently caps local provider keys at 1,024.
-    // TheMatrix already persists its provider catalogue and snapshots on disk;
-    // keep every locally seeded content key advertisable instead of imposing
-    // a second, unrelated in-memory ceiling.
+    // Keep a configurable, meaningful in-memory bound. The provider catalogue
+    // remains durable on disk and direct room inventory is independent of Kademlia.
     let config = kad::store::MemoryStoreConfig {
-        max_provided_keys: usize::MAX,
+        max_provided_keys: crate::config::current().network.max_kademlia_provided_keys,
         ..Default::default()
     };
     MemoryStore::with_config(peer_id, config)
@@ -683,7 +680,11 @@ fn request_relay_directory_sync(
     {
         return;
     }
-    let request = relay_directory::build_http_request("GET", "/v1/relay-directory", "");
+    let request = relay_directory::build_http_request(
+        "GET",
+        &format!("/v1/relay-directory?cursor=0&tombstone_cursor=0&limit={}", relay_directory::MAX_DIRECTORY_PAGE_SIZE),
+        "",
+    );
     let request_id = swarm.behaviour_mut().relay_directory.send_request(&peer, request);
     pending.insert(request_id, peer);
     last_sync.insert(peer, Instant::now());
@@ -3090,6 +3091,8 @@ async fn run_node(
     seed_inventory_timer.tick().await;
     let mut relay_directory_sync_timer = tokio::time::interval(RELAY_DIRECTORY_SYNC_INTERVAL);
     relay_directory_sync_timer.tick().await;
+    let mut kademlia_refresh_timer = tokio::time::interval(KADEMLIA_REFRESH_INTERVAL);
+    kademlia_refresh_timer.tick().await;
     let mut pending_relay_directory_requests =
         HashMap::<request_response::OutboundRequestId, libp2p::PeerId>::new();
     let mut last_relay_directory_sync = HashMap::<libp2p::PeerId, Instant>::new();
@@ -3229,6 +3232,14 @@ async fn run_node(
                     }
                 }
             }
+            _ = kademlia_refresh_timer.tick() => {
+                if !bootstrap_ids.is_empty() {
+                    match swarm.behaviour_mut().kademlia.bootstrap() {
+                        Ok(query_id) => info!(?query_id, known_bootstrap_peers = bootstrap_ids.len(), "started periodic Kademlia routing-table refresh"),
+                        Err(error) => tracing::debug!(%error, known_bootstrap_peers = bootstrap_ids.len(), "Kademlia refresh deferred because no routing-table peers are available"),
+                    }
+                }
+            }
             _ = relay_directory_sync_timer.tick() => {
                 if pending_relay_directory_requests.len() < MAX_PENDING_RELAY_DIRECTORY_REQUESTS {
                     let mut peers = active_room_peer_ids.iter()
@@ -3248,9 +3259,10 @@ async fn run_node(
             }
             _ = connection_snapshot_timer.tick() => {
                 let relay_records = active_room_id.as_deref()
-                    .map(|room_id| relay_directory::snapshot_for_room(
+                    .map(|room_id| relay_directory::snapshot_for_room_with_tombstones(
                         room_id,
                         &active_room_announcements,
+                        &relay_directory_tombstones.values().cloned().collect::<Vec<_>>(),
                         unix_time(),
                     ).records)
                     .unwrap_or_default();
@@ -6938,9 +6950,10 @@ async fn run_node(
                                     matrix.is_none(),
                                 );
                                 let snapshot = active_room_id.as_deref().map(|room_id| {
-                                    relay_directory::snapshot_for_room(
+                                    relay_directory::snapshot_for_room_with_tombstones(
                                         room_id,
                                         &active_room_announcements,
+                                        &relay_directory_tombstones.values().cloned().collect::<Vec<_>>(),
                                         unix_time(),
                                     )
                                 });
@@ -9355,7 +9368,7 @@ fn drive_room_seed_inventory_queue(
     bootstrap_addresses: &HashMap<libp2p::PeerId, Vec<Multiaddr>>,
     probe_queue: &mut RoomSeedInventoryProbeQueue<'_>,
 ) {
-    while probe_queue.probing.len() < MAX_CONCURRENT_ROOM_INVENTORY_PROBES {
+    while probe_queue.probing.len() < crate::config::current().network.max_concurrent_room_inventory_probes {
         let connected_room_peers = swarm.connected_peers()
             .filter(|peer| active_room_peer_ids.contains(peer))
             .count();
