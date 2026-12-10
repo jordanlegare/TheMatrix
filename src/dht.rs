@@ -3878,9 +3878,11 @@ async fn run_node(
                         inventory_probe_peer_ids.remove(&peer_id);
                         continue;
                     }
-                    if pending_seed_inventory_requests.values()
-                        .any(|(pending_peer, _)| *pending_peer == peer_id)
-                    {
+                    let inventory_request_pending = pending_seed_inventory_requests.values()
+                        .any(|(pending_peer, _)| *pending_peer == peer_id);
+                    let relay_directory_request_pending =
+                        pending_relay_directory_requests.values().any(|pending_peer| *pending_peer == peer_id);
+                    if inventory_request_pending || relay_directory_request_pending {
                         schedule_room_seed_inventory_probe_disconnect(
                             &mut pending_inventory_probe_disconnects,
                             peer_id,
