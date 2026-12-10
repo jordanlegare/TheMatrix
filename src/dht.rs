@@ -7100,9 +7100,16 @@ async fn run_node(
                                 let Some(room_id) = active_room_id.as_deref() else {
                                     continue;
                                 };
+                                let snapshot_id_valid = snapshot.snapshot_id.is_empty()
+                                    || (snapshot.snapshot_id.len() == 64
+                                        && snapshot.snapshot_id.bytes().all(|byte| byte.is_ascii_hexdigit()));
                                 if snapshot.api_version != relay_directory::API_VERSION
                                     || snapshot.room_id != room_id
-                                    || snapshot.records.len() > relay_directory::MAX_DIRECTORY_RECORDS
+                                    || snapshot.total_records > relay_directory::MAX_DIRECTORY_RECORDS
+                                    || snapshot.total_tombstones > relay_directory::MAX_DIRECTORY_RECORDS
+                                    || snapshot.records.len() > relay_directory::MAX_DIRECTORY_PAGE_SIZE
+                                    || snapshot.tombstones.len() > relay_directory::MAX_DIRECTORY_PAGE_SIZE
+                                    || !snapshot_id_valid
                                 {
                                     tracing::warn!(
                                         %peer,
