@@ -54,7 +54,7 @@ Completed-transfer receipts are intentionally capped at 10,000 in the production
 
 ## Relay and client counters: avoid over-claiming
 
-The relay-server role is an actual production relay behavior running on the selected workers, not a mock count. The client-side reservation count reports upstream reservation listeners known by each worker. The server-side values come from observed Relay v2 events for accepted reservations and circuits.
+The relay-server role is an actual production relay behavior running on the selected workers, not a mock count. The pending client reservation-listener count reports open upstream reservation listeners; a separate accepted-client-reservation count comes from the relay-client accepted-reservation set. The server-side values come from observed Relay v2 events for accepted reservations and circuits.
 
 However:
 
