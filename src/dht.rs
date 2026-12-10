@@ -149,9 +149,12 @@ const RECIPIENT_PROGRESS_PROTOCOL: &str = "/thematrix/transfer-progress/1.0.0";
 const RECIPIENT_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 const SEED_INVENTORY_PROTOCOL: &str = "/thematrix/seed-inventory/1.0.0";
 const SEED_INVENTORY_PAGE_SIZE: usize = 64;
-const SEED_INVENTORY_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+// Large rooms can have many inventory streams in flight at once. Keep enough
+// time for the request and response to be scheduled under a loaded swarm, and
+// give stress retries a margin beyond the wire timeout before superseding it.
+const SEED_INVENTORY_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(feature = "swarm-stress")]
-const SEED_INVENTORY_STALE_REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
+const SEED_INVENTORY_STALE_REQUEST_TIMEOUT: Duration = Duration::from_secs(35);
 const KADEMLIA_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 // Inventory discovery walks the signed room peer directory in bounded batches.
 fn kademlia_memory_store(peer_id: libp2p::PeerId) -> MemoryStore {
@@ -11005,6 +11008,17 @@ mod tests {
         assert!(!superseded);
         assert_eq!(pending.len(), 1);
         assert!(refreshing.contains(&target));
+    }
+
+    #[cfg(feature = "swarm-stress")]
+    #[test]
+    fn live_inventory_retry_window_exceeds_wire_timeout_with_scheduling_margin() {
+        assert!(SEED_INVENTORY_REQUEST_TIMEOUT >= Duration::from_secs(30));
+        assert!(SEED_INVENTORY_STALE_REQUEST_TIMEOUT >= Duration::from_secs(35));
+        assert!(
+            SEED_INVENTORY_STALE_REQUEST_TIMEOUT
+                >= SEED_INVENTORY_REQUEST_TIMEOUT + Duration::from_secs(5)
+        );
     }
 
     #[test]
