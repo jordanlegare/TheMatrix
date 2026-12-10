@@ -3659,6 +3659,10 @@ async fn run_node(
     );
     let mut room_seed_inventory_by_peer = HashMap::<libp2p::PeerId, HashMap<String, FileOffer>>::new();
     let mut pending_seed_inventory_requests = HashMap::<request_response::OutboundRequestId, (libp2p::PeerId, u32)>::new();
+    // Only a successfully flushed final-page response triggers the reciprocal
+    // request. This serializes the first two directions without delaying pages.
+    let mut pending_seed_inventory_reciprocals =
+        HashMap::<request_response::InboundRequestId, libp2p::PeerId>::new();
     #[cfg(feature = "swarm-stress")]
     let mut stress_seed_inventory_peer_counters =
         HashMap::<libp2p::PeerId, StressSeedInventoryPeerCounters>::new();
@@ -3935,6 +3939,7 @@ async fn run_node(
                         &active_room_peer_ids,
                         &bootstrap_addresses,
                         &mut RoomSeedInventoryProbeQueue {
+                            allow_nonpreferred: false,
                             queue: &mut queued_seed_inventory_peers,
                             queued: &mut queued_seed_inventory_peer_ids,
                             probing: &mut inventory_probe_peer_ids,
@@ -4300,6 +4305,7 @@ async fn run_node(
                     &mut refreshing_seed_inventory_peers,
                     &mut last_seed_inventory_refresh,
                     &mut RoomSeedInventoryProbeQueue {
+                        allow_nonpreferred: false,
                         queue: &mut queued_seed_inventory_peers,
                         queued: &mut queued_seed_inventory_peer_ids,
                         probing: &mut inventory_probe_peer_ids,
@@ -5115,6 +5121,7 @@ async fn run_node(
                             &mut refreshing_seed_inventory_peers,
                             &mut last_seed_inventory_refresh,
                             &mut RoomSeedInventoryProbeQueue {
+                                allow_nonpreferred: true,
                                 queue: &mut queued_seed_inventory_peers,
                                 queued: &mut queued_seed_inventory_peer_ids,
                                 probing: &mut inventory_probe_peer_ids,
@@ -5143,14 +5150,15 @@ async fn run_node(
                                 // while its request-response stream stalls. A targeted retry
                                 // must eventually replace that request, otherwise the normal
                                 // deduplication guard turns every retry into a no-op.
-                                if supersede_stale_room_seed_inventory_peer_requests(
+                                let superseded_stale_request = supersede_stale_room_seed_inventory_peer_requests(
                                     &peer_id,
                                     &mut pending_seed_inventory_requests,
                                     &mut refreshing_seed_inventory_peers,
                                     &last_seed_inventory_refresh,
                                     Instant::now(),
                                     SEED_INVENTORY_STALE_REQUEST_TIMEOUT,
-                                ) {
+                                );
+                                if superseded_stale_request {
                                     tracing::warn!(
                                         %peer_id,
                                         stale_after_secs = SEED_INVENTORY_STALE_REQUEST_TIMEOUT.as_secs(),
@@ -5163,6 +5171,7 @@ async fn run_node(
                                     &mut pending_seed_inventory_requests,
                                     &mut refreshing_seed_inventory_peers,
                                     &mut last_seed_inventory_refresh,
+                                    true,
                                 );
                             } else {
                                 // A direct overlay connection can disappear while
@@ -5196,6 +5205,7 @@ async fn run_node(
                                 &active_room_peer_ids,
                                 &bootstrap_addresses,
                                 &mut RoomSeedInventoryProbeQueue {
+                                    allow_nonpreferred: false,
                                     queue: &mut queued_seed_inventory_peers,
                                     queued: &mut queued_seed_inventory_peer_ids,
                                     probing: &mut inventory_probe_peer_ids,
@@ -5956,6 +5966,7 @@ async fn run_node(
                                         &mut refreshing_seed_inventory_peers,
                                         &mut last_seed_inventory_refresh,
                                         &mut RoomSeedInventoryProbeQueue {
+                                            allow_nonpreferred: false,
                                             queue: &mut queued_seed_inventory_peers,
                                             queued: &mut queued_seed_inventory_peer_ids,
                                             probing: &mut inventory_probe_peer_ids,
@@ -6043,6 +6054,7 @@ async fn run_node(
                                         let _ = swarm.disconnect_peer_id(peer);
                                     }
                                     pending_seed_inventory_requests.clear();
+                                    pending_seed_inventory_reciprocals.clear();
                                     let _ = room_seed_inventory_tx.send(Vec::new());
                                     active_room_peer_owners.clear();
                                     active_room_announcements.clear();
@@ -6331,6 +6343,7 @@ async fn run_node(
                                         let _ = swarm.disconnect_peer_id(peer);
                                     }
                                     pending_seed_inventory_requests.clear();
+                                    pending_seed_inventory_reciprocals.clear();
                                 } else {
                                     room_seed_inventory_by_peer.retain(|peer, _| active_room_peer_ids.contains(peer));
                                     refreshing_seed_inventory_peers.retain(|peer| active_room_peer_ids.contains(peer));
@@ -6350,6 +6363,7 @@ async fn run_node(
                                     &mut refreshing_seed_inventory_peers,
                                     &mut last_seed_inventory_refresh,
                                     &mut RoomSeedInventoryProbeQueue {
+                                        allow_nonpreferred: false,
                                         queue: &mut queued_seed_inventory_peers,
                                         queued: &mut queued_seed_inventory_peer_ids,
                                         probing: &mut inventory_probe_peer_ids,
@@ -6485,6 +6499,7 @@ async fn run_node(
                                                     &mut refreshing_seed_inventory_peers,
                                                     &mut last_seed_inventory_refresh,
                                                     &mut RoomSeedInventoryProbeQueue {
+                                                        allow_nonpreferred: false,
                                                         queue: &mut queued_seed_inventory_peers,
                                                         queued: &mut queued_seed_inventory_peer_ids,
                                                         probing: &mut inventory_probe_peer_ids,
@@ -7310,6 +7325,7 @@ async fn run_node(
                                 &mut pending_seed_inventory_requests,
                                 &mut refreshing_seed_inventory_peers,
                                 &mut last_seed_inventory_refresh,
+                                false,
                             );
                             request_relay_directory_sync(
                                 &mut swarm,
@@ -7359,6 +7375,7 @@ async fn run_node(
                             &active_room_peer_ids,
                             &bootstrap_addresses,
                             &mut RoomSeedInventoryProbeQueue {
+                                allow_nonpreferred: false,
                                 queue: &mut queued_seed_inventory_peers,
                                 queued: &mut queued_seed_inventory_peer_ids,
                                 probing: &mut inventory_probe_peer_ids,
@@ -7479,6 +7496,7 @@ async fn run_node(
                                 &mut pending_seed_inventory_requests,
                                 &mut refreshing_seed_inventory_peers,
                             );
+                            pending_seed_inventory_reciprocals.retain(|_, pending_peer| *pending_peer != peer_id);
                             if inventory_probe_peer_ids.remove(&peer_id)
                                 && !completed_inventory_probe_peer_ids.contains(&peer_id)
                             {
@@ -7494,6 +7512,7 @@ async fn run_node(
                                 &active_room_peer_ids,
                                 &bootstrap_addresses,
                                 &mut RoomSeedInventoryProbeQueue {
+                                    allow_nonpreferred: false,
                                     queue: &mut queued_seed_inventory_peers,
                                     queued: &mut queued_seed_inventory_peer_ids,
                                     probing: &mut inventory_probe_peer_ids,
@@ -8165,13 +8184,31 @@ async fn run_node(
                         }
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(
-                        request_response::Event::ResponseSent { peer, .. }
+                        request_response::Event::ResponseSent { peer, request_id, .. }
                     )) => {
                         extend_room_seed_inventory_probe_disconnect(
                             &mut pending_inventory_probe_disconnects,
                             &peer,
                             Instant::now(),
                         );
+                        if pending_seed_inventory_reciprocals.remove(&request_id) == Some(peer)
+                            && peer_has_current_room_authorization(
+                                &peer,
+                                &active_room_peer_ids,
+                                &peer_directory,
+                                matrix.is_none(),
+                            )
+                        {
+                            tracing::debug!(%peer, ?request_id, "starting reciprocal room seed inventory request after the inbound response was flushed");
+                            request_room_seed_inventory(
+                                &mut swarm,
+                                peer,
+                                &mut pending_seed_inventory_requests,
+                                &mut refreshing_seed_inventory_peers,
+                                &mut last_seed_inventory_refresh,
+                                true,
+                            );
+                        }
                         #[cfg(feature = "swarm-stress")]
                         {
                             let counters = stress_seed_inventory_peer_counters.entry(peer).or_default();
@@ -8180,8 +8217,9 @@ async fn run_node(
                         tracing::debug!(%peer, "sent live room seed inventory response");
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(
-                        request_response::Event::InboundFailure { peer, error, .. }
+                        request_response::Event::InboundFailure { peer, request_id, error, .. }
                     )) => {
+                        pending_seed_inventory_reciprocals.remove(&request_id);
                         #[cfg(feature = "swarm-stress")]
                         {
                             let counters = stress_seed_inventory_peer_counters.entry(peer).or_default();
@@ -8902,7 +8940,7 @@ async fn run_node(
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(request_response::Event::Message { peer, message, .. })) => {
                         match message {
-                            request_response::Message::Request { request, channel, .. } => {
+                            request_response::Message::Request { request_id, request, channel } => {
                                 extend_room_seed_inventory_probe_disconnect(
                                     &mut pending_inventory_probe_disconnects,
                                     &peer,
@@ -8953,8 +8991,16 @@ async fn run_node(
                                     }
                                 };
                                 let response_offer_count = response.offers.len();
+                                let should_start_reciprocal = should_start_reciprocal_room_seed_inventory(
+                                    swarm.local_peer_id(),
+                                    &peer,
+                                    &response,
+                                );
                                 match swarm.behaviour_mut().seed_inventory.send_response(channel, response) {
                                     Ok(()) => {
+                                        if should_start_reciprocal {
+                                            pending_seed_inventory_reciprocals.insert(request_id, peer);
+                                        }
                                         #[cfg(feature = "swarm-stress")]
                                         {
                                             let counters = stress_seed_inventory_peer_counters.entry(peer).or_default();
@@ -9051,6 +9097,7 @@ async fn run_node(
                                                 &active_room_peer_ids,
                                                 &bootstrap_addresses,
                                                 &mut RoomSeedInventoryProbeQueue {
+                                                    allow_nonpreferred: false,
                                                     queue: &mut queued_seed_inventory_peers,
                                                     queued: &mut queued_seed_inventory_peer_ids,
                                                     probing: &mut inventory_probe_peer_ids,
@@ -9083,6 +9130,7 @@ async fn run_node(
                                             &active_room_peer_ids,
                                             &bootstrap_addresses,
                                             &mut RoomSeedInventoryProbeQueue {
+                                                allow_nonpreferred: false,
                                                 queue: &mut queued_seed_inventory_peers,
                                                 queued: &mut queued_seed_inventory_peer_ids,
                                                 probing: &mut inventory_probe_peer_ids,
@@ -9135,6 +9183,7 @@ async fn run_node(
                                 &active_room_peer_ids,
                                 &bootstrap_addresses,
                                 &mut RoomSeedInventoryProbeQueue {
+                                    allow_nonpreferred: false,
                                     queue: &mut queued_seed_inventory_peers,
                                     queued: &mut queued_seed_inventory_peer_ids,
                                     probing: &mut inventory_probe_peer_ids,
@@ -11296,14 +11345,38 @@ async fn save_completed_transfer_ids(path: &Path, ids: &CompletedTransferJournal
     Ok(())
 }
 
+fn should_initiate_room_seed_inventory(
+    local_peer_id: &libp2p::PeerId,
+    remote_peer_id: &libp2p::PeerId,
+) -> bool {
+    // Both endpoints derive the same ordering from their authenticated Peer IDs.
+    // The higher ID opens the first stream; the other endpoint sends its request
+    // only after its response to that first request has been flushed.
+    local_peer_id.to_bytes() > remote_peer_id.to_bytes()
+}
+
+fn should_start_reciprocal_room_seed_inventory(
+    local_peer_id: &libp2p::PeerId,
+    remote_peer_id: &libp2p::PeerId,
+    response: &SeedInventoryResponse,
+) -> bool {
+    response.error.is_none()
+        && response.next_cursor.is_none()
+        && !should_initiate_room_seed_inventory(local_peer_id, remote_peer_id)
+}
+
 fn request_room_seed_inventory(
     swarm: &mut libp2p::Swarm<Behaviour>,
     peer_id: libp2p::PeerId,
     pending: &mut HashMap<request_response::OutboundRequestId, (libp2p::PeerId, u32)>,
     refreshing: &mut HashSet<libp2p::PeerId>,
     last_refreshed: &mut HashMap<libp2p::PeerId, Instant>,
+    allow_nonpreferred: bool,
 ) {
-    if !swarm.is_connected(&peer_id) || !refreshing.insert(peer_id) {
+    if !swarm.is_connected(&peer_id)
+        || (!allow_nonpreferred && !should_initiate_room_seed_inventory(swarm.local_peer_id(), &peer_id))
+        || !refreshing.insert(peer_id)
+    {
         return;
     }
     let request_id = swarm.behaviour_mut().seed_inventory.send_request(
@@ -11361,6 +11434,7 @@ struct RoomSeedInventoryProbeQueue<'a> {
     queued: &'a mut HashSet<libp2p::PeerId>,
     probing: &'a mut HashSet<libp2p::PeerId>,
     dialing: &'a mut HashSet<libp2p::PeerId>,
+    allow_nonpreferred: bool,
 }
 
 fn schedule_room_seed_inventory_refresh(
@@ -11382,7 +11456,14 @@ fn schedule_room_seed_inventory_refresh(
             continue;
         }
         if swarm.is_connected(&peer_id) {
-            request_room_seed_inventory(swarm, peer_id, pending, refreshing, last_refreshed);
+            request_room_seed_inventory(
+                swarm,
+                peer_id,
+                pending,
+                refreshing,
+                last_refreshed,
+                probe_queue.allow_nonpreferred,
+            );
         } else if !refreshing.contains(&peer_id)
             && !probe_queue.probing.contains(&peer_id)
             && !probe_queue.dialing.contains(&peer_id)
@@ -14412,5 +14493,71 @@ mod large_swarm_scheduling_tests {
         }
 
         assert_eq!(selected.len(), peers.len());
+    }
+}
+
+
+#[cfg(test)]
+mod room_seed_inventory_handshake_tests {
+    use super::*;
+
+    #[test]
+    fn each_peer_pair_has_exactly_one_initial_inventory_initiator() {
+        let first = libp2p::PeerId::random();
+        let second = libp2p::PeerId::random();
+
+        assert_ne!(first, second);
+        assert_ne!(
+            should_initiate_room_seed_inventory(&first, &second),
+            should_initiate_room_seed_inventory(&second, &first),
+            "exactly one endpoint must open the first room-inventory stream"
+        );
+    }
+
+    #[test]
+    fn the_non_initiating_endpoint_is_the_reciprocal_requester() {
+        let first = libp2p::PeerId::random();
+        let second = libp2p::PeerId::random();
+        let (initiator, responder) = if should_initiate_room_seed_inventory(&first, &second) {
+            (first, second)
+        } else {
+            (second, first)
+        };
+
+        assert!(should_initiate_room_seed_inventory(&initiator, &responder));
+        assert!(!should_initiate_room_seed_inventory(&responder, &initiator));
+
+        let final_page = SeedInventoryResponse {
+            offers: Vec::new(),
+            next_cursor: None,
+            error: None,
+        };
+        assert!(should_start_reciprocal_room_seed_inventory(
+            &responder,
+            &initiator,
+            &final_page,
+        ));
+
+        let next_page = SeedInventoryResponse {
+            offers: Vec::new(),
+            next_cursor: Some(64),
+            error: None,
+        };
+        assert!(!should_start_reciprocal_room_seed_inventory(
+            &responder,
+            &initiator,
+            &next_page,
+        ), "do not start the reverse exchange before pagination completes");
+
+        let denied = SeedInventoryResponse {
+            offers: Vec::new(),
+            next_cursor: None,
+            error: Some("not authorized".to_owned()),
+        };
+        assert!(!should_start_reciprocal_room_seed_inventory(
+            &responder,
+            &initiator,
+            &denied,
+        ), "an authorization error must not trigger reciprocal traffic");
     }
 }
