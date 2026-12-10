@@ -750,6 +750,30 @@ mod tests {
 
 
     #[test]
+    fn pagination_rejects_a_directory_that_changed_after_the_first_page() {
+        let original = fixture_snapshot();
+        let mut changed = original.clone();
+        changed.snapshot_id = "changed-snapshot".to_owned();
+        let response = handle_http_request(
+            &build_http_request(
+                "GET",
+                &format!(
+                    "/v1/relay-directory?cursor=64&tombstone_cursor=0&limit=64&snapshot_id={}",
+                    original.snapshot_id,
+                ),
+                "",
+            ),
+            true,
+            Some(changed),
+        );
+        assert_eq!(
+            parse_http_response(&response).expect("parse changed-snapshot response").status,
+            409,
+            "the client must restart pagination instead of mixing different directory snapshots",
+        );
+    }
+
+    #[test]
     fn paginated_directory_covers_more_than_the_old_256_record_limit_and_tombstones() {
         let now = unix_time_secs();
         let room_id = "!large-room:example.org";
