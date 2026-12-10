@@ -7535,11 +7535,6 @@ async fn run_node(
                                     "Circuit Relay v2 server closed a circuit"
                                 );
                             }
-                            _ => tracing::info!(
-                                relay_peer_id = %swarm.local_peer_id(),
-                                ?event,
-                                "Circuit Relay v2 server emitted an unclassified event"
-                            ),
                         }
                         if relay_load_tracker.apply_event(event) {
                             #[cfg(feature = "swarm-stress")]
