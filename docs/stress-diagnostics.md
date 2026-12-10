@@ -30,7 +30,7 @@ Record the exact command, Git commit, Cargo feature set, transport, node count, 
 | Transfer-status rows rise to 1,024 and then plateau | Expected bounded latest-state snapshot behavior | Check that the row count plateaus; do not interpret the cap as unbounded retention |
 | Relay server reservation/circuit counters rise while clients remain connected | Active relay use or stale relay lifecycle state | Correlate accepted/closed/timeout events, relay listener lifecycle, connection close events and client reservation count |
 
-The soak reports current RSS, anonymous RSS, file-backed RSS, virtual size, optional cgroup v2 memory, high-water RSS, open descriptors, threads and CPU ticks. These are process/OS metrics, not direct Rust heap-allocation counters. The count-only DHT metrics cover selected published watch collections, not every private local variable, libp2p internal store or allocator arena.
+The soak reports current RSS, anonymous RSS, file-backed RSS, virtual size, optional cgroup v2 memory, high-water RSS, open descriptors, threads and CPU ticks. These are process/OS metrics, not direct Rust heap-allocation counters. Per-worker telemetry also counts active downloads, pending file requests, Kademlia offer/discovery queries, queued offers, completed-transfer receipts, provider publication state, pending relay-directory/inventory requests, Matrix fallback queue/in-flight work, relay listeners, dialing peers and selected-room membership. These are useful growth indicators, but they still do not expose every private collection, libp2p internal store or allocator arena.
 
 ## Operation-level failure map
 
