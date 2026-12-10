@@ -61,6 +61,16 @@ pub struct NetworkConfig {
     pub max_concurrent_room_inventory_probes: usize,
     /// Maximum local Kademlia provider keys retained in MemoryStore (1..=100000).
     pub max_kademlia_provided_keys: usize,
+    /// Maximum peers considered for reconnect attempts on each retry tick (1..=1024).
+    pub max_reconnect_peers_per_tick: usize,
+    /// Maximum in-flight relay-directory page requests per worker (1..=256).
+    pub max_pending_relay_directory_requests: usize,
+    /// Minimum seconds between complete room seed-inventory sweeps (5..=3600).
+    pub seed_inventory_refresh_interval_secs: u64,
+    /// Minimum seconds between relay-directory synchronization sweeps (15..=3600).
+    pub relay_directory_sync_interval_secs: u64,
+    /// Seconds to coalesce non-critical peer-cache changes before writing the snapshot (1..=60).
+    pub peer_directory_save_interval_secs: u64,
 }
 
 impl Default for NetworkConfig {
@@ -73,6 +83,11 @@ impl Default for NetworkConfig {
             max_queued_p2p_downloads: 256,
             max_concurrent_room_inventory_probes: 16,
             max_kademlia_provided_keys: 16_384,
+            max_reconnect_peers_per_tick: 32,
+            max_pending_relay_directory_requests: 32,
+            seed_inventory_refresh_interval_secs: 15,
+            relay_directory_sync_interval_secs: 60,
+            peer_directory_save_interval_secs: 2,
         }
     }
 }
@@ -195,6 +210,30 @@ max_concurrent_room_inventory_probes = 16
 # provider catalogue remains durable on disk; this is an explicit in-memory cap.
 # Valid range: 1..=100000.
 max_kademlia_provided_keys = 16384
+
+# Maximum room peers considered for reconnect attempts on each 5-second retry tick.
+# Higher values accelerate recovery in large rooms but can create dial bursts.
+# Valid range: 1..=1024.
+max_reconnect_peers_per_tick = 32
+
+# Maximum in-flight relay-directory page requests per client.
+# Higher values speed up relay metadata synchronization but use more streams.
+# Valid range: 1..=256.
+max_pending_relay_directory_requests = 32
+
+# Minimum seconds between complete room seed-inventory refresh sweeps.
+# Lower values make newly seeded files appear sooner, at additional network cost.
+# Valid range: 5..=3600.
+seed_inventory_refresh_interval_secs = 15
+
+# Minimum seconds between relay-directory synchronization sweeps.
+# Valid range: 15..=3600.
+relay_directory_sync_interval_secs = 60
+
+# Coalesce non-critical peer-cache updates for this many seconds before persisting
+# the full snapshot. Room changes and trust/block decisions are still saved immediately.
+# Valid range: 1..=60.
+peer_directory_save_interval_secs = 2
 
 [relay]
 # Enable this device as a Circuit Relay v2 server for Matrix-connected P2P sessions.
@@ -319,6 +358,21 @@ impl AppConfig {
         if !(1..=100_000).contains(&self.network.max_kademlia_provided_keys) {
             bail!("network.max_kademlia_provided_keys must be between 1 and 100000");
         }
+        if !(1..=1024).contains(&self.network.max_reconnect_peers_per_tick) {
+            bail!("network.max_reconnect_peers_per_tick must be between 1 and 1024");
+        }
+        if !(1..=256).contains(&self.network.max_pending_relay_directory_requests) {
+            bail!("network.max_pending_relay_directory_requests must be between 1 and 256");
+        }
+        if !(5..=3600).contains(&self.network.seed_inventory_refresh_interval_secs) {
+            bail!("network.seed_inventory_refresh_interval_secs must be between 5 and 3600");
+        }
+        if !(15..=3600).contains(&self.network.relay_directory_sync_interval_secs) {
+            bail!("network.relay_directory_sync_interval_secs must be between 15 and 3600");
+        }
+        if !(1..=60).contains(&self.network.peer_directory_save_interval_secs) {
+            bail!("network.peer_directory_save_interval_secs must be between 1 and 60");
+        }
         if self.network.listen_port == 0 {
             bail!("network.listen_port must be between 1 and 65535");
         }
@@ -402,6 +456,11 @@ mod tests {
         assert_eq!(config.network.max_queued_p2p_downloads, 256);
         assert_eq!(config.network.max_concurrent_room_inventory_probes, 16);
         assert_eq!(config.network.max_kademlia_provided_keys, 16_384);
+        assert_eq!(config.network.max_reconnect_peers_per_tick, 32);
+        assert_eq!(config.network.max_pending_relay_directory_requests, 32);
+        assert_eq!(config.network.seed_inventory_refresh_interval_secs, 15);
+        assert_eq!(config.network.relay_directory_sync_interval_secs, 60);
+        assert_eq!(config.network.peer_directory_save_interval_secs, 2);
         assert!(!config.matrix.auto_join_invites);
         assert!(!config.relay.server_enabled);
         assert!(config.relay.offline_server_enabled);
@@ -422,6 +481,8 @@ mod tests {
             .expect("partial config should inherit defaults");
         assert_eq!(config.network.listen_port, 4500);
         assert_eq!(config.network.max_idle_room_peer_connections, 32);
+        assert_eq!(config.network.max_reconnect_peers_per_tick, 32);
+        assert_eq!(config.network.max_pending_relay_directory_requests, 32);
         assert_eq!(config.relay.max_circuits, 32);
         assert!(config.relay.offline_server_enabled);
         assert_eq!(config.relay.max_client_reservations, 4);
@@ -433,6 +494,14 @@ mod tests {
         let mut config = AppConfig::default();
         config.network.max_active_p2p_downloads = 0;
         assert!(config.validate().is_err());
+
+        let mut invalid_reconnect_batch = AppConfig::default();
+        invalid_reconnect_batch.network.max_reconnect_peers_per_tick = 0;
+        assert!(invalid_reconnect_batch.validate().is_err());
+
+        let mut invalid_inventory_interval = AppConfig::default();
+        invalid_inventory_interval.network.seed_inventory_refresh_interval_secs = 2;
+        assert!(invalid_inventory_interval.validate().is_err());
 
         let mut invalid_topology = AppConfig::default();
         invalid_topology.relay.max_announced_relays = 5;
