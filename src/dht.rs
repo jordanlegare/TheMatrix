@@ -183,6 +183,8 @@ pub struct StressProviderLifecycleState {
     pub pending_file_requests: Vec<String>,
     pub pending_download_queries: Vec<String>,
     pub serving_file_responses: usize,
+    pub scheduled_download_retry: Option<String>,
+    pub last_file_failure: Option<String>,
 }
 // Keep a sparse, bounded set of idle room connections instead of building an
 // all-to-all mesh. File providers are dialed on demand by request-response.
@@ -3537,11 +3539,86 @@ struct WorkerChannels {
     remote_recipient_updates: broadcast::Sender<RemoteRecipientProgress>,
 }
 
+struct ScheduledDownloadRetry {
+    offer: FileOffer,
+    attempt: u8,
+    manual: bool,
+    due: Instant,
+}
+
 struct RetryProviderContext {
     updates: broadcast::Sender<String>,
     transfer_updates: transfer::TransferUpdateHub,
     command_sender: mpsc::Sender<Command>,
     provider_peers: watch::Sender<HashMap<String, Vec<String>>>,
+    scheduled: std::sync::Mutex<HashMap<String, ScheduledDownloadRetry>>,
+    last_failures: std::sync::Mutex<VecDeque<(String, String)>>,
+}
+
+impl RetryProviderContext {
+    fn schedule_download_retry(&self, offer: FileOffer, attempt: u8, manual: bool, completed_bytes: u64) {
+        let mut scheduled = self.scheduled.lock().expect("download retry queue lock");
+        let id = offer.transfer_id.clone();
+        if let Some(existing) = scheduled.get_mut(&id) {
+            existing.attempt = existing.attempt.max(attempt);
+            existing.manual |= manual;
+            return;
+        }
+        if scheduled.len() >= queued_p2p_download_limit().saturating_add(active_p2p_download_limit()).max(1) {
+            let _ = self.updates.send(format!("Download retry queue is full for {}; retry manually.", offer.filename));
+            let _ = self.transfer_updates.send(transfer::TransferProgress {
+                transfer_id: id,
+                origin_room_id: offer.origin_room_id,
+                filename: offer.filename,
+                direction: transfer::TransferDirection::Incoming,
+                phase: transfer::TransferPhase::Failed,
+                completed_bytes,
+                total_bytes: offer.total_bytes,
+                provider_count: Some(0),
+                sha256: None,
+            });
+            return;
+        }
+        scheduled.insert(id, ScheduledDownloadRetry {
+            offer, attempt, manual, due: Instant::now() + LOOKUP_RETRY_DELAY,
+        });
+    }
+
+    fn dispatch_due_download_retries(&self, now: Instant) {
+        let mut scheduled = self.scheduled.lock().expect("download retry queue lock");
+        let mut due: Vec<_> = scheduled.iter().filter(|(_, retry)| retry.due <= now)
+            .map(|(id, retry)| (retry.due, id.clone())).collect();
+        due.sort_unstable();
+        for (_, id) in due.into_iter().take(16) {
+            let Some(retry) = scheduled.get(&id) else { continue; };
+            // Never await a send into the worker's own command channel. A full
+            // channel retains the intent for the next tick rather than losing it.
+            if self.command_sender.try_send(Command::DownloadOffer {
+                offer: retry.offer.clone(), attempt: retry.attempt, manual: retry.manual,
+            }).is_err() {
+                break;
+            }
+            scheduled.remove(&id);
+        }
+    }
+
+    fn take_download_retry(&self, id: &str) -> Option<ScheduledDownloadRetry> {
+        self.scheduled.lock().expect("download retry queue lock").remove(id)
+    }
+
+    fn record_file_failure(&self, request: &PendingFileRequest, reason: &str) {
+        let mut history = self.last_failures.lock().expect("file failure history lock");
+        if let Some(index) = history.iter().position(|(id, _)| id == &request.transfer_id) {
+            history.remove(index);
+        }
+        if history.len() >= 1024 {
+            history.pop_front();
+        }
+        history.push_back((request.transfer_id.clone(), format!(
+            "provider={} first_chunk={} chunk_count={} age_ms={} reason={reason}",
+            request.provider, request.first_chunk, request.chunk_count, request.started_at.elapsed().as_millis()
+        )));
+    }
 }
 
 struct BootstrapRouting<'a> {
@@ -4078,6 +4155,8 @@ async fn run_node(
         transfer_updates: transfer_updates.clone(),
         command_sender: command_sender.clone(),
         provider_peers: provider_peers_tx.clone(),
+        scheduled: std::sync::Mutex::new(HashMap::new()),
+        last_failures: std::sync::Mutex::new(VecDeque::new()),
     };
 
     // Reuse a stable libp2p identity so Matrix announcements remain bound to
@@ -4503,6 +4582,7 @@ async fn run_node(
     let mut pending_inventory_probe_disconnects = HashMap::<libp2p::PeerId, Instant>::new();
     let mut completed_inventory_probe_peer_ids = HashSet::<libp2p::PeerId>::new();
     let mut pending_offer_queries: HashMap<kad::QueryId, (FileOffer, u8, bool)> = HashMap::new();
+    let mut download_query_started = HashMap::<kad::QueryId, Instant>::new();
     let mut pending_discovery_queries: HashMap<
         kad::QueryId,
         (FileOffer, HashSet<libp2p::PeerId>),
@@ -5130,6 +5210,45 @@ async fn run_node(
             }
             _ = provider_retry_timer.tick() => {
                 let now = Instant::now();
+                retry_context.dispatch_due_download_retries(now);
+                download_query_started.retain(|id, _| pending_offer_queries.contains_key(id));
+                let expired_download_queries: Vec<_> = download_query_started.iter()
+                    .filter(|(_, started)| now.saturating_duration_since(**started) >= PROVIDER_DISCOVERY_DEADLINE)
+                    .map(|(id, _)| *id).collect();
+                for id in expired_download_queries {
+                    download_query_started.remove(&id);
+                    if let Some((offer, attempt, manual)) = pending_offer_queries.remove(&id) {
+                        finish_kad_query(&mut swarm, id);
+                        if completed_transfer_ids.contains(&offer.transfer_id)
+                            || downloads.contains_key(&offer.transfer_id)
+                            || cancelled_download_ids.contains(&offer.transfer_id)
+                        {
+                            continue;
+                        }
+                        if let Some(next) = next_provider_discovery_attempt(attempt) {
+                            retry_context.schedule_download_retry(offer, next, manual, 0);
+                        } else {
+                            let _ = download_updates.send(format!("Provider lookup deadline exhausted for {}.", offer.filename));
+                            let _ = transfer_updates.send(transfer::TransferProgress {
+                                transfer_id: offer.transfer_id.clone(),
+                                origin_room_id: offer.origin_room_id.clone(),
+                                filename: offer.filename.clone(),
+                                direction: transfer::TransferDirection::Incoming,
+                                phase: transfer::TransferPhase::DiscoveryFailed,
+                                completed_bytes: 0,
+                                total_bytes: offer.total_bytes,
+                                provider_count: Some(0),
+                                sha256: None,
+                            });
+                            if !manual && offer.total_bytes <= transfer::MATRIX_MAX_FILE_SIZE as u64 {
+                                let sender = command_sender.clone();
+                                tokio::spawn(async move {
+                                    let _ = sender.send(Command::RequestMatrixFallback { offer }).await;
+                                });
+                            }
+                        }
+                    }
+                }
                 let expired: Vec<_> = pending_provider_queries.iter().filter_map(|(id, key)| {
                     provider_publications.get(key).and_then(|state| state.started_at)
                         .filter(|started| now.saturating_duration_since(*started) >= PROVIDER_PUBLICATION_DEADLINE)
@@ -6216,7 +6335,7 @@ async fn run_node(
                         });
                     }
                     Command::CancelDownload { transfer_id, completed } => {
-                        let mut cancelled_offer = None;
+                        let mut cancelled_offer = retry_context.take_download_retry(&transfer_id).map(|retry| retry.offer);
                         let mut completed_bytes = 0_u64;
                         if let Some(state) = downloads.remove(&transfer_id) {
                             completed_bytes = completed_plaintext_bytes(&state.offer, &state.received_chunks);
@@ -6251,7 +6370,14 @@ async fn run_node(
                                 .map(|(offer, _, _)| offer.clone());
                         }
                         room_seed_providers_by_transfer.remove(&transfer_id);
-                        pending_offer_queries.retain(|_, (offer, _, _)| offer.transfer_id != transfer_id);
+                        let cancelled_queries: Vec<_> = pending_offer_queries.iter()
+                            .filter(|(_, (offer, _, _))| offer.transfer_id == transfer_id)
+                            .map(|(id, _)| *id).collect();
+                        for id in cancelled_queries {
+                            pending_offer_queries.remove(&id);
+                            download_query_started.remove(&id);
+                            finish_kad_query(&mut swarm, id);
+                        }
                         retire_standalone_discovery(&mut swarm, &transfer_id, &mut standalone_discoveries, &mut pending_discovery_queries);
                         pending_room_offers.retain(|(offer, _, _)| offer.transfer_id != transfer_id);
                         pending_room_discoveries.retain(|offer| offer.transfer_id != transfer_id);
@@ -6440,6 +6566,12 @@ async fn run_node(
                                 .map(|(id, (_, attempt, manual))| format!("{id:?} attempt={attempt} manual={manual}"))
                                 .collect(),
                             serving_file_responses: inventory_uploads.len(),
+                            scheduled_download_retry: retry_context.scheduled.lock().expect("download retry queue lock")
+                                .get(&transfer_id).map(|retry| format!(
+                                    "attempt={} manual={} due_ms={}", retry.attempt, retry.manual,
+                                    retry.due.saturating_duration_since(now).as_millis())),
+                            last_file_failure: retry_context.last_failures.lock().expect("file failure history lock")
+                                .iter().rev().find(|(id, _)| id == &transfer_id).map(|(_, reason)| reason.clone()),
                         });
                     }
                     #[cfg(feature = "swarm-stress")]
@@ -6777,6 +6909,25 @@ async fn run_node(
                         // internal retry, not a fresh user action. A competing
                         // provider lookup can already have restarted this transfer.
                         let explicit_manual_start = manual && attempt == 0;
+                        if explicit_manual_start {
+                            retry_context.take_download_retry(&offer.transfer_id);
+                        }
+                        if attempt > 0 && manual && offer.origin_room_id.as_ref()
+                            .is_some_and(|room| active_room_id.as_ref() != Some(room))
+                        {
+                            let _ = transfer_updates.send(transfer::TransferProgress {
+                                transfer_id: offer.transfer_id.clone(),
+                                origin_room_id: offer.origin_room_id.clone(),
+                                filename: offer.filename.clone(),
+                                direction: transfer::TransferDirection::Incoming,
+                                phase: transfer::TransferPhase::Failed,
+                                completed_bytes: 0,
+                                total_bytes: offer.total_bytes,
+                                provider_count: Some(0),
+                                sha256: None,
+                            });
+                            continue;
+                        }
                         if attempt > 0
                             && (downloads.contains_key(&offer.transfer_id)
                                 || pending_offer_queries.values().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id)
@@ -6972,6 +7123,7 @@ async fn run_node(
                                 .collect::<Vec<_>>();
                             for id in superseded_queries {
                                 pending_offer_queries.remove(&id);
+                                download_query_started.remove(&id);
                                 finish_kad_query(&mut swarm, id);
                             }
                             retire_standalone_discovery(&mut swarm, &offer.transfer_id, &mut standalone_discoveries, &mut pending_discovery_queries);
@@ -7177,12 +7329,29 @@ async fn run_node(
                             provider_count: None,
                             sha256: None,
                         });
-                        if let Some((seed_room_id, room_providers)) = room_seed_providers_by_transfer.remove(&offer.transfer_id)
+                        // A failed file stream does not invalidate a verified room
+                        // inventory entry. On a manual retry, rediscover the exact
+                        // live seed from current authorized inventory, not just its
+                        // digest in Kademlia. The original one-shot hint was consumed.
+                        let mut room_seed_hint = room_seed_providers_by_transfer.remove(&offer.transfer_id);
+                        if room_seed_hint.is_none() && manual && attempt > 0
+                            && let Some(room_id) = offer.origin_room_id.as_ref()
+                            && active_room_id.as_ref() == Some(room_id)
+                        {
+                            let providers = exact_inventory_providers(&room_seed_inventory_by_peer, &offer);
+                            if !providers.is_empty() {
+                                room_seed_hint = Some((room_id.clone(), providers));
+                            }
+                        }
+                        if let Some((seed_room_id, room_providers)) = room_seed_hint
                             && active_room_id.as_deref() == Some(seed_room_id.as_str())
                         {
                             let direct_providers = room_providers.iter().copied()
                                 .filter(|provider| {
-                                    peer_is_allowed_for_offer(
+                                    let failed_key = ((offer.sha256.clone(), offer.protocol_version), offer.transfer_id.clone(), *provider);
+                                    swarm.behaviour().route_policy.failed_content_providers.get(&failed_key)
+                                        .is_none_or(|until| *until <= Instant::now())
+                                    && peer_is_allowed_for_offer(
                                         provider,
                                         &offer,
                                         matrix.is_some(),
@@ -7260,10 +7429,15 @@ async fn run_node(
                                         offer.filename,
                                         provider_count
                                     ));
+                                    // The exact room seed already owns this attempt.
+                                    // Do not race its failure/retry against a second
+                                    // Kademlia owner for the same transfer.
+                                    continue;
                                 }
                             }
                         }
                         let query = swarm.behaviour_mut().kademlia.get_providers(provider_key(&offer.sha256, offer.protocol_version));
+                        download_query_started.insert(query, Instant::now());
                         pending_offer_queries.insert(query, (offer, attempt, manual));
                     }
                     Command::RoomPeerUpdate(update) => {
@@ -9942,11 +10116,7 @@ async fn run_node(
                                 && attempt < MAX_LOOKUP_RETRIES
                             {
                                 let _ = download_updates.send(format!("No provider found for {}; retrying discovery ({}/{})…", offer.filename, attempt + 1, MAX_LOOKUP_RETRIES));
-                                let sender = command_sender.clone();
-                                tokio::spawn(async move {
-                                    tokio::time::sleep(LOOKUP_RETRY_DELAY).await;
-                                    let _ = sender.send(Command::DownloadOffer { offer, attempt: attempt + 1, manual }).await;
-                                });
+                                retry_context.schedule_download_retry(offer, attempt + 1, manual, 0);
                             } else if !completed_transfer_ids.contains(&offer.transfer_id)
                                 && !downloads.contains_key(&offer.transfer_id)
                             {
@@ -10008,15 +10178,7 @@ async fn run_node(
                                     provider_count: None,
                                     sha256: None,
                                 });
-                                let sender = command_sender.clone();
-                                tokio::spawn(async move {
-                                    tokio::time::sleep(LOOKUP_RETRY_DELAY).await;
-                                    let _ = sender.send(Command::DownloadOffer {
-                                        offer,
-                                        attempt: attempt + 1,
-                                        manual,
-                                    }).await;
-                                });
+                                retry_context.schedule_download_retry(offer, attempt + 1, manual, 0);
                             } else {
                                 let _ = download_updates.send(format!(
                                     "Provider lookup for {} failed after {} attempts: {error}",
@@ -11021,11 +11183,18 @@ async fn run_node(
                                             }
                                             Err(error) => {
                                                 warn!(%error, provider = %pending.provider, "provider response failed validation or disk write");
-                                                retry_provider(&mut swarm, &mut downloads, &mut pending_requests, pending, &retry_context, "request failed");
+                                                retry_provider(&mut swarm, &mut downloads, &mut pending_requests, pending, &retry_context, "response validation or disk write failed");
                                             }
                                         }
                                     } else {
-                                        retry_provider(&mut swarm, &mut downloads, &mut pending_requests, pending, &retry_context, "request failed");
+                                        let reason = if !provider_is_still_authorized {
+                                            "provider authorization no longer valid"
+                                        } else if response.error.is_some() {
+                                            "provider rejected file request"
+                                        } else {
+                                            "response identity or chunk range mismatch"
+                                        };
+                                        retry_provider(&mut swarm, &mut downloads, &mut pending_requests, pending, &retry_context, reason);
                                     }
                                 }
                             }
@@ -11044,7 +11213,7 @@ async fn run_node(
                                 &mut pending_requests,
                                 pending,
                                 &retry_context,
-                                "request failed",
+                                &format!("file request outbound failure: {error}"),
                             );
                         }
                     }
@@ -11851,6 +12020,7 @@ fn retry_provider(
     let transfer_id = failed_request.transfer_id.as_str();
     let failed_provider = failed_request.provider;
     if let Some(state) = downloads.get_mut(transfer_id) {
+        context.record_file_failure(&failed_request, reason);
         let failed_key = ((state.offer.sha256.clone(), state.offer.protocol_version), state.offer.transfer_id.clone(), failed_provider);
         let failures = &mut swarm.behaviour_mut().route_policy.failed_content_providers;
         if failures.len() >= MAX_FAILED_PROVIDER_KEYS && !failures.contains_key(&failed_key)
@@ -11918,15 +12088,7 @@ fn retry_provider(
                         provider_count: Some(0),
                         sha256: None,
                     });
-                    let sender = context.command_sender.clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(LOOKUP_RETRY_DELAY).await;
-                        let _ = sender.send(Command::DownloadOffer {
-                            offer,
-                            attempt,
-                            manual,
-                        }).await;
-                    });
+                    context.schedule_download_retry(offer, attempt, manual, completed_bytes);
                 } else {
                     let failed = transfer::TransferProgress {
                         transfer_id: offer.transfer_id.clone(),
@@ -13466,6 +13628,22 @@ fn live_seed_offers(
     offers
 }
 
+fn exact_inventory_providers(
+    by_peer: &HashMap<libp2p::PeerId, HashMap<String, FileOffer>>,
+    offer: &FileOffer,
+) -> HashSet<libp2p::PeerId> {
+    by_peer.iter().filter_map(|(peer, offers)| {
+        offers.get(&offer.transfer_id).filter(|candidate| {
+            candidate.transfer_id == offer.transfer_id
+                && candidate.sha256 == offer.sha256
+                && candidate.protocol_version == offer.protocol_version
+                && candidate.total_bytes == offer.total_bytes
+                && candidate.encrypted_bytes == offer.encrypted_bytes
+                && candidate.total_chunks == offer.total_chunks
+        }).map(|_| *peer)
+    }).collect()
+}
+
 fn publish_room_seed_inventory(
     output: &watch::Sender<Vec<RoomSeededFile>>,
     by_peer: &HashMap<libp2p::PeerId, HashMap<String, FileOffer>>,
@@ -14347,6 +14525,23 @@ mod tests {
             nonce_b64: base64::engine::general_purpose::STANDARD.encode([8_u8; 4]),
             capability_b64: base64::engine::general_purpose::STANDARD.encode([9_u8; 32]),
         }
+    }
+
+    #[test]
+    fn exact_inventory_retry_rejects_same_digest_different_transfer_and_manifest() {
+        let offer = seed_offer("target", &"a".repeat(64));
+        let exact = libp2p::PeerId::random();
+        let wrong_id = libp2p::PeerId::random();
+        let wrong_manifest = libp2p::PeerId::random();
+        let other = seed_offer("other", &offer.sha256);
+        let mut mismatch = offer.clone();
+        mismatch.total_chunks += 1;
+        let inventory = HashMap::from([
+            (exact, HashMap::from([(offer.transfer_id.clone(), offer.clone())])),
+            (wrong_id, HashMap::from([(other.transfer_id.clone(), other)])),
+            (wrong_manifest, HashMap::from([(mismatch.transfer_id.clone(), mismatch)])),
+        ]);
+        assert_eq!(exact_inventory_providers(&inventory, &offer), HashSet::from([exact]));
     }
 
     #[test]
