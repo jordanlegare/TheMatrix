@@ -341,9 +341,9 @@ fn queued_p2p_download_limit() -> usize {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct FileRequest {
-    // Local substream instrumentation; never sent to another peer.
+    // Local substream instrumentation and cancellation; never sent to a peer.
     #[serde(skip)]
-    progress: Option<InventoryStreamProgress>,
+    progress: Option<FileStreamControl>,
     #[serde(default = "default_file_protocol_version")]
     protocol_version: u8,
     sha256: String,
@@ -548,10 +548,31 @@ impl request_response::Codec for InventoryCodec {
 }
 
 
+#[derive(Clone)]
+struct FileStreamControl {
+    stage: InventoryStreamProgress,
+    abort: futures::future::AbortHandle,
+    registration: Arc<std::sync::Mutex<Option<futures::future::AbortRegistration>>>,
+}
+
+impl fmt::Debug for FileStreamControl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileStreamControl").field("aborted", &self.abort.is_aborted()).finish_non_exhaustive()
+    }
+}
+
+impl FileStreamControl {
+    fn new(now: Instant) -> Self {
+        let (abort, registration) = futures::future::AbortHandle::new_pair();
+        Self { stage: inventory_stream_progress(now), abort,
+            registration: Arc::new(std::sync::Mutex::new(Some(registration))) }
+    }
+}
+
 #[derive(Default)]
 struct FileTransferCodec {
     inner: request_response::json::codec::Codec<FileRequest, FileResponse>,
-    progress: Option<InventoryStreamProgress>,
+    progress: Option<FileStreamControl>,
 }
 
 impl Clone for FileTransferCodec {
@@ -574,11 +595,21 @@ impl request_response::Codec for FileTransferCodec {
             request_response::OutboundStage::Negotiated => InventoryStreamStage::Negotiated,
             request_response::OutboundStage::NegotiationFailed => InventoryStreamStage::NegotiationFailed,
         };
-        if let Some(progress) = &request.progress && let Ok(mut state) = progress.lock() {
+        if let Some(progress) = &request.progress && let Ok(mut state) = progress.stage.lock() {
             *state = (stage, Instant::now(), Some(connection), queued, negotiating);
         }
         tracing::debug!(%connection, ?id, ?stage, queued, negotiating, "file transfer connection handler progress");
     }
+    fn is_outbound_cancelled(&self, request: &Self::Request) -> bool {
+        request.progress.as_ref().is_some_and(|control| control.abort.is_aborted())
+    }
+
+    fn take_outbound_abort_registration(&self, request: &Self::Request)
+        -> Option<futures::future::AbortRegistration> {
+        request.progress.as_ref().and_then(|control| control.registration.lock().ok())
+            .and_then(|mut registration| registration.take())
+    }
+
     fn max_negotiating_outbound(&self) -> usize { 2 }
     fn outbound_negotiation_timeout(&self) -> Option<Duration> { Some(FILE_NEGOTIATION_TIMEOUT) }
 
@@ -615,10 +646,10 @@ impl request_response::Codec for FileTransferCodec {
         Self: 'async_trait,
     {
         Box::pin(async move {
-            inventory_stream_advance(self.progress.as_ref(), InventoryStreamStage::ReadingResponse);
+            inventory_stream_advance(self.progress.as_ref().map(|control| &control.stage), InventoryStreamStage::ReadingResponse);
             tracing::debug!("file transfer negotiated outbound stream; reading response");
             let result = request_response::Codec::read_response(&mut self.inner, protocol, io).await;
-            if result.is_ok() { inventory_stream_advance(self.progress.as_ref(), InventoryStreamStage::ResponseDecoded); }
+            if result.is_ok() { inventory_stream_advance(self.progress.as_ref().map(|control| &control.stage), InventoryStreamStage::ResponseDecoded); }
             tracing::debug!(success = result.is_ok(), "file transfer codec read_response finished");
             result
         })
@@ -639,10 +670,10 @@ impl request_response::Codec for FileTransferCodec {
     {
         Box::pin(async move {
             self.progress = value.progress.clone();
-            inventory_stream_advance(self.progress.as_ref(), InventoryStreamStage::WritingRequest);
+            inventory_stream_advance(self.progress.as_ref().map(|control| &control.stage), InventoryStreamStage::WritingRequest);
             tracing::debug!(first_chunk = value.first_chunk, chunk_count = value.chunk_count, "file transfer negotiated outbound stream; writing request");
             let result = request_response::Codec::write_request(&mut self.inner, protocol, io, value).await;
-            if result.is_ok() { inventory_stream_advance(self.progress.as_ref(), InventoryStreamStage::RequestWritten); }
+            if result.is_ok() { inventory_stream_advance(self.progress.as_ref().map(|control| &control.stage), InventoryStreamStage::RequestWritten); }
             tracing::debug!(success = result.is_ok(), "file transfer codec write_request finished");
             result
         })
@@ -3085,12 +3116,20 @@ fn merge_provider_results(
 
 #[derive(Clone)]
 struct PendingFileRequest {
-    progress: Option<InventoryStreamProgress>,
+    progress: Option<FileStreamControl>,
     transfer_id: String,
     provider: libp2p::PeerId,
     first_chunk: u32,
     chunk_count: u32,
     started_at: Instant,
+}
+
+impl PendingFileRequest {
+    fn abort(&self) {
+        if let Some(control) = &self.progress {
+            control.abort.abort();
+        }
+    }
 }
 
 fn should_admit_cached_peer_at_startup(
@@ -6564,7 +6603,11 @@ async fn run_node(
                         queued_download_offers.retain(|(offer, _, _)| offer.transfer_id != transfer_id);
                         // Late request-response completions no longer have a pending
                         // request entry and are ignored by the normal response path.
-                        pending_requests.retain(|_, request| request.transfer_id != transfer_id);
+                        pending_requests.retain(|_, request| {
+                            let keep = request.transfer_id != transfer_id;
+                            if !keep { request.abort(); }
+                            keep
+                        });
                         provider_peers_tx.send_modify(|snapshot| {
                             snapshot.remove(&transfer_id);
                         });
@@ -7295,7 +7338,9 @@ async fn run_node(
                                 request.transfer_id == offer.transfer_id
                             });
                             pending_requests.retain(|_, request| {
-                                request.transfer_id != offer.transfer_id
+                                let keep = request.transfer_id != offer.transfer_id;
+                                if !keep { request.abort(); }
+                                keep
                             });
                             let had_lookup = pending_offer_queries.values().any(|(pending, _, _)| {
                                 pending.transfer_id == offer.transfer_id
@@ -12004,7 +12049,7 @@ fn start_next_batch(
                 return;
             }
         };
-        let progress = inventory_stream_progress(Instant::now());
+        let progress = FileStreamControl::new(Instant::now());
         let request = FileRequest {
             progress: Some(progress.clone()),
             protocol_version: state.offer.protocol_version,
@@ -12171,7 +12216,9 @@ fn release_failed_provider<K: Eq + std::hash::Hash>(
         }
     }
     pending.retain(|_, request| {
-        !(request.transfer_id == state.offer.transfer_id && request.provider == failed_provider)
+        let keep = !(request.transfer_id == state.offer.transfer_id && request.provider == failed_provider);
+        if !keep { request.abort(); }
+        keep
     });
     state.next_chunk = 0;
 }
@@ -12193,7 +12240,7 @@ fn file_request_is_stalled(request: &PendingFileRequest, now: Instant, timeout: 
     if now.saturating_duration_since(request.started_at) >= timeout {
         return true;
     }
-    request.progress.as_ref().and_then(|progress| progress.lock().ok()).is_some_and(|stage| {
+    request.progress.as_ref().and_then(|progress| progress.stage.lock().ok()).is_some_and(|stage| {
         matches!(stage.0, InventoryStreamStage::AwaitingNegotiation
             | InventoryStreamStage::Assigned | InventoryStreamStage::HandlerQueued
             | InventoryStreamStage::Negotiating)
@@ -12202,7 +12249,7 @@ fn file_request_is_stalled(request: &PendingFileRequest, now: Instant, timeout: 
 }
 
 fn file_request_stage(request: &PendingFileRequest, now: Instant) -> String {
-    request.progress.as_ref().and_then(|progress| progress.lock().ok())
+    request.progress.as_ref().and_then(|progress| progress.stage.lock().ok())
         .map(|state| format!("stage={:?} stage_age_ms={} connection={:?} handler_queued={} handler_negotiating={}",
             state.0, now.saturating_duration_since(state.1).as_millis(), state.2, state.3, state.4))
         .unwrap_or_else(|| "stage=unknown".to_owned())
@@ -12240,6 +12287,7 @@ fn retry_provider(
     let failed_provider = failed_request.provider;
     if let Some(state) = downloads.get_mut(transfer_id) {
         context.record_file_failure(&failed_request, reason);
+        failed_request.abort();
         let failed_key = ((state.offer.sha256.clone(), state.offer.protocol_version), state.offer.transfer_id.clone(), failed_provider);
         let failures = &mut swarm.behaviour_mut().route_policy.failed_content_providers;
         if failures.len() >= MAX_FAILED_PROVIDER_KEYS && !failures.contains_key(&failed_key)
@@ -15733,10 +15781,25 @@ mod tests {
         assert!(!file_request_budget_available(0, MAX_TRANSFER_IN_FLIGHT_REQUESTS));
     }
 
+    #[tokio::test]
+    async fn file_request_retirement_aborts_negotiated_stream_future() {
+        let control = FileStreamControl::new(Instant::now());
+        let registration = control.registration.lock().unwrap().take().unwrap();
+        let request = PendingFileRequest {
+            progress: Some(control.clone()),
+            transfer_id: "retired".to_owned(),
+            provider: libp2p::PeerId::random(),
+            first_chunk: 0, chunk_count: 4, started_at: Instant::now(),
+        };
+        request.abort();
+        assert!(control.abort.is_aborted());
+        assert!(futures::future::Abortable::new(std::future::pending::<()>(), registration).await.is_err());
+    }
+
     #[test]
     fn file_request_negotiation_stall_has_early_watchdog() {
         let now = Instant::now();
-        let progress = inventory_stream_progress(now - FILE_NEGOTIATION_STALL_TIMEOUT);
+        let progress = FileStreamControl::new(now - FILE_NEGOTIATION_STALL_TIMEOUT);
         let request = PendingFileRequest {
             progress: Some(progress.clone()),
             transfer_id: "stall".to_owned(),
@@ -15746,7 +15809,7 @@ mod tests {
             started_at: now - FILE_NEGOTIATION_STALL_TIMEOUT,
         };
         assert!(file_request_is_stalled(&request, now, P2P_REQUEST_STALL_TIMEOUT));
-        inventory_stream_advance(Some(&progress), InventoryStreamStage::ReadingResponse);
+        inventory_stream_advance(Some(&progress.stage), InventoryStreamStage::ReadingResponse);
         assert!(!file_request_is_stalled(&request, now, P2P_REQUEST_STALL_TIMEOUT));
         assert!(file_request_is_stalled(&request, now + P2P_REQUEST_STALL_TIMEOUT, P2P_REQUEST_STALL_TIMEOUT));
     }
@@ -15866,7 +15929,7 @@ mod tests {
         );
     }
 
-    type TestFileTransfer = request_response::json::Behaviour<FileRequest, FileResponse>;
+    type TestFileTransfer = request_response::Behaviour<FileTransferCodec>;
 
     async fn test_file_swarm() -> Result<(libp2p::Swarm<TestFileTransfer>, Multiaddr)> {
         let mut swarm = SwarmBuilder::with_new_identity()
