@@ -2,6 +2,14 @@
 
 All notable changes to TheMatrix are documented here. Versions follow the repository's Cargo package version.
 
+## [1.1.1] — 2026-12-11
+
+- Large encrypted Matrix file offers can span several events. Recipients need 1.1.1 to read fragmented manifests. Failed publications roll back the local seed registration.
+- File verification runs outside the network loop. Seed catalogs, download progress and configuration use atomic writes, and unreadable catalogs are preserved for recovery.
+- Room history refreshes resume from a room-specific checkpoint. Torrent imports skip duplicate downloads and track which rooms have already received an offer.
+- Live stress peers reserve a fresh TCP/UDP port on restart, keep their identity and wait for the replacement listener before publishing the signed route. This addresses the QUIC port collision seen at peer 128.
+- Relay directory reads reuse a versioned snapshot. Oversized snapshots return an explicit capacity error. Linux and Windows packages are built from the committed dependency lockfile.
+
 ## [1.1.0] — 2026-12-11
 
 Minor release following v1.0.5, incorporating merged PRs #127–#132.

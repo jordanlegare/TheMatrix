@@ -1,22 +1,29 @@
 # TheMatrix
 
-**Version 1.1.0 — Minor release**
+**Version 1.1.1 — Patch release**
 
 [![Rust CI](https://github.com/jordanlegare/TheMatrix/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jordanlegare/TheMatrix/actions/workflows/ci.yml)
-![Version](https://img.shields.io/badge/version-1.1.0-brightgreen?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.1.1-brightgreen?style=flat-square)
 [![License](https://img.shields.io/github/license/jordanlegare/TheMatrix?style=flat-square)](LICENSE)
 [![Top language](https://img.shields.io/github/languages/top/jordanlegare/TheMatrix?style=flat-square)](https://github.com/jordanlegare/TheMatrix)
 [![Last commit](https://img.shields.io/github/last-commit/jordanlegare/TheMatrix/main?style=flat-square)](https://github.com/jordanlegare/TheMatrix/commits/main)
 [![Stars](https://img.shields.io/github/stars/jordanlegare/TheMatrix?style=flat-square)](https://github.com/jordanlegare/TheMatrix/stargazers)
 [![Contributors](https://img.shields.io/github/contributors/jordanlegare/TheMatrix?style=flat-square)](https://github.com/jordanlegare/TheMatrix/graphs/contributors)
 
-The [GitHub Releases page](https://github.com/jordanlegare/TheMatrix/releases) provides native x86-64 Linux and Windows packages. The v1.1.0 release workflow builds `thematrix-1.1.0-linux-x86_64.tar.gz` and `thematrix-1.1.0-windows-x86_64.zip`, includes the README, changelog, license, and platform documentation in each archive, and publishes `SHA256SUMS.txt` for verification. Pull requests changing the release workflow, package manifest, lockfile, or changelog build both platform packages for validation. To publish, push a new tag matching the package version (for example, `v1.1.1` for version `1.1.1`). The workflow builds the tagged source with the committed Cargo.lock and creates a new release. Extract the archive into a writable directory (first launch creates `config.toml` beside the executable), then run `./thematrix` on Linux or `thematrix.exe` on Windows. Add `--tui` to use the terminal interface. Build from source using the steps below if you prefer.
+The [GitHub Releases page](https://github.com/jordanlegare/TheMatrix/releases) provides native x86-64 Linux and Windows packages. The v1.1.1 release workflow builds `thematrix-1.1.1-linux-x86_64.tar.gz` and `thematrix-1.1.1-windows-x86_64.zip`, includes the README, changelog, license, and platform documentation in each archive, and publishes `SHA256SUMS.txt` for verification. Pull requests changing the release workflow, package manifest, lockfile, or changelog build both platform packages for validation. To publish, merge a same-repository release branch named for the Cargo version (for example, `release/v1.1.1`) into `main`, or push the matching version tag. The workflow verifies the tag points to the packaged commit before publishing. Extract the archive into a writable directory (first launch creates `config.toml` beside the executable), then run `./thematrix` on Linux or `thematrix.exe` on Windows. Add `--tui` to use the terminal interface. Build from source using the steps below if you prefer.
 
 TheMatrix is a file-sharing application built around **end-to-end encrypted Matrix rooms** and **peer-to-peer (P2P) file transfers**. Matrix provides the account, encrypted room, chat, and membership context. libp2p carries encrypted file chunks between peers over direct connections by default, immediately retries known signed Circuit Relay v2 paths when an outbound connection fails, and supports an operator-selectable relay-only routing policy.
 
 Use the Iced desktop application for a graphical workspace, or start the Ratatui terminal interface with `--tui`. Both modes use the same account session, selected room, peer identity, transfer engine, and local configuration.
 
-> **Production release notice:** v1.1.0 is a minor release following v1.0.5. It is not an independent security certification. The project has not received an external security audit, and automated network tests cannot establish compatibility with every home router, carrier-grade NAT, firewall, or ISP. Keep independent backups and do not use TheMatrix as the sole copy of important data.
+> **Production release notice:** v1.1.1 is a patch release following v1.1.0. It is not an independent security certification. The project has not received an external security audit, and automated network tests cannot establish compatibility with every home router, carrier-grade NAT, firewall, or ISP. Keep independent backups and do not use TheMatrix as the sole copy of important data.
+
+## What's new in v1.1.1
+
+- Large encrypted Matrix file offers can span several events. Recipients need 1.1.1 to read fragmented manifests. Failed publications roll back the local seed registration.
+- File verification runs outside the network loop. Seed catalogs, download progress and configuration use atomic writes, and unreadable catalogs are preserved for recovery.
+- Room history refreshes resume from a room-specific checkpoint. Torrent imports skip duplicate downloads and track which rooms have already received an offer.
+- Live stress peers reserve a fresh TCP/UDP port on restart, keep their identity and wait for the replacement listener before publishing the signed route. This addresses the QUIC port collision seen at peer 128.
 
 ## What's new in v1.1.0
 

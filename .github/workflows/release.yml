@@ -4,6 +4,7 @@ on:
   push:
     tags: ["v*"]
   pull_request:
+    types: [opened, synchronize, reopened, closed]
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
@@ -21,6 +22,11 @@ concurrency:
 jobs:
   release-metadata:
     name: Read package version
+    if: >-
+      github.event.action != 'closed' ||
+      (github.event.pull_request.merged && github.base_ref == 'main' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       startsWith(github.head_ref, 'release/v'))
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -31,6 +37,8 @@ jobs:
       - uses: actions/checkout@v4
       - id: version
         name: Read version from Cargo.toml
+        env:
+          RELEASE_PR: ${{ github.event_name == 'pull_request' && github.event.action == 'closed' }}
         shell: bash
         run: |
           version="$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -n 1)"
@@ -40,6 +48,10 @@ jobs:
           fi
           if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
             echo "Release tag $GITHUB_REF_NAME disagrees with Cargo.toml version $version" >&2
+            exit 1
+          fi
+          if [[ "$RELEASE_PR" == true && "$GITHUB_HEAD_REF" != "release/v$version" ]]; then
+            echo "Release branch disagrees with Cargo.toml version $version" >&2
             exit 1
           fi
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -130,7 +142,9 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged)
     needs: [release-metadata, build]
     runs-on: ubuntu-latest
     permissions:
@@ -157,6 +171,10 @@ jobs:
           PRERELEASE: ${{ needs.release-metadata.outputs.prerelease }}
         shell: bash
         run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$BUILT_COMMIT" ||
+              gh api "repos/$GH_REPO/git/ref/tags/$TAG" > /dev/null
+          fi
           tagged_commit="$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)"
           if [[ "$tagged_commit" != "$BUILT_COMMIT" ]]; then
             echo "Release tag moved after the build started" >&2
