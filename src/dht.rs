@@ -3142,6 +3142,7 @@ struct SharedFile {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct ProviderThroughput {
+    last_verified_connection: Option<ConnectionId>,
     ewma_bytes_per_second: f64,
     samples: u32,
 }
@@ -11475,6 +11476,8 @@ async fn run_node(
                                                                 .map(|(_, encrypted_len, _)| encrypted_len as u64)
                                                         })
                                                         .sum::<u64>();
+                                                    state.provider_throughput.entry(pending.provider).or_default()
+                                                        .last_verified_connection = Some(connection_id);
                                                     record_provider_throughput(
                                                         &mut state.provider_throughput,
                                                         pending.provider,
@@ -12152,6 +12155,17 @@ fn file_batch_request(
     })
 }
 
+fn dispatch_file_batch(
+    files: &mut request_response::Behaviour<FileTransferCodec>,
+    peer: &libp2p::PeerId, preferred: Option<ConnectionId>, request: FileRequest, addresses: Vec<Multiaddr>,
+) -> request_response::OutboundRequestId {
+    if let Some(connection) = preferred
+        && let Some(id) = files.send_request_on_connection(peer, connection, request.clone()) {
+        return id;
+    }
+    files.send_request_with_addresses(peer, request, addresses)
+}
+
 fn start_next_batch(
     swarm: &mut libp2p::Swarm<Behaviour>,
     state: &mut DownloadState,
@@ -12215,8 +12229,8 @@ fn start_next_batch(
             }
         };
         let addresses = state.provider_addresses.get(&provider).cloned().unwrap_or_default();
-        let request_id = swarm.behaviour_mut().file_transfer
-            .send_request_with_addresses(&provider, request, addresses);
+        let preferred = state.provider_throughput.get(&provider).and_then(|sample| sample.last_verified_connection);
+        let request_id = dispatch_file_batch(&mut swarm.behaviour_mut().file_transfer, &provider, preferred, request, addresses);
         pending.insert(request_id, PendingFileRequest {
             progress: Some(progress),
             transfer_id: state.offer.transfer_id.clone(),
@@ -16137,6 +16151,33 @@ mod tests {
         assert_eq!(probe.stage.lock().unwrap().0, InventoryStreamStage::Dispatched);
         handler.on_behaviour_event(event);
         assert_eq!(probe.stage.lock().unwrap().0, InventoryStreamStage::HandlerQueued);
+    }
+
+    #[tokio::test]
+    async fn consecutive_batches_use_verified_connection_and_fall_back_if_absent() {
+        let mut files = TestFileTransfer::new(
+            [(StreamProtocol::new(FILE_TRANSFER_PROTOCOL_V3), request_response::ProtocolSupport::Full)],
+            request_response::Config::default(),
+        );
+        let peer = libp2p::PeerId::random();
+        let addr = "/memory/1".parse().unwrap();
+        let verified = ConnectionId::new_unchecked(2);
+        let other = ConnectionId::new_unchecked(3);
+        let _first = files.handle_established_inbound_connection(verified, peer, &addr, &addr).unwrap();
+        let _second = files.handle_established_inbound_connection(other, peer, &addr, &addr).unwrap();
+        for batch in 0..16 {
+            let progress = FileStreamControl::new(Instant::now());
+            let request = FileRequest {
+                progress: Some(progress.clone()), protocol_version: 3, sha256: "a".repeat(64),
+                transfer_id: "batch-route".into(), capability_b64: String::new(), recipient_peer_id: String::new(),
+                first_chunk: batch * 4, chunk_count: 4,
+            };
+            let preferred = if batch < 15 { verified } else { ConnectionId::new_unchecked(99) };
+            dispatch_file_batch(&mut files, &peer, Some(preferred), request, vec![]);
+            let assigned = progress.stage.lock().unwrap().2.unwrap();
+            if batch < 15 { assert_eq!(assigned, verified); }
+            else { assert!(assigned == verified || assigned == other); }
+        }
     }
 
     async fn test_file_swarm() -> Result<(libp2p::Swarm<TestFileTransfer>, Multiaddr)> {
