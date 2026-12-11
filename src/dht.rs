@@ -552,6 +552,7 @@ impl request_response::Codec for InventoryCodec {
 #[derive(Clone)]
 struct FileStreamControl {
     retried_connection: bool,
+    recovery_probe: bool,
     stage: InventoryStreamProgress,
     abort: futures::future::AbortHandle,
     registration: Arc<std::sync::Mutex<Option<futures::future::AbortRegistration>>>,
@@ -566,7 +567,7 @@ impl fmt::Debug for FileStreamControl {
 impl FileStreamControl {
     fn new(now: Instant) -> Self {
         let (abort, registration) = futures::future::AbortHandle::new_pair();
-        Self { retried_connection: false, stage: inventory_stream_progress(now), abort,
+        Self { retried_connection: false, recovery_probe: false, stage: inventory_stream_progress(now), abort,
             registration: Arc::new(std::sync::Mutex::new(Some(registration))) }
     }
 }
@@ -5277,6 +5278,45 @@ async fn run_node(
                     if release_timeout_alongside_live_batch(&mut downloads, &mut pending_requests, &request, Instant::now()) {
                         continue;
                     }
+                    if let Some(state) = downloads.get_mut(&request.transfer_id)
+                        && state.providers.as_slice() == [request.provider]
+                        && request.progress.as_ref().is_some_and(|p| !p.recovery_probe)
+                        && peer_is_allowed_for_offer(&request.provider, &state.offer, matrix.is_some(), &active_room_peer_ids, &peer_directory)
+                        && let Some(routes) = peer_connection_routes.get(&request.provider)
+                    {
+                        let previous = request.progress.as_ref().and_then(|p| p.stage.lock().ok()).and_then(|s| s.2);
+                        let mut candidates: Vec<_> = routes.keys().copied()
+                            .filter(|id| !intentionally_closed_routes.contains(id)).collect();
+                        candidates.sort_by_key(|id| Some(*id) == previous);
+                        let mut probe = FileStreamControl::new(Instant::now());
+                        probe.recovery_probe = true;
+                        probe.retried_connection = true;
+                        let replacement = candidates.into_iter().find_map(|connection| {
+                            let batch = file_batch_request(&state.offer, swarm.local_peer_id(), request.first_chunk, 1, probe.clone()).ok()?;
+                            swarm.behaviour_mut().file_transfer.send_request_on_connection(&request.provider, connection, batch)
+                        });
+                        if let Some(id) = replacement {
+                            // Retired IDs cannot consume or overwrite the probe response.
+                            pending_requests.retain(|_, old| {
+                                if old.transfer_id != request.transfer_id || old.provider != request.provider { return true; }
+                                old.abort();
+                                for index in old.first_chunk..old.first_chunk.saturating_add(old.chunk_count) {
+                                    state.in_flight_chunks.remove(&index);
+                                }
+                                false
+                            });
+                            state.in_flight_chunks.insert(request.first_chunk);
+                            let _ = download_updates.send(format!(
+                                "Retrying chunk {} of {} on its connected seeder after {}.",
+                                request.first_chunk, state.offer.filename, file_request_stage(&request, Instant::now())
+                            ));
+                            pending_requests.insert(id, PendingFileRequest {
+                                progress: Some(probe), first_chunk: request.first_chunk, chunk_count: 1,
+                                started_at: Instant::now(), transfer_id: request.transfer_id, provider: request.provider,
+                            });
+                            continue;
+                        }
+                    }
                     if let Some(state) = downloads.get(&request.transfer_id) {
                         warn!(
                             transfer_id = %request.transfer_id,
@@ -5285,9 +5325,8 @@ async fn run_node(
                             "P2P provider request exceeded the no-response deadline"
                         );
                         let _ = download_updates.send(format!(
-                            "Provider {} stopped responding for {}; switching providers and resuming missing chunks.",
-                            request.provider,
-                            state.offer.filename
+                            "Provider {} stopped responding for {} at chunk {} ({}); switching providers and resuming missing chunks.",
+                            request.provider, state.offer.filename, request.first_chunk, file_request_stage(&request, Instant::now())
                         ));
                     }
                     retry_provider(
@@ -12127,6 +12166,7 @@ fn start_next_batch(
     for request in pending.values() {
         *active_by_provider.entry(request.provider).or_default() += 1;
         if request.transfer_id == state.offer.transfer_id {
+            if request.progress.as_ref().is_some_and(|control| control.recovery_probe) { return; }
             active_for_transfer += 1;
         }
     }
