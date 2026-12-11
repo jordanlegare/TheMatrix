@@ -79,3 +79,17 @@ Only an absent saved Matrix session permits fresh login. Malformed credentials a
 `OfflineLifecycle` serializes foreground resume and suspend using exclusive access. Repeated signals reuse the current worker or remain suspended. Cancellation during shutdown retains the outstanding join so a following resume waits for cleanup. Startup restores the existing durable network identity and provider state through the production worker. This API requires the host to keep the runtime alive through shutdown.
 
 Regression locations: `session_restore_tests`, `atomic_file::create_tests`, and the public `offline_engine` integration suite. Remaining M2 gates include platform-backed secret wrapping, role and network/power policy, storage exhaustion and physical process-kill recovery. M1 review and its remaining Matrix/transfer ownership work are tracked independently.
+
+## M3 — build dependencies (in progress)
+
+Both existing frontends select torrent intake. The no-default-features engine, process worker and stress build omit librqbit and its torrent stack. Cargo.lock remains shared so desktop and TUI resolve their existing pinned packages. Run `python3 scripts/check-engine-dependencies.py` from the repository root to check the Linux normal/build dependency graph across headless, desktop-only and TUI-only feature sets. CI also compiles those production modules through its existing feature builds.
+
+| Dependency | Cross-build consideration |
+| --- | --- |
+| matrix-sdk, Matrix crypto, SQLite | E2EE and the bundled SQLite C build remain required. Verify storage, linking and session restore per target. |
+| libp2p, request-response patch, igd-next | Keep TCP/QUIC, Noise, Yamux, relay and Kademlia. Audit UPnP capability and interface discovery on devices independently of the wire protocol. |
+| Tokio | The offline host supplies a runtime. CLI signal handling remains a platform integration point for target builds. |
+| Vendored OpenSSL | Native code needs a working cross compiler and target linker. A host dependency graph provides no target-link evidence. |
+| librqbit, rfd, Iced and Ratatui | Frontend builds retain intake. The headless engine excludes these packages. |
+
+The dependency audit is independent of the outstanding M1/M2 lifecycle gates. Next M3 acceptance work is to prove the UniFFI toolchain and perform target builds, packaging and native emulator/simulator binding calls. No SDK artifact or device validation is recorded here.
