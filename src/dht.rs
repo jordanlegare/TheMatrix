@@ -262,8 +262,10 @@ fn inventory_stream_progress(now: Instant) -> InventoryStreamProgress {
 }
 
 fn inventory_stream_advance(progress: Option<&InventoryStreamProgress>, stage: InventoryStreamStage) {
-    if let Some(progress) = progress {
-        if let Ok(mut state) = progress.lock() { *state = (stage, Instant::now()); }
+    if let Some(progress) = progress
+        && let Ok(mut state) = progress.lock()
+    {
+        *state = (stage, Instant::now());
     }
 }
 
@@ -4058,7 +4060,9 @@ async fn run_node(
         tokio::time::interval(SEED_INVENTORY_RECOVERY_SCAN_INTERVAL);
     seed_inventory_recovery_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     seed_inventory_recovery_timer.tick().await;
+    #[cfg(feature = "swarm-stress")]
     let mut inventory_worker_poll_lag = Duration::ZERO;
+    #[cfg(feature = "swarm-stress")]
     let mut inventory_worker_max_poll_lag = Duration::ZERO;
     let mut relay_directory_sync_timer = tokio::time::interval(Duration::from_secs(
         crate::config::current().network.relay_directory_sync_interval_secs,
@@ -4535,10 +4539,14 @@ async fn run_node(
             }
             scheduled = seed_inventory_recovery_timer.tick() => {
                 let now = Instant::now();
-                inventory_worker_poll_lag = now.saturating_duration_since(scheduled.into_std());
-                inventory_worker_max_poll_lag = inventory_worker_max_poll_lag.max(inventory_worker_poll_lag);
-                if inventory_worker_poll_lag >= SEED_INVENTORY_RECOVERY_SCAN_INTERVAL {
-                    tracing::warn!(lag_ms = inventory_worker_poll_lag.as_millis() as u64,
+                let poll_lag = now.saturating_duration_since(scheduled.into_std());
+                #[cfg(feature = "swarm-stress")]
+                {
+                    inventory_worker_poll_lag = poll_lag;
+                    inventory_worker_max_poll_lag = inventory_worker_max_poll_lag.max(poll_lag);
+                }
+                if poll_lag >= SEED_INVENTORY_RECOVERY_SCAN_INTERVAL {
+                    tracing::warn!(lag_ms = poll_lag.as_millis() as u64,
                         "seed inventory recovery timer delayed; swarm worker may be starved");
                 }
                 inventory_recent_serving.retain(|peer, last| active_room_peer_ids.contains(peer) && now.saturating_duration_since(*last) < SEED_INVENTORY_STALE_REQUEST_TIMEOUT);
@@ -4576,11 +4584,10 @@ async fn run_node(
                     if pending_seed_inventory_requests.replacements.contains_key(&peer) { continue; }
                     if !pending_seed_inventory_requests.can_dispatch(peer, now) { continue; }
                     if refreshing_seed_inventory_peers.contains(&peer) { continue; }
-                    if let Some(since) = pending_seed_inventory_requests.admission.get(&peer) {
-                        if now.saturating_duration_since(*since) >= SEED_INVENTORY_ADMISSION_WARN {
-                            tracing::warn!(%peer, admission_age_ms = now.saturating_duration_since(*since).as_millis() as u64,
-                                "room inventory request waited for a bounded admission slot");
-                        }
+                    if let Some(since) = pending_seed_inventory_requests.admission.get(&peer)
+                        && now.saturating_duration_since(*since) >= SEED_INVENTORY_ADMISSION_WARN {
+                        tracing::warn!(%peer, admission_age_ms = now.saturating_duration_since(*since).as_millis() as u64,
+                            "room inventory request waited for a bounded admission slot");
                     }
                     request_room_seed_inventory(&mut swarm, peer, &mut pending_seed_inventory_requests,
                         &mut refreshing_seed_inventory_peers, &mut last_seed_inventory_refresh, true);
@@ -4605,7 +4612,7 @@ async fn run_node(
                     tracing::warn!(%peer_id, consecutive_stalls = *stalls, transfer_active,
                         phase = ?pending_seed_inventory_requests.phase(&peer_id, now),
                         routes = ?peer_connection_routes.get(&peer_id),
-                        worker_poll_lag_ms = inventory_worker_poll_lag.as_millis() as u64,
+                        worker_poll_lag_ms = poll_lag.as_millis() as u64,
                         "room inventory watchdog detected missing protocol completion");
                     // At the second stall try a different signed route, even if
                     // the current transport is established. Never close a link
