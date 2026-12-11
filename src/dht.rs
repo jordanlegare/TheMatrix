@@ -15962,6 +15962,46 @@ mod tests {
 
 
     #[tokio::test]
+    async fn retired_file_stream_emits_failure_without_waiting_for_response() {
+        let (mut receiver, _) = test_file_swarm().await.expect("receiver");
+        let (mut provider, address) = test_file_swarm().await.expect("provider");
+        let peer = *provider.local_peer_id();
+        let control = FileStreamControl::new(Instant::now());
+        let request_id = receiver.behaviour_mut().send_request_with_addresses(&peer, FileRequest {
+            progress: Some(control.clone()),
+            protocol_version: 3, sha256: "a".repeat(64), transfer_id: "abort-fixture".to_owned(),
+            capability_b64: String::new(), recipient_peer_id: String::new(),
+            first_chunk: 0, chunk_count: 1,
+        }, vec![address]);
+        let mut held_response = None;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    event = provider.select_next_some() => {
+                        if let libp2p::swarm::SwarmEvent::Behaviour(request_response::Event::Message {
+                            message: request_response::Message::Request { request, channel, .. }, ..
+                        }) = event {
+                            assert!(request.progress.is_none(), "local request control must not cross the wire");
+                            held_response = Some(channel);
+                            control.abort.abort();
+                        }
+                    }
+                    event = receiver.select_next_some() => {
+                        if let libp2p::swarm::SwarmEvent::Behaviour(request_response::Event::OutboundFailure {
+                            request_id: failed_id, ..
+                        }) = event {
+                            assert_eq!(failed_id, request_id);
+                            break;
+                        }
+                    }
+                }
+            }
+        }).await.expect("aborted file request must not wait for the response deadline");
+        assert!(held_response.is_some(), "provider must have received the negotiated request");
+        assert!(control.abort.is_aborted());
+    }
+
+    #[tokio::test]
     async fn valid_chunks_from_rejected_batch_are_persisted_for_resume() {
         use base64::engine::general_purpose::STANDARD;
 
@@ -16323,9 +16363,10 @@ mod tests {
             SharedFile { offer: offer.clone(), path: snapshot_c, download_path: None },
         )]);
 
+        let control_b = FileStreamControl::new(Instant::now());
+        let control_c = FileStreamControl::new(Instant::now());
         let request_b = FileRequest {
-
-            progress: None,
+            progress: Some(control_b.clone()),
             protocol_version: 3,
             sha256: digest.clone(),
             transfer_id: transfer_id.clone(),
@@ -16335,7 +16376,7 @@ mod tests {
             chunk_count: 1,
         };
         let request_c = FileRequest {
-            progress: None,
+            progress: Some(control_c.clone()),
             protocol_version: 3,
             sha256: digest,
             transfer_id,
@@ -16396,6 +16437,11 @@ mod tests {
             }
         }).await.expect("three-node TCP transfer timed out");
 
+        for control in [&control_b, &control_c] {
+            let stage = control.stage.lock().unwrap();
+            assert_eq!(stage.0, InventoryStreamStage::ResponseDecoded);
+            assert!(stage.2.is_some(), "production codec must record the assigned connection");
+        }
         assert!(returned_chunks.iter().any(|(peer, _)| *peer == peer_b));
         assert!(returned_chunks.iter().any(|(peer, _)| *peer == peer_c));
         let mut chunks = returned_chunks.into_iter()
