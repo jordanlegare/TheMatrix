@@ -17,12 +17,12 @@ The live workers use the production DHT and libp2p code. They are not separate O
 ## Million-user protocol stress run
 
 ```sh
-THEMATRIX_STRESS_USERS=1000000 bash scripts/stress-million.sh
+bash scripts/stress-million.sh
 ```
 
 The launcher runs the focused stress tests (including the local socket regressions), then runs TCP and QUIC sequentially with 256 live workers, eight consumers, 16 relay workers, 15 MiB files and an eight-hour soak per transport. Allow over 16 hours for both successful runs. It records each transport's full output and exit result in a fresh directory under `thematrix-stress-run/` and attempts QUIC even if TCP fails.
 
-`THEMATRIX_STRESS_USERS` sets the simulated population independently of `THEMATRIX_STRESS_LIVE_NODES`. The launcher defaults to 1,000,000. Direct Cargo runs default to 0, which runs the original four tiers. Values 2 through 1,000,000 request a tier; the runner reuses an existing tier when its size matches. A custom tier builds a single sparse graph and checks reachability across the whole population. It exercises the production HTTP pagination handler separately for consecutive rooms of up to 1,000 unique users, including a partial final room. With one million users this covers 1,000 rooms, one million active records and 100,000 withdrawals. The virtual stage runs before live workers start. The launcher runs the custom tier once on the TCP pass.
+`THEMATRIX_STRESS_USERS` sets the simulated population independently of `THEMATRIX_STRESS_LIVE_NODES`. The launcher sets a default of 1,000,000 near the top of `scripts/stress-million.sh`. Edit that number to change the population for subsequent runs, or set the variable in your shell for a single run. Direct Cargo runs default to 0, which runs the original four tiers. Values 2 through 1,000,000 request a tier; the runner reuses an existing tier when its size matches. A custom tier builds a single sparse graph and checks reachability across the whole population. It exercises the production HTTP pagination handler separately for consecutive rooms of up to 1,000 unique users, including a partial final room. With one million users this covers 1,000 rooms, one million active records and 100,000 withdrawals. The virtual stage runs before live workers start. The launcher runs the custom tier once on the TCP pass.
 
 ## Default run
 
