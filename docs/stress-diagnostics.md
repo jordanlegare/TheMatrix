@@ -343,3 +343,30 @@ New fields include `inventory_route_failures`,
 `healthy_inventory_connection`, `candidate_inventory_connection`,
 `last_push_received`, `last_push_acknowledged`, and `pending_push_pages`.
 Review the local upstream dependency patch when upgrading libp2p.
+
+## Initial encrypted P2P download deadline
+
+The initial encrypted transfer check begins only after all selected consumers
+enumerate the exact seed (transfer ID, digest and source Peer ID). It retains
+the 240-second transfer deadline and byte-for-byte verification. Cancellation,
+discovery failure, unavailability and transfer failure are terminal failures,
+not successful downloads. Matrix fallback is not used to satisfy this check.
+
+A failure now reports completed, failed and unfinished consumer indices; each
+consumer's transfer phase and verified byte count; source and consumer routes,
+pending request and query counts, worker errors and a bounded per-worker
+lifecycle query. For the exact transfer it reports the active download attempt,
+verified and in-flight chunks, next chunk, known providers, individual pending
+request IDs with provider, chunk range and age, pending Kademlia download query
+IDs and attempt numbers, and failed-provider cooldowns. The source's
+`serving_file_responses` count covers all transfers, not just the target.
+These diagnostics are collected after the deadline and are not a simultaneous
+snapshot. They do not include encryption keys or capabilities.
+
+An internal rediscovery retry (attempt greater than zero) no longer acts as
+a fresh user-initiated manual restart, even when the original download was
+manual. It must not discard a competing active download or outstanding lookup,
+or revive a cancelled transfer. Explicit manual restarts still supersede
+existing attempts and now retire the corresponding Kademlia queries. This
+addresses a retry race found by code inspection; the original deadline-only
+failure does not establish that the race caused the observed stall.
