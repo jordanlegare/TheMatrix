@@ -10,7 +10,7 @@ mkdir -p thematrix-stress-run
 out=$(mktemp -d "$PWD/thematrix-stress-run/million-XXXXXXXX")
 printf 'Stress evidence: %s\n' "$out"
 export RUST_BACKTRACE=1
-flags=(--release --locked --no-default-features --features swarm-stress)
+flags=(--release --no-default-features --features swarm-stress)
 cargo build "${flags[@]}" 2>&1 | tee "$out/build.log"
 status=0
 if cargo test "${flags[@]}" --bin thematrix stress::tests:: -- --include-ignored --test-threads=1 \
