@@ -41,7 +41,7 @@ Completed-transfer receipts are intentionally capped at 10,000 in the production
 | Membership-withdrawal stress assertion times out immediately after a snapshot | `src/stress.rs` `apply_signed_room_views` / `run_control_plane_scenarios`; `src/dht.rs` `BootstrapRouting::withdraw_room_peer`; persisted peer-directory cache | Confirm the target is `RoomTrusted`, not `Trusted`. `add_bootstrap_address` creates explicit operator trust, which production correctly preserves across room withdrawal. Do not weaken that production exemption to satisfy the test; remove stale stress-only peer-directory cache or use a fresh dedicated stress root, then admit the peer solely through its signed room announcement. |
 | Blocked peer reconnects | `src/dht.rs` `SetPeerBlocked`, admission behavior and connection reconciliation | Ensure blocked state is authoritative across current connections, retries, cached addresses, and Kademlia |
 | Unblocked or rejoined peer does not reconnect | `src/dht.rs` room snapshot replacement, cached bootstrap addresses and reconnect scheduler | Re-admit only from current signed room membership or explicit trust; test that stale addresses do not override authorization |
-| Room seed inventory missing or stale | `src/dht.rs` `request_room_seed_inventory`, deterministic pair initiator, reciprocal `ResponseSent` handling, targeted `RefreshRoomSeedInventoryFromPeer`, seed-inventory request/response events | Check direct provider connectivity, active-room authorization at both ends, per-provider pending request cursors/age, request/response failures and pagination. Automatic and periodic exchanges use a deterministic per-pair initiator; the other endpoint starts its reciprocal request only after its final-page response is flushed. Keep that ordering: simultaneous first requests can leave one direction unopened while the reverse direction succeeds. The production watchdog checks stalled exchanges every five seconds. A page gets at least 35 seconds to complete, with per-peer jitter and bounded backoff. Targeted polling leaves the current request and its deadline in place. A second consecutive stall can trigger a fresh authorized connection. Active downloads and queued upload responses protect the transport. The preflight retains its 120-second deadline. |
+| Room seed inventory missing or stale | `src/dht.rs` `request_room_seed_inventory`, deterministic pair initiator, reciprocal `ResponseSent` handling, targeted `RefreshRoomSeedInventoryFromPeer`, seed-inventory request/response events | Check direct provider connectivity, active-room authorization at both ends, per-provider pending request cursors/age, request/response failures and pagination. Automatic and periodic exchanges use a deterministic per-pair initiator; the other endpoint starts its reciprocal request only after its final-page response is flushed. Keep that ordering: simultaneous first requests can leave one direction unopened while the reverse direction succeeds. The production watchdog scans every two seconds. Admission wait is tracked separately from protocol progress. An unopened or unwritten substream gets a 15-second watchdog window with per-peer jitter; a negotiated request waiting for a response gets a separate 30-second window, subject to libp2p's existing wire timeout. Targeted polling does not restart these clocks. On repeated stalls, prefer a new verified direct or relay route before closing an old connection when feasible. Active downloads and upload responses protect existing transports. Backoff is capped at eight seconds. The preflight retains its 120-second deadline. |
 | Provider directory response incomplete | `src/relay_directory.rs`, `src/dht.rs` relay-directory sync/pagination, tombstones and snapshot IDs | Verify page cursors, immutable snapshot consistency, tombstone ordering, request cleanup and record bounds |
 | Download stalls or request retries grow | `src/dht.rs` `PendingFileRequest`, `retry_provider`, download stall timer; `src/transfer.rs`; `src/resume_store.rs` | Inspect request timeout, provider authorization recheck, in-flight chunk release, retry backoff, checkpoint and cancellation semantics. The repeated-cycle timeout now prints per-consumer phase/verified bytes/provider rows, source connectivity, active request/query/queue counts and worker errors; distinguish no source route, no provider discovery, queued work, and in-flight requests before changing production logic |
 | Repeated-cycle cancellation test stalls before retry | `src/stress.rs` `run_repeated_transfer_cycle`; `src/dht.rs` `CancelDownload` and `DownloadOfferFromRoomPeers` | A `Transferring` phase alone only means requests were queued. Require verified partial bytes and remaining in-flight requests, but scan every consumer: a fast first client may already be `Complete` while another client is still transferring. If `CancelDownload` loses a race with completion, rescan and try another eligible client. Confirm the same-ID manual retry replaces `Cancelled` with a new active/queued phase, then inspect resume bitmap, request IDs and late responses |
@@ -125,3 +125,48 @@ These are not covered by the offline loopback stress mode:
 5. **Heap ownership:** RSS and collection counts cannot identify the allocation call site. Use Heaptrack/Massif and a narrowed regression test before changing production collection policies.
 
 For each production patch derived from a failure, add a deterministic unit or multi-process regression test for the failing transition. Preserve the failing CSV and worker logs in the PR description with the exact commit and settings; avoid patching solely to improve a single RSS point without establishing which live allocation or OS resource is growing.
+
+
+## Seed inventory stream liveness after PR #123
+
+The diagnostic snapshot now includes `recovery_phase`, `admission_age_ms`,
+`connection_generation`, `worker_poll_lag_ms`, `worker_max_poll_lag_ms` and a
+per-outbound-ID `stream_stage` (with stage age). Interpret them together:
+
+| Stage / condition | Interpretation |
+|---|---|
+| AwaitingAdmission | A request is waiting for bounded capacity; this is not a transport stall. |
+| AwaitingNegotiation | No outbound codec write has started. Investigate handler scheduling, negotiation, connection health and multiplexer pressure. |
+| WritingRequest | Negotiation succeeded; request bytes are being written. |
+| RequestWritten / ReadingResponse | The local codec wrote the request or is waiting for the response. Inspect remote inbound/read and response counters; local write completion is not proof of remote delivery. |
+| ResponseDecoded | The codec has decoded the response but the application completion event has not yet been processed. Compare worker poll lag. |
+| ReplacingConnection | A verified replacement route is being dialed. Existing file transfers prevent forced closure of their connection. |
+| Backoff | A short retry delay, capped at eight seconds, not an inventory completion. |
+
+A generation identifies a logical connection-recovery epoch, not a guessed
+libp2p outbound connection ID. Actual connection IDs are available on terminal
+request-response events. An obsolete generation cannot replace a newer
+catalogue; superseded wire requests remain charged against the bounded budget
+until libp2p confirms completion or their final connection closes. The local
+codec progress marker is excluded from JSON serialization, maintaining the
+existing protocol and size limits.
+
+Use `RUST_LOG=thematrix::dht=debug,libp2p_request_response=trace,libp2p_swarm=debug`
+with a smaller reproduction swarm to examine negotiation and codec progress;
+trace output can be voluminous at scale. Previously validated inventory is
+retained through transient transport failures until a complete replacement
+snapshot arrives or authorization is withdrawn. The catalogue may temporarily
+be stale while a provider is unreachable; download authorization and actual
+availability checks still apply.
+
+Regression checks:
+```sh
+cargo test --no-default-features --features swarm-stress inventory_
+```
+
+Run the same live stress command that reproduced the failure, without extending
+the 120-second deadline. Compare TCP, QUIC and forced relay runs and check that
+active transfers survive recovery and obsolete request accounting returns to
+baseline. The deterministic tests exercise deadline separation, wire
+compatibility, generation invalidation, admission ordering and bounded backoff;
+they do not replace live transport or overnight validation.
