@@ -77,7 +77,7 @@ However:
 
 - A reservation accepted by a server does not mean a file transfer used that relay.
 - The live scenario now replaces one receiver's signed address for an adjacent client with the client's `/p2p-circuit` route, closes the established direct connection, and requires the new connection metadata to report `is_relayed=true`. The selected upstream server must also report an active circuit.
-- This proves that the tested client-to-receiver connection traversed a relay circuit; it does **not** prove that the encrypted file-transfer payload was carried through that circuit. The normal transfer cycles run after the direct sparse topology has been restored.
+- While route pins are active the receiver requests a fresh encrypted offer, verifies its downloaded bytes, waits for automatic seeding, and stops the seed. A failure includes the transfer ID, phase, endpoint routes, outstanding requests and worker errors.
 - A server circuit count is evidence of relay circuit events, not an aggregate forwarded-byte counter.
 - The relay path remains loopback-only and does not simulate public NAT. Use the Docker NAT/process integration suite and external-host testing for public-path behavior.
 
@@ -120,7 +120,7 @@ These are not covered by the offline loopback stress mode:
 
 1. **Matrix session behavior:** real login, room E2EE, invites, joins, sync event pagination, Matrix fallback file transfer and Matrix pause/resume. Use Matrix SDK integration tests with a controlled homeserver.
 2. **Public network behavior:** CGNAT, symmetric NAT, firewall traversal, UPnP/router behavior, public address discovery, packet loss, path MTU and multi-homed hosts. Use multi-process NAT-router tests and real machines on separate networks.
-3. **Relayed file payload:** the live stage does force one connection through a relay-only signed route and verifies a relayed endpoint plus a live server circuit. It does not currently run the encrypted file-transfer workload over that relay-only connection or measure forwarded bytes.
+3. **Relayed file payload:** the live check verifies one fresh 8 KiB download on the forced path. The larger repeated transfers run on the restored sparse topology. Forwarded byte counts and sustained relay throughput need separate measurement.
 4. **Physical scale:** 256 is the maximum live-worker count in this one-process harness; 10,000 is virtual directory/topology scale. This is not a distributed 10,000-machine experiment.
 5. **Heap ownership:** RSS and collection counts cannot identify the allocation call site. Use Heaptrack/Massif and a narrowed regression test before changing production collection policies.
 
