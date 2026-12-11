@@ -51,6 +51,15 @@ pub trait Codec {
     /// Optional outbound negotiation deadline; default protocols retain upstream timeout.
     fn outbound_negotiation_timeout(&self) -> Option<std::time::Duration> { None }
 
+    /// Opt-in cancellation for queued outbound requests. Other codecs retain
+    /// the upstream behavior.
+    fn is_outbound_cancelled(&self, _request: &Self::Request) -> bool { false }
+
+    /// Optional abort registration for the complete negotiated request/response
+    /// future, including the request half-close and response read.
+    fn take_outbound_abort_registration(&self, _request: &Self::Request)
+        -> Option<futures::future::AbortRegistration> { None }
+
     /// Reads a request from the given I/O stream according to the
     /// negotiated protocol.
     async fn read_request<T>(
