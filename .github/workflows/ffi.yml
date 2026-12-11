@@ -52,7 +52,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
-      - run: sdkmanager "ndk;28.2.13676358"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v4.0.3
+        with:
+          packages: 'platform-tools ndk;28.2.13676358'
+      - name: Verify Android NDK installation
+        run: |
+          sdkmanager --version
+          test -x "$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
       - run: scripts/mobile/build-android.sh ${{ matrix.target }}
       - uses: actions/upload-artifact@v4
         with:
@@ -79,6 +89,9 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+      - uses: android-actions/setup-android@v4.0.3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 emulator'
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.10.2
