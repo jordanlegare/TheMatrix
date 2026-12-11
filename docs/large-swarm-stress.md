@@ -14,6 +14,16 @@ It has two different scale classes. They must not be confused:
 
 The live workers use the production DHT and libp2p code. They are not separate OS processes or machines. A signed synthetic room snapshot goes through the production DHT room-update command, but does not invoke the Matrix SDK or a real homeserver. Overlay neighbors are admitted only by these signed snapshots; the harness must not add them through `add_bootstrap_address`, because explicit operator trust is intentionally preserved when a peer leaves a room. At the beginning of each run, the harness removes only each `live-peer-*/data/peer-directory.json` cache to discard explicit-bootstrap trust left by older stress runs. It retains the persistent identity key and provider seed snapshots so restart tests still cover those durable records.
 
+## Million-user protocol stress run
+
+```sh
+THEMATRIX_STRESS_USERS=1000000 bash scripts/stress-million.sh
+```
+
+The launcher runs the focused stress tests (including the local socket regressions), then runs TCP and QUIC sequentially with 256 live workers, eight consumers, 16 relay workers, 15 MiB files and an eight-hour soak per transport. Allow over 16 hours for both successful runs. It records each transport's full output and exit result in a fresh directory under `thematrix-stress-run/` and attempts QUIC even if TCP fails.
+
+`THEMATRIX_STRESS_USERS` sets the simulated population independently of `THEMATRIX_STRESS_LIVE_NODES`. The launcher defaults to 1,000,000. Direct Cargo runs default to 0, which runs the original four tiers. Values 2 through 1,000,000 request a tier; the runner reuses an existing tier when its size matches. A custom tier builds a single sparse graph and checks reachability across the whole population. It exercises the production HTTP pagination handler separately for consecutive rooms of up to 1,000 unique users, including a partial final room. With one million users this covers 1,000 rooms, one million active records and 100,000 withdrawals. The virtual stage runs before live workers start. The launcher runs the custom tier once on the TCP pass.
+
 ## Default run
 
 ```sh
@@ -86,12 +96,13 @@ The repeated transfer cycle deliberately uses a fresh transfer ID each time. Its
 
 The designated relay-server workers have the production relay server enabled and advertise relay capability. Other workers exercise the relay-client discovery/reservation path when they learn those advertisements. The soak records live client reservations, accepted server reservations, and active server circuits.
 
-The live stage performs a three-party relay-path check after reservation acceptance. The receiver and client are both given signed `/p2p-circuit` routes through the selected relay. The relay's temporary signed room view includes both endpoints, and the receiver's view includes the relay as an authorized transport hop. This is necessary because production relay admission is room-scoped; a relay reservation alone does not authorize an unrelated room peer to use the circuit. The test deliberately closes the existing direct endpoint connection, requires both endpoints to report `is_relayed=true`, and requires the relay server to report an active circuit. It then restores all original sparse signed room views before the soak continues. This proves that a peer connection traversed Relay v2; it does **not** yet prove that the encrypted file payload was transferred over that circuit or report forwarded-byte totals. Use the existing Docker NAT/process integration suite for more realistic public NAT and cross-process relay coverage.
+The live stage performs a three-party relay-path check after reservation acceptance. The receiver and client are both given signed `/p2p-circuit` routes through the selected relay. The relay's temporary signed room view includes both endpoints, and the receiver's view includes the relay as an authorized transport hop. This is necessary because production relay admission is room-scoped; a relay reservation alone does not authorize an unrelated room peer to use the circuit. The test deliberately closes the existing direct endpoint connection, requires both endpoints to report `is_relayed=true`, and requires the relay server to report an active circuit. While the endpoint routes are pinned, the receiver discovers a fresh offer, downloads its random 8 KiB encrypted payload, verifies the installed file against the source, and stops its automatic seed. The runner then restores the sparse room views. Relay byte counters remain outside this check. Use the existing Docker NAT/process integration suite for more realistic public NAT and cross-process relay coverage.
 
 ## Tune the live test
 
 | Environment variable | Default | Valid range / meaning |
 |---|---:|---|
+| `THEMATRIX_STRESS_USERS` | 0 | Optional virtual population, 2..=1,000,000; 0 selects the original tiers |
 | `THEMATRIX_STRESS_LIVE_NODES` | 10 | 2..=256 live libp2p Swarms in one process |
 | `THEMATRIX_STRESS_FANOUT` | 3 | 1..=8 sparse forward links; must be less than live node count. Edges are symmetric, so the expected degree is usually about twice fanout |
 | `THEMATRIX_STRESS_TRANSPORT` | tcp | `tcp` or `quic` for the live stage |
