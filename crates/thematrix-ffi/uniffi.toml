@@ -1,0 +1,7 @@
+[bindings.kotlin]
+package_name = "org.thematrix.engine"
+android = true
+
+[bindings.swift]
+module_name = "TheMatrixEngine"
+ffi_module_name = "TheMatrixEngineFFI"

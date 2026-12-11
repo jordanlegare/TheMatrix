@@ -106,3 +106,9 @@ Each live handle owns one runtime with two async worker threads and up to four b
 [Host binding workflow](../.github/workflows/ffi.yml) builds the native library, generates Swift/Kotlin/Python source, and exercises the generated Python interface through a real offline restart and typed error paths. Host evidence is recorded separately from Android emulator and iOS simulator calls. Cross-linking, SDK packaging and device interoperability remain open.
 
 Local Linux x86-64 evidence: Rust 1.100.1 built a UniFFI 0.33.0 scaffolding probe. `cargo check -p thematrix-ffi --lib` then passed against the actual headless engine. The headless build reported 58 warnings, including transfer and UI-facing functions unused in this feature set.
+
+### M3 target builds and SDK smoke tests
+
+The Engine bindings workflow cross-links Android arm64/x86-64 against NDK 28.2.13676358 (API 26) and iOS arm64 device/simulator against Xcode 16.4. It checks exported contract symbols and architectures, packages JNI libraries and Kotlin bindings into an AAR, and packages the Rust static libraries, headers, module map and generated Swift overlay as a local Swift package with an XCFramework. Android consumers require JNA 5.17.0 (Android AAR) and kotlinx-coroutines-android 1.10.1 on the runtime classpath. The Gradle build uses AGP 8.8.2 and Gradle 8.10.2.
+
+The Android instrumentation and Swift XCTest suites call the generated API on the emulator/simulator, start the actual offline engine, suspend and restore its peer identity, and await shutdown. Artifacts are uploaded from their smoke jobs only after the respective tests pass. Physical-device handoff and mixed-peer transfer evidence belong to M4. These are internal SDK packages; distribution and signing remain gated.
