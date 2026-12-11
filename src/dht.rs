@@ -400,6 +400,7 @@ enum InventoryStreamStage {
     WritingRequest,
     RequestWritten,
     ReadingResponse,
+    ReceivingResponseBytes,
     ResponseDecoded,
 }
 
@@ -569,6 +570,27 @@ impl FileStreamControl {
     }
 }
 
+/// Keep the file watchdog informed while the JSON codec assembles a batch.
+struct FileResponseReader<'a, T> {
+    io: &'a mut T,
+    progress: Option<&'a InventoryStreamProgress>,
+}
+
+impl<T: futures::io::AsyncRead + Unpin> futures::io::AsyncRead for FileResponseReader<'_, T> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut [u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let result = std::pin::Pin::new(&mut *this.io).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = &result && *n > 0 {
+            inventory_stream_advance(this.progress, InventoryStreamStage::ReceivingResponseBytes);
+        }
+        result
+    }
+}
+
 #[derive(Default)]
 struct FileTransferCodec {
     inner: request_response::json::codec::Codec<FileRequest, FileResponse>,
@@ -627,7 +649,9 @@ impl request_response::Codec for FileTransferCodec {
     {
         Box::pin(async move {
             tracing::debug!("file transfer negotiated inbound stream; reading request");
-            let result = request_response::Codec::read_request(&mut self.inner, protocol, io).await;
+            let result = tokio::time::timeout(P2P_REQUEST_STALL_TIMEOUT,
+                request_response::Codec::read_request(&mut self.inner, protocol, io)).await
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?;
             tracing::debug!(success = result.is_ok(), "file transfer codec read_request finished");
             result
         })
@@ -648,7 +672,10 @@ impl request_response::Codec for FileTransferCodec {
         Box::pin(async move {
             inventory_stream_advance(self.progress.as_ref().map(|control| &control.stage), InventoryStreamStage::ReadingResponse);
             tracing::debug!("file transfer negotiated outbound stream; reading response");
-            let result = request_response::Codec::read_response(&mut self.inner, protocol, io).await;
+            let mut reader = FileResponseReader {
+                io, progress: self.progress.as_ref().map(|control| &control.stage),
+            };
+            let result = request_response::Codec::read_response(&mut self.inner, protocol, &mut reader).await;
             if result.is_ok() { inventory_stream_advance(self.progress.as_ref().map(|control| &control.stage), InventoryStreamStage::ResponseDecoded); }
             tracing::debug!(success = result.is_ok(), "file transfer codec read_response finished");
             result
@@ -694,7 +721,9 @@ impl request_response::Codec for FileTransferCodec {
     {
         Box::pin(async move {
             tracing::debug!("file transfer negotiated inbound stream; writing response");
-            let result = request_response::Codec::write_response(&mut self.inner, protocol, io, value).await;
+            let result = tokio::time::timeout(P2P_REQUEST_STALL_TIMEOUT,
+                request_response::Codec::write_response(&mut self.inner, protocol, io, value)).await
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?;
             tracing::debug!(success = result.is_ok(), "file transfer codec write_response finished");
             result
         })
@@ -4650,7 +4679,9 @@ async fn run_node(
                         ),
                     ],
                     request_response::Config::default()
-                        .with_request_timeout(P2P_REQUEST_STALL_TIMEOUT),
+                        // The worker enforces inactivity. Keep a separate absolute limit
+                        // for streams that only trickle bytes indefinitely.
+                        .with_request_timeout(Duration::from_secs(5 * 60)),
                 ),
                 autonat: autonat::Behaviour::new(peer_id, autonat::Config::default()),
                 dcutr: dcutr::Behaviour::new(peer_id),
@@ -5240,6 +5271,9 @@ async fn run_node(
                     P2P_REQUEST_STALL_TIMEOUT,
                 );
                 for request in stalled {
+                    if release_timeout_alongside_live_batch(&mut downloads, &mut pending_requests, &request, Instant::now()) {
+                        continue;
+                    }
                     if let Some(state) = downloads.get(&request.transfer_id) {
                         warn!(
                             transfer_id = %request.transfer_id,
@@ -10357,7 +10391,7 @@ async fn run_node(
                             // The final chunk can complete before Kademlia finishes
                             // streaming provider records. Do not recreate a completed
                             // DownloadState or schedule duplicate requests for it.
-                            if completed_transfer_ids.contains(&offer.transfer_id) {
+                            if finalizing.contains(&offer.transfer_id) || completed_transfer_ids.contains(&offer.transfer_id) {
                                 continue;
                             }
                             // Do not create an empty DownloadState when Kademlia only
@@ -10460,13 +10494,13 @@ async fn run_node(
                                 &transfer_updates, &offer, providers.len(), None, Instant::now());
                         }
                         if let Some((offer, attempt, manual)) = pending_offer_queries.remove(&id) {
-                            if !completed_transfer_ids.contains(&offer.transfer_id)
+                            if !finalizing.contains(&offer.transfer_id) && !completed_transfer_ids.contains(&offer.transfer_id)
                                 && !downloads.contains_key(&offer.transfer_id)
                                 && attempt < MAX_LOOKUP_RETRIES
                             {
                                 let _ = download_updates.send(format!("No provider found for {}; retrying discovery ({}/{})…", offer.filename, attempt + 1, MAX_LOOKUP_RETRIES));
                                 retry_context.schedule_download_retry(offer, attempt + 1, manual, 0);
-                            } else if !completed_transfer_ids.contains(&offer.transfer_id)
+                            } else if !finalizing.contains(&offer.transfer_id) && !completed_transfer_ids.contains(&offer.transfer_id)
                                 && !downloads.contains_key(&offer.transfer_id)
                             {
                                 let _ = download_updates.send(format!("No provider found for {} after {} attempts.", offer.filename, MAX_LOOKUP_RETRIES));
@@ -10504,7 +10538,7 @@ async fn run_node(
                                 &transfer_updates, &offer, providers.len(), Some(error.to_string()), Instant::now());
                         }
                         if let Some((offer, attempt, manual)) = pending_offer_queries.remove(&id) {
-                            if completed_transfer_ids.contains(&offer.transfer_id)
+                            if finalizing.contains(&offer.transfer_id) || completed_transfer_ids.contains(&offer.transfer_id)
                                 || downloads.contains_key(&offer.transfer_id)
                             {
                                 // A transfer may have completed or acquired a usable
@@ -11473,6 +11507,10 @@ async fn run_node(
                         ..
                     })) => {
                         if let Some(pending) = pending_requests.remove(&request_id) {
+                            if matches!(error, request_response::OutboundFailure::Timeout)
+                                && release_timeout_alongside_live_batch(&mut downloads, &mut pending_requests, &pending, Instant::now()) {
+                                continue;
+                            }
                             let _ = download_updates.send(format!("Provider {} failed a file request ({error}); trying another provider.", pending.provider));
                             retry_provider(
                                 &mut swarm,
@@ -12275,15 +12313,15 @@ fn provider_exhaustion_rediscovery_is_bounded() {
 }
 
 fn file_request_is_stalled(request: &PendingFileRequest, now: Instant, timeout: Duration) -> bool {
-    if now.saturating_duration_since(request.started_at) >= timeout {
-        return true;
-    }
-    request.progress.as_ref().and_then(|progress| progress.stage.lock().ok()).is_some_and(|stage| {
-        matches!(stage.0, InventoryStreamStage::AwaitingNegotiation
-            | InventoryStreamStage::Assigned | InventoryStreamStage::HandlerQueued
-            | InventoryStreamStage::Negotiating)
-            && now.saturating_duration_since(stage.1) >= FILE_NEGOTIATION_STALL_TIMEOUT
-    })
+    let Some(stage) = request.progress.as_ref().and_then(|progress| progress.stage.lock().ok()) else {
+        return now.saturating_duration_since(request.started_at) >= timeout;
+    };
+    let limit = match stage.0 {
+        InventoryStreamStage::Negotiating => FILE_NEGOTIATION_STALL_TIMEOUT,
+        InventoryStreamStage::ResponseDecoded => return false,
+        _ => timeout,
+    };
+    now.saturating_duration_since(stage.1) >= limit
 }
 
 fn file_request_stage(request: &PendingFileRequest, now: Instant) -> String {
@@ -12311,6 +12349,32 @@ fn stalled_provider_requests(
         }
     }
     stalled.into_values().collect()
+}
+
+// One expired substream is not proof that all concurrent batches failed.
+fn release_timeout_alongside_live_batch<K: Eq + std::hash::Hash>(
+    downloads: &mut HashMap<String, DownloadState>,
+    pending: &mut HashMap<K, PendingFileRequest>,
+    failed: &PendingFileRequest,
+    now: Instant,
+) -> bool {
+    let Some(state) = downloads.get_mut(&failed.transfer_id) else { return false; };
+    let live_sibling = pending.values().any(|other| {
+        other.transfer_id == failed.transfer_id && other.provider == failed.provider
+            && other.first_chunk != failed.first_chunk
+            && other.progress.as_ref().and_then(|control| control.stage.lock().ok()).is_some_and(|stage|
+                matches!(stage.0, InventoryStreamStage::ReceivingResponseBytes | InventoryStreamStage::ResponseDecoded)
+                    && now.saturating_duration_since(stage.1) < P2P_REQUEST_STALL_TIMEOUT)
+    });
+    if !live_sibling { return false; }
+    failed.abort();
+    pending.retain(|_, other| !(other.transfer_id == failed.transfer_id
+        && other.provider == failed.provider && other.first_chunk == failed.first_chunk));
+    for index in failed.first_chunk..failed.first_chunk.saturating_add(failed.chunk_count) {
+        state.in_flight_chunks.remove(&index);
+    }
+    state.next_chunk = state.next_chunk.min(failed.first_chunk);
+    true
 }
 
 fn retry_provider(
@@ -15805,6 +15869,24 @@ mod tests {
         assert!(futures::future::Abortable::new(std::future::pending::<()>(), registration).await.is_err());
     }
 
+    #[tokio::test]
+    async fn response_bytes_refresh_an_old_requests_idle_deadline() {
+        let old = Instant::now() - P2P_REQUEST_STALL_TIMEOUT;
+        let control = FileStreamControl::new(old);
+        let request = PendingFileRequest {
+            progress: Some(control.clone()), transfer_id: "slow".into(),
+            provider: libp2p::PeerId::random(), first_chunk: 0, chunk_count: 1, started_at: old,
+        };
+        assert!(file_request_is_stalled(&request, Instant::now(), P2P_REQUEST_STALL_TIMEOUT));
+        let mut input = futures::io::Cursor::new(vec![42]);
+        let mut reader = FileResponseReader { io: &mut input, progress: Some(&control.stage) };
+        let mut byte = [0];
+        futures::io::AsyncReadExt::read_exact(&mut reader, &mut byte).await.unwrap();
+        let received = control.stage.lock().unwrap().1;
+        assert!(!file_request_is_stalled(&request, received, P2P_REQUEST_STALL_TIMEOUT));
+        assert!(file_request_is_stalled(&request, received + P2P_REQUEST_STALL_TIMEOUT, P2P_REQUEST_STALL_TIMEOUT));
+    }
+
     #[test]
     fn file_request_negotiation_stall_has_early_watchdog() {
         let now = Instant::now();
@@ -15817,10 +15899,12 @@ mod tests {
             chunk_count: 4,
             started_at: now - FILE_NEGOTIATION_STALL_TIMEOUT,
         };
+        assert!(!file_request_is_stalled(&request, now, P2P_REQUEST_STALL_TIMEOUT));
+        progress.stage.lock().unwrap().0 = InventoryStreamStage::Negotiating;
         assert!(file_request_is_stalled(&request, now, P2P_REQUEST_STALL_TIMEOUT));
         inventory_stream_advance(Some(&progress.stage), InventoryStreamStage::ReadingResponse);
         assert!(!file_request_is_stalled(&request, now, P2P_REQUEST_STALL_TIMEOUT));
-        assert!(file_request_is_stalled(&request, now + P2P_REQUEST_STALL_TIMEOUT, P2P_REQUEST_STALL_TIMEOUT));
+        assert!(file_request_is_stalled(&request, now + P2P_REQUEST_STALL_TIMEOUT + Duration::from_secs(1), P2P_REQUEST_STALL_TIMEOUT));
     }
 
     #[test]
