@@ -981,15 +981,10 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             state.dht_starting = true;
             state.dht_offline = true;
             state.set_status("Starting cached P2P networking without Matrix…".to_owned());
-            let data_dir = app_data_dir();
-            let relay_server_enabled = crate::config::current().relay.offline_server_enabled;
+            let options = crate::OfflineOptions::desktop();
             return Task::perform(
                 async move {
-                    crate::dht::start_offline(
-                        crate::dht::configured_listen_port(),
-                        data_dir,
-                        relay_server_enabled,
-                    )
+                    options.start_worker()
                         .await
                         .map_err(|error| format!("{error:#}"))
                 },

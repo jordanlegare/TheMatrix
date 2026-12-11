@@ -328,7 +328,7 @@ The repository's normal CI checks formatting, desktop and terminal compilation, 
 cargo fmt --all
 cargo check --all-targets --features process-test
 cargo check --no-default-features --features tui --all-targets
-cargo test --features process-test --bins
+cargo test --features process-test --lib --bins
 cargo clippy --all-targets --features process-test -- -D warnings
 ```
 

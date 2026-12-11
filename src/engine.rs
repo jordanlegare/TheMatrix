@@ -1,0 +1,111 @@
+//! In-process offline service. The caller supplies a running Tokio runtime.
+
+use std::{fmt, path::PathBuf};
+
+use anyhow::{Context, Result};
+use tokio::{sync::{oneshot, watch}, task::JoinHandle};
+
+use crate::{config, dht, paths};
+
+#[derive(Debug)]
+pub enum OfflineError {
+    Start(anyhow::Error),
+    Shutdown(anyhow::Error),
+}
+
+impl fmt::Display for OfflineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Start(cause) => write!(f, "start offline worker: {cause}"),
+            Self::Shutdown(cause) => write!(f, "stop offline worker: {cause}"),
+        }
+    }
+}
+
+impl std::error::Error for OfflineError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Start(cause) | Self::Shutdown(cause) => Some(cause.as_ref()),
+        }
+    }
+}
+
+pub struct OfflineOptions {
+    pub data_dir: PathBuf,
+    /// None selects the existing desktop Downloads resolution.
+    pub downloads_dir: Option<PathBuf>,
+    pub listen_port: u16,
+    pub relay_server_enabled: bool,
+}
+
+impl OfflineOptions {
+    pub(crate) fn desktop() -> Self {
+        Self {
+            data_dir: paths::app_data_dir(),
+            downloads_dir: None,
+            listen_port: dht::configured_listen_port(),
+            relay_server_enabled: config::current().relay.offline_server_enabled,
+        }
+    }
+
+    pub(crate) async fn start_worker(self) -> Result<dht::DhtHandle> {
+        match self.downloads_dir {
+            Some(downloads) => dht::start_offline_with_downloads_dir(
+                self.listen_port, self.data_dir, downloads, self.relay_server_enabled,
+            ).await,
+            None => dht::start_offline(self.listen_port, self.data_dir, self.relay_server_enabled).await,
+        }
+    }
+}
+
+/// Local status at observation time. A started worker may still be binding its listeners.
+pub struct OfflineSnapshot {
+    pub peer_id: String,
+    pub active_room_id: Option<String>,
+    pub relay_server_enabled: bool,
+}
+
+/// Owns an offline worker. Dropping the owner requests graceful shutdown on the
+/// caller's runtime. Await shutdown before reusing the listener or data root.
+pub struct OfflineEngine {
+    handle: dht::DhtHandle,
+    stop: oneshot::Sender<()>,
+    stopped: JoinHandle<Result<()>>,
+}
+
+impl OfflineEngine {
+    pub async fn start(options: OfflineOptions) -> Result<Self, OfflineError> {
+        let handle = options.start_worker().await.map_err(OfflineError::Start)?;
+        let worker = handle.clone();
+        let (stop, cancellation) = oneshot::channel();
+        let stopped = tokio::spawn(async move {
+            // Explicit shutdown and dropping the owner both release the worker.
+            let _ = cancellation.await;
+            worker.shutdown().await
+        });
+        Ok(Self { handle, stop, stopped })
+    }
+
+    pub fn snapshot(&self) -> OfflineSnapshot {
+        OfflineSnapshot {
+            peer_id: self.handle.local_peer_id().to_owned(),
+            active_room_id: self.handle.active_room_id(),
+            relay_server_enabled: self.handle.is_relay_server_enabled(),
+        }
+    }
+
+    /// Latest local bootstrap address. Slow consumers see the newest value.
+    pub fn subscribe_bootstrap_address(&self) -> watch::Receiver<Option<String>> {
+        self.handle.subscribe_bootstrap_address()
+    }
+
+    /// Request shutdown and await the worker's post-cleanup acknowledgement.
+    pub async fn shutdown(self) -> Result<(), OfflineError> {
+        drop(self.stop);
+        self.stopped
+            .await
+            .context("join offline service shutdown")
+            .and_then(|result| result)
+            .map_err(OfflineError::Shutdown)
+    }
+}
