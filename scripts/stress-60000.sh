@@ -2,6 +2,8 @@
 # Run from any directory within a checkout of TheMatrix.
 set -euo pipefail
 
+ulimit -Sn 65535
+
 # Default simulated population. Edit the number here to resize the run.
 export THEMATRIX_STRESS_USERS="${THEMATRIX_STRESS_USERS:-60000}"
 
