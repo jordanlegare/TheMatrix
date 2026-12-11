@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Run from any directory within a checkout of TheMatrix.
 set -euo pipefail
+
+# Default simulated population. Edit the number here to resize the run.
+export THEMATRIX_STRESS_USERS="${THEMATRIX_STRESS_USERS:-1000000}"
+
 cd "$(dirname "$0")/.."
 mkdir -p thematrix-stress-run
 out=$(mktemp -d "$PWD/thematrix-stress-run/million-XXXXXXXX")
@@ -21,7 +25,7 @@ for transport in tcp quic; do
     mkdir -p "$dir"
     # The directory milestone is transport independent. Run it once.
     users=0
-    if [[ $transport == tcp ]]; then users=${THEMATRIX_STRESS_USERS:-1000000}; fi
+    if [[ $transport == tcp ]]; then users=$THEMATRIX_STRESS_USERS; fi
     if THEMATRIX_STRESS_DIR="$dir" THEMATRIX_STRESS_TRANSPORT="$transport" \
        THEMATRIX_STRESS_USERS="$users" THEMATRIX_STRESS_LIVE_NODES=256 \
        THEMATRIX_STRESS_FANOUT=8 THEMATRIX_STRESS_TRANSFER_CLIENTS=8 \
