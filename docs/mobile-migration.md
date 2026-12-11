@@ -52,4 +52,6 @@ cargo clippy --locked --all-targets --features process-test -- -D warnings
 
 The path regressions run in the binary unit suite. To isolate them, run `cargo test --locked --features process-test --bin thematrix paths::tests`. The editing environment has no Cargo or rustc. Windows atomic-replacement verification belongs to the release workflow. The eight-hour TCP/QUIC soaks, a dedicated 600 MB transfer and physical mobile runs are separate evidence; see [stress coverage](large-swarm-stress.md) and [diagnostics](stress-diagnostics.md).
 
+[PR #148](https://github.com/jordanlegare/TheMatrix/pull/148) implementation commit `a08c772` passed [Ubuntu Rust CI](https://github.com/jordanlegare/TheMatrix/actions/runs/48871479144), including the binary unit suite, focused stress tests, Docker process/NAT integration and Clippy.
+
 **Next action:** review the baseline and proposed decisions. M0 remains open until design review. M1 engine extraction and M2–M8 remain unverified.
