@@ -109,3 +109,43 @@ impl OfflineEngine {
             .map_err(OfflineError::Shutdown)
     }
 }
+
+
+/// Leave the room after the P2P worker has had an opportunity to withdraw.
+/// Always attempt Matrix cleanup even when an earlier subsystem times out.
+#[cfg(any(feature = "desktop", feature = "tui"))]
+pub(crate) async fn shutdown_session(
+    matrix: Option<crate::matrix::MatrixController>,
+    dht: Option<dht::DhtHandle>,
+    torrents: Option<crate::torrent::TorrentManager>,
+) -> Result<(), String> {
+    use std::time::Duration;
+
+    let mut failures = Vec::new();
+    if let Some(manager) = torrents
+        && tokio::time::timeout(Duration::from_secs(5), manager.shutdown())
+            .await
+            .is_err()
+    {
+        failures.push("BitTorrent session shutdown timed out".to_owned());
+    }
+    if let Some(dht) = dht {
+        match tokio::time::timeout(Duration::from_secs(8), dht.shutdown()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => failures.push(format!("Kademlia shutdown: {error:#}")),
+            Err(_) => failures.push(
+                "Kademlia shutdown timed out; continuing Matrix room cleanup".to_owned(),
+            ),
+        }
+    }
+    if let Some(matrix) = matrix
+        && let Err(error) = matrix.leave_room_with_notice().await
+    {
+        failures.push(format!("Matrix room cleanup: {error:#}"));
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("\n"))
+    }
+}

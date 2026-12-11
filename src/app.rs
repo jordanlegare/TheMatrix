@@ -1794,35 +1794,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
 
 fn shutdown_task(matrix: Option<MatrixController>, dht: Option<DhtHandle>, torrents: Option<TorrentManager>) -> Task<Message> {
     Task::perform(
-        async move {
-            let mut failures = Vec::new();
-            if let Some(manager) = torrents
-                && tokio::time::timeout(Duration::from_secs(5), manager.shutdown())
-                    .await
-                    .is_err()
-            {
-                failures.push("BitTorrent session shutdown timed out".to_owned());
-            }
-            if let Some(dht) = dht {
-                match tokio::time::timeout(Duration::from_secs(8), dht.shutdown()).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => failures.push(format!("Kademlia shutdown: {error:#}")),
-                    Err(_) => failures.push(
-                        "Kademlia shutdown timed out; continuing Matrix room cleanup".to_owned(),
-                    ),
-                }
-            }
-            if let Some(matrix) = matrix
-                && let Err(error) = matrix.leave_room_with_notice().await
-            {
-                failures.push(format!("Matrix room cleanup: {error:#}"));
-            }
-            if failures.is_empty() {
-                Ok(())
-            } else {
-                Err(failures.join("\n"))
-            }
-        },
+        crate::engine::shutdown_session(matrix, dht, torrents),
         Message::ShutdownFinished,
     )
 }

@@ -1567,28 +1567,13 @@ impl TuiApp {
 
     async fn shutdown(&mut self) -> Result<()> {
         self.set_status("Shutting down torrent intake, P2P, and Matrix room sync…");
-        let mut failures = Vec::new();
-        if let Some(manager) = self.torrent_manager.take()
-            && tokio::time::timeout(Duration::from_secs(5), manager.shutdown())
-                .await
-                .is_err()
-        {
-            failures.push("BitTorrent session shutdown timed out".to_owned());
-        }
-        if let Some(dht) = self.dht.take() {
-            match tokio::time::timeout(Duration::from_secs(8), dht.shutdown()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => failures.push(format!("P2P shutdown: {error:#}")),
-                Err(_) => failures.push("P2P worker shutdown timed out".to_owned()),
-            }
-        }
-        if let Some(matrix) = self.matrix.take()
-            && let Err(error) = matrix.leave_room_with_notice().await
-        {
-            failures.push(format!("Matrix room cleanup: {error:#}"));
-        }
+        let result = crate::engine::shutdown_session(
+            self.matrix.take(),
+            self.dht.take(),
+            self.torrent_manager.take(),
+        ).await;
         self.should_quit = true;
-        if failures.is_empty() { Ok(()) } else { bail!("{}", failures.join("\n")) }
+        result.map_err(anyhow::Error::msg)
     }
 }
 

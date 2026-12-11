@@ -28,7 +28,7 @@ async fn restart_reuses_identity_and_releases_listener_and_subscription() -> Res
     let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
     timeout(Duration::from_secs(60), async {
         let mut previous_id = None;
-        for _ in 0..2 {
+        for attempt in 0..2 {
             let engine = OfflineEngine::start(options(root.path(), port)).await?;
             let mut address = engine.subscribe_bootstrap_address();
             while TcpStream::connect(("127.0.0.1", port)).await.is_err() {
@@ -40,7 +40,11 @@ async fn restart_reuses_identity_and_releases_listener_and_subscription() -> Res
             if let Some(saved) = previous_id.replace(status.peer_id.clone()) {
                 assert_eq!(saved, status.peer_id);
             }
-            engine.shutdown().await?;
+            if attempt == 0 {
+                drop(engine);
+            } else {
+                engine.shutdown().await?;
+            }
             while address.changed().await.is_ok() {}
         }
         anyhow::Ok(())
