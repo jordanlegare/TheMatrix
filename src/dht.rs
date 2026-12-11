@@ -3685,6 +3685,7 @@ async fn run_node(
     #[cfg(feature = "swarm-stress")]
     let mut stress_seed_inventory_peer_counters =
         HashMap::<libp2p::PeerId, StressSeedInventoryPeerCounters>::new();
+    let mut inventory_recent_serving = HashMap::<libp2p::PeerId, Instant>::new();
     let mut inventory_stalls = HashMap::<libp2p::PeerId, u8>::new();
     let mut refreshing_seed_inventory_peers = HashSet::<libp2p::PeerId>::new();
     let mut queued_seed_inventory_peers = VecDeque::<libp2p::PeerId>::new();
@@ -4344,6 +4345,7 @@ async fn run_node(
                 // for the same peer and does not initiate inventory exchanges
                 // with unrelated room members.
                 let now = Instant::now();
+                inventory_recent_serving.retain(|peer, last| active_room_peer_ids.contains(peer) && now.saturating_duration_since(*last) < SEED_INVENTORY_STALE_REQUEST_TIMEOUT);
                 inventory_stalls.retain(|peer, _| active_room_peer_ids.contains(peer));
                 let stale_peers = refreshing_seed_inventory_peers.iter()
                     .copied()
@@ -4361,11 +4363,12 @@ async fn run_node(
                         &mut refreshing_seed_inventory_peers,
                         &last_seed_inventory_refresh,
                         now,
-                        SEED_INVENTORY_STALE_REQUEST_TIMEOUT,
+                        inventory_watchdog_delay(&peer_id, inventory_stalls.get(&peer_id).copied().unwrap_or(0)),
                     ) {
                         let stalls = inventory_stalls.entry(peer_id).or_default();
                         *stalls = stalls.saturating_add(1);
-                        let transfer_active = downloads.values().any(|download| download.providers.contains(&peer_id));
+                        let transfer_active = downloads.values().any(|download| download.providers.contains(&peer_id))
+                            || inventory_recent_serving.contains_key(&peer_id);
                         tracing::warn!(
                             %peer_id,
                             consecutive_stalls = *stalls,
@@ -4373,7 +4376,7 @@ async fn run_node(
                             routes = ?peer_connection_routes.get(&peer_id).map(|routes| routes.len()),
                             "room inventory watchdog detected missing protocol completion"
                         );
-                        if *stalls >= 2 && !transfer_active {
+                        if inventory_should_reconnect(*stalls, transfer_active) {
                             pending_explicit_seed_inventory_refreshes.insert(peer_id);
                             if swarm.disconnect_peer_id(peer_id).is_ok() {
                                 *stalls = 0;
@@ -9042,7 +9045,8 @@ async fn run_node(
                     )) => {
                         tracing::debug!(%peer, %error, "inbound relay-directory stream failed");
                     }
-                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(request_response::Event::Message { peer, message, .. })) => {
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(request_response::Event::Message { peer, connection_id, message })) => {
+                        tracing::debug!(%peer, %connection_id, "seed inventory protocol message received");
                         match message {
                             request_response::Message::Request { request_id, request, channel } => {
                                 extend_room_seed_inventory_probe_disconnect(
@@ -9248,7 +9252,8 @@ async fn run_node(
                             }
                         }
                     }
-                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(request_response::Event::OutboundFailure { peer, request_id, error, .. })) => {
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::SeedInventory(request_response::Event::OutboundFailure { peer, request_id, error, connection_id })) => {
+                        tracing::warn!(%peer, %connection_id, ?request_id, %error, "seed inventory outbound protocol failure");
                         #[cfg(feature = "swarm-stress")]
                         {
                             let counters = stress_seed_inventory_peer_counters.entry(peer).or_default();
@@ -9324,6 +9329,7 @@ async fn run_node(
                                 if response.error.is_none() {
                                     let recipients = authorized_recipients.entry(transfer_id).or_default();
                                     recipients.insert(peer);
+                                    inventory_recent_serving.insert(peer, Instant::now());
                                 }
                                 let _ = swarm.behaviour_mut().file_transfer.send_response(channel, response);
                             }
@@ -11523,6 +11529,26 @@ fn clear_room_seed_inventory_peer_requests<K>(
 ) {
     pending.retain(|_, (peer, _)| peer != peer_id);
     refreshing.remove(peer_id);
+}
+
+// Stable per-peer jitter avoids synchronized watchdog retries without a shared RNG.
+fn inventory_watchdog_delay(peer: &libp2p::PeerId, stalls: u8) -> Duration {
+    let jitter = peer.to_bytes().iter().fold(u64::from(stalls), |acc, byte| {
+        acc.wrapping_mul(31).wrapping_add(u64::from(*byte))
+    }) % 4;
+    SEED_INVENTORY_STALE_REQUEST_TIMEOUT + Duration::from_secs(jitter)
+}
+
+fn inventory_should_reconnect(stalls: u8, transfer_active: bool) -> bool {
+    stalls >= 2 && !transfer_active
+}
+
+#[cfg(test)]
+#[test]
+fn inventory_watchdog_escalates_silent_stalls_but_preserves_transfers() {
+    assert!(!inventory_should_reconnect(1, false));
+    assert!(inventory_should_reconnect(2, false));
+    assert!(!inventory_should_reconnect(u8::MAX, true));
 }
 
 fn supersede_stale_room_seed_inventory_peer_requests<K>(
