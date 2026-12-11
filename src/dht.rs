@@ -165,8 +165,11 @@ const SEED_INVENTORY_MAX_CONCURRENT_STREAMS: usize = 512;
 // time for the request and response to be scheduled under a loaded swarm, and
 // give stress retries a margin beyond the wire timeout before superseding it.
 const SEED_INVENTORY_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-#[cfg(feature = "swarm-stress")]
+// A request-response stream normally expires after 30 seconds. The extra five
+// seconds avoid racing that timeout while still bounding recovery when a
+// negotiated inbound stream is dropped before the behaviour emits an event.
 const SEED_INVENTORY_STALE_REQUEST_TIMEOUT: Duration = Duration::from_secs(35);
+const SEED_INVENTORY_RECOVERY_SCAN_INTERVAL: Duration = Duration::from_secs(5);
 const KADEMLIA_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 // Inventory discovery walks the signed room peer directory in bounded batches.
 fn kademlia_memory_store(peer_id: libp2p::PeerId) -> MemoryStore {
@@ -3858,6 +3861,9 @@ async fn run_node(
         crate::config::current().network.seed_inventory_refresh_interval_secs,
     ));
     seed_inventory_timer.tick().await;
+    let mut seed_inventory_recovery_timer =
+        tokio::time::interval(SEED_INVENTORY_RECOVERY_SCAN_INTERVAL);
+    seed_inventory_recovery_timer.tick().await;
     let mut relay_directory_sync_timer = tokio::time::interval(Duration::from_secs(
         crate::config::current().network.relay_directory_sync_interval_secs,
     ));
@@ -4330,6 +4336,43 @@ async fn run_node(
                         dialing: &mut dialing_peer_ids,
                     },
                 );
+            }
+            _ = seed_inventory_recovery_timer.tick() => {
+                // Recover independently of the configurable room-wide sweep.
+                // Preserve the direction of the stalled request: this retry is
+                // for the same peer and does not initiate inventory exchanges
+                // with unrelated room members.
+                let now = Instant::now();
+                let stale_peers = refreshing_seed_inventory_peers.iter()
+                    .copied()
+                    .collect::<Vec<_>>();
+                for peer_id in stale_peers {
+                    if !active_room_peer_ids.contains(&peer_id) || !swarm.is_connected(&peer_id) {
+                        continue;
+                    }
+                    if supersede_stale_room_seed_inventory_peer_requests(
+                        &peer_id,
+                        &mut pending_seed_inventory_requests,
+                        &mut refreshing_seed_inventory_peers,
+                        &last_seed_inventory_refresh,
+                        now,
+                        SEED_INVENTORY_STALE_REQUEST_TIMEOUT,
+                    ) {
+                        tracing::warn!(
+                            %peer_id,
+                            stale_after_secs = SEED_INVENTORY_STALE_REQUEST_TIMEOUT.as_secs(),
+                            "retrying a stalled room seed inventory exchange"
+                        );
+                        request_room_seed_inventory(
+                            &mut swarm,
+                            peer_id,
+                            &mut pending_seed_inventory_requests,
+                            &mut refreshing_seed_inventory_peers,
+                            &mut last_seed_inventory_refresh,
+                            true,
+                        );
+                    }
+                }
             }
             _ = identify_push_timer.tick() => {
                 // Keep only the bounded idle working set warm. Active transfer
@@ -9083,6 +9126,7 @@ async fn run_node(
                                         &peer, &active_room_peer_ids, &peer_directory, matrix.is_none(),
                                     );
                                     if expected_peer == peer && peer_authorized && response.error.is_none() {
+                                        last_seed_inventory_refresh.insert(peer, Instant::now());
                                         let entries = room_seed_inventory_by_peer.entry(peer).or_default();
                                         if cursor == 0 {
                                             entries.clear();
@@ -11457,7 +11501,6 @@ fn clear_room_seed_inventory_peer_requests<K>(
     refreshing.remove(peer_id);
 }
 
-#[cfg(any(feature = "swarm-stress", test))]
 fn supersede_stale_room_seed_inventory_peer_requests<K>(
     peer_id: &libp2p::PeerId,
     pending: &mut HashMap<K, (libp2p::PeerId, u32)>,
@@ -11765,7 +11808,6 @@ mod tests {
         assert!(refreshing.contains(&target));
     }
 
-    #[cfg(feature = "swarm-stress")]
     #[test]
     fn live_inventory_retry_window_exceeds_wire_timeout_with_scheduling_margin() {
         assert!(SEED_INVENTORY_REQUEST_TIMEOUT >= Duration::from_secs(30));
