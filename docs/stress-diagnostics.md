@@ -422,3 +422,65 @@ ownership problem, but its first failed file request was not retained in
 the old diagnostics. The changes address identified production lifecycle
 defects; they do not prove a particular transport failure mechanism.
 The existing live stress deadline and integrity assertions remain unchanged.
+
+## File transfer request congestion and substream liveness
+
+The next observed run completed 4/8 consumers. The remaining four had
+296, 364, 432 and 320 verified chunks out of 640, respectively. Their
+287 outstanding four-chunk requests covered all 1,148 remaining chunks;
+their ages were approximately 45.7–45.8 seconds and the last observed
+failures were no-response stalls. This establishes correlated data-path
+stalls, not the exact layer at which the streams stopped progressing.
+
+Production file scheduling now uses:
+
+- Startup window: four requests per provider; adaptive ceiling: eight
+  across this worker's concurrent downloads to that peer.
+- At most 24 tracked requests per transfer and 64 per worker. These are
+  concurrent request limits, not a restriction on room size or the
+  number of seeders. The rotating provider cursor still considers all
+  eligible providers.
+- A 250 ms refill timer with a rotating transfer cursor so a download
+  blocked by another transfer's budget can be reconsidered. A provider
+  failure defers refill until after the stall scan instead of immediately
+  issuing requests to another provider in the same expired cohort.
+
+The production file-transfer codec retains the existing JSON wire format
+and V2/V3/V4 protocol names. It opts into two concurrent outbound
+negotiations per connection and a 12-second negotiation timeout. The
+application watchdog also recognizes 15-second stalls before negotiation
+has completed (scanned every five seconds). The existing 45-second
+overall file-request deadline and 240-second stress deadline remain
+unchanged. Each request now reports exact connection ID, handler stage,
+stage age, queued and negotiating counts. Counts reflect the handler
+snapshot, not all multiplexer traffic.
+
+Retiring a tracked request aborts its negotiated request/response future
+and prevents queued or subsequently negotiated retired requests from
+performing file I/O. The vendored request-response handler exposes
+opt-in cancellation hooks; other codecs do not opt in. An upgrade
+already negotiating can still occupy a negotiation slot until its
+completion or timeout, and a disconnected peer's behavior-level dial
+queue can retain a retired request until dial resolution. The limits
+above apply to tracked requests, not a claim of an instantaneous global
+transport-level cap.
+
+No changes to room authorization, capabilities, authenticated chunk
+decryption, resume checkpoints or final digest checks. Smaller windows
+may reduce peak single-transfer throughput on high-bandwidth/high-RTT
+paths; validate with realistic production benchmarks before tuning them.
+
+Focused regressions:
+
+```sh
+cargo test --no-default-features file_request_
+cargo test --no-default-features retired_file_stream_emits_failure_without_waiting_for_response
+cargo test --no-default-features three_node_tcp_test_downloads_authenticated_chunks_from_two_providers
+```
+
+The live TCP fixture now uses the production file codec and validates
+connection/stage tracking. The cancellation fixture holds an inbound
+response open and checks that retirement ends the outbound request
+without waiting for its ordinary response timeout. Run the original
+stress scenario unchanged to establish whether the observed stall
+is resolved.
