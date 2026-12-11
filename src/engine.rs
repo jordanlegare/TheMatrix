@@ -5,7 +5,7 @@ use std::{fmt, path::PathBuf};
 use anyhow::{Context, Result};
 use tokio::{sync::{oneshot, watch}, task::JoinHandle};
 
-use crate::{config, dht, paths};
+use crate::{config, dht, StoragePaths};
 
 #[derive(Debug)]
 pub enum OfflineError {
@@ -30,6 +30,7 @@ impl std::error::Error for OfflineError {
     }
 }
 
+#[derive(Clone)]
 pub struct OfflineOptions {
     pub data_dir: PathBuf,
     /// None selects the existing desktop Downloads resolution.
@@ -40,11 +41,19 @@ pub struct OfflineOptions {
 
 impl OfflineOptions {
     pub(crate) fn desktop() -> Self {
+        Self::with_paths(
+            StoragePaths::desktop(),
+            dht::configured_listen_port(),
+            config::current().relay.offline_server_enabled,
+        )
+    }
+
+    pub fn with_paths(paths: StoragePaths, listen_port: u16, relay_server_enabled: bool) -> Self {
         Self {
-            data_dir: paths::app_data_dir(),
-            downloads_dir: None,
-            listen_port: dht::configured_listen_port(),
-            relay_server_enabled: config::current().relay.offline_server_enabled,
+            data_dir: paths.data_dir,
+            downloads_dir: Some(paths.downloads_dir),
+            listen_port,
+            relay_server_enabled,
         }
     }
 
@@ -101,12 +110,69 @@ impl OfflineEngine {
 
     /// Request shutdown and await the worker's post-cleanup acknowledgement.
     pub async fn shutdown(self) -> Result<(), OfflineError> {
+        finish_shutdown(self.begin_shutdown()).await
+    }
+
+    fn begin_shutdown(self) -> JoinHandle<Result<()>> {
         drop(self.stop);
         self.stopped
-            .await
-            .context("join offline service shutdown")
-            .and_then(|result| result)
-            .map_err(OfflineError::Shutdown)
+    }
+}
+
+async fn finish_shutdown(
+    stopped: impl std::future::Future<Output = Result<Result<()>, tokio::task::JoinError>>,
+) -> Result<(), OfflineError> {
+    stopped.await.context("join offline service shutdown")
+        .and_then(|result| result)
+        .map_err(OfflineError::Shutdown)
+}
+
+/// Serializes platform lifecycle signals on one caller-owned runtime.
+/// A cancelled suspension can be awaited again before a new worker starts.
+pub struct OfflineLifecycle {
+    options: OfflineOptions,
+    state: LifecycleState,
+}
+
+enum LifecycleState {
+    Suspended,
+    Running(Box<OfflineEngine>),
+    Suspending(JoinHandle<Result<()>>),
+}
+
+impl OfflineLifecycle {
+    pub fn new(options: OfflineOptions) -> Self {
+        Self { options, state: LifecycleState::Suspended }
+    }
+
+    pub async fn resume(&mut self) -> Result<OfflineSnapshot, OfflineError> {
+        if let LifecycleState::Running(engine) = &self.state {
+            return Ok(engine.snapshot());
+        }
+        self.finish_suspension().await?;
+        let engine = OfflineEngine::start(self.options.clone()).await?;
+        let snapshot = engine.snapshot();
+        self.state = LifecycleState::Running(Box::new(engine));
+        Ok(snapshot)
+    }
+
+    pub async fn suspend(&mut self) -> Result<(), OfflineError> {
+        if matches!(self.state, LifecycleState::Running(_)) {
+            let state = std::mem::replace(&mut self.state, LifecycleState::Suspended);
+            if let LifecycleState::Running(engine) = state {
+                self.state = LifecycleState::Suspending(engine.begin_shutdown());
+            }
+        }
+        self.finish_suspension().await
+    }
+
+    async fn finish_suspension(&mut self) -> Result<(), OfflineError> {
+        if let LifecycleState::Suspending(task) = &mut self.state {
+            let result = finish_shutdown(task).await;
+            self.state = LifecycleState::Suspended;
+            result?;
+        }
+        Ok(())
     }
 }
 

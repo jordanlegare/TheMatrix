@@ -23,6 +23,21 @@ pub fn replace(path: &Path, bytes: &[u8], permissions: Option<Permissions>) -> i
     Ok(())
 }
 
+/// Publish a new credential only after its bytes are durable. A concurrent
+/// creator or a previous login always retains ownership of the existing file.
+pub(crate) fn create_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist_noclobber(path)
+        .map_err(|error| error.error)?;
+    #[cfg(unix)]
+    std::fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
 pub async fn replace_private(path: PathBuf, bytes: Vec<u8>) -> anyhow::Result<()> {
     tokio::task::spawn_blocking(move || replace(&path, &bytes, None)).await??;
     Ok(())
@@ -49,5 +64,27 @@ mod tests {
         drop(held);
         replace(&path, b"second", None).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"second");
+    }
+}
+
+#[cfg(test)]
+mod create_tests {
+    use super::*;
+
+    #[test]
+    fn existing_credentials_survive_a_competing_install() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("session");
+        create_private(&path, b"first")?;
+        let error = create_private(&path, b"second").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path)?, b"first");
+        assert_eq!(std::fs::read_dir(directory.path())?.count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(path)?.permissions().mode() & 0o077, 0);
+        }
+        Ok(())
     }
 }

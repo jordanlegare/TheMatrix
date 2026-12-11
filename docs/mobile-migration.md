@@ -69,3 +69,13 @@ The package now exposes a Rust library and retains the existing CLI binary. The 
 | Existing tests after the target move | CI selects `--lib --bins` for unit tests and `--lib stress::tests` for focused stress tests. Developer stress scripts and release atomic-file tests also select the library. Docker process/NAT tests still launch the binary. |
 
 Next M1 work: extract Matrix attach/detach and transfer command ownership from both frontends, then verify bounded subscriptions and cancellation across those transitions. Mobile role profiles, FFI and device acceptance remain later gates.
+
+## M2 — platform storage and offline lifecycle (in progress)
+
+The library now accepts explicit private-state and verified-download roots through `StoragePaths`. Matrix session startup receives the resolved paths from its caller. Desktop and terminal callers keep their existing OS directories. The offline engine accepts the same path pair through `OfflineOptions::with_paths`.
+
+Only an absent saved Matrix session permits fresh login. Malformed credentials and read failures surface as restore errors. First login writes the existing JSON format to a private temporary file, syncs its contents, publishes it without replacing an existing session and syncs the parent directory on Unix. A competing install leaves the winner intact. Existing credentials stay in their original location.
+
+`OfflineLifecycle` serializes foreground resume and suspend using exclusive access. Repeated signals reuse the current worker or remain suspended. Cancellation during shutdown retains the outstanding join so a following resume waits for cleanup. Startup restores the existing durable network identity and provider state through the production worker. This API requires the host to keep the runtime alive through shutdown.
+
+Regression locations: `session_restore_tests`, `atomic_file::create_tests`, and the public `offline_engine` integration suite. Remaining M2 gates include platform-backed secret wrapping, role and network/power policy, storage exhaustion and physical process-kill recovery. M1 review and its remaining Matrix/transfer ownership work are tracked independently.
