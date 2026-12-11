@@ -173,6 +173,7 @@ const SEED_INVENTORY_RECOVERY_SCAN_INTERVAL: Duration = Duration::from_secs(2);
 // The request-response timeout covers the codec worker, not necessarily time
 // spent waiting to negotiate an outbound substream.
 const SEED_INVENTORY_DISPATCH_DEADLINE: Duration = Duration::from_secs(15);
+const SEED_INVENTORY_RESPONSE_DEADLINE: Duration = Duration::from_secs(30);
 const SEED_INVENTORY_REPLACEMENT_DEADLINE: Duration = Duration::from_secs(12);
 const SEED_INVENTORY_ADMISSION_WARN: Duration = Duration::from_secs(20);
 const KADEMLIA_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -240,7 +241,140 @@ struct RecipientProgressResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SeedInventoryRequest {
     cursor: u32,
+    // Local instrumentation travels with the outbound request to the negotiated
+    // substream. It is never serialized, so older peers use the same wire format.
+    #[serde(skip)]
+    progress: Option<InventoryStreamProgress>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InventoryStreamStage {
+    AwaitingNegotiation,
+    WritingRequest,
+    RequestWritten,
+    ReadingResponse,
+    ResponseDecoded,
+}
+
+type InventoryStreamProgress = Arc<std::sync::Mutex<(InventoryStreamStage, Instant)>>;
+
+fn inventory_stream_progress(now: Instant) -> InventoryStreamProgress {
+    Arc::new(std::sync::Mutex::new((InventoryStreamStage::AwaitingNegotiation, now)))
+}
+
+fn inventory_stream_advance(progress: Option<&InventoryStreamProgress>, stage: InventoryStreamStage) {
+    if let Some(progress) = progress {
+        if let Ok(mut state) = progress.lock() { *state = (stage, Instant::now()); }
+    }
+}
+
+// Delegate the actual JSON framing and byte limits to libp2p. A codec write
+// can only start after successful negotiation, so this distinguishes an
+// unopened substream from request I/O and a missing response.
+#[derive(Default)]
+struct InventoryCodec {
+    inner: request_response::json::codec::Codec<SeedInventoryRequest, SeedInventoryResponse>,
+    progress: Option<InventoryStreamProgress>,
+}
+
+impl Clone for InventoryCodec {
+    fn clone(&self) -> Self {
+        Self { inner: self.inner.clone(), progress: None }
+    }
+}
+
+impl request_response::Codec for InventoryCodec {
+    type Protocol = StreamProtocol;
+    type Request = SeedInventoryRequest;
+    type Response = SeedInventoryResponse;
+    fn read_request<'a, 'b, 'c, 'async_trait, T>(
+        &'a mut self,
+        protocol: &'b Self::Protocol,
+        io: &'c mut T,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<Self::Request>> + Send + 'async_trait>>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        'c: 'async_trait,
+        T: futures::io::AsyncRead + Unpin + Send + 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            tracing::debug!("inventory negotiated inbound stream; reading request");
+            let result = request_response::Codec::read_request(&mut self.inner, protocol, io).await;
+            tracing::debug!(success = result.is_ok(), "inventory codec read_request finished");
+            result
+        })
+    }
+
+    fn read_response<'a, 'b, 'c, 'async_trait, T>(
+        &'a mut self,
+        protocol: &'b Self::Protocol,
+        io: &'c mut T,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<Self::Response>> + Send + 'async_trait>>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        'c: 'async_trait,
+        T: futures::io::AsyncRead + Unpin + Send + 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            inventory_stream_advance(self.progress.as_ref(), InventoryStreamStage::ReadingResponse);
+            tracing::debug!("inventory negotiated outbound stream; reading response");
+            let result = request_response::Codec::read_response(&mut self.inner, protocol, io).await;
+            if result.is_ok() { inventory_stream_advance(self.progress.as_ref(), InventoryStreamStage::ResponseDecoded); }
+            tracing::debug!(success = result.is_ok(), "inventory codec read_response finished");
+            result
+        })
+    }
+
+    fn write_request<'a, 'b, 'c, 'async_trait, T>(
+        &'a mut self,
+        protocol: &'b Self::Protocol,
+        io: &'c mut T,
+        value: Self::Request,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + 'async_trait>>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        'c: 'async_trait,
+        T: futures::io::AsyncWrite + Unpin + Send + 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            self.progress = value.progress.clone();
+            inventory_stream_advance(self.progress.as_ref(), InventoryStreamStage::WritingRequest);
+            tracing::debug!(cursor = value.cursor, "inventory negotiated outbound stream; writing request");
+            let result = request_response::Codec::write_request(&mut self.inner, protocol, io, value).await;
+            if result.is_ok() { inventory_stream_advance(self.progress.as_ref(), InventoryStreamStage::RequestWritten); }
+            tracing::debug!(success = result.is_ok(), "inventory codec write_request finished");
+            result
+        })
+    }
+
+    fn write_response<'a, 'b, 'c, 'async_trait, T>(
+        &'a mut self,
+        protocol: &'b Self::Protocol,
+        io: &'c mut T,
+        value: Self::Response,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + 'async_trait>>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        'c: 'async_trait,
+        T: futures::io::AsyncWrite + Unpin + Send + 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            tracing::debug!("inventory negotiated inbound stream; writing response");
+            let result = request_response::Codec::write_response(&mut self.inner, protocol, io, value).await;
+            tracing::debug!(success = result.is_ok(), "inventory codec write_response finished");
+            result
+        })
+    }
+}
+
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SeedInventoryResponse {
@@ -274,7 +408,7 @@ struct Behaviour {
     ping: ping::Behaviour,
     file_transfer: request_response::json::Behaviour<FileRequest, FileResponse>,
     recipient_progress: request_response::json::Behaviour<RecipientProgressRequest, RecipientProgressResponse>,
-    seed_inventory: request_response::json::Behaviour<SeedInventoryRequest, SeedInventoryResponse>,
+    seed_inventory: request_response::Behaviour<InventoryCodec>,
     relay_directory: request_response::Behaviour<HttpCodec>,
     autonat: autonat::Behaviour,
     dcutr: dcutr::Behaviour,
@@ -3490,7 +3624,8 @@ async fn run_node(
                     )],
                     request_response::Config::default(),
                 ),
-                seed_inventory: request_response::json::Behaviour::<SeedInventoryRequest, SeedInventoryResponse>::new(
+                seed_inventory: request_response::Behaviour::with_codec(
+                    InventoryCodec::default(),
                     [(
                         StreamProtocol::new(SEED_INVENTORY_PROTOCOL),
                         request_response::ProtocolSupport::Full,
@@ -5431,9 +5566,10 @@ async fn run_node(
                             pending_request_cursors,
                             outstanding_requests: pending_seed_inventory_requests.outstanding.iter()
                                 .filter(|(_, (owner, _))| *owner == peer_id)
-                                 .map(|(id, (_, start))| format!("{id:?} age_ms={} current={} libp2p_pending={} generation={:?}", start.elapsed().as_millis(),
+                                 .map(|(id, (_, start))| format!("{id:?} age_ms={} current={} libp2p_pending={} generation={:?} stream_stage={:?}", start.elapsed().as_millis(),
                                     pending_seed_inventory_requests.current.contains_key(id), swarm.behaviour().seed_inventory.is_pending_outbound(&peer_id, id),
-                                    pending_seed_inventory_requests.request_generation.get(id))).collect(),
+                                    pending_seed_inventory_requests.request_generation.get(id),
+                                    pending_seed_inventory_requests.stream_progress.get(id).and_then(|progress| progress.lock().ok().map(|state| (state.0, state.1.elapsed().as_millis()))))).collect(),
                             cooldown_remaining_ms: pending_seed_inventory_requests.cooldown.get(&peer_id)
                                 .map(|until| until.saturating_duration_since(Instant::now()).as_millis()),
                             consecutive_stalls: inventory_stalls.get(&peer_id).copied().unwrap_or(0),
@@ -9349,10 +9485,12 @@ async fn run_node(
                                             }
                                         }
                                         if let Some(next_cursor) = response.next_cursor {
+                                            let progress = inventory_stream_progress(page_received);
                                             let next_id = swarm.behaviour_mut().seed_inventory.send_request(
                                                 &peer,
-                                                SeedInventoryRequest { cursor: next_cursor },
+                                                SeedInventoryRequest { cursor: next_cursor, progress: Some(progress.clone()) },
                                             );
+                                            pending_seed_inventory_requests.stream_progress.insert(next_id, progress);
                                             pending_seed_inventory_requests.dispatched(next_id, peer, next_cursor, page_received);
                                             tracing::debug!(%peer, ?next_id, cursor = next_cursor, "dispatched inventory continuation");
                                         } else {
@@ -11720,6 +11858,7 @@ struct InventoryRequests<K> {
     endpoints: HashMap<libp2p::PeerId, HashMap<ConnectionId, Multiaddr>>,
     generation: HashMap<libp2p::PeerId, u64>,
     request_generation: HashMap<K, u64>,
+    stream_progress: HashMap<K, InventoryStreamProgress>,
 }
 
 impl<K> Default for InventoryRequests<K> {
@@ -11734,6 +11873,7 @@ impl<K> Default for InventoryRequests<K> {
             endpoints: HashMap::new(),
             generation: HashMap::new(),
             request_generation: HashMap::new(),
+            stream_progress: HashMap::new(),
         }
     }
 }
@@ -11773,6 +11913,7 @@ impl<K: Eq + std::hash::Hash + Copy> InventoryRequests<K> {
                 || pending_on_wire(peer, id)
         });
         self.request_generation.retain(|id, _| self.outstanding.contains_key(id));
+        self.stream_progress.retain(|id, _| self.outstanding.contains_key(id));
     }
 
     fn restore_refresh_intent(
@@ -11789,8 +11930,21 @@ impl<K: Eq + std::hash::Hash + Copy> InventoryRequests<K> {
     }
 
     fn recovery_due(&self, peer: &libp2p::PeerId, last: Option<&Instant>, now: Instant, delay: Duration) -> bool {
-        self.cooldown.get(peer).is_none_or(|until| now >= *until)
-            && last.is_none_or(|started| now.saturating_duration_since(*started) >= delay)
+        if self.cooldown.get(peer).is_some_and(|until| now < *until) { return false; }
+        // Measure the most recent genuine protocol progress, never reset by
+        // refresh polling. After successful negotiation, allow a separate
+        // response deadline. An already-decoded page is waiting on the worker.
+        let progress = self.current.iter().find_map(|(id, (owner, _))| {
+            if owner != peer { return None; }
+            self.stream_progress.get(id)?.lock().ok().map(|state| *state)
+        });
+        let (stage, at) = progress.unwrap_or((InventoryStreamStage::AwaitingNegotiation, last.copied().unwrap_or(now - delay)));
+        let deadline = match stage {
+            InventoryStreamStage::RequestWritten | InventoryStreamStage::ReadingResponse => SEED_INVENTORY_RESPONSE_DEADLINE,
+            _ => delay,
+        };
+        let since = last.copied().map_or(at, |last| at.max(last));
+        now.saturating_duration_since(since) >= deadline
     }
 
     fn has_full_peer_slots(&self, peer: libp2p::PeerId) -> bool {
@@ -11812,6 +11966,7 @@ impl<K: Eq + std::hash::Hash + Copy> InventoryRequests<K> {
 
     fn completed(&mut self, id: &K) -> Option<(libp2p::PeerId, u32)> {
         self.outstanding.remove(id);
+        self.stream_progress.remove(id);
         let generation = self.request_generation.remove(id);
         let (peer, cursor) = self.current.remove(id)?;
         (generation == Some(self.generation.get(&peer).copied().unwrap_or(0))).then_some((peer, cursor))
@@ -11838,10 +11993,12 @@ fn request_room_seed_inventory(
         return;
     }
     refreshing.insert(peer_id);
+    let progress = inventory_stream_progress(now);
     let request_id = swarm.behaviour_mut().seed_inventory.send_request(
         &peer_id,
-        SeedInventoryRequest { cursor: 0 },
+        SeedInventoryRequest { cursor: 0, progress: Some(progress.clone()) },
     );
+    pending.stream_progress.insert(request_id, progress);
     pending.cooldown.remove(&peer_id);
     pending.admission.remove(&peer_id);
     pending.dispatched(request_id, peer_id, 0, now);
@@ -12092,6 +12249,43 @@ mod tests {
             .expect("parse persisted sequence journal");
         assert_eq!(saved_sequences, vec![second, third]);
         tokio::fs::remove_dir_all(directory).await.expect("remove sequence test directory");
+    }
+
+    #[tokio::test]
+    async fn inventory_codec_preserves_wire_format_and_records_negotiated_write() -> Result<()> {
+        let now = Instant::now();
+        let progress = inventory_stream_progress(now);
+        let request = SeedInventoryRequest { cursor: 7, progress: Some(progress.clone()) };
+        assert_eq!(serde_json::to_value(&request)?, serde_json::json!({"cursor": 7}));
+        let mut codec = InventoryCodec::default();
+        let mut output = futures::io::Cursor::new(Vec::<u8>::new());
+        let protocol = StreamProtocol::new(SEED_INVENTORY_PROTOCOL);
+        request_response::Codec::write_request(&mut codec, &protocol, &mut output, request).await?;
+        assert_eq!(progress.lock().unwrap().0, InventoryStreamStage::RequestWritten);
+        let mut input = futures::io::Cursor::new(output.into_inner());
+        let received = request_response::Codec::read_request(&mut InventoryCodec::default(), &protocol, &mut input).await?;
+        assert_eq!(received.cursor, 7);
+        assert!(received.progress.is_none());
+        let response = SeedInventoryResponse { offers: Vec::new(), next_cursor: None, error: None };
+        let mut input = futures::io::Cursor::new(serde_json::to_vec(&response)?);
+        request_response::Codec::read_response(&mut codec, &protocol, &mut input).await?;
+        assert_eq!(progress.lock().unwrap().0, InventoryStreamStage::ResponseDecoded);
+        Ok(())
+    }
+
+    #[test]
+    fn inventory_negotiation_and_response_deadlines_are_independent() {
+        let peer = libp2p::PeerId::random();
+        let now = Instant::now();
+        let mut requests = InventoryRequests::default();
+        requests.dispatched(1_u32, peer, 0, now);
+        let progress = inventory_stream_progress(now);
+        requests.stream_progress.insert(1, progress.clone());
+        let delay = inventory_watchdog_delay(&peer, 0);
+        assert!(requests.recovery_due(&peer, Some(&now), now + delay, delay));
+        *progress.lock().unwrap() = (InventoryStreamStage::ReadingResponse, now + delay);
+        assert!(!requests.recovery_due(&peer, Some(&now), now + delay + Duration::from_secs(1), delay));
+        assert!(requests.recovery_due(&peer, Some(&now), now + delay + SEED_INVENTORY_RESPONSE_DEADLINE, delay));
     }
 
     #[test]
