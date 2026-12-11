@@ -1435,6 +1435,13 @@ enum Command {
         completed: oneshot::Sender<StressSeedInventoryPeerState>,
     },
     #[cfg(feature = "swarm-stress")]
+    StressProviderLifecycleState {
+        digest: String,
+        protocol_version: u8,
+        transfer_id: String,
+        completed: oneshot::Sender<StressProviderLifecycleState>,
+    },
+    #[cfg(feature = "swarm-stress")]
     StressSetPeerDialAddresses {
         peer_id: libp2p::PeerId,
         addresses: Option<Vec<Multiaddr>>,
@@ -1652,6 +1659,16 @@ impl DhtHandle {
         self.commands.send(Command::RefreshRoomSeedInventoryFromPeer { peer_id, completed }).await
             .context("DHT worker is not running while refreshing a room peer seed inventory")?;
         result.await.context("DHT worker stopped before scheduling a targeted room seed inventory refresh")?
+    }
+
+    #[cfg(feature = "swarm-stress")]
+    pub async fn stress_provider_lifecycle_state(&self, offer: &FileOffer) -> Result<StressProviderLifecycleState> {
+        let (completed, result) = oneshot::channel();
+        self.commands.send(Command::StressProviderLifecycleState {
+            digest: offer.sha256.clone(), protocol_version: offer.protocol_version,
+            transfer_id: offer.transfer_id.clone(), completed,
+        }).await.context("DHT worker unavailable while inspecting Kademlia lifecycle")?;
+        result.await.context("DHT worker stopped before returning Kademlia lifecycle")
     }
 
     /// Inspect the live request state for one provider without exposing offer secrets.
@@ -4288,6 +4305,7 @@ async fn run_node(
         (FileOffer, HashSet<libp2p::PeerId>),
     > = HashMap::new();
     let mut standalone_discoveries = HashMap::<String, ProviderDiscoveryState>::new();
+    let mut discovery_outcomes = VecDeque::<(String, String)>::new();
     // Live room seed providers are kept only for the active-room download attempt.
     let mut room_seed_providers_by_transfer = HashMap::<String, (String, HashSet<libp2p::PeerId>)>::new();
     let mut downloads: HashMap<String, DownloadState> = HashMap::new();
@@ -4928,6 +4946,7 @@ async fn run_node(
                 }
                 // Reconcile durable seeds even if the bounded queue was full.
                 // Coalesce topology changes rather than publishing on every dial.
+                let mut queued_keys: HashSet<_> = pending_providers.iter().cloned().collect();
                 for shared in provided_files.values() {
                     let key = (shared.offer.sha256.clone(), shared.offer.protocol_version);
                     let state = provider_publications.entry(key.clone()).or_insert_with(|| ProviderPublicationState::new(now));
@@ -4936,8 +4955,9 @@ async fn run_node(
                         state.queued_at = now;
                         state.retry_at = now;
                     }
-                    if matches!(state.phase, ProviderPublicationPhase::Queued | ProviderPublicationPhase::Backoff) {
-                        queue_pending_provider(&mut pending_providers, key);
+                    if matches!(state.phase, ProviderPublicationPhase::Queued | ProviderPublicationPhase::Backoff)
+                        && pending_providers.len() < MAX_PENDING_PROVIDER_PUBLICATIONS && queued_keys.insert(key.clone()) {
+                        pending_providers.push(key);
                     }
                 }
                 if server_mode && swarm.connected_peers().next().is_some() {
@@ -4964,7 +4984,7 @@ async fn run_node(
                 for id in expired {
                     if let Some((offer, providers)) = pending_discovery_queries.remove(&id) {
                         finish_kad_query(&mut swarm, id);
-                        complete_standalone_discovery(&mut standalone_discoveries, &transfer_updates, &offer,
+                        complete_standalone_discovery(&mut standalone_discoveries, &mut discovery_outcomes, &transfer_updates, &offer,
                             providers.len(), Some("lookup watchdog expired".to_owned()), now);
                     }
                 }
@@ -5415,6 +5435,11 @@ async fn run_node(
                             let now = Instant::now();
                             let state = provider_publications.entry(provider.clone())
                                 .or_insert_with(|| ProviderPublicationState::new(now));
+                            if state.phase == ProviderPublicationPhase::Published {
+                                state.phase = ProviderPublicationPhase::Queued;
+                                state.queued_at = now;
+                                state.retry_at = now;
+                            }
                             if matches!(state.phase, ProviderPublicationPhase::Queued | ProviderPublicationPhase::Backoff) {
                                 queue_pending_provider(&mut pending_providers, provider);
                             }
@@ -5923,6 +5948,9 @@ async fn run_node(
                                 .map(|(offer, _)| offer.clone());
                         }
                         if cancelled_offer.is_none() {
+                            cancelled_offer = standalone_discoveries.get(&transfer_id).map(|state| state.offer.clone());
+                        }
+                        if cancelled_offer.is_none() {
                             cancelled_offer = pending_room_offers.iter()
                                 .find(|(offer, _, _)| offer.transfer_id == transfer_id)
                                 .map(|(offer, _, _)| offer.clone());
@@ -5939,7 +5967,7 @@ async fn run_node(
                         }
                         room_seed_providers_by_transfer.remove(&transfer_id);
                         pending_offer_queries.retain(|_, (offer, _, _)| offer.transfer_id != transfer_id);
-                        pending_discovery_queries.retain(|_, (offer, _)| offer.transfer_id != transfer_id);
+                        retire_standalone_discovery(&mut swarm, &transfer_id, &mut standalone_discoveries, &mut pending_discovery_queries);
                         pending_room_offers.retain(|(offer, _, _)| offer.transfer_id != transfer_id);
                         pending_room_discoveries.retain(|offer| offer.transfer_id != transfer_id);
                         queued_download_offers.retain(|(offer, _, _)| offer.transfer_id != transfer_id);
@@ -6072,6 +6100,37 @@ async fn run_node(
                             Ok(())
                         })();
                         let _ = completed.send(result);
+                    }
+                    #[cfg(feature = "swarm-stress")]
+                    Command::StressProviderLifecycleState { digest, protocol_version, transfer_id, completed } => {
+                        let key = (digest, protocol_version);
+                        let now = Instant::now();
+                        let publication = provider_publications.get(&key);
+                        let local_provider_records = swarm.behaviour_mut().kademlia.store_mut().providers(&provider_key(&key.0, key.1))
+                            .into_iter().map(|record| format!("{} addresses={} expires={:?}", record.provider, record.addresses.len(), record.expires)).collect();
+                        let routing_table_peers = swarm.behaviour_mut().kademlia.kbuckets().map(|bucket| bucket.num_entries()).sum();
+                        let discovery_state = standalone_discoveries.get(&transfer_id).map(|state| format!(
+                            "attempts={} age_ms={:?} retry_ms={} outcome={}", state.attempts,
+                            state.started_at.map(|started| started.elapsed().as_millis()),
+                            state.retry_at.saturating_duration_since(now).as_millis(), state.last_outcome))
+                            .or_else(|| discovery_outcomes.iter().rev().find(|(id, _)| id == &transfer_id).map(|(_, outcome)| outcome.clone()))
+                            .unwrap_or_else(|| "no availability query".to_owned());
+                        let _ = completed.send(StressProviderLifecycleState {
+                            local_seed_references: provided_files.values().filter(|shared| shared.offer.sha256 == key.0 && shared.offer.protocol_version == key.1).count(),
+                            publication_completed: publication.is_some_and(|state| state.phase == ProviderPublicationPhase::Published),
+                            publication_state: publication.map(|state| format!("{state:?}")).unwrap_or_else(|| "no local publication".to_owned()),
+                            publication_queries: pending_provider_queries.iter().filter(|(_, pending)| **pending == key).map(|(id, _)| format!("{id:?}")).collect(),
+                            discovery_state,
+                            discovery_queries: pending_discovery_queries.iter().filter(|(_, (offer, _))| offer.transfer_id == transfer_id)
+                                .map(|(id, (_, found))| format!("{id:?} authorized_providers={found:?}")).collect(),
+                            local_provider_records, routing_table_peers,
+                            connected_peers: swarm.connected_peers().count(),
+                            active_room_members: active_room_peer_ids.len(), topology_generation: provider_topology_generation,
+                            server_mode, known_addresses: bootstrap_addresses.values().map(Vec::len).sum(),
+                            failed_provider_cooldowns: swarm.behaviour().route_policy.failed_content_providers.iter()
+                                .filter(|((content, _), _)| content == &key)
+                                .map(|((_, peer), until)| format!("{peer} retry_ms={}", until.saturating_duration_since(now).as_millis())).collect(),
+                        });
                     }
                     #[cfg(feature = "swarm-stress")]
                     Command::StressSeedInventoryPeerState { peer_id, completed } => {
@@ -6237,6 +6296,11 @@ async fn run_node(
                             warn!(%error, transfer_id = %offer.transfer_id, "cannot use this v4 offer on the local device");
                             continue;
                         }
+                        if standalone_discoveries.contains_key(&offer.transfer_id)
+                            || pending_offer_queries.values().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id)
+                            || downloads.contains_key(&offer.transfer_id) {
+                            continue;
+                        }
                         provider_peers_tx.send_modify(|snapshot| {
                             snapshot.remove(&offer.transfer_id);
                         });
@@ -6314,7 +6378,7 @@ async fn run_node(
                             }
                             continue;
                         }
-                        if pending_discovery_queries.len() >= MAX_PROVIDER_DISCOVERY_QUERIES {
+                        if standalone_discoveries.len() >= MAX_PROVIDER_DISCOVERY_QUERIES {
                             let _ = transfer_updates.send(transfer::TransferProgress {
                                 transfer_id: offer.transfer_id.clone(),
                                 origin_room_id: None,
@@ -6342,9 +6406,19 @@ async fn run_node(
                             provider_count: None,
                             sha256: None,
                         });
+                        if offer.origin_room_id.as_ref().is_some_and(|room| active_room_id.as_ref() != Some(room)) {
+                            tracing::debug!(transfer_id = %offer.transfer_id, "ignored provider lookup for inactive room");
+                            continue;
+                        }
+                        let now = Instant::now();
                         let query = swarm.behaviour_mut().kademlia.get_providers(
                             provider_key(&offer.sha256, offer.protocol_version),
                         );
+                        let mut state = ProviderDiscoveryState::new(offer.clone(), now);
+                        state.started(now);
+                        discovery_outcomes.retain(|(id, _)| id != &offer.transfer_id);
+                        standalone_discoveries.insert(offer.transfer_id.clone(), state);
+                        tracing::debug!(?query, transfer_id = %offer.transfer_id, digest = %offer.sha256, "started Kademlia availability lookup");
                         pending_discovery_queries.insert(query, (offer, HashSet::new()));
                     }
                     Command::DownloadOfferFromRoomPeers {
@@ -6563,9 +6637,7 @@ async fn run_node(
                             pending_offer_queries.retain(|_, (pending, _, _)| {
                                 pending.transfer_id != offer.transfer_id
                             });
-                            pending_discovery_queries.retain(|_, (pending, _)| {
-                                pending.transfer_id != offer.transfer_id
-                            });
+                            retire_standalone_discovery(&mut swarm, &offer.transfer_id, &mut standalone_discoveries, &mut pending_discovery_queries);
                             pending_room_offers.retain(|(pending, _, _)| {
                                 pending.transfer_id != offer.transfer_id
                             });
@@ -6755,9 +6827,7 @@ async fn run_node(
                         // A user may start a download while a standalone availability
                         // query is still running. Retire that query's UI bookkeeping so
                         // a late result cannot overwrite the active transfer status.
-                        pending_discovery_queries.retain(|_, (pending, _)| {
-                            pending.transfer_id != offer.transfer_id
-                        });
+                        retire_standalone_discovery(&mut swarm, &offer.transfer_id, &mut standalone_discoveries, &mut pending_discovery_queries);
                         let _ = download_updates.send(format!("Looking for providers for {}…", offer.filename));
                         let _ = transfer_updates.send(transfer::TransferProgress {
                             transfer_id: offer.transfer_id.clone(),
@@ -7022,7 +7092,12 @@ async fn run_node(
                                             found.remove(&peer_id);
                                         }
                                     }
-                                    pending_discovery_queries.clear();
+                                    for id in pending_discovery_queries.keys().copied().collect::<Vec<_>>() {
+                                finish_kad_query(&mut swarm, id);
+                            }
+                            pending_discovery_queries.clear();
+                            standalone_discoveries.clear();
+                            discovery_outcomes.clear();
                                     let _ = provider_peers_tx.send(HashMap::new());
                                     connected_to_bootstrap =
                                         bootstrap_ids.iter().any(|known| swarm.is_connected(known));
@@ -7749,7 +7824,12 @@ async fn run_node(
                                 // Retire availability lookups that may already include
                                 // this peer; an open Downloads window will re-query using
                                 // the updated trust list.
-                                pending_discovery_queries.clear();
+                                for id in pending_discovery_queries.keys().copied().collect::<Vec<_>>() {
+                                finish_kad_query(&mut swarm, id);
+                            }
+                            pending_discovery_queries.clear();
+                            standalone_discoveries.clear();
+                            discovery_outcomes.clear();
 
                                 let affected_transfers: Vec<String> = downloads.iter()
                                     .filter(|&(transfer_id, state)| {
@@ -8064,7 +8144,12 @@ async fn run_node(
                                     }
                                 }
                             }
+                            for id in pending_discovery_queries.keys().copied().collect::<Vec<_>>() {
+                                finish_kad_query(&mut swarm, id);
+                            }
                             pending_discovery_queries.clear();
+                            standalone_discoveries.clear();
+                            discovery_outcomes.clear();
                             if removed_connection {
                                 let _ = connected_peer_ids_tx.send(connected_peer_ids.clone());
                                 let _ = peer_connection_details_tx.send(peer_connection_details.clone());
@@ -9317,11 +9402,15 @@ async fn run_node(
                     })) => {
                         let query_offer = pending_discovery_queries.get(&id).map(|(offer, _)| offer)
                             .or_else(|| pending_offer_queries.get(&id).map(|(offer, _, _)| offer));
+                        let raw_provider_count = providers.len();
                         let providers: HashSet<libp2p::PeerId> = providers.into_iter()
                             .filter(|provider| {
                                 provider != swarm.local_peer_id()
                                     && query_offer.is_some_and(|offer| {
-                                        peer_is_allowed_for_offer(
+                                        let failed_key = ((offer.sha256.clone(), offer.protocol_version), *provider);
+                                        swarm.behaviour().route_policy.failed_content_providers.get(&failed_key)
+                                            .is_none_or(|until| *until <= Instant::now())
+                                            && peer_is_allowed_for_offer(
                                             provider,
                                             offer,
                                             matrix.is_some(),
@@ -9331,6 +9420,7 @@ async fn run_node(
                                     })
                             })
                             .collect();
+                        tracing::debug!(?id, raw_provider_count, authorized_usable = providers.len(), "Kademlia provider result");
                         if let Some((offer, found)) = pending_discovery_queries.get_mut(&id) {
                             for provider in &providers {
                                 found.insert(*provider);
@@ -9464,24 +9554,8 @@ async fn run_node(
                         ..
                     })) => {
                         if let Some((offer, providers)) = pending_discovery_queries.remove(&id) {
-                            let count = providers.len();
-                            if !downloads.contains_key(&offer.transfer_id) {
-                                let _ = transfer_updates.send(transfer::TransferProgress {
-                                    transfer_id: offer.transfer_id.clone(),
-                                    origin_room_id: None,
-                                    filename: offer.filename.clone(),
-                                    direction: transfer::TransferDirection::Incoming,
-                                    phase: if count > 0 {
-                                        transfer::TransferPhase::Available
-                                    } else {
-                                        transfer::TransferPhase::Unavailable
-                                    },
-                                    completed_bytes: 0,
-                                    total_bytes: offer.total_bytes,
-                                    provider_count: Some(count),
-                                    sha256: None,
-                                });
-                            }
+                            complete_standalone_discovery(&mut standalone_discoveries, &mut discovery_outcomes,
+                                &transfer_updates, &offer, providers.len(), None, Instant::now());
                         }
                         if let Some((offer, attempt, manual)) = pending_offer_queries.remove(&id) {
                             if !completed_transfer_ids.contains(&offer.transfer_id)
@@ -9527,24 +9601,9 @@ async fn run_node(
                         result: kad::QueryResult::GetProviders(Err(error)),
                         ..
                     })) => {
-                        if let Some((offer, _)) = pending_discovery_queries.remove(&id)
-                            && !downloads.contains_key(&offer.transfer_id)
-                        {
-                            let _ = download_updates.send(format!(
-                                "Provider discovery for {} failed: {error}",
-                                offer.filename
-                            ));
-                            let _ = transfer_updates.send(transfer::TransferProgress {
-                                transfer_id: offer.transfer_id.clone(),
-                                origin_room_id: None,
-                                filename: offer.filename.clone(),
-                                direction: transfer::TransferDirection::Incoming,
-                                phase: transfer::TransferPhase::DiscoveryFailed,
-                                completed_bytes: 0,
-                                total_bytes: offer.total_bytes,
-                                provider_count: None,
-                                sha256: None,
-                            });
+                        if let Some((offer, providers)) = pending_discovery_queries.remove(&id) {
+                            complete_standalone_discovery(&mut standalone_discoveries, &mut discovery_outcomes,
+                                &transfer_updates, &offer, providers.len(), Some(error.to_string()), Instant::now());
                         }
                         if let Some((offer, attempt, manual)) = pending_offer_queries.remove(&id) {
                             if completed_transfer_ids.contains(&offer.transfer_id)
@@ -10913,6 +10972,7 @@ fn retire_standalone_discovery(
 
 fn complete_standalone_discovery(
     states: &mut HashMap<String, ProviderDiscoveryState>,
+    outcomes: &mut VecDeque<(String, String)>,
     updates: &transfer::TransferUpdateHub,
     offer: &FileOffer, count: usize, error: Option<String>, now: Instant,
 ) {
@@ -10924,6 +10984,8 @@ fn complete_standalone_discovery(
     }
     let attempts = state.attempts;
     states.remove(&offer.transfer_id);
+    if outcomes.len() >= 128 { outcomes.pop_front(); }
+    outcomes.push_back((offer.transfer_id.clone(), format!("terminal attempts={attempts} authorized_providers={count} error={error:?}")));
     tracing::info!(transfer_id = %offer.transfer_id, count, attempts, ?error, "Kademlia availability query completed");
     let _ = updates.send(transfer::TransferProgress {
         transfer_id: offer.transfer_id.clone(), origin_room_id: offer.origin_room_id.clone(),
@@ -11316,6 +11378,18 @@ fn retry_provider(
     let transfer_id = failed_request.transfer_id.as_str();
     let failed_provider = failed_request.provider;
     if let Some(state) = downloads.get_mut(transfer_id) {
+        let failed_key = ((state.offer.sha256.clone(), state.offer.protocol_version), failed_provider);
+        let failures = &mut swarm.behaviour_mut().route_policy.failed_content_providers;
+        if failures.len() >= MAX_FAILED_PROVIDER_KEYS && !failures.contains_key(&failed_key)
+            && let Some(oldest) = failures.iter().min_by_key(|(_, until)| **until).map(|(key, _)| key.clone()) {
+            failures.remove(&oldest);
+        }
+        failures.insert(failed_key, Instant::now() + FAILED_PROVIDER_COOLDOWN);
+        context.provider_peers.send_modify(|snapshot| {
+            if let Some(providers) = snapshot.get_mut(transfer_id) {
+                providers.retain(|peer| peer != &failed_provider.to_string());
+            }
+        });
         for index in failed_request.first_chunk..failed_request.first_chunk.saturating_add(failed_request.chunk_count) {
             state.in_flight_chunks.remove(&index);
         }
