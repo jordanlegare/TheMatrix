@@ -24,8 +24,7 @@ jobs:
       - name: Check headless engine and its normal dependency tree
         run: |
           cargo check --locked --no-default-features --lib
-          cargo tree --locked --no-default-features -e normal --prefix none > "$RUNNER_TEMP/headless-tree"
-          if grep -E '^(iced|rfd|ratatui|crossterm) v' "$RUNNER_TEMP/headless-tree"; then exit 1; fi
+          python3 scripts/check-engine-dependencies.py
       - name: Compile desktop and integration targets
         run: cargo check --locked --all-targets --features process-test
       - name: Compile terminal-only frontend (without Iced)

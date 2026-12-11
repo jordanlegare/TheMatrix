@@ -17,6 +17,7 @@ mod provider_store;
 mod relay_directory;
 mod resume_store;
 mod transfer;
+#[cfg(any(feature = "desktop", feature = "tui"))]
 mod torrent;
 #[cfg(feature = "tui")]
 mod tui;
