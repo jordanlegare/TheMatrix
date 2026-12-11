@@ -45,6 +45,12 @@ pub trait Codec {
     /// Optional limit for concurrent outbound negotiations on a connection.
     fn max_negotiating_outbound(&self) -> usize { usize::MAX }
 
+    /// Local fault-injection hook; default protocols always permit negotiation.
+    fn permit_outbound_negotiation(&self, _request: &Self::Request) -> bool { true }
+
+    /// Optional outbound negotiation deadline; default protocols retain upstream timeout.
+    fn outbound_negotiation_timeout(&self) -> Option<std::time::Duration> { None }
+
     /// Reads a request from the given I/O stream according to the
     /// negotiated protocol.
     async fn read_request<T>(
