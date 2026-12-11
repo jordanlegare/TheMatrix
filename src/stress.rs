@@ -1090,6 +1090,17 @@ fn repeated_cycle_diagnostics(
     )
 }
 
+async fn provider_lifecycle_diagnostics(nodes: &[StressNode], consumers: &[usize], offer: &FileOffer) -> String {
+    let mut states = Vec::new();
+    for index in std::iter::once(0).chain(consumers.iter().copied()) {
+        let node = &nodes[index];
+        let state = timeout(Duration::from_secs(2), node.handle.stress_provider_lifecycle_state(offer)).await;
+        states.push(format!("peer={index} id={} state={state:?} providers={:?} worker_error={:?}",
+            node.handle.local_peer_id(), node.handle.provider_peers().get(&offer.transfer_id), node.handle.worker_error()));
+    }
+    format!("digest={} protocol={} transfer={} [{}]", offer.sha256, offer.protocol_version, offer.transfer_id, states.join("; "))
+}
+
 /// Repeatedly exercises the real provider registration -> room-authorized
 /// download -> verification -> automatic-seed handoff -> StopSeeding lifecycle.
 /// One cycle deliberately cancels and manually retries one client transfer.
@@ -1101,8 +1112,17 @@ async fn run_repeated_transfer_cycle(
     source_path: &PathBuf,
     cycle: usize,
 ) -> Result<()> {
-    let payload = tokio::fs::read(source_path).await
+    let mut payload = tokio::fs::read(source_path).await
         .with_context(|| format!("read reusable stress payload for cycle {cycle}"))?;
+    // Cycle 1 (action 2) intentionally reuses the original digest. Cycle 2
+    // (action 3) must publish genuinely new content, not a cached provider key.
+    let unique_source = if cycle == 2 {
+        payload.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+        let path = nodes[0].data_dir.join(format!("thematrix-unique-{}.bin", uuid::Uuid::new_v4()));
+        tokio::fs::write(&path, &payload).await?;
+        Some(path)
+    } else { None };
+    let cycle_source = unique_source.as_ref().unwrap_or(source_path);
     let transfer_id = format!("thematrix-soak-{cycle}-{}", uuid::Uuid::new_v4());
     let filename = format!("thematrix-soak-{cycle:04}.bin");
     let offer = build_offer(transfer_id.clone(), filename.clone(), &payload)
@@ -1110,7 +1130,7 @@ async fn run_repeated_transfer_cycle(
     let snapshot = transfer::create_downloaded_provider_snapshot(
         &nodes[0].data_dir,
         &offer,
-        source_path,
+        cycle_source,
     ).await.context("create repeated-cycle encrypted provider snapshot")?;
     nodes[0].handle.advertise_file(offer.clone(), snapshot.clone()).await
         .context("register repeated-cycle source as a live provider")?;
@@ -1148,31 +1168,77 @@ async fn run_repeated_transfer_cycle(
     // One cycle explicitly exercises the standalone Kademlia availability-query
     // API before the room-seed download command. This distinguishes provider
     // publication/discovery failures from room-inventory failures.
-    if cycle == 1 {
+    if matches!(cycle, 1 | 2) {
+        // Publication and remote lookup have independent deadlines. Do not
+        // hide failed publication by treating a direct inventory hit as DHT success.
+        let published = timeout(Duration::from_secs(60), async {
+            loop {
+                let state = nodes[0].handle.stress_provider_lifecycle_state(&offer).await?;
+                if state.publication_completed && state.local_seed_references > 0 {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                if let Some(error) = nodes[0].handle.worker_error() {
+                    bail!("source worker stopped while publishing provider: {error}");
+                }
+                sleep(Duration::from_millis(250)).await;
+            }
+        }).await;
+        match published {
+            Ok(result) => result?,
+            Err(error) => {
+                let diagnostics = provider_lifecycle_diagnostics(nodes, &consumers, &offer).await;
+                return Err(error).with_context(|| format!("cycle {cycle}: Kademlia publication did not complete; {diagnostics}"));
+            }
+        }
         for index in &consumers {
             nodes[*index].handle.discover_providers(offer.clone()).await
                 .with_context(|| format!("start Kademlia provider discovery on client {index}"))?;
         }
-        timeout(Duration::from_secs(60), async {
+        let discovery = timeout(Duration::from_secs(60), async {
+            let mut next_refresh = Instant::now() + Duration::from_secs(5);
+            let mut refresh_rounds = 0;
             loop {
-                let all_found = consumers.iter().all(|index| {
-                    nodes[*index].handle.provider_peers()
+                let missing: Vec<_> = consumers.iter().copied().filter(|index| {
+                    !nodes[*index].handle.provider_peers()
                         .get(&transfer_id)
                         .is_some_and(|providers| providers.iter().any(|peer| peer == &provider_id))
-                });
-                if all_found { return Ok(()); }
-                for index in &consumers {
+                }).collect();
+                if missing.is_empty() { return Ok(()); }
+                for index in &missing {
                     if let Some(error) = nodes[*index].handle.worker_error() {
                         bail!("client {index} worker stopped during Kademlia provider discovery: {error}");
                     }
                 }
+                // A content key can contain an older seed from another
+                // transfer. Production cannot know the expected source ID,
+                // so only re-query positive terminal results missing it.
+                // Empty or timed-out lookups must use production retries.
+                if refresh_rounds < 3 && Instant::now() >= next_refresh {
+                    next_refresh = Instant::now() + Duration::from_secs(5);
+                    refresh_rounds += 1;
+                    for index in missing {
+                        let state = nodes[index].handle.stress_provider_lifecycle_state(&offer).await?;
+                        if state.discovery_state.starts_with("terminal")
+                            && nodes[index].handle.provider_peers().get(&transfer_id)
+                                .is_some_and(|providers| !providers.is_empty()) {
+                            nodes[index].handle.discover_providers(offer.clone()).await?;
+                        }
+                    }
+                }
                 sleep(Duration::from_millis(100)).await;
             }
-        }).await.context("Kademlia provider discovery did not return the advertising peer")??;
+        }).await;
+        match discovery {
+            Ok(result) => result?,
+            Err(error) => {
+                let diagnostics = provider_lifecycle_diagnostics(nodes, &consumers, &offer).await;
+                return Err(error).with_context(|| format!("cycle {cycle}: Kademlia provider discovery did not return the advertising peer; {diagnostics}"));
+            }
+        }
     }
 
     for index in &consumers {
-        if cycle == 1 {
+        if matches!(cycle, 1 | 2) {
             nodes[*index].handle.download_offer(offer.clone()).await
                 .with_context(|| format!("start generic manual Kademlia download on peer {index} in cycle {cycle}"))?;
         } else {
@@ -1361,6 +1427,9 @@ async fn run_repeated_transfer_cycle(
         .context("remove repeated-cycle source provider")?
     {
         bail!("cycle {cycle}: source provider did not unregister its seed");
+    }
+    if let Some(path) = unique_source {
+        tokio::fs::remove_file(path).await.context("remove unique-content stress source")?;
     }
     // Snapshot deletion is performed by StopSeeding; this is a defensive cleanup
     // for a failed registration path and is harmless when the file is absent.
@@ -2453,6 +2522,45 @@ mod tests {
             result.with_context(|| format!("forced relay recovery over {transport}"))?;
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local TCP/UDP listeners; run explicitly with swarm-stress"]
+    async fn kademlia_repeated_and_unique_content_lifecycle() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("thematrix-provider-lifecycle-{}", uuid::Uuid::new_v4()));
+        let mut settings = Settings::from_env()?;
+        settings.live_nodes = 3;
+        settings.fanout = 2;
+        settings.transfer_clients = 2;
+        settings.relay_nodes = 1;
+        settings.transport = "tcp".to_owned();
+        let mut nodes = Vec::new();
+        let result: Result<()> = async {
+            for index in 0..3 {
+                let (port, reservation) = dht::reserve_stress_listener_port()?;
+                nodes.push(start_node(NodeSpec {
+                    index, port, data_dir: root.join(format!("{index}/data")),
+                    downloads_dir: root.join(format!("{index}/downloads")),
+                    transport: settings.transport.clone(), relay_server: index == 0,
+                }, Some(reservation)).await?);
+            }
+            wait_for_listeners(&nodes).await?;
+            let graph = live_topology(3, 2);
+            apply_signed_room_views(&nodes, &graph).await?;
+            wait_for_overlay(&nodes, &graph).await?;
+            wait_for_relay_reservations(&nodes, &graph, 1).await?;
+            let source = root.join("shared-content.bin");
+            tokio::fs::write(&source, vec![0x5a_u8; 1024 * 1024]).await?;
+            // Republish the same digest after the previous lifecycle removed it;
+            // then verify a completely new content-addressed record.
+            run_repeated_transfer_cycle(&mut nodes, &settings, &source, 1).await?;
+            run_repeated_transfer_cycle(&mut nodes, &settings, &source, 1).await?;
+            run_repeated_transfer_cycle(&mut nodes, &settings, &source, 2).await?;
+            Ok(())
+        }.await;
+        for node in &nodes { let _ = node.handle.shutdown().await; }
+        let _ = tokio::fs::remove_dir_all(&root).await;
+        result
     }
 
     #[test]
