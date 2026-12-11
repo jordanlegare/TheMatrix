@@ -1,0 +1,28 @@
+name: Engine bindings
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  host-bindings:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the shared engine and generate foreign interfaces
+        run: |
+          cargo build --locked -p thematrix-ffi --lib
+          cargo run --locked -p thematrix-ffi --features bindgen --bin thematrix-bindgen -- generate --no-format --language swift --language kotlin --language python --out-dir target/bindings target/debug/libthematrix_ffi.so
+          test -n "$(find target/bindings -type f -name '*.swift' -print -quit)"
+          test -n "$(find target/bindings -type f -name '*.kt' -print -quit)"
+      - name: Exercise the generated binding against the production library
+        run: |
+          cp target/debug/libthematrix_ffi.so target/bindings/
+          PYTHONPATH=target/bindings python3 crates/thematrix-ffi/tests/bindings_smoke.py

@@ -96,3 +96,13 @@ Both existing frontends select torrent intake. The no-default-features engine, p
 | librqbit, rfd, Iced and Ratatui | Frontend builds retain intake. The headless engine excludes these packages. |
 
 The dependency audit is independent of the outstanding M1/M2 lifecycle gates. Next M3 acceptance work is to prove the UniFFI toolchain and perform target builds, packaging and native emulator/simulator binding calls. No SDK artifact or device validation is recorded here.
+
+### M3 binding proof
+
+The private workspace member `thematrix-ffi` depends on the headless engine. The original package remains the default workspace member. UniFFI 0.33.0 generates Swift and Kotlin interfaces from the same contract as the host smoke binding. Version 1 exposes an opaque offline Engine, async resume/suspend/close, a local status snapshot and typed errors. The host provides absolute private-state and download paths and a port. Relay serving is disabled for this entry point.
+
+Each live handle owns one runtime with two async worker threads and up to four blocking threads. A queue of eight serializes commands and reports Busy when full. After acceptance a command runs to completion if its caller cancels the wait. A later suspend or resume reconciles state. Close rejects subsequent requests and acknowledges after shutdown and runtime disposal. Dropping the last native reference also initiates cleanup. Call close before reusing the port and storage. The API carries local peer identity and configured relay status; raw credentials, key material and file buffers remain inside Rust.
+
+[Host binding workflow](../.github/workflows/ffi.yml) builds the native library, generates Swift/Kotlin/Python source, and exercises the generated Python interface through a real offline restart and typed error paths. Host evidence is recorded separately from Android emulator and iOS simulator calls. Cross-linking, SDK packaging and device interoperability remain open.
+
+Local Linux x86-64 evidence: Rust 1.100.1 built a UniFFI 0.33.0 scaffolding probe. `cargo check -p thematrix-ffi --lib` then passed against the actual headless engine. The headless build reported 58 warnings, including transfer and UI-facing functions unused in this feature set.

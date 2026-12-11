@@ -59,3 +59,8 @@ strip = true
 # Local upstream-compatible request-response handler instrumentation.
 [patch.crates-io]
 libp2p-request-response = { path = "vendor/libp2p-request-response" }
+
+[workspace]
+members = ["crates/thematrix-ffi"]
+default-members = ["."]
+resolver = "3"
