@@ -559,7 +559,7 @@ impl TuiApp {
                         format!(
                             "Live room seed: {} ({} seeder(s))",
                             seeded.offer.filename,
-                            seeded.provider_peer_ids.len(),
+                            seeded.display_providers(self.dht.as_ref()).len(),
                         ),
                         Action::SelectSeed(seeded.offer.transfer_id.clone()),
                     ));
@@ -581,7 +581,7 @@ impl TuiApp {
                         || seeded.provider_peer_ids.iter().any(|peer| self.room_peers.iter().any(|(user, ids)| ids.contains(peer) && user.to_lowercase().contains(&query)))
                 }) {
                     items.push(item(
-                        format!("Seed: {} ({} peer(s))", seeded.offer.filename, seeded.provider_peer_ids.len()),
+                        format!("Seed: {} ({} peer(s))", seeded.offer.filename, seeded.display_providers(self.dht.as_ref()).len()),
                         Action::SelectSeed(seeded.offer.transfer_id.clone()),
                     ));
                 }
@@ -1530,7 +1530,7 @@ impl TuiApp {
     }
 
     fn upsert_transfer(&mut self, progress: TransferProgress) {
-        if let Some(existing) = self.transfer_queue.iter_mut().find(|entry| entry.transfer_id == progress.transfer_id) {
+        if let Some(existing) = self.transfer_queue.iter_mut().find(|entry| entry.transfer_id == progress.transfer_id && entry.direction == progress.direction) {
             *existing = progress;
         } else {
             self.transfer_queue.push(progress);
@@ -1855,7 +1855,7 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
             let mut lines = vec![
                 Line::from(format!("Room-shared offers: {}", app.room_offers.len())),
                 Line::from(format!("Selected transfer: {}", short_id(&app.selected_transfer))),
-                Line::from(format!("Active recipient reports: {}", app.remote_recipient_progress.len())),
+                Line::from(format!("Recipient reports: {}", app.remote_recipient_progress.len())),
                 Line::from("Room offers are not a list of active seeds. Use provider lookup, or Browse Swarm for live libp2p seeds."),
                 Line::from("Import .torrent from the action menu: BitTorrent download → tracker disconnect → encrypted room P2P seeding."),
                 Line::from(""),
@@ -1936,14 +1936,15 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
                 Line::from(""),
             ];
             for seeded in visible {
+                let providers = seeded.display_providers(app.dht.as_ref());
                 lines.push(Line::from(format!(
                     "{} · {} · {} seeder(s) · {}",
                     seeded.offer.filename,
                     format_bytes(seeded.offer.total_bytes),
-                    seeded.provider_peer_ids.len(),
+                    providers.len(),
                     short_id(&seeded.offer.transfer_id)
                 )));
-                for peer in seeded.provider_peer_ids.iter().take(8) {
+                for peer in providers.iter().take(8) {
                     let owner = room_peer_owner_label(app, peer);
                     lines.push(Line::from(format!("   {owner} · {peer}")));
                 }

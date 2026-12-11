@@ -330,7 +330,7 @@ impl TransferUpdateHub {
         if let Ok(mut latest) = self.latest.lock() {
             let now = std::time::Instant::now();
             if let Some((updated_at, current)) = latest.iter_mut()
-                .find(|(_, current)| current.transfer_id == update.transfer_id)
+                .find(|(_, current)| current.transfer_id == update.transfer_id && current.direction == update.direction)
             {
                 *updated_at = now;
                 *current = update.clone();
@@ -372,8 +372,8 @@ impl TransferUpdateHub {
     pub fn latest_for(&self, transfer_id: &str) -> Option<TransferProgress> {
         self.latest.lock().ok().and_then(|latest| {
             latest.iter()
-                .rev()
-                .find(|(_, progress)| progress.transfer_id == transfer_id)
+                .filter(|(_, progress)| progress.transfer_id == transfer_id)
+                .max_by_key(|(updated_at, _)| *updated_at)
                 .map(|(_, progress)| progress.clone())
         })
     }
@@ -2173,52 +2173,62 @@ pub async fn send_p2p_v4_matrix_fallback(
     encrypted_snapshot: &Path,
     updates: &TransferUpdateHub,
 ) -> Result<()> {
-    if offer.protocol_version != 4 || offer.total_bytes > MATRIX_MAX_FILE_SIZE as u64 {
-        bail!("recipient-scoped Matrix recovery requires a P2P v4 file no larger than 512 MiB");
-    }
-    validate_file_offer(offer)?;
-    let metadata = tokio::fs::metadata(encrypted_snapshot).await
-        .context("inspect encrypted v4 snapshot for Matrix recovery")?;
-    if metadata.len() != offer.encrypted_bytes {
-        bail!("encrypted v4 snapshot length does not match its manifest");
-    }
-    send_packet_v4(room, &WirePacket::MatrixFallbackV4Manifest { offer: offer.clone() }).await?;
-    let mut input = tokio::fs::File::open(encrypted_snapshot).await
-        .context("open encrypted v4 snapshot for Matrix recovery")?;
-    const MATRIX_V4_RECOVERY_CHUNK_BATCH: u32 = 1;
-    let mut first_index = 0_u32;
-    while first_index < offer.total_chunks {
-        let end_index = first_index.saturating_add(MATRIX_V4_RECOVERY_CHUNK_BATCH).min(offer.total_chunks);
-        let mut ciphertext_chunks_b64 = Vec::with_capacity((end_index - first_index) as usize);
-        for index in first_index..end_index {
-            let (offset, encrypted_len, _) = p2p_chunk_bounds(offer, index)?;
-            input.seek(std::io::SeekFrom::Start(offset)).await
-                .context("seek encrypted v4 recovery chunk")?;
-            let mut ciphertext = vec![0_u8; encrypted_len];
-            input.read_exact(&mut ciphertext).await
-                .context("read encrypted v4 recovery chunk")?;
-            ciphertext_chunks_b64.push(STANDARD.encode(ciphertext));
+    let mut completed_bytes = 0;
+    let result: Result<()> = async {
+        if offer.protocol_version != 4 || offer.total_bytes > MATRIX_MAX_FILE_SIZE as u64 {
+            bail!("recipient-scoped Matrix recovery requires a P2P v4 file no larger than 512 MiB");
         }
-        send_packet_v4(room, &WirePacket::MatrixFallbackV4ChunkBatch {
-            transfer_id: offer.transfer_id.clone(),
-            first_index,
-            ciphertext_chunks_b64,
-        }).await.with_context(|| format!("send encrypted v4 Matrix recovery chunk batch beginning at {first_index}"))?;
-        let completed = (end_index as u64 * CHUNK_SIZE as u64).min(offer.total_bytes);
-        let _ = updates.send(TransferProgress {
-            transfer_id: offer.transfer_id.clone(),
-            origin_room_id: offer.origin_room_id.clone(),
-            filename: offer.filename.clone(),
-            direction: TransferDirection::Outgoing,
-            phase: TransferPhase::Transferring,
-            completed_bytes: completed,
-            total_bytes: offer.total_bytes,
-            provider_count: None,
-            sha256: None,
-        });
-        first_index = end_index;
-    }
-    Ok(())
+        validate_file_offer(offer)?;
+        let metadata = tokio::fs::metadata(encrypted_snapshot).await
+            .context("inspect encrypted v4 snapshot for Matrix recovery")?;
+        if metadata.len() != offer.encrypted_bytes {
+            bail!("encrypted v4 snapshot length does not match its manifest");
+        }
+        send_packet_v4(room, &WirePacket::MatrixFallbackV4Manifest { offer: offer.clone() }).await?;
+        let mut input = tokio::fs::File::open(encrypted_snapshot).await
+            .context("open encrypted v4 snapshot for Matrix recovery")?;
+        const MATRIX_V4_RECOVERY_CHUNK_BATCH: u32 = 1;
+        let mut first_index = 0_u32;
+        while first_index < offer.total_chunks {
+            let end_index = first_index.saturating_add(MATRIX_V4_RECOVERY_CHUNK_BATCH).min(offer.total_chunks);
+            let mut ciphertext_chunks_b64 = Vec::with_capacity((end_index - first_index) as usize);
+            for index in first_index..end_index {
+                let (offset, encrypted_len, _) = p2p_chunk_bounds(offer, index)?;
+                input.seek(std::io::SeekFrom::Start(offset)).await
+                    .context("seek encrypted v4 recovery chunk")?;
+                let mut ciphertext = vec![0_u8; encrypted_len];
+                input.read_exact(&mut ciphertext).await
+                    .context("read encrypted v4 recovery chunk")?;
+                ciphertext_chunks_b64.push(STANDARD.encode(ciphertext));
+            }
+            send_packet_v4(room, &WirePacket::MatrixFallbackV4ChunkBatch {
+                transfer_id: offer.transfer_id.clone(),
+                first_index,
+                ciphertext_chunks_b64,
+            }).await.with_context(|| format!("send encrypted v4 Matrix recovery chunk batch beginning at {first_index}"))?;
+            completed_bytes = (end_index as u64 * CHUNK_SIZE as u64).min(offer.total_bytes);
+            let _ = updates.send(TransferProgress {
+                transfer_id: offer.transfer_id.clone(),
+                origin_room_id: offer.origin_room_id.clone(),
+                filename: offer.filename.clone(),
+                direction: TransferDirection::Outgoing,
+                phase: TransferPhase::Transferring,
+                completed_bytes,
+                total_bytes: offer.total_bytes,
+                provider_count: None,
+                sha256: None,
+            });
+            first_index = end_index;
+        }
+        Ok(())
+    }.await;
+    let _ = updates.send(TransferProgress {
+        transfer_id: offer.transfer_id.clone(), origin_room_id: offer.origin_room_id.clone(),
+        filename: offer.filename.clone(), direction: TransferDirection::Outgoing,
+        phase: if result.is_ok() { TransferPhase::Complete } else { TransferPhase::Failed },
+        completed_bytes, total_bytes: offer.total_bytes, provider_count: None, sha256: None,
+    });
+    result
 }
 
 async fn send_packet_v4(room: &matrix_sdk::room::Room, packet: &WirePacket) -> Result<()> {
