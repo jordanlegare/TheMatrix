@@ -67,6 +67,8 @@ const MAX_PROVIDER_PUBLICATION_BATCH: usize = 8;
 const MAX_FAILED_PROVIDER_KEYS: usize = 4096;
 const FAILED_PROVIDER_COOLDOWN: Duration = Duration::from_secs(15);
 type ProviderContentKey = (String, u8);
+// A stale content record may refer to a different encrypted transfer.
+type FailedProviderKey = (ProviderContentKey, String, libp2p::PeerId);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProviderPublicationPhase { Queued, Publishing, Published, Backoff }
@@ -123,11 +125,17 @@ fn provider_retry_backoff(failures: u8) -> Duration {
 fn provider_key_has_local_seed(provided_files: &HashMap<String, SharedFile>, key: &ProviderContentKey) -> bool {
     provided_files.values().any(|shared| shared.offer.sha256 == key.0 && shared.offer.protocol_version == key.1)
 }
+fn kad_routing_peers(swarm: &mut libp2p::Swarm<Behaviour>) -> HashSet<libp2p::PeerId> {
+    let mut peers = HashSet::new();
+    for bucket in swarm.behaviour_mut().kademlia.kbuckets() {
+        for entry in bucket.iter() { peers.insert(*entry.node.key.preimage()); }
+    }
+    peers
+}
 fn finish_kad_query(swarm: &mut libp2p::Swarm<Behaviour>, id: kad::QueryId) {
     if let Some(mut query) = swarm.behaviour_mut().kademlia.query_mut(&id) { query.finish(); }
 }
 
-#[derive(Debug)]
 struct ProviderDiscoveryState {
     offer: FileOffer,
     attempts: u8,
@@ -163,6 +171,8 @@ pub struct StressProviderLifecycleState {
     pub discovery_queries: Vec<String>,
     pub local_provider_records: Vec<String>,
     pub routing_table_peers: usize,
+    pub authorized_routing_table_peers: usize,
+    pub connected_room_peers_missing_from_routing_table: Vec<String>,
     pub connected_peers: usize,
     pub active_room_members: usize,
     pub topology_generation: u64,
@@ -539,7 +549,7 @@ struct RelayRoutePolicy {
     required: HashSet<libp2p::PeerId>,
     last_priority_attempt: HashMap<libp2p::PeerId, Instant>,
     route_failures: HashMap<(libp2p::PeerId, Multiaddr), RouteFailure>,
-    failed_content_providers: HashMap<(ProviderContentKey, libp2p::PeerId), Instant>,
+    failed_content_providers: HashMap<FailedProviderKey, Instant>,
     #[cfg(feature = "swarm-stress")]
     denied_pending: HashMap<libp2p::PeerId, usize>,
     #[cfg(feature = "swarm-stress")]
@@ -4237,6 +4247,7 @@ async fn run_node(
     let mut provider_publications: HashMap<ProviderContentKey, ProviderPublicationState> =
         pending_providers.iter().cloned().map(|key| (key, ProviderPublicationState::new(Instant::now()))).collect();
     let mut provider_topology_generation = 0_u64;
+    let mut last_provider_route_audit: Option<Instant> = None;
     let mut provider_retry_timer = tokio::time::interval(PROVIDER_RECOVERY_INTERVAL);
     provider_retry_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     provider_retry_timer.tick().await;
@@ -4959,6 +4970,26 @@ async fn run_node(
                         && pending_providers.len() < MAX_PENDING_PROVIDER_PUBLICATIONS && queued_keys.insert(key.clone()) {
                         pending_providers.push(key);
                     }
+                }
+                if (!pending_providers.is_empty() || !pending_provider_queries.is_empty() || !standalone_discoveries.is_empty())
+                    && last_provider_route_audit.is_none_or(|last| now.saturating_duration_since(last) >= PROVIDER_TOPOLOGY_REPUBLISH_INTERVAL) {
+                    last_provider_route_audit = Some(now);
+                    let routed = kad_routing_peers(&mut swarm);
+                    let mut missing: Vec<_> = swarm.connected_peers().copied().filter(|peer|
+                        !routed.contains(peer) && peer_is_allowed_in_active_overlay(peer, matrix.is_some(), &active_room_peer_ids, &peer_directory)).collect();
+                    missing.sort_by_key(|peer| peer.to_bytes());
+                    let missing_count = missing.len();
+                    for peer in missing.into_iter().take(64) {
+                        // Existing authorized route cache; do not bypass policy.
+                        let routes = bootstrap_addresses.get(&peer).cloned().unwrap_or_default();
+                        for route in routes {
+                            if swarm.behaviour().route_policy.allows_dial(peer, std::slice::from_ref(&route), crate::config::relay_only_mode_enabled()) {
+                                let _ = swarm.behaviour_mut().kademlia.add_address(&peer, route);
+                            }
+                        }
+                    }
+                    tracing::debug!(routing_table_peers = routed.len(), missing_connected_authorized_routes = missing_count,
+                        room_members = active_room_peer_ids.len(), "audited sparse Kademlia routing coverage");
                 }
                 if server_mode && swarm.connected_peers().next().is_some() {
                     publish_pending_providers(&mut swarm, &mut pending_providers, &mut pending_provider_queries,
@@ -6108,7 +6139,12 @@ async fn run_node(
                         let publication = provider_publications.get(&key);
                         let local_provider_records = swarm.behaviour_mut().kademlia.store_mut().providers(&provider_key(&key.0, key.1))
                             .into_iter().map(|record| format!("{} addresses={} expires={:?}", record.provider, record.addresses.len(), record.expires)).collect();
-                        let routing_table_peers = swarm.behaviour_mut().kademlia.kbuckets().map(|bucket| bucket.num_entries()).sum();
+                        let routing_peers = kad_routing_peers(&mut swarm);
+                        let mut missing_room_routes: Vec<_> = swarm.connected_peers()
+                            .filter(|peer| active_room_peer_ids.contains(*peer) && !routing_peers.contains(*peer))
+                            .map(ToString::to_string).collect();
+                        missing_room_routes.sort_unstable();
+                        missing_room_routes.truncate(64);
                         let discovery_state = standalone_discoveries.get(&transfer_id).map(|state| format!(
                             "attempts={} age_ms={:?} retry_ms={} outcome={}", state.attempts,
                             state.started_at.map(|started| started.elapsed().as_millis()),
@@ -6123,13 +6159,15 @@ async fn run_node(
                             discovery_state,
                             discovery_queries: pending_discovery_queries.iter().filter(|(_, (offer, _))| offer.transfer_id == transfer_id)
                                 .map(|(id, (_, found))| format!("{id:?} authorized_providers={found:?}")).collect(),
-                            local_provider_records, routing_table_peers,
+                            local_provider_records, routing_table_peers: routing_peers.len(),
+                            authorized_routing_table_peers: routing_peers.intersection(&active_room_peer_ids).count(),
+                            connected_room_peers_missing_from_routing_table: missing_room_routes,
                             connected_peers: swarm.connected_peers().count(),
                             active_room_members: active_room_peer_ids.len(), topology_generation: provider_topology_generation,
                             server_mode, known_addresses: bootstrap_addresses.values().map(Vec::len).sum(),
                             failed_provider_cooldowns: swarm.behaviour().route_policy.failed_content_providers.iter()
-                                .filter(|((content, _), _)| content == &key)
-                                .map(|((_, peer), until)| format!("{peer} retry_ms={}", until.saturating_duration_since(now).as_millis())).collect(),
+                                .filter(|((content, id, _), _)| content == &key && id == &transfer_id)
+                                .map(|((_, _, peer), until)| format!("{peer} retry_ms={}", until.saturating_duration_since(now).as_millis())).collect(),
                         });
                     }
                     #[cfg(feature = "swarm-stress")]
@@ -8651,7 +8689,9 @@ async fn run_node(
                             // A final transport close is not a trust revocation.
                             // Keep the candidate for the retry loop; dialing state is
                             // cleared only by ConnectionEstablished/OutgoingConnectionError.
-                            connected_peer_ids.remove(&peer_id.to_string());
+                            if connected_peer_ids.remove(&peer_id.to_string()) {
+                                provider_topology_generation = provider_topology_generation.saturating_add(1);
+                            }
                             if !completed_inventory_probe_peer_ids.remove(&peer_id) && !intentional {
                                 peer_directory.mark_failed(&peer_id.to_string());
                                 peer_directory_dirty = true;
@@ -9407,7 +9447,7 @@ async fn run_node(
                             .filter(|provider| {
                                 provider != swarm.local_peer_id()
                                     && query_offer.is_some_and(|offer| {
-                                        let failed_key = ((offer.sha256.clone(), offer.protocol_version), *provider);
+                                        let failed_key = ((offer.sha256.clone(), offer.protocol_version), offer.transfer_id.clone(), *provider);
                                         swarm.behaviour().route_policy.failed_content_providers.get(&failed_key)
                                             .is_none_or(|until| *until <= Instant::now())
                                             && peer_is_allowed_for_offer(
@@ -11378,7 +11418,7 @@ fn retry_provider(
     let transfer_id = failed_request.transfer_id.as_str();
     let failed_provider = failed_request.provider;
     if let Some(state) = downloads.get_mut(transfer_id) {
-        let failed_key = ((state.offer.sha256.clone(), state.offer.protocol_version), failed_provider);
+        let failed_key = ((state.offer.sha256.clone(), state.offer.protocol_version), state.offer.transfer_id.clone(), failed_provider);
         let failures = &mut swarm.behaviour_mut().route_policy.failed_content_providers;
         if failures.len() >= MAX_FAILED_PROVIDER_KEYS && !failures.contains_key(&failed_key)
             && let Some(oldest) = failures.iter().min_by_key(|(_, until)| **until).map(|(key, _)| key.clone()) {
@@ -13792,6 +13832,59 @@ mod tests {
             nonce_b64: base64::engine::general_purpose::STANDARD.encode([8_u8; 4]),
             capability_b64: base64::engine::general_purpose::STANDARD.encode([9_u8; 32]),
         }
+    }
+
+    #[test]
+    fn provider_lifecycle_retries_and_republishes_on_topology_change() {
+        let now = Instant::now();
+        let mut state = ProviderPublicationState::new(now);
+        assert_eq!(state.phase, ProviderPublicationPhase::Queued);
+        state.started(now, 7);
+        assert_eq!(state.phase, ProviderPublicationPhase::Publishing);
+        state.failed(now + PROVIDER_PUBLICATION_DEADLINE, "timeout".to_owned());
+        assert_eq!(state.phase, ProviderPublicationPhase::Backoff);
+        assert_eq!(state.retry_at, now + PROVIDER_PUBLICATION_DEADLINE + Duration::from_secs(2));
+        assert_eq!(provider_retry_backoff(u8::MAX), Duration::from_secs(8));
+        state.started(now + Duration::from_secs(30), 7);
+        state.succeeded(now + Duration::from_secs(31));
+        assert!(!state.needs_republish(now + Duration::from_secs(32), 8));
+        assert!(state.needs_republish(now + Duration::from_secs(61), 8));
+        assert!(!state.needs_republish(now + Duration::from_secs(61), 7));
+        assert!(state.needs_republish(now + Duration::from_secs(331), 7));
+    }
+
+    #[test]
+    fn provider_lifecycle_preserves_shared_content_until_final_seed_removal() {
+        let a = seed_offer("first", &"a".repeat(64));
+        let b = seed_offer("second", &a.sha256);
+        let unique = seed_offer("unique", &"b".repeat(64));
+        let key = (a.sha256.clone(), a.protocol_version);
+        let mut files = HashMap::new();
+        for offer in [a, b, unique] {
+            files.insert(offer.transfer_id.clone(), SharedFile {
+                offer, path: PathBuf::from("test.snapshot"), download_path: None,
+            });
+        }
+        files.remove("first");
+        assert!(provider_key_has_local_seed(&files, &key));
+        files.remove("second");
+        assert!(!provider_key_has_local_seed(&files, &key));
+        assert_eq!(files.len(), 1);
+    }
+
+    #[test]
+    fn provider_lifecycle_standalone_retries_have_a_bounded_budget() {
+        let now = Instant::now();
+        let mut state = ProviderDiscoveryState::new(seed_offer("retry", &"c".repeat(64)), now);
+        state.started(now);
+        assert!(state.retry(now + PROVIDER_DISCOVERY_DEADLINE, "empty".to_owned()));
+        assert_eq!(state.retry_at, now + PROVIDER_DISCOVERY_DEADLINE + Duration::from_secs(2));
+        state.started(state.retry_at);
+        assert!(state.retry(now + Duration::from_secs(32), "timeout".to_owned()));
+        state.started(state.retry_at);
+        assert!(!state.retry(now + Duration::from_secs(52), "empty".to_owned()));
+        assert_eq!(state.attempts, PROVIDER_DISCOVERY_MAX_ATTEMPTS);
+        assert!(state.started_at.is_none());
     }
 
     #[tokio::test]
