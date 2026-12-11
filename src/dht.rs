@@ -424,6 +424,7 @@ struct RelayRoutePolicy {
     pins: HashMap<libp2p::PeerId, Vec<Multiaddr>>,
     pending: HashMap<ConnectionId, libp2p::PeerId>,
     required: HashSet<libp2p::PeerId>,
+    last_priority_attempt: HashMap<libp2p::PeerId, Instant>,
     route_failures: HashMap<(libp2p::PeerId, Multiaddr), RouteFailure>,
     #[cfg(feature = "swarm-stress")]
     denied_pending: HashMap<libp2p::PeerId, usize>,
@@ -846,6 +847,19 @@ pub struct StressRelayReservationState {
     pub address_known: bool,
     pub request_pending: bool,
     pub accepted: bool,
+    pub accepted_age_ms: Option<u128>,
+}
+
+#[cfg(feature = "swarm-stress")]
+#[derive(Debug, Clone, Default)]
+pub struct StressRelayCircuitState {
+    pub destination_reserved: bool,
+    pub active_circuits: u32,
+    pub accepted: u64,
+    pub denied: u64,
+    pub failed: u64,
+    pub closed: u64,
+    pub last_outcome: Option<String>,
 }
 
 const RELAY_THROUGHPUT_MAX_AGE_SECS: u64 = 5 * 60;
@@ -862,11 +876,56 @@ struct RelayLoadTracker {
     // does not expose aggregate forwarded-byte totals.
     reservations: HashSet<libp2p::PeerId>,
     circuits: HashMap<(libp2p::PeerId, libp2p::PeerId), u32>,
+    #[cfg(feature = "swarm-stress")]
+    circuit_outcomes: HashMap<(libp2p::PeerId, libp2p::PeerId), StressRelayCircuitState>,
 }
 
 impl RelayLoadTracker {
+    #[cfg(feature = "swarm-stress")]
+    #[allow(deprecated)]
+    fn observe_circuit_outcome(&mut self, event: &relay::Event) {
+        let (source, destination, outcome, detail) = match event {
+            relay::Event::CircuitReqAccepted { src_peer_id, dst_peer_id } =>
+                (*src_peer_id, *dst_peer_id, 0, "accepted".to_owned()),
+            relay::Event::CircuitReqDenied { src_peer_id, dst_peer_id, status } =>
+                (*src_peer_id, *dst_peer_id, 1, format!("denied: {status:?}")),
+            relay::Event::CircuitReqDenyFailed { src_peer_id, dst_peer_id, error } =>
+                (*src_peer_id, *dst_peer_id, 2, format!("deny failed: {error:?}")),
+            relay::Event::CircuitReqOutboundConnectFailed { src_peer_id, dst_peer_id, error } =>
+                (*src_peer_id, *dst_peer_id, 2, format!("destination connect failed: {error:?}")),
+            relay::Event::CircuitReqAcceptFailed { src_peer_id, dst_peer_id, error } =>
+                (*src_peer_id, *dst_peer_id, 2, format!("accept failed: {error:?}")),
+            relay::Event::CircuitClosed { src_peer_id, dst_peer_id, error } =>
+                (*src_peer_id, *dst_peer_id, 3, format!("closed: {error:?}")),
+            _ => return,
+        };
+        let pair = (source, destination);
+        if self.circuit_outcomes.len() >= 4096 && !self.circuit_outcomes.contains_key(&pair)
+            && let Some(old) = self.circuit_outcomes.keys().next().copied() {
+            self.circuit_outcomes.remove(&old);
+        }
+        let state = self.circuit_outcomes.entry(pair).or_default();
+        match outcome {
+            0 => state.accepted = state.accepted.saturating_add(1),
+            1 => state.denied = state.denied.saturating_add(1),
+            2 => state.failed = state.failed.saturating_add(1),
+            _ => state.closed = state.closed.saturating_add(1),
+        }
+        state.last_outcome = Some(detail.chars().take(2048).collect());
+    }
+
+    #[cfg(feature = "swarm-stress")]
+    fn circuit_state(&self, source: libp2p::PeerId, destination: libp2p::PeerId) -> StressRelayCircuitState {
+        let mut state = self.circuit_outcomes.get(&(source, destination)).cloned().unwrap_or_default();
+        state.destination_reserved = self.reservations.contains(&destination);
+        state.active_circuits = self.circuits.get(&(source, destination)).copied().unwrap_or(0);
+        state
+    }
+
     #[allow(deprecated)]
     fn apply_event(&mut self, event: relay::Event) -> bool {
+        #[cfg(feature = "swarm-stress")]
+        self.observe_circuit_outcome(&event);
         match event {
             relay::Event::ReservationReqAccepted { src_peer_id, renewed: _ } => {
                 self.reservations.insert(src_peer_id)
@@ -1279,6 +1338,12 @@ enum Command {
         relay_peer_id: libp2p::PeerId,
         completed: oneshot::Sender<StressRelayReservationState>,
     },
+    #[cfg(feature = "swarm-stress")]
+    StressRelayCircuitState {
+        source: libp2p::PeerId,
+        destination: libp2p::PeerId,
+        completed: oneshot::Sender<StressRelayCircuitState>,
+    },
     DownloadOffer { offer: FileOffer, attempt: u8, manual: bool },
     DownloadOfferFromRoomPeers {
         offer: FileOffer,
@@ -1535,6 +1600,16 @@ impl DhtHandle {
         self.commands.send(Command::StressRelayReservationState { relay_peer_id, completed }).await
             .context("DHT worker is not running while inspecting a stress relay reservation")?;
         result.await.context("DHT worker stopped before returning stress relay reservation state")
+    }
+
+    #[cfg(feature = "swarm-stress")]
+    pub async fn stress_relay_circuit_state(&self, source: &str, destination: &str) -> Result<StressRelayCircuitState> {
+        let source = source.parse().context("invalid source Peer ID")?;
+        let destination = destination.parse().context("invalid destination Peer ID")?;
+        let (completed, result) = oneshot::channel();
+        self.commands.send(Command::StressRelayCircuitState { source, destination, completed }).await
+            .context("DHT worker is not running while inspecting circuit outcomes")?;
+        result.await.context("DHT worker stopped before returning circuit outcomes")
     }
 
     /// Inspect the exact address set used by the forced-circuit stress fixture.
@@ -3976,6 +4051,8 @@ async fn run_node(
     // Swarm listener lifecycle events identify reservations that need retry.
     let mut relay_reservations = HashSet::new();
     let mut accepted_relay_reservations = HashSet::new();
+    #[cfg(feature = "swarm-stress")]
+    let mut accepted_relay_reservation_at = HashMap::<libp2p::PeerId, Instant>::new();
     let mut relay_load_tracker = RelayLoadTracker::default();
     let mut relay_reservation_listeners = HashMap::<libp2p::core::transport::ListenerId, libp2p::PeerId>::new();
     let mut active_relay_peer: Option<libp2p::PeerId> = None;
@@ -4532,6 +4609,8 @@ async fn run_node(
                 }
             }
             _ = connection_snapshot_timer.tick() => {
+                #[cfg(feature = "swarm-stress")]
+                accepted_relay_reservation_at.retain(|peer, _| accepted_relay_reservations.contains(peer));
                 let relay_records = active_room_id.as_deref()
                     .map(|room_id| relay_directory::snapshot_for_room_with_tombstones(
                         room_id,
@@ -4913,6 +4992,7 @@ async fn run_node(
                 {
                     let policy = &mut swarm.behaviour_mut().route_policy;
                     policy.required.retain(|peer| authorized(peer));
+                    policy.last_priority_attempt.retain(|peer, _| policy.required.contains(peer));
                     policy.route_failures.retain(|(peer, address), _| authorized(peer)
                         && bootstrap_addresses.get(peer).is_some_and(|routes| routes.contains(address)));
                     policy.direct_control_peers.retain(|peer| authorized(peer));
@@ -4920,20 +5000,29 @@ async fn run_node(
                 // Required circuit recovery gets a dedicated, bounded budget
                 // ahead of background expansion, independent of the idle cap.
                 let mut required: Vec<_> = swarm.behaviour().route_policy.required.iter().copied().collect();
-                required.sort_by_key(|peer| peer.to_bytes());
+                required.sort_by_key(|peer| (swarm.behaviour().route_policy.last_priority_attempt.get(peer).copied(), peer.to_bytes()));
                 let mut priority_inflight = required.iter().filter(|peer| swarm.behaviour().route_policy.pending_for(peer)).count();
                 for peer_id in required {
                     if priority_inflight >= 8 { break; }
                     if swarm.is_connected(&peer_id) || dialing_peer_ids.contains(&peer_id) { continue; }
                     let candidates = bootstrap_addresses.get(&peer_id).map(Vec::as_slice).unwrap_or_default();
                     let policy = &swarm.behaviour().route_policy;
+                    // An accepted remote reservation cannot be inferred from an
+                    // address; the HOP handshake remains authoritative.
+                    let signed = active_room_announcements.get(&peer_id).and_then(|record|
+                        discovery::verify_announcement_details(&record.signed_announcement, &record.matrix_user_id));
+                    let explicit = peer_directory.is_explicit_bootstrap(&peer_id.to_string());
                     let routes: Vec<_> = policy.available_routes(peer_id, candidates, now).into_iter().filter(|route|
-                        policy.allows_dial(peer_id, std::slice::from_ref(route), crate::config::relay_only_mode_enabled())).collect();
+                        (explicit || signed.as_ref().is_some_and(|record| record.addresses.iter()
+                            .filter_map(|address| split_peer_address(address).ok())
+                            .any(|(address, owner)| owner == peer_id && address == *route)))
+                        && policy.allows_dial(peer_id, std::slice::from_ref(route), crate::config::relay_only_mode_enabled())).collect();
                     if routes.is_empty() { continue; }
                     let dial = libp2p::swarm::dial_opts::DialOpts::peer_id(peer_id)
                         .condition(libp2p::swarm::dial_opts::PeerCondition::Disconnected)
                         .addresses(routes.clone()).build();
                     let connection_id = dial.connection_id();
+                    swarm.behaviour_mut().route_policy.last_priority_attempt.insert(peer_id, now);
                     match swarm.dial(dial) {
                         Ok(()) => {
                             dialing_peer_ids.insert(peer_id);
@@ -5970,7 +6059,13 @@ async fn run_node(
                             address_known: relay_addresses.contains_key(&relay_peer_id),
                             request_pending: relay_reservations.contains(&relay_peer_id),
                             accepted: accepted_relay_reservations.contains(&relay_peer_id),
+                            accepted_age_ms: accepted_relay_reservation_at.get(&relay_peer_id)
+                                .filter(|_| accepted_relay_reservations.contains(&relay_peer_id)).map(|at| at.elapsed().as_millis()),
                         });
+                    }
+                    #[cfg(feature = "swarm-stress")]
+                    Command::StressRelayCircuitState { source, destination, completed } => {
+                        let _ = completed.send(relay_load_tracker.circuit_state(source, destination));
                     }
                     Command::DiscoverProviders { mut offer } => {
                         if let Err(error) = unwrap_v4_offer_for_local_device(
@@ -7997,7 +8092,9 @@ async fn run_node(
                             let _ = swarm.disconnect_peer_id(peer_id);
                             continue;
                         }
-                        swarm.behaviour_mut().route_policy.required.remove(&peer_id);
+                        let policy = &mut swarm.behaviour_mut().route_policy;
+                        policy.required.remove(&peer_id);
+                        policy.last_priority_attempt.remove(&peer_id);
                         let _ = network_available_tx.send(true);
                         connected_peer_ids.insert(peer_id.to_string());
                         peer_health_by_id.entry(peer_id.to_string()).or_default();
@@ -8693,6 +8790,8 @@ async fn run_node(
                         } else {
                             relay_reservations.insert(relay_peer_id);
                             accepted_relay_reservations.insert(relay_peer_id);
+                            #[cfg(feature = "swarm-stress")]
+                            accepted_relay_reservation_at.insert(relay_peer_id, Instant::now());
                             relay_reservation_backoff.remove(&relay_peer_id);
                             info!(%relay_peer_id, "Circuit Relay v2 reservation accepted");
 
@@ -12491,6 +12590,11 @@ fn drive_room_seed_inventory_queue(
         {
             continue;
         }
+        if swarm.behaviour().route_policy.required.contains(&peer_id)
+            && swarm.behaviour().route_policy.strict(&peer_id, crate::config::relay_only_mode_enabled()) {
+            // Required strict reconnects have an independent route-aware budget.
+            continue;
+        }
         let Some(addresses) = bootstrap_addresses.get(&peer_id) else {
             continue;
         };
@@ -13037,6 +13141,56 @@ mod tests {
         assert!(!relay_reservation_retry_allowed(&relay_a, &backoff, 1_000));
         backoff.remove(&relay_a);
         assert!(relay_reservation_retry_allowed(&relay_a, &backoff, 1_000));
+    }
+
+    #[test]
+    fn relay_route_policy_rejects_direct_and_autonomous_dials_without_penalizing_other_routes() -> Result<()> {
+        let peer = libp2p::PeerId::random();
+        let relay = libp2p::PeerId::random();
+        let other = libp2p::PeerId::random();
+        let direct: Multiaddr = "/ip4/127.0.0.1/tcp/41001".parse()?;
+        let circuit: Multiaddr = format!("/ip4/127.0.0.1/tcp/41002/p2p/{relay}/p2p-circuit").parse()?;
+        let quic: Multiaddr = format!("/ip4/127.0.0.1/udp/41003/quic-v1/p2p/{other}/p2p-circuit").parse()?;
+        let mut policy = RelayRoutePolicy::default();
+        assert!(policy.allows_dial(peer, std::slice::from_ref(&direct), false));
+        assert!(!policy.allows_dial(peer, &[], true));
+        assert!(!policy.allows_dial(peer, &[direct.clone(), circuit.clone()], true));
+        assert!(policy.allows_dial(peer, std::slice::from_ref(&quic), true));
+        policy.direct_control_peers.insert(peer);
+        assert!(policy.allows_dial(peer, std::slice::from_ref(&direct), true));
+        policy.pins.insert(peer, vec![circuit.clone()]);
+        assert!(!policy.allows_endpoint(peer, &direct, false));
+        assert!(!policy.allows_endpoint(peer, &quic, false));
+        assert!(policy.allows_endpoint(peer, &circuit, false));
+        assert!(policy.allows_dial(peer, &[circuit.clone().with(Protocol::P2p(peer))], false));
+        let now = Instant::now();
+        policy.record_route_failure(peer, &circuit, now);
+        assert_eq!(policy.available_routes(peer, &[circuit.clone(), quic.clone()], now), vec![quic]);
+        policy.clear_route_failure(peer, &circuit);
+        assert_eq!(policy.available_routes(peer, std::slice::from_ref(&circuit), now), vec![circuit]);
+        policy.pins.insert(peer, Vec::new());
+        assert!(!policy.allows_dial(peer, &[direct], false));
+        Ok(())
+    }
+
+    #[test]
+    fn relay_route_policy_keeps_competing_dial_ids_independent() {
+        let peer = libp2p::PeerId::random();
+        let first = libp2p::swarm::dial_opts::DialOpts::peer_id(peer).build().connection_id();
+        let second = libp2p::swarm::dial_opts::DialOpts::peer_id(peer).build().connection_id();
+        let mut policy = RelayRoutePolicy::default();
+        policy.pending.insert(first, peer);
+        policy.pending.insert(second, peer);
+        policy.required.insert(peer);
+        policy.pending.remove(&first);
+        assert!(policy.pending_for(&peer));
+        assert!(policy.required.contains(&peer));
+        assert!(intentional_dial_rejection(&libp2p::swarm::DialError::Denied {
+            cause: libp2p::swarm::ConnectionDenied::new(RoutePolicyDenied),
+        }));
+        policy.pending.remove(&second);
+        assert!(!policy.pending_for(&peer));
+        assert!(policy.required.contains(&peer));
     }
 
     #[test]
