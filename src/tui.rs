@@ -23,6 +23,7 @@ use ratatui::{
 use tokio::sync::{broadcast, watch};
 
 use crate::{
+    paths::app_data_dir,
     dht::{DhtHandle, PeerHealthStatus, RemoteRecipientProgress, RoomSeededFile},
     matrix::{
         InviteStatus, MatrixController, MemberPresence, RoomFileOffer, RoomMemberInfo,
@@ -2206,12 +2207,6 @@ fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
         width,
         height,
     }
-}
-
-fn app_data_dir() -> PathBuf {
-    dirs::data_local_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("thematrix")
 }
 
 fn drain_transfer_updates(
