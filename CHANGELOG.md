@@ -2,6 +2,12 @@
 
 All notable changes to TheMatrix are documented here. Versions follow the repository's Cargo package version.
 
+## [1.1.2] — 2026-12-11
+
+- After a provider delivers a verified batch, subsequent requests prefer that same connection. This addresses downloads that advanced in 96 KiB steps and repeatedly fell back to provider discovery.
+- Slow responses stay active while bytes are arriving. When a batch stalls, the worker can retry missing chunks on a surviving connection and probe the last connected seeder before starting discovery again.
+- Iced and TUI track uploads and downloads separately. Published offers leave the active transfer list, Matrix recovery uploads report completion or failure, and swarm counts include a matching local seed after registration.
+
 ## [1.1.1] — 2026-12-11
 
 - Large encrypted Matrix file offers can span several events. Recipients need 1.1.1 to read fragmented manifests. Failed publications roll back the local seed registration.
