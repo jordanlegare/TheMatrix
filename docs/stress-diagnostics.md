@@ -370,3 +370,55 @@ or revive a cancelled transfer. Explicit manual restarts still supersede
 existing attempts and now retire the corresponding Kademlia queries. This
 addresses a retry race found by code inspection; the original deadline-only
 failure does not establish that the race caused the observed stall.
+
+## Room-seed download recovery and retry ownership
+
+A connected source, a successful local provider publication and a consumer
+with an empty Kademlia provider lookup do not contradict each other. Local
+publication does not prove remote discoverability. A room-seed download
+previously consumed its explicit provider hint at admission; after the
+first failed request, its generic retry could depend exclusively on
+Kademlia even if the exact source remained in authorized room inventory.
+
+Manual retry now checks the current room's live inventory for the exact
+transfer ID, digest, protocol version and sizes/chunk count. Candidates
+must still pass current room authorization and failed-provider cooldown
+checks; normal request capability checks, authenticated decryption and
+final hash verification are unchanged. A direct room-seed download owns
+the attempt without racing a second Kademlia download lookup. If no
+eligible exact seed is available, Kademlia discovery remains available.
+Initial generic DHT-only download attempts still use Kademlia; a manual
+room-bound retry can use matching live inventory when available.
+
+Rediscovery backoff remains 15 seconds, with the existing maximum of 20
+retries. Retries are now represented by a bounded, deduplicated,
+transfer-keyed worker queue instead of detached sleeping tasks. The
+existing two-second provider timer dispatches at most 16 due retry tokens
+per tick; a full command channel leaves the intent queued. A dispatch
+token must match the current pending retry, so cancellation or explicit
+manual restart invalidates a stale token. Generic download Kademlia
+queries also receive a 15-second application watchdog, independently of
+the 240-second stress transfer deadline. A retired query cannot become
+an untracked owner.
+
+The lifecycle diagnostics include:
+
+- `scheduled_download_retry`: attempt, manual flag, dispatch flag and
+  remaining backoff time; this distinguishes idle backoff from a lost intent.
+- `last_file_failure`: most recent provider, chunk range, elapsed request
+  time and classified failure (bounded to 1024 transfer IDs); no capabilities
+  or encryption keys.
+- `pending_download_queries`: lookup ID, attempt and age.
+
+Focused deterministic tests:
+
+```sh
+cargo test --no-default-features download_retry_queue_retains_intent_during_command_backpressure
+cargo test --no-default-features exact_inventory_retry_rejects_same_digest_different_transfer_and_manifest
+```
+
+The observed seven-consumer stall is consistent with a retry/discovery
+ownership problem, but its first failed file request was not retained in
+the old diagnostics. The changes address identified production lifecycle
+defects; they do not prove a particular transport failure mechanism.
+The existing live stress deadline and integrity assertions remain unchanged.
