@@ -1,30 +1,32 @@
 # TheMatrix
 
-**Version 1.0.2 — Production patch release**
+**Version 1.0.5 — Production patch release**
 
 [![Rust CI](https://github.com/jordanlegare/TheMatrix/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jordanlegare/TheMatrix/actions/workflows/ci.yml)
-![Version](https://img.shields.io/badge/version-1.0.2-brightgreen?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.0.5-brightgreen?style=flat-square)
 [![License](https://img.shields.io/github/license/jordanlegare/TheMatrix?style=flat-square)](LICENSE)
 [![Top language](https://img.shields.io/github/languages/top/jordanlegare/TheMatrix?style=flat-square)](https://github.com/jordanlegare/TheMatrix)
 [![Last commit](https://img.shields.io/github/last-commit/jordanlegare/TheMatrix/main?style=flat-square)](https://github.com/jordanlegare/TheMatrix/commits/main)
 [![Stars](https://img.shields.io/github/stars/jordanlegare/TheMatrix?style=flat-square)](https://github.com/jordanlegare/TheMatrix/stargazers)
 [![Contributors](https://img.shields.io/github/contributors/jordanlegare/TheMatrix?style=flat-square)](https://github.com/jordanlegare/TheMatrix/graphs/contributors)
 
-The [GitHub Releases page](https://github.com/jordanlegare/TheMatrix/releases) provides native x86-64 Linux and Windows packages. The v1.0.2 release workflow builds `thematrix-1.0.2-linux-x86_64.tar.gz` and `thematrix-1.0.2-windows-x86_64.zip`, includes the README, changelog, license, and platform documentation in each archive, and publishes `SHA256SUMS.txt` for verification. Pull requests build both platform packages for validation; merging the versioned change to `main` publishes the GitHub Release. Build from source using the steps below if you prefer.
+The [GitHub Releases page](https://github.com/jordanlegare/TheMatrix/releases) provides native x86-64 Linux and Windows packages. The v1.0.5 release workflow builds `thematrix-1.0.5-linux-x86_64.tar.gz` and `thematrix-1.0.5-windows-x86_64.zip`, includes the README, changelog, license, and platform documentation in each archive, and publishes `SHA256SUMS.txt` for verification. Pull requests build both platform packages for validation; merging the versioned change to `main` publishes the GitHub Release. Build from source using the steps below if you prefer.
 
 TheMatrix is a file-sharing application built around **end-to-end encrypted Matrix rooms** and **peer-to-peer (P2P) file transfers**. Matrix provides the account, encrypted room, chat, and membership context. libp2p carries encrypted file chunks between peers over direct connections by default, immediately retries known signed Circuit Relay v2 paths when an outbound connection fails, and supports an operator-selectable relay-only routing policy.
 
 Use the Iced desktop application for a graphical workspace, or start the Ratatui terminal interface with `--tui`. Both modes use the same account session, selected room, peer identity, transfer engine, and local configuration.
 
-> **Production release notice:** v1.0.2 is a production patch release following v1.0.1. It is not an independent security certification. The project has not received an external security audit, and automated network tests cannot establish compatibility with every home router, carrier-grade NAT, firewall, or ISP. Keep independent backups and do not use TheMatrix as the sole copy of important data.
+> **Production release notice:** v1.0.5 is a production patch release following v1.0.2. It is not an independent security certification. The project has not received an external security audit, and automated network tests cannot establish compatibility with every home router, carrier-grade NAT, firewall, or ISP. Keep independent backups and do not use TheMatrix as the sole copy of important data.
 
-## What's new in v1.0.2
+## What's new in v1.0.5
 
-- **Larger encrypted rooms:** New P2P v4 shares support recipient-specific hybrid X25519 + ML-KEM-768 envelopes for up to 256 devices. The live inventory path returns only the requesting device's envelope.
-- **Room-wide discovery at bounded scale:** Signed relay-directory records and withdrawal tombstones are paginated in 64-record pages up to 16,384 records per room. Oldest-first inventory and relay-directory scheduling gives stale and never-refreshed peers a fair share of bounded work.
-- **More predictable configuration and persistence:** `config.toml` remains the authoritative runtime configuration. Large-room reconnect, inventory, relay-sync, and peer-cache save intervals are now explicit validated settings; non-critical peer-cache updates are coalesced while trust and room-selection changes remain immediate.
-- **Stronger large-swarm test startup:** The opt-in live stress stage starts up to 256 actual libp2p workers in batches and reserves both TCP and UDP listener ports during initialization. The separate 10,000-peer milestone is a virtual directory/topology test, not 10,000 live devices; the overnight soak remains opt-in and is not part of normal CI.
-- **Linux and Windows packages:** The release workflow builds native x86-64 archives for both platforms and attaches SHA-256 checksums.
+- **Automatic relay recovery and relay-only mode:** Direct-first networking retries signed Circuit Relay v2 routes after direct-path failure. Optional relay-only mode is configured in `config.toml` (off by default) or the desktop network settings. Strict route admission prevents incompatible direct upgrades while allowing required relay-control links.
+- **More resilient live swarm inventory:** Inventory exchanges distinguish waiting for capacity, opening a negotiated substream and receiving a response. Recovery uses bounded adaptive backoff, connection generations, prioritized retries and verified alternative routes when feasible. Previously validated inventories remain visible through transient failures until a complete replacement snapshot arrives or authorization is withdrawn.
+- **Large-swarm resource and scheduling improvements:** Bounded request and connection budgets, ordered inventory scheduling, cleanup of transient transfer and discovery state, and additional memory, socket and worker diagnostics improve diagnosis under sustained load.
+- **More detailed relay diagnostics and stress coverage:** Track circuit outcomes, outstanding connection IDs, reservation acceptance age and per-route retry status. The opt-in harness includes membership changes, cancellation/retry, restart, inventory and forced-relay recovery scenarios, including a dedicated three-node TCP/QUIC regression.
+- **Linux and Windows packages:** Native x86-64 archives contain the desktop and terminal application, documentation, license and changelog. Verify downloads against `SHA256SUMS.txt`.
+
+The 10,000-peer milestone remains a virtual directory/topology benchmark; the live swarm harness supports up to 256 actual in-process workers. The latest recovery changes do not constitute a verified overnight soak or an independent security audit. See [CHANGELOG.md](CHANGELOG.md) for release details.
 
 ## What you can do
 

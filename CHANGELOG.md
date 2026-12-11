@@ -2,6 +2,39 @@
 
 All notable changes to TheMatrix are documented here. Versions follow the repository's Cargo package version.
 
+## [1.0.5] — 2026-12-10
+
+Production patch release following v1.0.2; includes merged recovery and stress improvements through PR #125.
+
+### Relay routing and reconnect lifecycle
+
+- Add production relay-only mode (disabled by default) and automatic signed Circuit Relay v2 fallback on direct connection failure or loss.
+- Enforce strict route policy before application protocol handlers attach; reject incompatible autonomous direct dials and DCUtR upgrades, retaining required direct upstream relay-control connections.
+- Track outstanding dial attempts by libp2p connection ID; preserve required circuit recovery when competing attempts fail and avoid treating intentional policy rejection as transport failure.
+- Prioritize required circuit reconnects ahead of idle overlay expansion using a bounded eight-peer budget, authorization rechecks and per-route backoff capped at eight seconds.
+- Keep accepted connection metadata separate from rejected routes and avoid closing an already recovered circuit during concurrent fixture teardown.
+
+### Live seed-inventory liveness
+
+- Separate admission waiting, negotiated request progress and response deadlines while retaining bounded wire-request accounting.
+- Scan stalled inventory every two seconds; use a 15-second negotiation/write watchdog with jitter, a separate 30-second response window and adaptive backoff capped at eight seconds.
+- Preserve refresh intent across reconnects; reject obsolete logical connection generations and try verified alternative routes before closing old connections when feasible, protecting active transfers.
+- Retain previously validated inventory through transient failures; publish complete paginated snapshots and maintain room authorization and recipient validation.
+- Record protocol negotiation and codec progress without changing the existing JSON wire format, plus worker event-loop delay diagnostics.
+
+### Stress testing and resource reliability
+
+- Audit worker resource retention and expose per-worker memory, connection, request and transfer indicators.
+- Exercise signed room membership withdrawal, block/unblock, cancellation and retry of active transfers, restart recovery, and actual seed discovery.
+- Add exact relay-side circuit outcome counters, local reservation acceptance age, per-route backoff and pending connection IDs to failure diagnostics.
+- Validate fresh seed inventory over the forced relay circuit and provide an opt-in three-node regression for TCP and QUIC advertised topologies.
+- Preserve the existing 90-second circuit reconnect and 120-second inventory validation windows; the overnight live soak remains opt-in and is not certified by ordinary CI.
+
+### Packaging and security notes
+
+- Build native Linux x86-64 and Windows x86-64 release archives with both desktop and terminal interfaces, documentation, changelog, license and SHA-256 checksums.
+- The latest recovery changes have not been independently security-audited or verified by a completed overnight large-swarm run. Keep separate backups and treat observed relay reservation acceptance as distinct from successful circuit establishment.
+
 ## [1.0.2] — 2026-12-10
 
 Production patch release following v1.0.1.
