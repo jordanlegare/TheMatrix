@@ -222,3 +222,61 @@ topologies. Libp2p may reuse an established relay control connection, so a
 transport configuration alone does not prove that every underlying hop used
 that transport. The full stress run remains necessary to verify contention
 at scale, repeated restart and overnight resource behavior.
+
+
+## Kademlia provider publication and discovery lifecycle
+
+A locally registered seed is not a confirmed remote Kademlia provider. The
+publication state machine is keyed by (SHA-256 digest, protocol version) and
+tracks queued, publishing, published and backoff states. A successful
+StartProviding result is a publication-query completion, not proof that an
+arbitrary remote peer can discover the record.
+
+- Application publication watchdog: 25 seconds per query, scanned every two
+  seconds; publication retries use 2/4/8-second capped backoff.
+- At most 64 tracked in-flight publication queries, dispatched in batches of
+  eight. Local seed reconciliation restores queued work even if a queue was
+  previously full. A new reference to published content schedules republication.
+- Significant route-table or connection changes trigger coalesced republication
+  after a 30-second minimum interval; active content also refreshes every five
+  minutes. During provider work, audit missing connected authorized peers in
+  the routing table and reinsert known permitted addresses in bounded batches.
+- Availability discovery has a 15-second application watchdog per attempt,
+  three total attempts for empty or timed-out results, and adaptive backoff.
+  Partial positive results remain usable. Cancellation, download start and room
+  changes retire lookup intent and queries. The generic download path retains
+  its existing retry logic.
+- Last local seed removal stops providing the content key; removing one of
+  multiple local transfer IDs with the same digest and version does not.
+  Remote DHT records may persist until expiration; a provider that fails an
+  actual transfer is temporarily excluded for that content/transfer/peer
+  combination (15 seconds, bounded to 4096 entries). This is not an assertion
+  that all remote records are fresh or that identical plaintext implies
+  interchangeable encrypted transfer IDs or capabilities.
+
+The second soak lifecycle reuses the original content digest and the third
+uses a distinct digest. Both retain the standalone Kademlia lookup and
+generic download assertions. Each waits up to 60 seconds for source-side
+publication separately from the unchanged 60-second remote discovery window.
+A positive result containing only other peers can trigger up to three
+targeted refresh rounds; empty and timed-out results exercise production
+retry logic. Neither check is satisfied by room inventory or Matrix fallback.
+
+A timeout includes the precise digest, protocol version, transfer ID, local
+seed reference count, publication phase and query IDs, retry state, bounded
+terminal lookup history, local provider records, authorized routing-table
+coverage, connected peers missing routing entries, topology generation,
+server mode, failed-provider cooldowns and each consumer's returned IDs.
+No encryption keys or capabilities are included.
+
+Run deterministic and focused opt-in live regressions:
+
+```sh
+cargo test --no-default-features --features swarm-stress provider_lifecycle_
+cargo test --no-default-features --features swarm-stress kademlia_repeated_and_unique_content_lifecycle -- --ignored --nocapture
+```
+
+These tests do not replace the full 256-worker overnight soak. Query deadlines
+are application watchdogs; libp2p may still deliver late terminal events, which
+are ignored by retired query ID. Strict room authorization is unchanged;
+sparse or disconnected routing components can still limit remote discovery.
