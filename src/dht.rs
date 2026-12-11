@@ -271,12 +271,15 @@ const IDENTIFY_PROTOCOL: &str = "/thematrix/1.0.0";
 const MAX_LOOKUP_RETRIES: u8 = 20;
 // Keep each wire response bounded for compatibility with existing providers.
 const MAX_BATCH_CHUNKS: u32 = 4;
-// A single 96 KiB request is too small to hide normal Internet RTT. Start with
-// four batches, then add one slot after every successful batch so a low first
-// sample cannot permanently pin a fast provider at one request. The 64-request
-// ceiling bounds each provider to roughly 6 MiB of in-flight chunk payload.
+// Bound stream concurrency independently of the number of discovered seeders.
+// A provider can still be selected later by the rotating scheduler; these are
+// concurrent batch limits, not limits on swarm size or provider count.
 const INITIAL_PROVIDER_IN_FLIGHT_REQUESTS: usize = 4;
-const MAX_PROVIDER_IN_FLIGHT_REQUESTS: usize = 64;
+const MAX_PROVIDER_IN_FLIGHT_REQUESTS: usize = 8;
+const MAX_TRANSFER_IN_FLIGHT_REQUESTS: usize = 24;
+const MAX_WORKER_IN_FLIGHT_REQUESTS: usize = 64;
+const FILE_NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(12);
+const FILE_NEGOTIATION_STALL_TIMEOUT: Duration = Duration::from_secs(15);
 const PROVIDER_THROUGHPUT_EWMA_ALPHA: f64 = 0.35;
 const PROVIDER_TARGET_BUFFER_SECS: f64 = 0.25;
 const FILE_TRANSFER_PROTOCOL_V2: &str = "/thematrix/file-transfer/2";
@@ -338,6 +341,9 @@ fn queued_p2p_download_limit() -> usize {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct FileRequest {
+    // Local substream instrumentation; never sent to another peer.
+    #[serde(skip)]
+    progress: Option<InventoryStreamProgress>,
     #[serde(default = "default_file_protocol_version")]
     protocol_version: u8,
     sha256: String,
@@ -536,6 +542,129 @@ impl request_response::Codec for InventoryCodec {
             tracing::debug!("inventory negotiated inbound stream; writing response");
             let result = request_response::Codec::write_response(&mut self.inner, protocol, io, value).await;
             tracing::debug!(success = result.is_ok(), "inventory codec write_response finished");
+            result
+        })
+    }
+}
+
+
+#[derive(Default)]
+struct FileTransferCodec {
+    inner: request_response::json::codec::Codec<FileRequest, FileResponse>,
+    progress: Option<InventoryStreamProgress>,
+}
+
+impl Clone for FileTransferCodec {
+    fn clone(&self) -> Self {
+        Self { inner: self.inner.clone(), progress: None }
+    }
+}
+
+impl request_response::Codec for FileTransferCodec {
+    type Protocol = StreamProtocol;
+    type Request = FileRequest;
+    type Response = FileResponse;
+    fn outbound_progress(&mut self, request: &Self::Request, connection: ConnectionId,
+        id: request_response::OutboundRequestId, stage: request_response::OutboundStage,
+        queued: usize, negotiating: usize) {
+        let stage = match stage {
+            request_response::OutboundStage::Assigned => InventoryStreamStage::Assigned,
+            request_response::OutboundStage::HandlerQueued => InventoryStreamStage::HandlerQueued,
+            request_response::OutboundStage::Negotiating => InventoryStreamStage::Negotiating,
+            request_response::OutboundStage::Negotiated => InventoryStreamStage::Negotiated,
+            request_response::OutboundStage::NegotiationFailed => InventoryStreamStage::NegotiationFailed,
+        };
+        if let Some(progress) = &request.progress && let Ok(mut state) = progress.lock() {
+            *state = (stage, Instant::now(), Some(connection), queued, negotiating);
+        }
+        tracing::debug!(%connection, ?id, ?stage, queued, negotiating, "file transfer connection handler progress");
+    }
+    fn max_negotiating_outbound(&self) -> usize { 2 }
+    fn outbound_negotiation_timeout(&self) -> Option<Duration> { Some(FILE_NEGOTIATION_TIMEOUT) }
+
+    fn read_request<'a, 'b, 'c, 'async_trait, T>(
+        &'a mut self,
+        protocol: &'b Self::Protocol,
+        io: &'c mut T,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<Self::Request>> + Send + 'async_trait>>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        'c: 'async_trait,
+        T: futures::io::AsyncRead + Unpin + Send + 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            tracing::debug!("file transfer negotiated inbound stream; reading request");
+            let result = request_response::Codec::read_request(&mut self.inner, protocol, io).await;
+            tracing::debug!(success = result.is_ok(), "file transfer codec read_request finished");
+            result
+        })
+    }
+
+    fn read_response<'a, 'b, 'c, 'async_trait, T>(
+        &'a mut self,
+        protocol: &'b Self::Protocol,
+        io: &'c mut T,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<Self::Response>> + Send + 'async_trait>>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        'c: 'async_trait,
+        T: futures::io::AsyncRead + Unpin + Send + 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            inventory_stream_advance(self.progress.as_ref(), InventoryStreamStage::ReadingResponse);
+            tracing::debug!("file transfer negotiated outbound stream; reading response");
+            let result = request_response::Codec::read_response(&mut self.inner, protocol, io).await;
+            if result.is_ok() { inventory_stream_advance(self.progress.as_ref(), InventoryStreamStage::ResponseDecoded); }
+            tracing::debug!(success = result.is_ok(), "file transfer codec read_response finished");
+            result
+        })
+    }
+
+    fn write_request<'a, 'b, 'c, 'async_trait, T>(
+        &'a mut self,
+        protocol: &'b Self::Protocol,
+        io: &'c mut T,
+        value: Self::Request,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + 'async_trait>>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        'c: 'async_trait,
+        T: futures::io::AsyncWrite + Unpin + Send + 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            self.progress = value.progress.clone();
+            inventory_stream_advance(self.progress.as_ref(), InventoryStreamStage::WritingRequest);
+            tracing::debug!(first_chunk = value.first_chunk, chunk_count = value.chunk_count, "file transfer negotiated outbound stream; writing request");
+            let result = request_response::Codec::write_request(&mut self.inner, protocol, io, value).await;
+            if result.is_ok() { inventory_stream_advance(self.progress.as_ref(), InventoryStreamStage::RequestWritten); }
+            tracing::debug!(success = result.is_ok(), "file transfer codec write_request finished");
+            result
+        })
+    }
+
+    fn write_response<'a, 'b, 'c, 'async_trait, T>(
+        &'a mut self,
+        protocol: &'b Self::Protocol,
+        io: &'c mut T,
+        value: Self::Response,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + 'async_trait>>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        'c: 'async_trait,
+        T: futures::io::AsyncWrite + Unpin + Send + 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            tracing::debug!("file transfer negotiated inbound stream; writing response");
+            let result = request_response::Codec::write_response(&mut self.inner, protocol, io, value).await;
+            tracing::debug!(success = result.is_ok(), "file transfer codec write_response finished");
             result
         })
     }
@@ -851,7 +980,7 @@ struct Behaviour {
     route_policy: RelayRoutePolicy,
     kademlia: kad::Behaviour<MemoryStore>,
     ping: ping::Behaviour,
-    file_transfer: request_response::json::Behaviour<FileRequest, FileResponse>,
+    file_transfer: request_response::Behaviour<FileTransferCodec>,
     recipient_progress: request_response::json::Behaviour<RecipientProgressRequest, RecipientProgressResponse>,
     seed_inventory: request_response::Behaviour<InventoryCodec>,
     inventory_push: request_response::json::Behaviour<InventoryPushPage, InventoryPushAck>,
@@ -2956,6 +3085,7 @@ fn merge_provider_results(
 
 #[derive(Clone)]
 struct PendingFileRequest {
+    progress: Option<InventoryStreamProgress>,
     transfer_id: String,
     provider: libp2p::PeerId,
     first_chunk: u32,
@@ -3216,6 +3346,7 @@ fn pending_requests_for_peer(
         pending.values()
             .find(|request| request.transfer_id == transfer_id && request.provider == peer_id)
             .map(|request| PendingFileRequest {
+                progress: request.progress.clone(),
                 transfer_id: transfer_id.clone(),
                 provider: peer_id,
                 first_chunk: request.first_chunk,
@@ -3223,6 +3354,7 @@ fn pending_requests_for_peer(
                 started_at: request.started_at,
             })
             .unwrap_or(PendingFileRequest {
+                progress: None,
                 transfer_id,
                 provider: peer_id,
                 first_chunk: 0,
@@ -3632,8 +3764,9 @@ impl RetryProviderContext {
             history.pop_front();
         }
         history.push_back((request.transfer_id.clone(), format!(
-            "provider={} first_chunk={} chunk_count={} age_ms={} reason={reason}",
-            request.provider, request.first_chunk, request.chunk_count, request.started_at.elapsed().as_millis()
+            "provider={} first_chunk={} chunk_count={} age_ms={} {} reason={reason}",
+            request.provider, request.first_chunk, request.chunk_count, request.started_at.elapsed().as_millis(),
+            file_request_stage(request, Instant::now())
         )));
     }
 }
@@ -4342,7 +4475,8 @@ async fn run_node(
                         .with_request_timeout(Duration::from_secs(20))
                         .with_max_concurrent_streams(8),
                 ),
-                file_transfer: request_response::json::Behaviour::<FileRequest, FileResponse>::new(
+                file_transfer: request_response::Behaviour::with_codec(
+                    FileTransferCodec::default(),
                     [
                         (
                             StreamProtocol::new(FILE_TRANSFER_PROTOCOL_V4),
@@ -4801,6 +4935,9 @@ async fn run_node(
     download_queue_timer.tick().await;
     let mut download_stall_timer = tokio::time::interval(P2P_REQUEST_STALL_SCAN_INTERVAL);
     download_stall_timer.tick().await;
+    let mut download_dispatch_timer = tokio::time::interval(Duration::from_millis(250));
+    download_dispatch_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut download_dispatch_cursor = 0_usize;
 
     // Cached addresses are re-added with a fresh local routing TTL above,
     // while their original signed room lease remains unchanged in the cache.
@@ -4910,6 +5047,22 @@ async fn run_node(
                         queued_download_offers.push_front((offer, attempt, manual));
                         break;
                     }
+                }
+            }
+            _ = download_dispatch_timer.tick(), if !downloads.is_empty() => {
+                // Refill transfers that could not admit work when another
+                // transfer held the shared worker/peer request budget.
+                let mut ids: Vec<_> = downloads.keys().cloned().collect();
+                ids.sort_unstable();
+                if !ids.is_empty() {
+                    let start = download_dispatch_cursor % ids.len();
+                    for offset in 0..ids.len() {
+                        if pending_requests.len() >= MAX_WORKER_IN_FLIGHT_REQUESTS { break; }
+                        if let Some(state) = downloads.get_mut(&ids[(start + offset) % ids.len()]) {
+                            start_next_batch(&mut swarm, state, &mut pending_requests);
+                        }
+                    }
+                    download_dispatch_cursor = (start + 1) % ids.len();
                 }
             }
             _ = download_stall_timer.tick() => {
@@ -6584,9 +6737,10 @@ async fn run_node(
                             pending_file_requests: pending_requests.iter()
                                 .filter(|(_, request)| request.transfer_id == transfer_id)
                                 .map(|(id, request)| format!(
-                                    "{id:?} provider={} first_chunk={} chunk_count={} age_ms={}",
+                                    "{id:?} provider={} first_chunk={} chunk_count={} age_ms={} {}",
                                     request.provider, request.first_chunk, request.chunk_count,
-                                    now.saturating_duration_since(request.started_at).as_millis()))
+                                    now.saturating_duration_since(request.started_at).as_millis(),
+                                    file_request_stage(request, now)))
                                 .collect(),
                             pending_download_queries: pending_offer_queries.iter()
                                 .filter(|(_, (offer, _, _))| offer.transfer_id == transfer_id)
@@ -8402,6 +8556,7 @@ async fn run_node(
                                             request.transfer_id == transfer_id && request.provider == peer_id
                                         })
                                         .map(|request| PendingFileRequest {
+                                            progress: request.progress.clone(),
                                             transfer_id: transfer_id.clone(),
                                             provider: peer_id,
                                             first_chunk: request.first_chunk,
@@ -8409,6 +8564,7 @@ async fn run_node(
                                             started_at: request.started_at,
                                         })
                                         .unwrap_or(PendingFileRequest {
+                                            progress: None,
                                             transfer_id,
                                             provider: peer_id,
                                             first_chunk: 0,
@@ -11779,6 +11935,11 @@ fn next_available_provider_offset(
         })
 }
 
+fn file_request_budget_available(worker_requests: usize, transfer_requests: usize) -> bool {
+    worker_requests < MAX_WORKER_IN_FLIGHT_REQUESTS
+        && transfer_requests < MAX_TRANSFER_IN_FLIGHT_REQUESTS
+}
+
 fn start_next_batch(
     swarm: &mut libp2p::Swarm<Behaviour>,
     state: &mut DownloadState,
@@ -11793,14 +11954,20 @@ fn start_next_batch(
         &state.provider_throughput,
     );
     let mut active_by_provider = HashMap::<libp2p::PeerId, usize>::new();
-    for request in pending.values().filter(|request| request.transfer_id == state.offer.transfer_id) {
+    let mut active_for_transfer = 0;
+    // Count the worker's requests to this peer across all concurrent downloads.
+    for request in pending.values() {
         *active_by_provider.entry(request.provider).or_default() += 1;
+        if request.transfer_id == state.offer.transfer_id {
+            active_for_transfer += 1;
+        }
     }
 
-    // There is deliberately no transfer-wide four-provider ceiling. All
-    // discovered providers receive work; only each provider's adaptive
-    // in-flight window is bounded.
-    while let Some(provider_offset) = next_available_provider_offset(
+    // A rotating provider cursor retains access to all discovered seeders,
+    // while aggregate request budgets prevent one retry wave from opening
+    // every missing chunk's stream at once.
+    while file_request_budget_available(pending.len(), active_for_transfer)
+        && let Some(provider_offset) = next_available_provider_offset(
         &state.providers,
         state.provider_index,
         &active_by_provider,
@@ -11837,7 +12004,9 @@ fn start_next_batch(
                 return;
             }
         };
+        let progress = inventory_stream_progress(Instant::now());
         let request = FileRequest {
+            progress: Some(progress.clone()),
             protocol_version: state.offer.protocol_version,
             sha256: state.offer.sha256.clone(),
             transfer_id: state.offer.transfer_id.clone(),
@@ -11854,6 +12023,7 @@ fn start_next_batch(
         let request_id = swarm.behaviour_mut().file_transfer
             .send_request_with_addresses(&provider, request, addresses);
         pending.insert(request_id, PendingFileRequest {
+            progress: Some(progress),
             transfer_id: state.offer.transfer_id.clone(),
             provider,
             first_chunk,
@@ -11861,6 +12031,7 @@ fn start_next_batch(
             started_at: Instant::now(),
         });
         *active_by_provider.entry(provider).or_default() += 1;
+        active_for_transfer += 1;
         for index in first_chunk..first_chunk + chunk_count {
             state.in_flight_chunks.insert(index);
         }
@@ -12018,6 +12189,25 @@ fn provider_exhaustion_rediscovery_is_bounded() {
     assert_eq!(next_provider_discovery_attempt(u8::MAX), None);
 }
 
+fn file_request_is_stalled(request: &PendingFileRequest, now: Instant, timeout: Duration) -> bool {
+    if now.saturating_duration_since(request.started_at) >= timeout {
+        return true;
+    }
+    request.progress.as_ref().and_then(|progress| progress.lock().ok()).is_some_and(|stage| {
+        matches!(stage.0, InventoryStreamStage::AwaitingNegotiation
+            | InventoryStreamStage::Assigned | InventoryStreamStage::HandlerQueued
+            | InventoryStreamStage::Negotiating)
+            && now.saturating_duration_since(stage.1) >= FILE_NEGOTIATION_STALL_TIMEOUT
+    })
+}
+
+fn file_request_stage(request: &PendingFileRequest, now: Instant) -> String {
+    request.progress.as_ref().and_then(|progress| progress.lock().ok())
+        .map(|state| format!("stage={:?} stage_age_ms={} connection={:?} handler_queued={} handler_negotiating={}",
+            state.0, now.saturating_duration_since(state.1).as_millis(), state.2, state.3, state.4))
+        .unwrap_or_else(|| "stage=unknown".to_owned())
+}
+
 fn stalled_provider_requests(
     pending: impl IntoIterator<Item = PendingFileRequest>,
     now: Instant,
@@ -12025,7 +12215,7 @@ fn stalled_provider_requests(
 ) -> Vec<PendingFileRequest> {
     let mut stalled = HashMap::<(String, libp2p::PeerId), PendingFileRequest>::new();
     for request in pending {
-        if now.saturating_duration_since(request.started_at) < timeout {
+        if !file_request_is_stalled(&request, now, timeout) {
             continue;
         }
         let key = (request.transfer_id.clone(), request.provider);
@@ -12088,7 +12278,9 @@ fn retry_provider(
                 provider_count: Some(state.providers.len()),
                 sha256: None,
             });
-            start_next_batch(swarm, state, pending);
+            // Refill on the shared dispatch tick, after the entire current
+            // stall scan has retired failed providers. Avoid opening fresh
+            // streams to another provider already in the same expired batch.
         } else {
             let active_requests = pending.values().any(|request| request.transfer_id == transfer_id);
             if !active_requests {
@@ -12159,6 +12351,7 @@ fn stalled_provider_requests_are_deduplicated_by_transfer_and_provider() {
     let other_peer = libp2p::PeerId::random();
     let pending = vec![
         PendingFileRequest {
+            progress: None,
             transfer_id: "transfer-a".to_owned(),
             provider: slow_peer,
             first_chunk: 0,
@@ -12166,6 +12359,7 @@ fn stalled_provider_requests_are_deduplicated_by_transfer_and_provider() {
             started_at: now - Duration::from_secs(90),
         },
         PendingFileRequest {
+            progress: None,
             transfer_id: "transfer-a".to_owned(),
             provider: slow_peer,
             first_chunk: 4,
@@ -12173,6 +12367,7 @@ fn stalled_provider_requests_are_deduplicated_by_transfer_and_provider() {
             started_at: now - Duration::from_secs(60),
         },
         PendingFileRequest {
+            progress: None,
             transfer_id: "transfer-a".to_owned(),
             provider: other_peer,
             first_chunk: 8,
@@ -12180,6 +12375,7 @@ fn stalled_provider_requests_are_deduplicated_by_transfer_and_provider() {
             started_at: now - Duration::from_secs(10),
         },
         PendingFileRequest {
+            progress: None,
             transfer_id: "transfer-b".to_owned(),
             provider: slow_peer,
             first_chunk: 0,
@@ -12233,6 +12429,7 @@ fn failed_provider_releases_in_flight_chunks_without_discarding_verified_chunks(
     let mut pending = HashMap::from([(
         7_u8,
         PendingFileRequest {
+            progress: None,
             transfer_id: state.offer.transfer_id.clone(),
             provider: alternate,
             first_chunk: 2,
@@ -15529,6 +15726,32 @@ mod tests {
     }
 
     #[test]
+    fn file_request_budgets_bound_concurrent_streams_without_capping_seeders() {
+        assert!(file_request_budget_available(0, 0));
+        assert!(file_request_budget_available(MAX_WORKER_IN_FLIGHT_REQUESTS - 1, MAX_TRANSFER_IN_FLIGHT_REQUESTS - 1));
+        assert!(!file_request_budget_available(MAX_WORKER_IN_FLIGHT_REQUESTS, 0));
+        assert!(!file_request_budget_available(0, MAX_TRANSFER_IN_FLIGHT_REQUESTS));
+    }
+
+    #[test]
+    fn file_request_negotiation_stall_has_early_watchdog() {
+        let now = Instant::now();
+        let progress = inventory_stream_progress(now - FILE_NEGOTIATION_STALL_TIMEOUT);
+        let request = PendingFileRequest {
+            progress: Some(progress.clone()),
+            transfer_id: "stall".to_owned(),
+            provider: libp2p::PeerId::random(),
+            first_chunk: 0,
+            chunk_count: 4,
+            started_at: now - FILE_NEGOTIATION_STALL_TIMEOUT,
+        };
+        assert!(file_request_is_stalled(&request, now, P2P_REQUEST_STALL_TIMEOUT));
+        inventory_stream_advance(Some(&progress), InventoryStreamStage::ReadingResponse);
+        assert!(!file_request_is_stalled(&request, now, P2P_REQUEST_STALL_TIMEOUT));
+        assert!(file_request_is_stalled(&request, now + P2P_REQUEST_STALL_TIMEOUT, P2P_REQUEST_STALL_TIMEOUT));
+    }
+
+    #[test]
     fn adaptive_scheduler_can_use_more_than_four_distinct_seeders() {
         let providers = (0..9)
             .map(|_| libp2p::PeerId::random())
@@ -15580,7 +15803,7 @@ mod tests {
         let fast_rate = throughput.get(&fast).expect("fast provider sample");
         assert!((fast_rate.ewma_bytes_per_second - 6_600_000.0).abs() < 1.0);
         let limits = adaptive_provider_request_limits(&providers, &throughput);
-        assert_eq!(limits.get(&fast), Some(&17));
+        assert_eq!(limits.get(&fast), Some(&MAX_PROVIDER_IN_FLIGHT_REQUESTS));
         // A slow-looking first sample still gets the startup window and ramps
         // instead of being pinned to a single request by its RTT.
         assert_eq!(limits.get(&slow), Some(&(INITIAL_PROVIDER_IN_FLIGHT_REQUESTS + 1)));
@@ -15624,8 +15847,8 @@ mod tests {
         }
         assert_eq!(
             adaptive_provider_request_limits(&providers, &throughput).get(&provider),
-            Some(&(INITIAL_PROVIDER_IN_FLIGHT_REQUESTS + 8)),
-            "successive batches must grow the window even when isolated samples stay low",
+            Some(&MAX_PROVIDER_IN_FLIGHT_REQUESTS),
+            "successive batches must grow the window only up to the safe ceiling",
         );
 
         for _ in 8..100 {
@@ -15732,6 +15955,7 @@ mod tests {
             .await.expect("prepare partial download");
         let provider = libp2p::PeerId::random();
         let pending = PendingFileRequest {
+            progress: None,
             transfer_id: transfer_id.clone(),
             provider,
             first_chunk: 0,
@@ -15820,6 +16044,7 @@ mod tests {
             &files,
             libp2p::PeerId::random(),
             FileRequest {
+                progress: None,
                 protocol_version: 3,
                 sha256: digest,
                 transfer_id: transfer_id.clone(),
@@ -15932,6 +16157,7 @@ mod tests {
         };
         let request_capability = pqc::capability_for_file_request(&local_offer)?;
         let request = FileRequest {
+            progress: None,
             protocol_version: 4,
             sha256: digest,
             transfer_id: transfer_id.clone(),
@@ -16035,6 +16261,8 @@ mod tests {
         )]);
 
         let request_b = FileRequest {
+
+            progress: None,
             protocol_version: 3,
             sha256: digest.clone(),
             transfer_id: transfer_id.clone(),
@@ -16044,6 +16272,7 @@ mod tests {
             chunk_count: 1,
         };
         let request_c = FileRequest {
+            progress: None,
             protocol_version: 3,
             sha256: digest,
             transfer_id,
