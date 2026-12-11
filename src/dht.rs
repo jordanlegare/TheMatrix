@@ -3685,6 +3685,7 @@ async fn run_node(
     #[cfg(feature = "swarm-stress")]
     let mut stress_seed_inventory_peer_counters =
         HashMap::<libp2p::PeerId, StressSeedInventoryPeerCounters>::new();
+    let mut inventory_stalls = HashMap::<libp2p::PeerId, u8>::new();
     let mut refreshing_seed_inventory_peers = HashSet::<libp2p::PeerId>::new();
     let mut queued_seed_inventory_peers = VecDeque::<libp2p::PeerId>::new();
     let mut queued_seed_inventory_peer_ids = HashSet::<libp2p::PeerId>::new();
@@ -4343,11 +4344,15 @@ async fn run_node(
                 // for the same peer and does not initiate inventory exchanges
                 // with unrelated room members.
                 let now = Instant::now();
+                inventory_stalls.retain(|peer, _| active_room_peer_ids.contains(peer));
                 let stale_peers = refreshing_seed_inventory_peers.iter()
                     .copied()
                     .collect::<Vec<_>>();
                 for peer_id in stale_peers {
-                    if !active_room_peer_ids.contains(&peer_id) || !swarm.is_connected(&peer_id) {
+                    if !active_room_peer_ids.contains(&peer_id)
+                        || !swarm.is_connected(&peer_id)
+                        || !peer_is_allowed_in_active_overlay(&peer_id, matrix.is_some(), &active_room_peer_ids, &peer_directory)
+                    {
                         continue;
                     }
                     if supersede_stale_room_seed_inventory_peer_requests(
@@ -4358,6 +4363,24 @@ async fn run_node(
                         now,
                         SEED_INVENTORY_STALE_REQUEST_TIMEOUT,
                     ) {
+                        let stalls = inventory_stalls.entry(peer_id).or_default();
+                        *stalls = stalls.saturating_add(1);
+                        let transfer_active = downloads.values().any(|download| download.providers.contains(&peer_id));
+                        tracing::warn!(
+                            %peer_id,
+                            consecutive_stalls = *stalls,
+                            transfer_active,
+                            routes = ?peer_connection_routes.get(&peer_id).map(|routes| routes.len()),
+                            "room inventory watchdog detected missing protocol completion"
+                        );
+                        if *stalls >= 2 && !transfer_active {
+                            pending_explicit_seed_inventory_refreshes.insert(peer_id);
+                            if swarm.disconnect_peer_id(peer_id).is_ok() {
+                                *stalls = 0;
+                                continue;
+                            }
+                            pending_explicit_seed_inventory_refreshes.remove(&peer_id);
+                        }
                         tracing::warn!(
                             %peer_id,
                             stale_after_secs = SEED_INVENTORY_STALE_REQUEST_TIMEOUT.as_secs(),
@@ -9126,6 +9149,7 @@ async fn run_node(
                                         &peer, &active_room_peer_ids, &peer_directory, matrix.is_none(),
                                     );
                                     if expected_peer == peer && peer_authorized && response.error.is_none() {
+                                        inventory_stalls.remove(&peer);
                                         last_seed_inventory_refresh.insert(peer, Instant::now());
                                         let entries = room_seed_inventory_by_peer.entry(peer).or_default();
                                         if cursor == 0 {
