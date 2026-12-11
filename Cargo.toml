@@ -53,3 +53,7 @@ opt-level = 1
 codegen-units = 16
 lto = false
 strip = true
+
+# Local upstream-compatible request-response handler instrumentation.
+[patch.crates-io]
+libp2p-request-response = { path = "vendor/libp2p-request-response" }
