@@ -881,7 +881,9 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
 
         let provider_id = nodes[0].handle.local_peer_id().to_owned();
         let consumers = (1..=settings.transfer_clients).collect::<Vec<_>>();
-        let inventory_deadline = Instant::now() + Duration::from_secs(60);
+        // Allow a complete stale-recovery round: 30s wire timeout, 35s
+        // stale cutoff, up to 5s scan delay, and a fresh request timeout.
+        let inventory_deadline = Instant::now() + Duration::from_secs(120);
         let mut next_inventory_refresh = Instant::now();
         loop {
             let missing_consumers = consumers.iter().copied().filter(|index| {
@@ -902,7 +904,7 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
                     &offer.sha256,
                 ).await;
                 bail!(
-                    "live peers did not enumerate the actual libp2p seed inventory within 60 seconds; consumers still missing provider {provider_id}: {missing_consumers:?}; {diagnostics}"
+                    "live peers did not enumerate the actual libp2p seed inventory within 120 seconds; consumers still missing provider {provider_id}: {missing_consumers:?}; {diagnostics}"
                 );
             }
             // The automatic connection probe may have happened before the new
