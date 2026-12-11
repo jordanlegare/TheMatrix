@@ -442,6 +442,7 @@ impl request_response::Codec for InventoryCodec {
         tracing::debug!(%connection, ?id, ?stage, queued, negotiating, "inventory connection handler progress");
     }
     fn max_negotiating_outbound(&self) -> usize { 2 }
+    fn outbound_negotiation_timeout(&self) -> Option<Duration> { Some(Duration::from_secs(12)) }
     fn permit_outbound_negotiation(&self, request: &Self::Request) -> bool {
         !request.suppress_negotiation
     }
@@ -4932,12 +4933,9 @@ async fn run_node(
                         &last_relay_directory_sync,
                     );
                     for peer_id in peers {
-                        request_relay_directory_sync(
-                            &mut swarm,
-                            peer_id,
-                            &mut pending_relay_directory_requests,
-                            &mut last_relay_directory_sync,
-                        );
+                        if !refreshing_seed_inventory_peers.contains(&peer_id) && !pending_seed_inventory_requests.candidates.contains_key(&peer_id) {
+                            request_relay_directory_sync(&mut swarm, peer_id, &mut pending_relay_directory_requests, &mut last_relay_directory_sync);
+                        }
                     }
                 }
             }
@@ -5360,6 +5358,11 @@ async fn run_node(
                         if let Some(candidate) = pending_seed_inventory_requests.candidates.remove(&peer_id)
                             && !transfer_active {
                             let _ = swarm.close_connection(candidate.connection);
+                            clear_room_seed_inventory_peer_requests(&peer_id, &mut pending_seed_inventory_requests.current, &mut refreshing_seed_inventory_peers);
+                            staged_seed_inventory.remove(&peer_id);
+                            pending_seed_inventory_requests.admission.entry(peer_id).or_insert(now);
+                            pending_seed_inventory_requests.cooldown.insert(peer_id, now + SEED_INVENTORY_RECOVERY_SCAN_INTERVAL);
+                            continue;
                         }
                         let old = pending_seed_inventory_requests.endpoints.get(&peer_id);
                         let failed = pending_seed_inventory_requests.current_connection(&peer_id)
@@ -5378,6 +5381,7 @@ async fn run_node(
                         )).unwrap_or_default();
                         alternatives.retain(|address| !pending_seed_inventory_requests.route_failure_score(&peer_id, address, now).0);
                         alternatives.sort_by_key(|address| pending_seed_inventory_requests.route_failure_score(&peer_id, address, now));
+                        alternatives.truncate(1);
                         // Bound make-before-break to a single extra connection
                         // per peer and a small number of simultaneous replacements.
                         if !alternatives.is_empty()
@@ -8671,8 +8675,25 @@ async fn run_node(
                         let route_details = (endpoint.is_relayed(), established_in.as_millis() as u64);
                         let routes = peer_connection_routes.entry(peer_id).or_default();
                         routes.insert(connection_id, route_details);
-                        let mut remote = endpoint.get_remote_address().clone();
+                        let mut remote = match &endpoint {
+                            libp2p::core::ConnectedPoint::Listener { local_addr, .. }
+                                if endpoint.is_relayed() && !is_relay_circuit_address(endpoint.get_remote_address()) => local_addr.clone(),
+                            _ => endpoint.get_remote_address().clone(),
+                        };
                         if remote.iter().last() == Some(Protocol::P2p(peer_id)) { remote.pop(); }
+                        // An inbound TCP/QUIC source port is ephemeral. Associate
+                        // a uniquely matching permitted advertised route when
+                        // available, rather than repeatedly penalizing that port.
+                        if !endpoint.is_dialer() && !is_relay_circuit_address(&remote) {
+                            let quic = remote.iter().any(|p| p == Protocol::QuicV1);
+                            if let Some(routes) = bootstrap_addresses.get(&peer_id) {
+                                let mut same_transport = routes.iter().filter(|route|
+                                    !is_relay_circuit_address(route) && route.iter().any(|p| p == Protocol::QuicV1) == quic);
+                                if let Some(route) = same_transport.next() && same_transport.next().is_none() {
+                                    remote = route.clone();
+                                }
+                            }
+                        }
                         pending_seed_inventory_requests.endpoints.entry(peer_id).or_default().insert(connection_id, remote);
                         if let Some(preferred) = preferred_connection_details(routes.values().copied()) {
                             peer_connection_details.insert(peer_id.to_string(), preferred);
@@ -8903,7 +8924,11 @@ async fn run_node(
                             pending_seed_inventory_requests.candidates.remove(&peer_id);
                         }
                         if !still_connected {
-                            inventory_push_last.remove(&peer_id);
+                            // Keep the last acknowledged revision so a subsequent
+                            // reconnect can push a withdrawal even if no seeds remain.
+                            if let Some((_, at)) = inventory_push_last.get_mut(&peer_id) {
+                                *at = Instant::now() - INVENTORY_PUSH_INTERVAL;
+                            }
                             inventory_push_retry.remove(&peer_id);
                             if refreshing_seed_inventory_peers.contains(&peer_id)
                                 && peer_has_current_room_authorization(&peer_id, &active_room_peer_ids, &peer_directory, matrix.is_none()) {
@@ -10382,6 +10407,10 @@ async fn run_node(
                                                     // Retire an older pull generation so a late page
                                                     // cannot replace this complete authorized snapshot.
                                                     pending_seed_inventory_requests.advance_generation(peer);
+                                                    // Push proves inventory delivery, not pull
+                                                    // health. Release candidate bookkeeping
+                                                    // without declaring a failed direction healthy.
+                                                    pending_seed_inventory_requests.candidates.remove(&peer);
                                                     pending_seed_inventory_requests.admission.remove(&peer);
                                                     pending_seed_inventory_requests.cooldown.insert(peer, Instant::now() + INVENTORY_PUSH_INTERVAL);
                                                     pending_explicit_seed_inventory_refreshes.remove(&peer);
