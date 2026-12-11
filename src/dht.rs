@@ -1935,6 +1935,45 @@ fn relay_circuit_transport_addresses(addresses: &[Multiaddr]) -> Vec<Multiaddr> 
     addresses.iter().filter(|address| is_relay_circuit_address(address)).cloned().collect()
 }
 
+/// Choose only routes present in both the signed announcement and the active
+/// dial policy. The persisted peer record may also contain learned addresses.
+fn inventory_recovery_routes(
+    peer: libp2p::PeerId,
+    announcement: Option<&discovery::VerifiedAnnouncement>,
+    known: &[Multiaddr],
+    failed: &Multiaddr,
+    relay_only: bool,
+) -> Vec<Multiaddr> {
+    let Some(signed) = announcement.and_then(|record| {
+        discovery::verify_announcement_details(&record.signed_announcement, &record.matrix_user_id)
+    }) else {
+        return Vec::new();
+    };
+    let failed_relay = relay_peer_from_multiaddr(failed);
+    let mut routes: Vec<_> = signed.addresses.iter().filter_map(|address| split_peer_address(address).ok())
+        .filter(|(address, owner)| *owner == peer && known.contains(address)
+            && (!relay_only || is_relay_circuit_address(address)))
+        .map(|(address, _)| address).collect();
+    let mut failed_transport = failed.clone();
+    if failed_transport.iter().last() == Some(Protocol::P2p(peer)) {
+        failed_transport.pop();
+    }
+    let rank = |route: &Multiaddr| {
+        let relay = relay_peer_from_multiaddr(route);
+        if route == &failed_transport || (failed_relay.is_some() && relay == failed_relay) {
+            2
+        } else if failed_relay.is_none() && relay.is_none() {
+            1
+        } else {
+            0
+        }
+    };
+    if let Some(best) = routes.iter().map(&rank).min() {
+        routes.retain(|route| rank(route) == best);
+    }
+    routes
+}
+
 /// A transport failure preserves the peer relationship, but an immediate circuit
 /// retry is only useful while the peer is authorized, disconnected, not already
 /// being dialed, and has at least one signed circuit route.
@@ -7681,28 +7720,11 @@ async fn run_node(
                             let (retry_routes, remains_authorized) = if recovering {
                                 let allowed = peer_has_current_room_authorization(&peer_id, &active_room_peer_ids,
                                     &peer_directory, matrix.is_none());
-                                let failed_relay = relay_peer_from_multiaddr(endpoint.get_remote_address());
-                                let known = bootstrap_addresses.get(&peer_id);
-                                let mut routes = peer_directory.records()
-                                    .find(|record| record.peer_id == peer_id.to_string())
-                                    .into_iter().flat_map(|record| record.addresses.iter())
-                                    .filter_map(|address| split_peer_address(address).ok())
-                                    .filter(|(address, owner)| *owner == peer_id
-                                        && known.is_some_and(|known| known.contains(address))
-                                        && (!crate::config::relay_only_mode_enabled() || is_relay_circuit_address(address)))
-                                    .map(|(address, _)| address).collect::<Vec<_>>();
-                                // Prefer a circuit when direct failed, and a different relay
-                                // (or direct path) when a circuit failed.
-                                routes.sort_by_key(|route| match failed_relay {
-                                    Some(relay) => relay_peer_from_multiaddr(route) == Some(relay),
-                                    None => !is_relay_circuit_address(route),
-                                });
-                                if let Some(first) = routes.first() {
-                                    let preferred_circuit = is_relay_circuit_address(first);
-                                    let preferred_relay = relay_peer_from_multiaddr(first);
-                                    routes.retain(|route| is_relay_circuit_address(route) == preferred_circuit
-                                        && (failed_relay.is_none() || relay_peer_from_multiaddr(route) == preferred_relay));
-                                }
+                                let routes = inventory_recovery_routes(
+                                    peer_id, active_room_announcements.get(&peer_id),
+                                    bootstrap_addresses.get(&peer_id).map(Vec::as_slice).unwrap_or_default(),
+                                    endpoint.get_remote_address(), crate::config::relay_only_mode_enabled(),
+                                );
                                 (routes, allowed)
                             } else {
                                 (bootstrap_addresses.get(&peer_id)
@@ -11911,6 +11933,28 @@ mod tests {
         assert!(inventory_should_reconnect(2, false));
         assert!(!inventory_should_reconnect(2, true));
         assert_eq!(requests.completed(&2), None);
+    }
+
+    #[test]
+    fn inventory_recovery_uses_an_alternative_verified_route_within_dial_policy() -> Result<()> {
+        let key = Keypair::generate_ed25519();
+        let peer = key.public().to_peer_id();
+        let user = "@provider:example.org";
+        let direct: Multiaddr = "/ip4/127.0.0.1/tcp/5001".parse()?;
+        let other: Multiaddr = "/ip4/127.0.0.1/tcp/5002".parse()?;
+        let relay = libp2p::PeerId::random();
+        let circuit: Multiaddr = format!("/ip4/127.0.0.1/tcp/5003/p2p/{relay}/p2p-circuit").parse()?;
+        let learned: Multiaddr = "/ip4/127.0.0.1/tcp/5999".parse()?;
+        let known = [direct.clone(), other.clone(), circuit.clone(), learned.clone()];
+        let addresses = known[..3].iter().map(|addr| format!("{addr}/p2p/{peer}")).collect();
+        let body = discovery::create_announcement(&key, user, "announce", addresses, false)?;
+        let mut record = discovery::verify_announcement_details(&body, user).unwrap();
+        record.addresses.push(format!("{learned}/p2p/{peer}"));
+        assert_eq!(inventory_recovery_routes(peer, Some(&record), &known, &direct, false), vec![circuit.clone()]);
+        assert_eq!(inventory_recovery_routes(peer, Some(&record), &known, &circuit, true), vec![circuit.clone()]);
+        assert_eq!(inventory_recovery_routes(peer, Some(&record), &known[..2], &direct, false), vec![other]);
+        assert!(inventory_recovery_routes(peer, Some(&record), &[learned], &circuit, false).is_empty());
+        Ok(())
     }
 
     #[test]
