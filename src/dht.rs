@@ -373,6 +373,8 @@ struct SeedInventoryRequest {
     // substream. It is never serialized, so older peers use the same wire format.
     #[serde(skip)]
     progress: Option<InventoryStreamProgress>,
+    #[serde(skip)]
+    suppress_negotiation: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -440,6 +442,9 @@ impl request_response::Codec for InventoryCodec {
         tracing::debug!(%connection, ?id, ?stage, queued, negotiating, "inventory connection handler progress");
     }
     fn max_negotiating_outbound(&self) -> usize { 2 }
+    fn permit_outbound_negotiation(&self, request: &Self::Request) -> bool {
+        !request.suppress_negotiation
+    }
 
     fn read_request<'a, 'b, 'c, 'async_trait, T>(
         &'a mut self,
@@ -561,6 +566,7 @@ struct InventoryPushIncoming {
     snapshot_id: uuid::Uuid,
     revision: u64,
     expected_cursor: u32,
+    connection: ConnectionId,
     offers: HashMap<String, FileOffer>,
     updated: Instant,
 }
@@ -577,7 +583,7 @@ struct InventoryPushOutgoing {
 
 fn stage_inventory_push(
     incoming: &mut HashMap<libp2p::PeerId, InventoryPushIncoming>,
-    peer: libp2p::PeerId, page: InventoryPushPage, local_peer: &str, now: Instant,
+    peer: libp2p::PeerId, connection: ConnectionId, page: InventoryPushPage, local_peer: &str, now: Instant,
 ) -> Result<Option<HashMap<String, FileOffer>>> {
     let count = u32::try_from(page.offers.len())?;
     if page.offers.len() > SEED_INVENTORY_PAGE_SIZE
@@ -596,12 +602,12 @@ fn stage_inventory_push(
             bail!("inventory push staging capacity exhausted");
         }
         incoming.insert(peer, InventoryPushIncoming {
-            snapshot_id: page.snapshot_id, revision: page.revision, expected_cursor: 0,
+            snapshot_id: page.snapshot_id, revision: page.revision, expected_cursor: 0, connection,
             offers: HashMap::new(), updated: now,
         });
     }
     let Some(state) = incoming.get_mut(&peer) else { bail!("inventory push has no starting page"); };
-    if state.snapshot_id != page.snapshot_id || state.revision != page.revision || state.expected_cursor != page.cursor {
+    if state.snapshot_id != page.snapshot_id || state.revision != page.revision || state.expected_cursor != page.cursor || state.connection != connection {
         bail!("inventory push snapshot or cursor mismatch");
     }
     for offer in page.offers {
@@ -1586,6 +1592,11 @@ enum Command {
         completed: oneshot::Sender<StressSeedInventoryPeerState>,
     },
     #[cfg(feature = "swarm-stress")]
+    StressSuppressInventoryPull {
+        peer_id: libp2p::PeerId,
+        completed: oneshot::Sender<()>,
+    },
+    #[cfg(feature = "swarm-stress")]
     StressProviderLifecycleState {
         digest: String,
         protocol_version: u8,
@@ -1820,6 +1831,16 @@ impl DhtHandle {
             transfer_id: offer.transfer_id.clone(), completed,
         }).await.context("DHT worker unavailable while inspecting Kademlia lifecycle")?;
         result.await.context("DHT worker stopped before returning Kademlia lifecycle")
+    }
+
+    /// Stress-only fault injection: hold future pulls before outbound negotiation.
+    #[cfg(feature = "swarm-stress")]
+    pub async fn stress_suppress_inventory_pull(&self, peer_id: String) -> Result<()> {
+        let peer_id = peer_id.parse().context("invalid inventory fault-injection Peer ID")?;
+        let (completed, result) = oneshot::channel();
+        self.commands.send(Command::StressSuppressInventoryPull { peer_id, completed }).await
+            .context("inventory fault-injection worker unavailable")?;
+        result.await.context("inventory fault-injection worker stopped")
     }
 
     /// Inspect the live request state for one provider without exposing offer secrets.
@@ -2629,6 +2650,17 @@ fn inventory_recovery_routes(
     failed: &Multiaddr,
     relay_only: bool,
 ) -> Vec<Multiaddr> {
+    inventory_ranked_recovery_routes(peer, announcement, known, failed, relay_only, true)
+}
+
+fn inventory_ranked_recovery_routes(
+    peer: libp2p::PeerId,
+    announcement: Option<&discovery::VerifiedAnnouncement>,
+    known: &[Multiaddr],
+    failed: &Multiaddr,
+    relay_only: bool,
+    best_only: bool,
+) -> Vec<Multiaddr> {
     let Some(signed) = announcement.and_then(|record| {
         discovery::verify_announcement_details(&record.signed_announcement, &record.matrix_user_id)
     }) else {
@@ -2656,6 +2688,9 @@ fn inventory_recovery_routes(
         }
     };
     routes.sort_by_key(&rank);
+    if best_only && let Some(best) = routes.first().map(&rank) {
+        routes.retain(|route| rank(route) == best);
+    }
     routes
 }
 
@@ -4435,7 +4470,7 @@ async fn run_node(
     let mut inventory_push_outgoing = HashMap::<request_response::OutboundRequestId, InventoryPushOutgoing>::new();
     let mut inventory_push_last = HashMap::<libp2p::PeerId, (u64, Instant)>::new();
     let mut inventory_push_retry = HashMap::<libp2p::PeerId, Instant>::new();
-    let mut inventory_push_received = HashMap::<libp2p::PeerId, (uuid::Uuid, u64, Instant)>::new();
+    let mut inventory_push_received = HashMap::<libp2p::PeerId, (uuid::Uuid, u64, Instant, ConnectionId)>::new();
     // Publish only complete snapshots; an interrupted page sequence must not
     // replace previously verified inventory.
     let mut staged_seed_inventory = HashMap::<libp2p::PeerId, HashMap<String, FileOffer>>::new();
@@ -5234,7 +5269,8 @@ async fn run_node(
                 inventory_push_retry.retain(|peer, _| authorized(peer));
                 // Charge timed-out sessions until the behaviour emits a
                 // terminal event or the connection closes; never flood it.
-                inventory_push_outgoing.retain(|id, state| swarm.behaviour().inventory_push.is_pending_outbound(&state.peer, id));
+                inventory_push_outgoing.retain(|id, state| now.saturating_duration_since(state.started) < INVENTORY_PUSH_DEADLINE * 3
+                    || swarm.behaviour().inventory_push.is_pending_outbound(&state.peer, id));
                 if let Some(room_id) = active_room_id.as_deref() {
                     let mut peers: Vec<_> = swarm.connected_peers().copied().filter(|peer| authorized(peer)
                         && !inventory_push_outgoing.values().any(|state| state.peer == *peer)
@@ -5336,9 +5372,9 @@ async fn run_node(
                         #[cfg(feature = "swarm-stress")]
                         candidates.retain(|address| stress_forced_peer_dial_addresses.get(&peer_id)
                             .is_none_or(|allowed| allowed.contains(address)));
-                        let mut alternatives = failed.map(|addr| inventory_recovery_routes(
+                        let mut alternatives = failed.map(|addr| inventory_ranked_recovery_routes(
                             peer_id, active_room_announcements.get(&peer_id), &candidates,
-                            addr, crate::config::relay_only_mode_enabled(),
+                            addr, crate::config::relay_only_mode_enabled(), false,
                         )).unwrap_or_default();
                         alternatives.retain(|address| !pending_seed_inventory_requests.route_failure_score(&peer_id, address, now).0);
                         alternatives.sort_by_key(|address| pending_seed_inventory_requests.route_failure_score(&peer_id, address, now));
@@ -6381,6 +6417,11 @@ async fn run_node(
                         });
                     }
                     #[cfg(feature = "swarm-stress")]
+                    Command::StressSuppressInventoryPull { peer_id, completed } => {
+                        pending_seed_inventory_requests.suppressed_pulls.insert(peer_id);
+                        let _ = completed.send(());
+                    }
+                    #[cfg(feature = "swarm-stress")]
                     Command::StressSeedInventoryPeerState { peer_id, completed } => {
                         let mut pending_request_cursors = pending_seed_inventory_requests.current
                             .values()
@@ -6413,7 +6454,7 @@ async fn run_node(
                             inventory_route_failures: pending_seed_inventory_requests.route_failures.get(&peer_id).into_iter().flat_map(|routes| routes.iter().map(|(address, (count, until))| format!("{address} failures={count} retry_ms={}", until.saturating_duration_since(Instant::now()).as_millis()))).collect(),
                             healthy_inventory_connection: pending_seed_inventory_requests.healthy_connections.get(&peer_id).map(ToString::to_string),
                             candidate_inventory_connection: pending_seed_inventory_requests.candidates.get(&peer_id).map(|candidate| candidate.connection.to_string()),
-                            last_push_received: inventory_push_received.get(&peer_id).map(|(id, revision, at)| format!("{id} revision={revision} age_ms={}", at.elapsed().as_millis())),
+                            last_push_received: inventory_push_received.get(&peer_id).map(|(id, revision, at, connection)| format!("{id} revision={revision} age_ms={} connection={connection}", at.elapsed().as_millis())),
                             last_push_acknowledged: inventory_push_last.get(&peer_id).map(|(revision, at)| format!("revision={revision} age_ms={}", at.elapsed().as_millis())),
                             pending_push_pages: inventory_push_outgoing.iter().filter(|(_, state)| state.peer == peer_id).map(|(id, state)| format!("{id:?} cursor={} snapshot={} age_ms={}", state.cursor, state.snapshot_id, state.started.elapsed().as_millis())).collect(),
                             refreshing: refreshing_seed_inventory_peers.contains(&peer_id),
@@ -8852,6 +8893,9 @@ async fn run_node(
                         // events for the same peer are being drained.
                         let still_connected = peer_has_remaining_connections(num_established);
                         ping_failures_by_connection.remove(&(peer_id, connection_id));
+                        if inventory_push_incoming.get(&peer_id).is_some_and(|state| state.connection == connection_id) {
+                            inventory_push_incoming.remove(&peer_id);
+                        }
                         if pending_seed_inventory_requests.healthy_connections.get(&peer_id) == Some(&connection_id) {
                             pending_seed_inventory_requests.healthy_connections.remove(&peer_id);
                         }
@@ -8859,6 +8903,8 @@ async fn run_node(
                             pending_seed_inventory_requests.candidates.remove(&peer_id);
                         }
                         if !still_connected {
+                            inventory_push_last.remove(&peer_id);
+                            inventory_push_retry.remove(&peer_id);
                             if refreshing_seed_inventory_peers.contains(&peer_id)
                                 && peer_has_current_room_authorization(&peer_id, &active_room_peer_ids, &peer_directory, matrix.is_none()) {
                                 pending_explicit_seed_inventory_refreshes.insert(peer_id);
@@ -10323,13 +10369,16 @@ async fn run_node(
                                     let revision = request.revision;
                                     // Reject a completed snapshot replay. Different
                                     // snapshot IDs permit identity-preserving process restarts.
-                                    if !inventory_push_received.get(&peer).is_some_and(|(id, _, _)| *id == snapshot_id) {
-                                        match stage_inventory_push(&mut inventory_push_incoming, peer, request, &swarm.local_peer_id().to_string(), Instant::now()) {
+                                    if !inventory_push_received.get(&peer).is_some_and(|(id, previous_revision, _, previous_connection)| {
+                                        *id == snapshot_id || (revision < *previous_revision &&
+                                            pending_seed_inventory_requests.endpoints.get(&peer).is_some_and(|routes| routes.contains_key(previous_connection)))
+                                    }) {
+                                        match stage_inventory_push(&mut inventory_push_incoming, peer, connection_id, request, &swarm.local_peer_id().to_string(), Instant::now()) {
                                             Ok(snapshot) => {
                                                 ack.accepted = true;
                                                 if let Some(snapshot) = snapshot {
                                                     room_seed_inventory_by_peer.insert(peer, snapshot);
-                                                    inventory_push_received.insert(peer, (snapshot_id, revision, Instant::now()));
+                                                    inventory_push_received.insert(peer, (snapshot_id, revision, Instant::now(), connection_id));
                                                     // Retire an older pull generation so a late page
                                                     // cannot replace this complete authorized snapshot.
                                                     pending_seed_inventory_requests.advance_generation(peer);
@@ -10527,7 +10576,7 @@ async fn run_node(
                                         if let Some(next_cursor) = response.next_cursor {
                                             let progress = inventory_stream_progress(page_received);
                                             let Some(next_id) = swarm.behaviour_mut().seed_inventory.send_request_on_connection(
-                                                &peer, connection_id, SeedInventoryRequest { cursor: next_cursor, progress: Some(progress.clone()) },
+                                                &peer, connection_id, SeedInventoryRequest { cursor: next_cursor, progress: Some(progress.clone()), suppress_negotiation: pending_seed_inventory_requests.suppress_negotiation(&peer) },
                                             ) else {
                                                 refreshing_seed_inventory_peers.remove(&peer);
                                                 staged_seed_inventory.remove(&peer);
@@ -10541,6 +10590,9 @@ async fn run_node(
                                             if let Some(snapshot) = staged_seed_inventory.remove(&peer) {
                                                 room_seed_inventory_by_peer.insert(peer, snapshot);
                                             }
+                                            // A pull completed after any staged push began;
+                                            // require that sender to restart its push snapshot.
+                                            inventory_push_incoming.remove(&peer);
                                             pending_seed_inventory_requests.admission.remove(&peer);
                                             publish_room_seed_inventory(&room_seed_inventory_tx, &room_seed_inventory_by_peer, &active_room_peer_ids);
                                             refreshing_seed_inventory_peers.remove(&peer);
@@ -12970,6 +13022,8 @@ struct InventoryRequests<K> {
     candidates: HashMap<libp2p::PeerId, InventoryReplacement>,
     healthy_connections: HashMap<libp2p::PeerId, ConnectionId>,
     route_failures: HashMap<libp2p::PeerId, HashMap<Multiaddr, (u8, Instant)>>,
+    #[cfg(feature = "swarm-stress")]
+    suppressed_pulls: HashSet<libp2p::PeerId>,
     endpoints: HashMap<libp2p::PeerId, HashMap<ConnectionId, Multiaddr>>,
     generation: HashMap<libp2p::PeerId, u64>,
     request_generation: HashMap<K, u64>,
@@ -12988,6 +13042,8 @@ impl<K> Default for InventoryRequests<K> {
             candidates: HashMap::new(),
             healthy_connections: HashMap::new(),
             route_failures: HashMap::new(),
+            #[cfg(feature = "swarm-stress")]
+            suppressed_pulls: HashSet::new(),
             endpoints: HashMap::new(),
             generation: HashMap::new(),
             request_generation: HashMap::new(),
@@ -13024,6 +13080,13 @@ impl<K: Eq + std::hash::Hash + Copy> InventoryRequests<K> {
     fn route_failure_score(&self, peer: &libp2p::PeerId, address: &Multiaddr, now: Instant) -> (bool, u8) {
         self.route_failures.get(peer).and_then(|routes| routes.get(address))
             .map_or((false, 0), |(count, until)| (*until > now, *count))
+    }
+
+    fn suppress_negotiation(&self, peer: &libp2p::PeerId) -> bool {
+        #[cfg(feature = "swarm-stress")]
+        { self.suppressed_pulls.contains(peer) }
+        #[cfg(not(feature = "swarm-stress"))]
+        { let _ = peer; false }
     }
 
     fn selected_connection(&self, peer: &libp2p::PeerId, now: Instant) -> Option<ConnectionId> {
@@ -13161,7 +13224,7 @@ fn request_room_seed_inventory(
         return;
     };
     let Some(request_id) = swarm.behaviour_mut().seed_inventory.send_request_on_connection(
-        &peer_id, connection, SeedInventoryRequest { cursor: 0, progress: Some(progress.clone()) },
+        &peer_id, connection, SeedInventoryRequest { cursor: 0, progress: Some(progress.clone()), suppress_negotiation: pending.suppress_negotiation(&peer_id) },
     ) else {
         refreshing.remove(&peer_id);
         pending.admission.entry(peer_id).or_insert(now);
@@ -13429,7 +13492,7 @@ mod tests {
     async fn inventory_codec_preserves_wire_format_and_records_negotiated_write() -> Result<()> {
         let now = Instant::now();
         let progress = inventory_stream_progress(now);
-        let request = SeedInventoryRequest { cursor: 7, progress: Some(progress.clone()) };
+        let request = SeedInventoryRequest { cursor: 7, progress: Some(progress.clone()), suppress_negotiation: false };
         assert_eq!(serde_json::to_value(&request)?, serde_json::json!({"cursor": 7}));
         let mut codec = InventoryCodec::default();
         let mut output = futures::io::Cursor::new(Vec::<u8>::new());
@@ -13444,6 +13507,26 @@ mod tests {
         let mut input = futures::io::Cursor::new(serde_json::to_vec(&response)?);
         request_response::Codec::read_response(&mut codec, &protocol, &mut input).await?;
         assert_eq!(progress.lock().unwrap().0, InventoryStreamStage::ResponseDecoded);
+        Ok(())
+    }
+
+    #[test]
+    fn inventory_push_stages_only_complete_bound_snapshots() -> Result<()> {
+        let peer = libp2p::PeerId::random();
+        let connection = libp2p::swarm::dial_opts::DialOpts::peer_id(peer).build().connection_id();
+        let other_connection = libp2p::swarm::dial_opts::DialOpts::peer_id(peer).build().connection_id();
+        let local = libp2p::PeerId::random().to_string();
+        let id = uuid::Uuid::new_v4();
+        let now = Instant::now();
+        let mut incoming = HashMap::new();
+        let first = InventoryPushPage { room_id: "!test:example.org".to_owned(), snapshot_id: id,
+            revision: 1, cursor: 0, next_cursor: Some(1), offers: vec![seed_offer("one", &"a".repeat(64))] };
+        assert!(stage_inventory_push(&mut incoming, peer, connection, first, &local, now)?.is_none());
+        let last = InventoryPushPage { room_id: "!test:example.org".to_owned(), snapshot_id: id,
+            revision: 1, cursor: 1, next_cursor: None, offers: vec![seed_offer("two", &"b".repeat(64))] };
+        assert!(stage_inventory_push(&mut incoming, peer, other_connection, last.clone(), &local, now).is_err());
+        assert_eq!(stage_inventory_push(&mut incoming, peer, connection, last, &local, now)?.unwrap().len(), 2);
+        assert!(incoming.is_empty());
         Ok(())
     }
 
