@@ -1633,6 +1633,7 @@ enum Command {
         completed: oneshot::Sender<StressRelayCircuitState>,
     },
     DownloadOffer { offer: FileOffer, attempt: u8, manual: bool },
+    DispatchDownloadRetry { transfer_id: String, due: Instant },
     DownloadOfferFromRoomPeers {
         offer: FileOffer,
         room_id: String,
@@ -3598,8 +3599,8 @@ impl RetryProviderContext {
             let Some(retry) = scheduled.get(&id) else { continue; };
             // Never await a send into the worker's own command channel. A full
             // channel retains the intent for the next tick rather than losing it.
-            if self.command_sender.try_send(Command::DownloadOffer {
-                offer: retry.offer.clone(), attempt: retry.attempt, manual: retry.manual,
+            if self.command_sender.try_send(Command::DispatchDownloadRetry {
+                transfer_id: id.clone(), due: retry.due,
             }).is_err() {
                 break;
             }
@@ -3611,6 +3612,15 @@ impl RetryProviderContext {
 
     fn take_download_retry(&self, id: &str) -> Option<ScheduledDownloadRetry> {
         self.scheduled.lock().expect("download retry queue lock").remove(id)
+    }
+
+    fn take_dispatched_retry(&self, id: &str, due: Instant) -> Option<ScheduledDownloadRetry> {
+        let mut scheduled = self.scheduled.lock().expect("download retry queue lock");
+        if scheduled.get(id).is_some_and(|retry| retry.dispatched && retry.due == due) {
+            scheduled.remove(id)
+        } else {
+            None
+        }
     }
 
     fn record_file_failure(&self, request: &PendingFileRequest, reason: &str) {
@@ -5808,7 +5818,17 @@ async fn run_node(
             }
             command = commands.recv() => {
                 let Some(command) = command else { break; };
+                let command = match command {
+                    Command::DispatchDownloadRetry { transfer_id, due } => {
+                        let Some(retry) = retry_context.take_dispatched_retry(&transfer_id, due) else {
+                            continue;
+                        };
+                        Command::DownloadOffer { offer: retry.offer, attempt: retry.attempt, manual: retry.manual }
+                    }
+                    other => other,
+                };
                 match command {
+                    Command::DispatchDownloadRetry { .. } => unreachable!("retry dispatch normalized above"),
                     Command::ProvideFile { offer, path, download_path, completed } => {
                         // Keep an independent path for cleanup if registration fails;
                         // the async registration path moves the owned path on success.
@@ -6918,7 +6938,7 @@ async fn run_node(
                         // internal retry, not a fresh user action. A competing
                         // provider lookup can already have restarted this transfer.
                         let explicit_manual_start = manual && attempt == 0;
-                        if explicit_manual_start || attempt > 0 {
+                        if explicit_manual_start {
                             let _ = retry_context.take_download_retry(&offer.transfer_id);
                         }
                         if attempt > 0 && manual && offer.origin_room_id.as_ref()
@@ -14550,9 +14570,9 @@ mod tests {
             last_failures: std::sync::Mutex::new(VecDeque::new()),
         };
         let offer = seed_offer("target", &"a".repeat(64));
-        context.command_sender.try_send(Command::DownloadOffer {
+        assert!(context.command_sender.try_send(Command::DownloadOffer {
             offer: offer.clone(), attempt: 0, manual: true,
-        }).expect("fill command channel");
+        }).is_ok());
         context.schedule_download_retry(offer.clone(), 1, true, 0);
         context.schedule_download_retry(offer, 2, true, 0);
         let now = Instant::now() + LOOKUP_RETRY_DELAY + Duration::from_secs(1);
@@ -14562,9 +14582,15 @@ mod tests {
         context.dispatch_due_download_retries(now);
         assert!(context.scheduled.lock().unwrap()["target"].dispatched);
         context.dispatch_due_download_retries(now);
-        assert!(matches!(commands.try_recv(), Ok(Command::DownloadOffer { attempt: 2, manual: true, .. })));
+        let Ok(Command::DispatchDownloadRetry { transfer_id, due }) = commands.try_recv() else {
+            panic!("expected one retry dispatch");
+        };
+        assert_eq!(transfer_id, "target");
         assert!(commands.try_recv().is_err());
-        assert!(context.take_download_retry("target").is_some());
+        let retry = context.take_dispatched_retry(&transfer_id, due).expect("owned retry");
+        assert_eq!(retry.attempt, 2);
+        assert!(retry.manual);
+        assert!(context.take_dispatched_retry(&transfer_id, due).is_none());
         assert!(context.scheduled.lock().unwrap().is_empty());
     }
 
