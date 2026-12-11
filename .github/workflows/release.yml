@@ -16,7 +16,7 @@ permissions:
 
 concurrency:
   group: thematrix-release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   release-metadata:
@@ -25,6 +25,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
+      commit: ${{ steps.version.outputs.commit }}
       prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
@@ -41,6 +42,7 @@ jobs:
             echo "Release tag $GITHUB_REF_NAME disagrees with Cargo.toml version $version" >&2
             exit 1
           fi
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
           if [[ "$version" == *-* ]]; then
@@ -151,9 +153,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.release-metadata.outputs.tag }}
+          BUILT_COMMIT: ${{ needs.release-metadata.outputs.commit }}
           PRERELEASE: ${{ needs.release-metadata.outputs.prerelease }}
         shell: bash
         run: |
+          tagged_commit="$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)"
+          if [[ "$tagged_commit" != "$BUILT_COMMIT" ]]; then
+            echo "Release tag moved after the build started" >&2
+            exit 1
+          fi
           flags=()
           if [[ "$PRERELEASE" == true ]]; then flags+=(--prerelease); fi
           gh release create "$TAG" --verify-tag --generate-notes \

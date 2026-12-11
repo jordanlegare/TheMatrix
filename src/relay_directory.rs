@@ -983,6 +983,7 @@ mod tests {
         assert_eq!(snapshot.records.len(), 1);
         assert_eq!(snapshot.records[0].signed_announcement, "signed-original");
 
+        assert_eq!(cache.get(room_id, &announcements, &withdrawn, now).records.len(), 1);
         announcements.values_mut().next().expect("announcement").signed_announcement.clear();
         assert!(cache.get(room_id, &announcements, &withdrawn, now + 1).records.is_empty());
     }

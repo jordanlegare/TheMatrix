@@ -365,6 +365,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn temporarily_unusable_snapshot_restores_after_recovery() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut catalog = ProviderCatalog::load(dir.path()).await?;
+        let path = dir.path().join("shared-files/temporary.enc");
+        let bytes = b"encrypted snapshot";
+        tokio::fs::write(&path, bytes).await?;
+        catalog.register(offer(bytes), &path).await?;
+        let original = tokio::fs::read(&catalog.catalog_path).await?;
+        tokio::fs::remove_file(&path).await?;
+        tokio::fs::create_dir(&path).await?;
+        assert!(catalog.restore().await.is_empty());
+        assert_eq!(tokio::fs::read(&catalog.catalog_path).await?, original);
+        tokio::fs::remove_dir(&path).await?;
+        tokio::fs::write(&path, bytes).await?;
+        assert_eq!(ProviderCatalog::load(dir.path()).await?.restore().await.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn provider_catalog_prunes_missing_snapshots() {
         let dir = std::env::temp_dir().join(format!("thematrix-provider-missing-{}", uuid::Uuid::new_v4()));
         let shared = dir.join("shared-files");

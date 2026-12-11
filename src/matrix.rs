@@ -1559,7 +1559,10 @@ impl MatrixController {
                     let revision = discovery::announcement_revision(&announcement);
                     let previous = latest_announcement_revision_by_user.get(&user_id)
                         .and_then(|peers| peers.get(&announcement.peer_id)).copied();
-                    if previous.is_some_and(|r| revision <= r) { continue; }
+                    if previous.is_some_and(|r| revision < r ||
+                        (revision == r && announcement.kind == discovery::AnnouncementKind::Announce)) {
+                        continue;
+                    }
                     seen_peers.insert(announcement.peer_id.clone());
                     if previous.is_some() {
                         announcements.retain(|a: &discovery::VerifiedAnnouncement| a.peer_id != announcement.peer_id);
@@ -1645,6 +1648,13 @@ impl MatrixController {
                 return Ok(None);
             }
         }
+
+        info!(
+            %room_id, joined_users = joined_users.len(),
+            verified_peer_states = verified_peer_state_count, unique_peers = seen_peers.len(),
+            active_peers = announcements.len(), skipped_unapproved = skipped_peer_sender_count,
+            "replayed Matrix room history"
+        );
 
         // The pages were read newest-first. Keep the inventory in chronological
         // order so later live offers can evict the oldest entries from its front.

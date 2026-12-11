@@ -16569,6 +16569,26 @@ mod tests {
         start_worker(listen_port, None, data_dir, downloads_dir, false, false, WorkerNetwork::LoopbackTest, None).await
     }
 
+    #[tokio::test]
+    async fn rejected_room_publication_rolls_back_seed_and_catalog() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let port = available_test_port();
+        let worker = start_offline_test_worker(port, dir.path().into(), dir.path().join("Downloads")).await?;
+        wait_for_test_listener(&worker, port).await?;
+        let source = dir.path().join("shared-files").join("rejected.enc");
+        tokio::fs::write(&source, [1; 21]).await?;
+        let offer = seed_offer("publish-rejected", &"a".repeat(64));
+        let result = transfer::publish_provider_snapshot(&worker, offer, &source, async {
+            bail!("room rejected manifest")
+        }).await;
+        assert!(result.unwrap_err().to_string().contains("room rejected manifest"));
+        assert!(worker.seeded_files().is_empty());
+        assert!(!source.exists());
+        worker.shutdown().await?;
+        assert!(ProviderCatalog::load(dir.path()).await?.restore().await.is_empty());
+        Ok(())
+    }
+
     fn available_test_port() -> u16 {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
             .expect("reserve an ephemeral TCP port");

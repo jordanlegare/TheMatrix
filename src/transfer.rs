@@ -71,11 +71,13 @@ impl Drop for TemporarySnapshotCleanup {
     }
 }
 
-async fn register_provider_snapshot(
+pub(crate) async fn publish_provider_snapshot(
     dht: &DhtHandle,
     offer: FileOffer,
     snapshot: &Path,
+    publish: impl std::future::Future<Output = Result<()>>,
 ) -> Result<()> {
+    let transfer_id = offer.transfer_id.clone();
     if let Err(error) = dht.advertise_file(offer, snapshot.to_path_buf()).await {
         // The worker normally removes failed registrations itself. This also
         // covers a worker that stopped before it received the command.
@@ -85,6 +87,11 @@ async fn register_provider_snapshot(
             warn!(%cleanup_error, path = %snapshot.display(), "could not remove unregistered provider snapshot");
         }
         return Err(error).context("could not register encrypted P2P provider snapshot");
+    }
+    if let Err(error) = publish.await {
+        dht.stop_seeding(transfer_id).await
+            .with_context(|| format!("publication failed ({error:#}); provider rollback failed"))?;
+        return Err(error);
     }
     Ok(())
 }
@@ -1625,7 +1632,6 @@ pub async fn send_file_p2p_v2(
         .context("could not atomically install encrypted P2P snapshot")?;
     cleanup.disarm();
 
-    register_provider_snapshot(dht, offer.clone(), &cache_path).await?;
 
     let manifest = WirePacket::Manifest {
         protocol_version: 2,
@@ -1640,7 +1646,7 @@ pub async fn send_file_p2p_v2(
         p2p: true,
         capability_b64: Some(offer.capability_b64.clone()),
     };
-    send_packet(&room, &manifest).await?;
+    publish_provider_snapshot(dht, offer.clone(), &cache_path, send_packet(&room, &manifest)).await?;
     let _ = updates.send(TransferProgress {
         transfer_id: offer.transfer_id.clone(),
         filename: offer.filename.clone(),
@@ -1826,7 +1832,6 @@ pub async fn send_file_p2p(
         .context("could not atomically install encrypted P2P snapshot")?;
     cleanup.disarm();
 
-    register_provider_snapshot(dht, offer.clone(), &cache_path).await?;
     let manifest = WirePacket::ManifestV4 {
         transfer_id: offer.transfer_id.clone(),
         filename: offer.filename.clone(),
@@ -1838,11 +1843,7 @@ pub async fn send_file_p2p(
         nonce_prefix_b64: offer.nonce_b64.clone(),
         recipient_envelopes,
     };
-    if let Err(error) = send_packet_v4(&room, &manifest).await {
-        dht.stop_seeding(offer.transfer_id.clone()).await
-            .with_context(|| format!("publication failed ({error:#}); provider rollback failed"))?;
-        return Err(error);
-    }
+    publish_provider_snapshot(dht, offer.clone(), &cache_path, send_packet_v4(&room, &manifest)).await?;
     let _ = updates.send(TransferProgress {
         transfer_id: offer.transfer_id.clone(), filename: offer.filename.clone(),
         direction: TransferDirection::Outgoing, phase: TransferPhase::Offered,

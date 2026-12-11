@@ -274,6 +274,8 @@ Content-Length: 0
 
 This is HTTP/1.1 carried inside a private libp2p protocol, not a conventional browser-facing HTTP service. Applications that need a local management endpoint should use a separately authenticated localhost adapter rather than exposing the peer transport.
 
+A single room with more than 16,384 eligible relay records receives HTTP 507 from the directory API. The response includes the measured count and configured protocol capacity.
+
 ## Security and network limitations
 
 - Matrix end-to-end encryption protects room events from the homeserver, but not from room members or devices that can decrypt the room.
@@ -307,7 +309,7 @@ This is HTTP/1.1 carried inside a private libp2p protocol, not a conventional br
 
 ## Development and tests
 
-The repository's normal CI checks formatting, desktop and terminal compilation, unit tests, multi-process network integration, and Clippy. The optional `swarm-stress` feature is compile-checked by GitHub CI, but the live swarm workload and overnight soak are **not run on GitHub Actions**. Run them locally; see [Large-swarm stress testing](docs/large-swarm-stress.md) and [Stress failure diagnosis](docs/stress-diagnostics.md).
+The repository's normal CI checks formatting, desktop and terminal compilation, unit tests, multi-process network integration, and Clippy. CI also runs the deterministic regression tests in the optional `swarm-stress` feature. The live swarm workload and overnight soak run locally. Run them locally; see [Large-swarm stress testing](docs/large-swarm-stress.md) and [Stress failure diagnosis](docs/stress-diagnostics.md).
 
 ```sh
 cargo fmt --all
@@ -322,5 +324,3 @@ The Docker-based multi-process P2P/NAT integration test has additional image bui
 ## License
 
 TheMatrix is distributed under [The Unlicense](LICENSE).
-
-A single room with more than 16,384 eligible relay records receives HTTP 507 from the directory API. The response includes the measured count and configured protocol capacity.
