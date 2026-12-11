@@ -183,7 +183,7 @@ pub struct App {
     dht_download_updates: Option<broadcast::Receiver<String>>,
     matrix_transfer_updates: Option<broadcast::Receiver<TransferProgress>>,
     dht_transfer_updates: Option<broadcast::Receiver<TransferProgress>>,
-    remote_recipient_updates: Option<broadcast::Receiver<RemoteRecipientProgress>>,
+    remote_recipient_updates: Option<watch::Receiver<Vec<RemoteRecipientProgress>>>,
     remote_recipient_progress: Vec<RemoteRecipientProgress>,
     transfer_queue: Vec<TransferProgress>,
     torrent_manager: Option<TorrentManager>,
@@ -1231,7 +1231,9 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                     state.bootstrap_address_updates = Some(handle.subscribe_bootstrap_address());
                     state.dht_download_updates = Some(handle.subscribe_download_updates());
                     state.dht_transfer_updates = Some(handle.subscribe_transfer_updates());
-                    state.remote_recipient_updates = Some(handle.subscribe_remote_recipient_progress());
+                    let mut recipient_updates = handle.subscribe_remote_recipient_progress();
+                    state.remote_recipient_progress = recipient_updates.borrow_and_update().clone();
+                    state.remote_recipient_updates = Some(recipient_updates);
                     upsert_transfer_progress(
                         state,
                         handle.transfer_status_snapshot()
@@ -1514,18 +1516,11 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             }
             upsert_transfer_progress(state, transfer_updates);
 
-            let mut recipient_updates = Vec::new();
-            if let Some(receiver) = state.remote_recipient_updates.as_mut() {
-                loop {
-                    match receiver.try_recv() {
-                        Ok(update) => recipient_updates.push(update),
-                        Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::TryRecvError::Empty)
-                        | Err(broadcast::error::TryRecvError::Closed) => break,
-                    }
-                }
+            if let Some(receiver) = state.remote_recipient_updates.as_mut()
+                && receiver.has_changed().unwrap_or(false)
+            {
+                state.remote_recipient_progress = receiver.borrow_and_update().clone();
             }
-            upsert_remote_recipient_progress(state, recipient_updates);
 
             let dht_error = state
                 .dht_errors
@@ -2444,27 +2439,6 @@ fn chat_view(state: &App) -> Element<'_, Message> {
 }
 
 
-
-fn upsert_remote_recipient_progress(
-    state: &mut App,
-    updates: Vec<RemoteRecipientProgress>,
-) {
-    for mut update in updates {
-        update.completed_bytes = update.completed_bytes.min(update.total_bytes);
-        if let Some(existing) = state.remote_recipient_progress.iter_mut().find(|item| {
-            item.transfer_id == update.transfer_id
-                && item.recipient_peer_id == update.recipient_peer_id
-        }) {
-            *existing = update;
-        } else {
-            state.remote_recipient_progress.push(update);
-        }
-    }
-    if state.remote_recipient_progress.len() > 200 {
-        let excess = state.remote_recipient_progress.len() - 200;
-        state.remote_recipient_progress.drain(0..excess);
-    }
-}
 
 fn remote_recipient_progress_view(
     updates: &[RemoteRecipientProgress],
@@ -3832,39 +3806,7 @@ mod downloads_tests {
         assert_eq!(state.transfer_queue[0].provider_count, Some(3));
     }
 
-    #[test]
-    fn remote_recipient_progress_is_keyed_by_transfer_and_peer() {
-        let mut state = App::default();
-        let first = RemoteRecipientProgress {
-            transfer_id: "same-transfer".to_owned(),
-            filename: "sample.bin".to_owned(),
-            recipient_peer_id: "peer-a".to_owned(),
-            completed_bytes: 40,
-            total_bytes: 100,
-            complete: false,
-        };
-        let mut second = first.clone();
-        second.recipient_peer_id = "peer-b".to_owned();
-        second.completed_bytes = 70;
-        upsert_remote_recipient_progress(&mut state, vec![first.clone(), second]);
-        let mut latest = first;
-        latest.completed_bytes = 60;
-        upsert_remote_recipient_progress(&mut state, vec![latest]);
 
-        assert_eq!(state.remote_recipient_progress.len(), 2);
-        assert_eq!(
-            state.remote_recipient_progress.iter()
-                .find(|item| item.recipient_peer_id == "peer-a")
-                .map(|item| item.completed_bytes),
-            Some(60),
-        );
-        assert_eq!(
-            state.remote_recipient_progress.iter()
-                .find(|item| item.recipient_peer_id == "peer-b")
-                .map(|item| item.completed_bytes),
-            Some(70),
-        );
-    }
 
     #[test]
     fn swarm_provider_labels_show_room_identity_and_connection_state() {

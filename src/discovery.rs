@@ -18,6 +18,12 @@ fn unix_sequence() -> Result<u64> {
     u64::try_from(nanos).context("Unix epoch nanosecond sequence exceeds u64")
 }
 
+pub fn announcement_revision(announcement: &VerifiedAnnouncement) -> u64 {
+    announcement_sequence(&announcement.signed_announcement)
+        .filter(|sequence| *sequence > 0)
+        .unwrap_or_else(|| announcement.issued_at.saturating_mul(1_000_000_000))
+}
+
 /// Extract the persistent per-announcement revision token. The signed payload
 /// authenticates this value; old v1 announcements return zero.
 pub fn announcement_sequence(body: &str) -> Option<u64> {

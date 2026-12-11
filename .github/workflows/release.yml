@@ -2,14 +2,11 @@ name: Build and publish release
 
 on:
   push:
-    branches: [main]
-    paths:
-      - "Cargo.toml"
-      - ".github/workflows/release.yml"
-      - "CHANGELOG.md"
+    tags: ["v*"]
   pull_request:
     paths:
       - "Cargo.toml"
+      - "Cargo.lock"
       - ".github/workflows/release.yml"
       - "CHANGELOG.md"
   workflow_dispatch:
@@ -19,7 +16,7 @@ permissions:
 
 concurrency:
   group: thematrix-release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   release-metadata:
@@ -28,6 +25,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
+      commit: ${{ steps.version.outputs.commit }}
       prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
@@ -40,6 +38,11 @@ jobs:
             echo "Could not read package version from Cargo.toml" >&2
             exit 1
           fi
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Release tag $GITHUB_REF_NAME disagrees with Cargo.toml version $version" >&2
+            exit 1
+          fi
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
           if [[ "$version" == *-* ]]; then
@@ -83,8 +86,11 @@ jobs:
             libxcb-xfixes0-dev \
             libxkbcommon-dev \
             libxkbcommon-x11-dev
+      - name: Test replacement failure on Windows
+        if: runner.os == 'Windows'
+        run: cargo test --locked --release --bin thematrix atomic_file::tests
       - name: Build desktop and terminal application
-        run: cargo build --release
+        run: cargo build --release --locked
       - name: Package Linux archive
         if: runner.os == 'Linux'
         shell: bash
@@ -124,7 +130,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [release-metadata, build]
     runs-on: ubuntu-latest
     permissions:
@@ -142,31 +148,22 @@ jobs:
           cd dist
           sha256sum thematrix-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - name: Create or update GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.release-metadata.outputs.tag }}
-          target_commitish: ${{ github.sha }}
-          name: TheMatrix ${{ needs.release-metadata.outputs.version }}
-          prerelease: ${{ needs.release-metadata.outputs.prerelease }}
-          draft: false
-          make_latest: true
-          overwrite_files: true
-          generate_release_notes: true
-          body: |
-            **TheMatrix ${{ needs.release-metadata.outputs.version }} — Production release**
-
-            Download the package for your operating system:
-
-            - **Linux x86-64:** thematrix-${{ needs.release-metadata.outputs.version }}-linux-x86_64.tar.gz
-            - **Windows x86-64:** thematrix-${{ needs.release-metadata.outputs.version }}-windows-x86_64.zip
-
-            `SHA256SUMS.txt` contains checksums for verifying the downloaded archives.
-
-            The release archives also include `CHANGELOG.md` with the changes in this version.
-
-            Read the included README for installation, configuration, offline-P2P operation, and security limitations. TheMatrix has not received an independent security audit; keep independent backups of important files.
-          files: |
-            dist/thematrix-*
-            dist/SHA256SUMS.txt
-          fail_on_unmatched_files: true
+      - name: Publish new tagged release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.release-metadata.outputs.tag }}
+          BUILT_COMMIT: ${{ needs.release-metadata.outputs.commit }}
+          PRERELEASE: ${{ needs.release-metadata.outputs.prerelease }}
+        shell: bash
+        run: |
+          tagged_commit="$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)"
+          if [[ "$tagged_commit" != "$BUILT_COMMIT" ]]; then
+            echo "Release tag moved after the build started" >&2
+            exit 1
+          fi
+          flags=()
+          if [[ "$PRERELEASE" == true ]]; then flags+=(--prerelease); fi
+          gh release create "$TAG" --verify-tag --generate-notes \
+            --title "TheMatrix ${TAG#v}" "${flags[@]}" \
+            dist/thematrix-* dist/SHA256SUMS.txt

@@ -827,6 +827,33 @@ pub struct RemoteRecipientProgress {
     pub complete: bool,
 }
 
+fn record_remote_recipient(state: &watch::Sender<Vec<RemoteRecipientProgress>>, update: RemoteRecipientProgress) {
+    state.send_modify(|recent| {
+        recent.retain(|item| item.transfer_id != update.transfer_id || item.recipient_peer_id != update.recipient_peer_id);
+        if recent.len() >= 200 { recent.remove(0); }
+        recent.push(update);
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn lagging_recipient_watch_retains_terminal_updates() {
+    let (state, mut reader) = watch::channel(Vec::new());
+    let mut update = RemoteRecipientProgress {
+        transfer_id: "a".into(), filename: "a".into(), recipient_peer_id: "peer".into(),
+        completed_bytes: 0, total_bytes: 1000, complete: false,
+    };
+    for bytes in 0..=1000 {
+        update.completed_bytes = bytes;
+        update.complete = bytes == 1000;
+        record_remote_recipient(&state, update.clone());
+    }
+    let mut other = update.clone();
+    other.recipient_peer_id = "other".into();
+    record_remote_recipient(&state, other.clone());
+    assert_eq!(*reader.borrow_and_update(), vec![update, other]);
+}
+
 // Enforce route policy before any application protocol handler can use a
 // connection, including autonomous Kademlia, request-response and DCUtR dials.
 #[derive(Debug)]
@@ -1132,7 +1159,7 @@ pub struct DhtHandle {
     active_room_id: watch::Receiver<Option<String>>,
     download_updates: broadcast::Sender<String>,
     transfer_updates: transfer::TransferUpdateHub,
-    remote_recipient_updates: broadcast::Sender<RemoteRecipientProgress>,
+    remote_recipient_updates: watch::Sender<Vec<RemoteRecipientProgress>>,
     seeded_files: watch::Receiver<HashMap<String, SeededFile>>,
     provider_peers: watch::Receiver<HashMap<String, Vec<String>>>,
     room_seed_inventory: watch::Receiver<Vec<RoomSeededFile>>,
@@ -1675,11 +1702,7 @@ fn announcement_addresses_with_direct_fallback(
     addresses
 }
 
-fn announcement_revision(announcement: &discovery::VerifiedAnnouncement) -> u64 {
-    discovery::announcement_sequence(&announcement.signed_announcement)
-        .filter(|sequence| *sequence > 0)
-        .unwrap_or_else(|| announcement.issued_at.saturating_mul(1_000_000_000))
-}
+use crate::discovery::announcement_revision;
 
 /// Order room peers by the oldest synchronization timestamp first.
 /// Peers without a timestamp are preferred; Peer ID is a stable tie-breaker.
@@ -1739,10 +1762,18 @@ impl fmt::Debug for DhtHandle {
 #[derive(Debug)]
 enum Command {
     ProvideFile {
+        ciphertext_sha256: String,
         offer: FileOffer,
         path: PathBuf,
         download_path: Option<PathBuf>,
         completed: oneshot::Sender<Result<()>>,
+    },
+    ProviderRegistered {
+        offer: FileOffer, path: PathBuf, download_path: Option<PathBuf>,
+        result: Result<()>, completed: oneshot::Sender<Result<()>>,
+    },
+    ProviderUnregistered {
+        transfer_id: String, result: Result<Option<(FileOffer, PathBuf)>>, completed: oneshot::Sender<Result<bool>>,
     },
     StopSeeding { transfer_id: String, completed: oneshot::Sender<Result<bool>> },
     CompletedDownloadSeedingFinished { transfer_id: String, success: bool },
@@ -1922,7 +1953,7 @@ impl DhtHandle {
         self.download_updates.subscribe()
     }
 
-    pub fn subscribe_remote_recipient_progress(&self) -> broadcast::Receiver<RemoteRecipientProgress> {
+    pub fn subscribe_remote_recipient_progress(&self) -> watch::Receiver<Vec<RemoteRecipientProgress>> {
         self.remote_recipient_updates.subscribe()
     }
 
@@ -2278,16 +2309,47 @@ impl DhtHandle {
     }
 
     pub async fn advertise_file(&self, offer: FileOffer, path: PathBuf) -> Result<()> {
-        let (completed, result) = oneshot::channel();
-        self.commands
-            .send(Command::ProvideFile { offer, path, download_path: None, completed })
-            .await
-            .context("DHT worker is not running")?;
-        result.await.context("DHT worker stopped before persisting the P2P provider snapshot")?
+        register_verified_snapshot(&self.commands, offer, path, None).await
     }
 
 }
 
+// Bound disk-intensive verification across callers without occupying the swarm loop.
+static VERIFY_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+async fn register_verified_snapshot(
+    commands: &mpsc::Sender<Command>, offer: FileOffer, path: PathBuf, download_path: Option<PathBuf>,
+) -> Result<()> {
+    let ciphertext_sha256 = {
+        let _permit = VERIFY_SLOTS.acquire().await?;
+        if let Some(plaintext) = download_path.as_ref() {
+            crate::download_store::verify_installed_file(plaintext, offer.total_bytes, &offer.sha256).await?;
+        }
+        crate::provider_store::hash_file(&path).await?
+    };
+    let (completed, result) = oneshot::channel();
+    commands
+        .send(Command::ProvideFile { offer, path, ciphertext_sha256, download_path, completed })
+            .await
+            .context("DHT worker is not running")?;
+    result.await.context("DHT worker stopped before persisting the P2P provider snapshot")?
+}
+
+async fn finish_download(
+    directory: PathBuf, offer: FileOffer, providers: Vec<libp2p::PeerId>,
+    resume: Option<ResumeFiles>, ciphertext: Option<Vec<u8>>,
+) -> (FileOffer, Vec<libp2p::PeerId>, Result<PathBuf>) {
+    let result = async {
+        let _permit = VERIFY_SLOTS.acquire().await?;
+        if matches!(offer.protocol_version, 3 | 4) {
+            let mut files = resume.context("missing streaming resume state")?;
+            resume_store::finalize(&directory, &offer, &mut files).await
+        } else {
+            transfer::save_verified_offer(&directory, &offer, ciphertext.context("missing ciphertext")?).await
+        }
+    }.await;
+    (offer, providers, result)
+}
 pub async fn start(
     listen_port: u16,
     matrix: MatrixController,
@@ -2302,7 +2364,7 @@ pub async fn start(
         downloads_dir,
         false,
         relay_server_enabled,
-        false,
+        WorkerNetwork::Production,
         None,
     ).await
 }
@@ -2338,7 +2400,7 @@ pub(crate) async fn start_stress_offline_with_downloads_dir(
         downloads_dir,
         false,
         relay_server_enabled,
-        true,
+        WorkerNetwork::LocalStress,
         listener_reservation,
     ).await
 }
@@ -2357,9 +2419,18 @@ pub async fn start_offline_with_downloads_dir(
         downloads_dir,
         false,
         relay_server_enabled,
-        false,
+        WorkerNetwork::Production,
         None,
     ).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerNetwork {
+    Production,
+    #[cfg(feature = "swarm-stress")]
+    LocalStress,
+    #[cfg(test)]
+    LoopbackTest,
 }
 
 // Keep the worker startup inputs explicit: the optional listener lease is only
@@ -2372,7 +2443,7 @@ async fn start_worker(
     downloads_dir: PathBuf,
     offline_auto_download: bool,
     relay_server_enabled: bool,
-    skip_external_network_setup: bool,
+    network: WorkerNetwork,
     port_reservation: Option<StressListenerReservation>,
 ) -> Result<DhtHandle> {
     if listen_port == 0 {
@@ -2413,7 +2484,7 @@ async fn start_worker(
         watch::channel(Vec::<relay_directory::RelayDirectoryRecord>::new());
     let (download_updates, _) = broadcast::channel::<String>(128);
     let transfer_updates = transfer::TransferUpdateHub::new(128);
-    let (remote_recipient_updates, _) = broadcast::channel::<RemoteRecipientProgress>(256);
+    let (remote_recipient_updates, _) = watch::channel(Vec::new());
     #[cfg(feature = "swarm-stress")]
     let (relay_client_reservations_tx, relay_client_reservations_rx) = watch::channel(0usize);
     #[cfg(feature = "swarm-stress")]
@@ -2450,7 +2521,7 @@ async fn start_worker(
             data_dir,
             downloads_dir,
             offline_auto_download,
-            skip_external_network_setup,
+            network,
             port_reservation,
             rx,
             WorkerChannels {
@@ -3739,7 +3810,7 @@ struct WorkerChannels {
     worker_state_counts_tx: watch::Sender<StressWorkerStateCounts>,
     download_updates: broadcast::Sender<String>,
     transfer_updates: transfer::TransferUpdateHub,
-    remote_recipient_updates: broadcast::Sender<RemoteRecipientProgress>,
+    remote_recipient_updates: watch::Sender<Vec<RemoteRecipientProgress>>,
 }
 
 struct ScheduledDownloadRetry {
@@ -4337,7 +4408,7 @@ async fn run_node(
     data_dir: PathBuf,
     downloads_dir: PathBuf,
     offline_auto_download: bool,
-    skip_external_network_setup: bool,
+    network: WorkerNetwork,
     port_reservation: Option<StressListenerReservation>,
     mut commands: mpsc::Receiver<Command>,
     channels: WorkerChannels,
@@ -4387,6 +4458,8 @@ async fn run_node(
     let mut provider_catalog = ProviderCatalog::load(&data_dir).await
         .context("could not load persistent P2P provider catalog")?;
     let restored_providers = provider_catalog.restore().await;
+    let mut idle_catalog = Some(provider_catalog);
+    let mut catalog_write: Option<tokio::task::JoinHandle<(ProviderCatalog, Command)>> = None;
     let _ = seeded_files_tx.send(
         restored_providers.iter().map(|(offer, _)| (
             offer.transfer_id.clone(),
@@ -4463,13 +4536,8 @@ async fn run_node(
     // A discovered public address is only a candidate until AutoNAT verifies it.
     // Unit integration tests bypass this external lookup and inject a local
     // public-NAT assumption so they can exercise the real provider path offline.
-    let skip_external_lookup = {
-        #[cfg(test)]
-        { TEST_SKIP_EXTERNAL_IP_LOOKUP.load(std::sync::atomic::Ordering::Relaxed) }
-        #[cfg(not(test))]
-        { false }
-    };
-    let candidate_address = if skip_external_network_setup || skip_external_lookup {
+    let skip_external_network_setup = network != WorkerNetwork::Production;
+    let candidate_address = if skip_external_network_setup {
         None
     } else {
         match discover_external_address(listen_port).await {
@@ -4592,9 +4660,16 @@ async fn run_node(
     // The stress harness keeps both sockets reserved during directory,
     // identity, and Swarm setup. Release them only just before libp2p binds.
     drop(port_reservation);
+    let test_assume_public = {
+        #[cfg(test)]
+        { network == WorkerNetwork::LoopbackTest }
+        #[cfg(not(test))]
+        { false }
+    };
+    let listen_ip = if test_assume_public { "127.0.0.1" } else { "0.0.0.0" };
     let listen_addresses = [
-        format!("/ip4/0.0.0.0/tcp/{listen_port}"),
-        format!("/ip4/0.0.0.0/udp/{listen_port}/quic-v1"),
+        format!("/ip4/{listen_ip}/tcp/{listen_port}"),
+        format!("/ip4/{listen_ip}/udp/{listen_port}/quic-v1"),
     ];
     for address in listen_addresses {
         let multiaddr: Multiaddr = address.parse()
@@ -4604,7 +4679,7 @@ async fn run_node(
     }
 
     let enable_ipv6 = crate::config::current().network.enable_ipv6;
-    if enable_ipv6 {
+    if enable_ipv6 && !test_assume_public {
         for address in [
             format!("/ip6/::/tcp/{listen_port}"),
             format!("/ip6/::/udp/{listen_port}/quic-v1"),
@@ -4632,7 +4707,7 @@ async fn run_node(
             record.matrix_user_id.clone()?,
         )))
         .collect::<HashMap<_, _>>();
-    let mut active_room_announcements = cached_room_records.iter()
+    let active_room_announcements = cached_room_records.iter()
         .filter_map(|record| Some((
             record.peer_id.parse::<libp2p::PeerId>().ok()?,
             discovery::VerifiedAnnouncement {
@@ -4649,13 +4724,17 @@ async fn run_node(
         )))
         .collect::<HashMap<_, _>>();
     let relay_directory_tombstones_path = data_dir.join("relay-directory-tombstones.json");
-    let mut relay_directory_tombstones = match relay_directory::load_tombstones(&relay_directory_tombstones_path).await {
+    let relay_directory_tombstones = match relay_directory::load_tombstones(&relay_directory_tombstones_path).await {
         Ok(records) => records,
         Err(error) => {
             warn!(%error, "could not load signed relay-directory tombstones; starting with an empty journal");
             HashMap::new()
         }
     };
+    let mut active_room_announcements = relay_directory::VersionedMap::from(active_room_announcements);
+    let mut relay_directory_tombstones = relay_directory::VersionedMap::from(relay_directory_tombstones);
+    let mut directory_cache = relay_directory::SnapshotCache::default();
+    let mut displayed_snapshot = None;
     let mut pending_room_offers = Vec::<(FileOffer, u8, bool)>::new();
     let mut pending_room_discoveries = Vec::<FileOffer>::new();
     let mut bootstrap_addresses: HashMap<libp2p::PeerId, Vec<Multiaddr>> = HashMap::new();
@@ -4688,12 +4767,6 @@ async fn run_node(
     // This address was previously verified by AutoNAT. Keep it as a short-lived
     // direct fallback if reconnecting causes a transient Private classification.
     let mut last_public_direct_address: Option<(String, u64)> = None;
-    let test_assume_public = {
-        #[cfg(test)]
-        { TEST_ASSUME_PUBLIC_NETWORK.load(std::sync::atomic::Ordering::Relaxed) }
-        #[cfg(not(test))]
-        { false }
-    };
     let mut nat_is_public = test_assume_public;
     let mut current_announcement_addresses = Vec::<String>::new();
     // Relay operators refresh signed capacity snapshots once a minute; ordinary
@@ -4999,6 +5072,8 @@ async fn run_node(
     // Periodic reconciliation is a safety net for state changes caused by
     // commands (room replacement, block/unblock, shutdown) as well as swarm
     // events. The Swarm's established-peer iterator is the source of truth.
+    let mut finalizations = tokio::task::JoinSet::new();
+    let mut finalizing = HashSet::new();
     let mut connection_snapshot_timer = tokio::time::interval(Duration::from_secs(1));
     connection_snapshot_timer.tick().await;
     let mut download_queue_timer = tokio::time::interval(Duration::from_secs(1));
@@ -5104,7 +5179,7 @@ async fn run_node(
                     &pending_offer_queries,
                     &pending_room_offers,
                 );
-                let available = active_p2p_download_limit().saturating_sub(active);
+                let available = active_p2p_download_limit().saturating_sub(active + finalizing.len());
                 for _ in 0..available {
                     let Some((offer, attempt, manual)) = queued_download_offers.pop_front() else {
                         break;
@@ -5266,16 +5341,14 @@ async fn run_node(
             _ = connection_snapshot_timer.tick() => {
                 #[cfg(feature = "swarm-stress")]
                 accepted_relay_reservation_at.retain(|peer, _| accepted_relay_reservations.contains(peer));
-                let relay_records = active_room_id.as_deref()
-                    .map(|room_id| relay_directory::snapshot_for_room_with_tombstones(
-                        room_id,
-                        &active_room_announcements,
-                        &relay_directory_tombstones.values().cloned().collect::<Vec<_>>(),
-                        unix_time(),
-                    ).records)
-                    .unwrap_or_default();
-                if *relay_directory_records_tx.borrow() != relay_records {
-                    let _ = relay_directory_records_tx.send(relay_records);
+                let snapshot = active_room_id.as_deref().map(|room|
+                    directory_cache.get(room, &active_room_announcements, &relay_directory_tombstones, unix_time()));
+                let token = snapshot.map(|s| (&s.room_id, &s.snapshot_id, s.total_records));
+                if displayed_snapshot.as_ref().map(|(r, id, count)| (r, id, *count)) != token {
+                    displayed_snapshot = token.map(|(r, id, count)| (r.clone(), id.clone(), count));
+                    relay_directory_records_tx.send_replace(snapshot
+                        .filter(|s| s.total_records <= relay_directory::MAX_DIRECTORY_RECORDS)
+                        .map(|s| s.records.clone()).unwrap_or_default());
                 }
                 refresh_connection_watch_state(
                     swarm.connected_peers().cloned(),
@@ -6039,8 +6112,58 @@ async fn run_node(
                 publish_pending_providers(&mut swarm, &mut pending_providers, &mut pending_provider_queries, &mut provider_publications, provider_topology_generation);
                 fallback_attempted = true;
             }
-            command = commands.recv() => {
-                let Some(command) = command else { break; };
+            Some(joined) = finalizations.join_next(), if !finalizations.is_empty() => {
+                let (offer, providers, result): (FileOffer, Vec<libp2p::PeerId>, Result<PathBuf>) =
+                    joined.context("download finalization task stopped unexpectedly")?;
+                finalizing.remove(&offer.transfer_id);
+                let phase = match result {
+                    Ok(path) => {
+                        for peer in providers {
+                            if peer_is_allowed_in_active_overlay(&peer, matrix.is_some(), &active_room_peer_ids, &peer_directory)
+                                && offer.origin_room_id.as_ref().is_none_or(|room| Some(room) == active_room_id.as_ref()) {
+                                swarm.behaviour_mut().recipient_progress.send_request(&peer, RecipientProgressRequest {
+                                    transfer_id: offer.transfer_id.clone(), filename: offer.filename.clone(),
+                                    completed_bytes: offer.total_bytes, total_bytes: offer.total_bytes, complete: true,
+                                });
+                            }
+                        }
+                        match pending_download_seeds.enqueue_and_schedule(offer.clone(), &provided_files, &downloads_dir,
+                            &data_dir, command_sender.clone(), download_updates.clone()).await {
+                            Ok(()) => {
+                                completed_transfer_ids.insert(offer.transfer_id.clone());
+                                if let Err(error) = save_completed_transfer_ids(&completed_transfer_ids_path, &completed_transfer_ids).await {
+                                    warn!(%error, "could not persist completed transfer receipt");
+                                }
+                            }
+                            Err(error) => { warn!(%error, "could not queue verified download for seeding"); }
+                        }
+                        let _ = download_updates.send(format!("Downloaded {} to {}", offer.filename, path.display()));
+                        transfer::TransferPhase::Complete
+                    }
+                    Err(error) => {
+                        let _ = download_updates.send(format!("Download of {} failed verification/save: {error:#}", offer.filename));
+                        transfer::TransferPhase::Failed
+                    }
+                };
+                let _ = transfer_updates.send(transfer::TransferProgress {
+                    transfer_id: offer.transfer_id, origin_room_id: offer.origin_room_id, filename: offer.filename,
+                    direction: transfer::TransferDirection::Incoming, phase, completed_bytes: offer.total_bytes,
+                    total_bytes: offer.total_bytes, provider_count: None, sha256: Some(offer.sha256),
+                });
+            }
+            command = async {
+                if let Some(task) = &mut catalog_write {
+                    // Keep polling the swarm while committing. Process catalog completions
+                    // before the next command, including shutdown and conflicting updates.
+                    let (catalog, command) = task.await.context("provider catalog writer stopped")?;
+                    idle_catalog = Some(catalog);
+                    catalog_write = None;
+                    Ok::<_, anyhow::Error>(Some(command))
+                } else {
+                    Ok(commands.recv().await)
+                }
+            } => {
+                let Some(command) = command? else { break; };
                 let command = match command {
                     Command::DispatchDownloadRetry { transfer_id, due } => {
                         let Some(retry) = retry_context.take_dispatched_retry(&transfer_id, due) else {
@@ -6052,7 +6175,14 @@ async fn run_node(
                 };
                 match command {
                     Command::DispatchDownloadRetry { .. } => unreachable!("retry dispatch normalized above"),
-                    Command::ProvideFile { offer, path, download_path, completed } => {
+                    Command::ProvideFile { offer, path, download_path, ciphertext_sha256, completed } => {
+                        let mut catalog = idle_catalog.take().context("missing idle provider catalog")?;
+                        catalog_write = Some(tokio::spawn(async move {
+                            let result = catalog.register_verified(offer.clone(), &path, ciphertext_sha256).await;
+                            (catalog, Command::ProviderRegistered { offer, path, download_path, result, completed })
+                        }));
+                    }
+                    Command::ProviderRegistered { offer, path, download_path, result, completed } => {
                         // Keep an independent path for cleanup if registration fails;
                         // the async registration path moves the owned path on success.
                         let cleanup_path = path.clone();
@@ -6061,15 +6191,7 @@ async fn run_node(
                             let protocol_version = offer.protocol_version;
                             let provider = (digest.clone(), protocol_version);
                             let transfer_id = offer.transfer_id.clone();
-                            if let Some(plaintext_path) = download_path.as_deref() {
-                                crate::download_store::verify_installed_file(
-                                    plaintext_path,
-                                    offer.total_bytes,
-                                    &offer.sha256,
-                                ).await.context("refusing to mark a missing or modified plaintext download as a local seed")?;
-                            }
-                            provider_catalog.register(offer.clone(), &path).await
-                                .context("could not persist encrypted P2P provider snapshot")?;
+                            result.context("could not persist encrypted P2P provider snapshot")?;
                             provided_files.insert(transfer_id, SharedFile { offer, path, download_path });
                             inventory_push_revision = inventory_push_revision.saturating_add(1);
                             let _ = seeded_files_tx.send(
@@ -6116,9 +6238,16 @@ async fn run_node(
                         let _ = completed.send(result);
                     }
                     Command::StopSeeding { transfer_id, completed } => {
+                        let mut catalog = idle_catalog.take().context("missing idle provider catalog")?;
+                        catalog_write = Some(tokio::spawn(async move {
+                            let result = catalog.unregister(&transfer_id).await;
+                            (catalog, Command::ProviderUnregistered { transfer_id, result, completed })
+                        }));
+                    }
+                    Command::ProviderUnregistered { transfer_id, result, completed } => {
                         let result: Result<bool> = async {
                             let Some((offer, snapshot_path)) =
-                                provider_catalog.unregister(&transfer_id).await?
+                                result?
                             else {
                                 return Ok(false);
                             };
@@ -7166,6 +7295,7 @@ async fn run_node(
                         let _ = completed.send(result);
                     }
                     Command::DownloadOffer { mut offer, attempt, manual } => {
+                        if finalizing.contains(&offer.transfer_id) { continue; }
                         // A delayed rediscovery from a manual download is still an
                         // internal retry, not a fresh user action. A competing
                         // provider lookup can already have restarted this transfer.
@@ -7407,7 +7537,7 @@ async fn run_node(
                             room_seed_providers_by_transfer.remove(&offer.transfer_id);
                             continue;
                         }
-                        if active_download_slots_used(&downloads, &pending_offer_queries, &pending_room_offers)
+                        if finalizing.len() + active_download_slots_used(&downloads, &pending_offer_queries, &pending_room_offers)
                             >= active_p2p_download_limit()
                         {
                             if queue_download_offer(
@@ -7490,83 +7620,10 @@ async fn run_node(
                         // fresh provider response.
                         if matches!(offer.protocol_version, 3 | 4) {
                             match resume_store::prepare(&downloads_dir, &offer).await {
-                                Ok(mut files) if files.received_chunks.iter().all(|received| *received) => {
-                                    match resume_store::finalize(&downloads_dir, &offer, &mut files).await {
-                                        Ok(path) => {
-                                            if let Err(error) = pending_download_seeds.enqueue_and_schedule(
-                                                offer.clone(),
-                                                &provided_files,
-                                                &downloads_dir,
-                                                &data_dir,
-                                                command_sender.clone(),
-                                                download_updates.clone(),
-                                            ).await {
-                                                warn!(%error, transfer_id = %offer.transfer_id, "could not persist finalized download for automatic seeding");
-                                                let _ = download_updates.send(format!(
-                                                    "Download {} is verified, but automatic seeding could not be queued; its room offer will be replayed for recovery.",
-                                                    offer.filename
-                                                ));
-                                                let _ = transfer_updates.send(transfer::TransferProgress {
-                                                    transfer_id: offer.transfer_id.clone(),
-                                                    origin_room_id: offer.origin_room_id.clone(),
-                                                    filename: offer.filename.clone(),
-                                                    direction: transfer::TransferDirection::Incoming,
-                                                    phase: transfer::TransferPhase::Complete,
-                                                    completed_bytes: offer.total_bytes,
-                                                    total_bytes: offer.total_bytes,
-                                                    provider_count: None,
-                                                    sha256: Some(offer.sha256.clone()),
-                                                });
-                                                continue;
-                                            }
-                                            completed_transfer_ids.insert(offer.transfer_id.clone());
-                                            if let Err(error) = save_completed_transfer_ids(
-                                                &completed_transfer_ids_path,
-                                                &completed_transfer_ids,
-                                            ).await {
-                                                warn!(%error, transfer_id = %offer.transfer_id, "finalized replayed download but could not persist completion receipt");
-                                            }
-                                            let _ = download_updates.send(format!("Finalized resumed download {} to {}", offer.filename, path.display()));
-                                            let _ = transfer_updates.send(transfer::TransferProgress {
-                                                transfer_id: offer.transfer_id.clone(),
-                                                origin_room_id: None,
-                                                filename: offer.filename.clone(),
-                                                direction: transfer::TransferDirection::Incoming,
-                                                phase: transfer::TransferPhase::Complete,
-                                                completed_bytes: offer.total_bytes,
-                                                total_bytes: offer.total_bytes,
-                                                provider_count: None,
-                                                sha256: None,
-                                            });
-                                            
-                                            continue;
-                                        }
-                                        Err(error) => {
-                                            warn!(%error, transfer_id = %offer.transfer_id, "fully marked P2P partial could not be finalized");
-                                            // A storage/install error does not make the already-authenticated
-                                            // chunks missing. Do not launch a provider query with an all-true
-                                            // bitmap (which has no chunks to schedule); expose a terminal
-                                            // failure so the user can retry after fixing the local issue.
-                                            if files.received_chunks.iter().all(|received| *received) {
-                                                let _ = download_updates.send(format!(
-                                                    "Could not finish saving {}: {error:#}. Retry the download after resolving the Downloads storage issue.",
-                                                    offer.filename
-                                                ));
-                                                let _ = transfer_updates.send(transfer::TransferProgress {
-                                                    transfer_id: offer.transfer_id.clone(),
-                                                    origin_room_id: offer.origin_room_id.clone(),
-                                                    filename: offer.filename.clone(),
-                                                    direction: transfer::TransferDirection::Incoming,
-                                                    phase: transfer::TransferPhase::Failed,
-                                                    completed_bytes: offer.total_bytes,
-                                                    total_bytes: offer.total_bytes,
-                                                    provider_count: None,
-                                                    sha256: Some(offer.sha256.clone()),
-                                                });
-                                                continue;
-                                            }
-                                        },
-                                    }
+                                Ok(files) if files.received_chunks.iter().all(|received| *received) => {
+                                    finalizing.insert(offer.transfer_id.clone());
+                                    finalizations.spawn(finish_download(downloads_dir.clone(), offer, Vec::new(), Some(files), None));
+                                    continue;
                                 }
                                 Ok(_) => {}
                                 Err(error) => warn!(%error, transfer_id = %offer.transfer_id, "could not inspect existing P2P resume state; starting a fresh receive state"),
@@ -8001,7 +8058,7 @@ async fn run_node(
                                 let _ = active_room_id_tx.send(Some(room_id.clone()));
                                 active_room_peer_ids.clear();
                                 active_room_peer_owners = next_peer_owners;
-                                active_room_announcements = next_peer_announcements;
+                                *active_room_announcements = next_peer_announcements;
                                 for announcement in active_room_announcements.values() {
                                     let id = announcement.peer_id.clone();
                                     if relay_directory_tombstones.get(&id).is_some_and(|tombstone| {
@@ -10494,14 +10551,15 @@ async fn run_node(
                                         progress_key,
                                         (request.completed_bytes, request.complete),
                                     );
-                                    let _ = remote_recipient_updates.send(RemoteRecipientProgress {
+                                    let update = RemoteRecipientProgress {
                                         transfer_id: request.transfer_id.clone(),
                                         filename: request.filename.clone(),
                                         recipient_peer_id: peer.to_string(),
                                         completed_bytes: request.completed_bytes,
                                         total_bytes: request.total_bytes,
                                         complete: request.complete,
-                                    });
+                                    };
+                                    record_remote_recipient(&remote_recipient_updates, update);
                                 }
                                 let _ = swarm.behaviour_mut().recipient_progress.send_response(
                                     channel,
@@ -10525,15 +10583,9 @@ async fn run_node(
                                     &peer_directory,
                                     matrix.is_none(),
                                 );
-                                let snapshot = active_room_id.as_deref().map(|room_id| {
-                                    relay_directory::snapshot_for_room_with_tombstones(
-                                        room_id,
-                                        &active_room_announcements,
-                                        &relay_directory_tombstones.values().cloned().collect::<Vec<_>>(),
-                                        unix_time(),
-                                    )
-                                });
-                                let response = relay_directory::handle_http_request(
+                                let snapshot = active_room_id.as_deref().filter(|_| authorized).map(|room|
+                                    directory_cache.get(room, &active_room_announcements, &relay_directory_tombstones, unix_time()));
+                                let response = relay_directory::handle_cached_request(
                                     &request,
                                     authorized,
                                     snapshot,
@@ -11353,94 +11405,13 @@ async fn run_node(
                                                     });
                                                 }
                                                 if complete {
-                                                    if let Some(mut finished) = downloads.remove(&pending.transfer_id) {
+                                                    if let Some(finished) = downloads.remove(&pending.transfer_id) {
                                                         provider_peers_tx.send_modify(|snapshot| {
                                                             remove_provider_transfer_from_snapshot(snapshot, &pending.transfer_id);
                                                         });
-                                                        for provider in &finished.providers {
-                                                            let _ = swarm.behaviour_mut().recipient_progress.send_request(
-                                                                provider,
-                                                                RecipientProgressRequest {
-                                                                    transfer_id: finished.offer.transfer_id.clone(),
-                                                                    filename: finished.offer.filename.clone(),
-                                                                    completed_bytes: finished.offer.total_bytes,
-                                                                    total_bytes: finished.offer.total_bytes,
-                                                                    complete: true,
-                                                                },
-                                                            );
-                                                        }
-                                                        let result = if matches!(finished.offer.protocol_version, 3 | 4) {
-                                                            match finished.resume_files.as_mut() {
-                                                                Some(files) => resume_store::finalize(&downloads_dir, &finished.offer, files).await,
-                                                                None => Err(anyhow::anyhow!("streaming download has no resume metadata")),
-                                                            }
-                                                        } else {
-                                                            match finished.ciphertext {
-                                                                Some(ciphertext) => transfer::save_verified_offer(&downloads_dir, &finished.offer, ciphertext).await,
-                                                                None => Err(anyhow::anyhow!("completed v2 download has no ciphertext buffer")),
-                                                            }
-                                                        };
-                                                        match result {
-                                                            Ok(path) => {
-                                                                if let Err(error) = pending_download_seeds.enqueue_and_schedule(
-                                                                    finished.offer.clone(),
-                                                                    &provided_files,
-                                                                    &downloads_dir,
-                                                                    &data_dir,
-                                                                    command_sender.clone(),
-                                                                    download_updates.clone(),
-                                                                ).await {
-                                                                    warn!(%error, transfer_id = %finished.offer.transfer_id, "could not persist completed download for automatic seeding");
-                                                                    let _ = download_updates.send(format!(
-                                                                        "Download {} is verified, but automatic seeding could not be queued; its room offer will be replayed for recovery.",
-                                                                        finished.offer.filename
-                                                                    ));
-                                                                    let _ = transfer_updates.send(transfer::TransferProgress {
-                                                                        transfer_id: finished.offer.transfer_id.clone(),
-                                                                        origin_room_id: finished.offer.origin_room_id.clone(),
-                                                                        filename: finished.offer.filename.clone(),
-                                                                        direction: transfer::TransferDirection::Incoming,
-                                                                        phase: transfer::TransferPhase::Complete,
-                                                                        completed_bytes: finished.offer.total_bytes,
-                                                                        total_bytes: finished.offer.total_bytes,
-                                                                        provider_count: None,
-                                                                        sha256: Some(finished.offer.sha256.clone()),
-                                                                    });
-                                                                    continue;
-                                                                }
-                                                                completed_transfer_ids.insert(finished.offer.transfer_id.clone());
-                                                                if let Err(error) = save_completed_transfer_ids(&completed_transfer_ids_path, &completed_transfer_ids).await {
-                                                                    warn!(%error, transfer_id = %finished.offer.transfer_id, "download succeeded but completed-transfer journal could not be saved; the offer may replay after restart");
-                                                                }
-                                                                let _ = download_updates.send(format!("Downloaded {} from {} to {}", finished.offer.filename, pending.provider, path.display()));
-                                                                let _ = transfer_updates.send(transfer::TransferProgress {
-                                                                    transfer_id: finished.offer.transfer_id.clone(),
-                                                                    origin_room_id: None,
-                                                                    filename: finished.offer.filename.clone(),
-                                                                    direction: transfer::TransferDirection::Incoming,
-                                                                    phase: transfer::TransferPhase::Complete,
-                                                                    completed_bytes: finished.offer.total_bytes,
-                                                                    total_bytes: finished.offer.total_bytes,
-                                                                    provider_count: None,
-                                                                    sha256: None,
-                                                                });
-                                                                
-                                                            }
-                                                            Err(error) => {
-                                                                let _ = download_updates.send(format!("Download of {} failed verification/save: {error:#}", finished.offer.filename));
-                                                                let _ = transfer_updates.send(transfer::TransferProgress {
-                                                                    transfer_id: finished.offer.transfer_id.clone(),
-                                                                    origin_room_id: None,
-                                                                    filename: finished.offer.filename.clone(),
-                                                                    direction: transfer::TransferDirection::Incoming,
-                                                                    phase: transfer::TransferPhase::Failed,
-                                                                    completed_bytes: completed_plaintext_bytes(&finished.offer, &finished.received_chunks),
-                                                                    total_bytes: finished.offer.total_bytes,
-                                                                    provider_count: None,
-                                                                    sha256: None,
-                                                                });
-                                                            }
-                                                        }
+                                                        finalizing.insert(finished.offer.transfer_id.clone());
+                                                        finalizations.spawn(finish_download(downloads_dir.clone(), finished.offer,
+                                                            finished.providers, finished.resume_files, finished.ciphertext));
                                                     }
                                                 } else if let Some(state) = downloads.get_mut(&pending.transfer_id) {
                                                     start_next_batch(&mut swarm, state, &mut pending_requests);
@@ -12830,24 +12801,10 @@ impl PendingDownloadSeeds {
                 journal_changed = true;
                 continue;
             }
-            match crate::download_store::find_verified_existing_file(downloads_dir, &offer.filename, offer.total_bytes, &offer.sha256).await {
-                Ok(Some(path)) => {
-                    self.active.insert(transfer_id.clone());
-                    self.attempted.insert(transfer_id);
-                    spawn_completed_download_seeding(command_sender.clone(), data_dir.to_path_buf(), offer, path, download_updates.clone());
-                }
-                Ok(None) => {
-                    warn!(%transfer_id, filename = %offer.filename, "dropping pending seed because the exact verified download is no longer installed");
-                    self.entries.remove(&transfer_id);
-                    self.attempted.remove(&transfer_id);
-                    journal_changed = true;
-                }
-                Err(error) => {
-                    self.queue.push_front(transfer_id);
-                    if journal_changed { self.persist().await.context("could not persist pruned pending seed journal")?; }
-                    return Err(error).context("could not locate a verified completed download for seeding");
-                }
-            }
+            self.active.insert(transfer_id.clone());
+            self.attempted.insert(transfer_id);
+            spawn_completed_download_seeding(command_sender.clone(), data_dir.to_path_buf(),
+                offer, downloads_dir.to_path_buf(), download_updates.clone());
         }
         if journal_changed { self.persist().await.context("could not persist pruned pending seed journal")?; }
         Ok(())
@@ -12860,11 +12817,22 @@ fn spawn_completed_download_seeding(
     command_sender: mpsc::Sender<Command>,
     data_dir: PathBuf,
     offer: FileOffer,
-    downloaded_path: PathBuf,
+    downloads_dir: PathBuf,
     download_updates: broadcast::Sender<String>,
 ) {
     tokio::spawn(async move {
         let transfer_id = offer.transfer_id.clone();
+        let downloaded_path = match crate::download_store::find_verified_existing_file(
+            &downloads_dir, &offer.filename, offer.total_bytes, &offer.sha256,
+        ).await {
+            Ok(Some(path)) => path,
+            lookup => {
+                let retire = matches!(lookup, Ok(None));
+                if let Err(error) = lookup { warn!(%error, %transfer_id, "cannot inspect seed source"); }
+                let _ = command_sender.send(Command::CompletedDownloadSeedingFinished { transfer_id, success: retire }).await;
+                return;
+            }
+        };
         let mut success = false;
         match transfer::create_downloaded_provider_snapshot(&data_dir, &offer, &downloaded_path).await {
             Err(error) => {
@@ -12872,41 +12840,22 @@ fn spawn_completed_download_seeding(
                 let _ = download_updates.send(format!("Downloaded {}, but this peer could not prepare a seed: {error:#}", offer.filename));
             }
             Ok(snapshot) => {
-                let (completed, result) = oneshot::channel();
                 let mut provider_offer = offer.clone();
                 if provider_offer.protocol_version == 4 {
                     // Provider catalogue entries and seed inventories need the
                     // public envelope list, not this recipient's unwrapped secrets.
                     provider_offer.capability_b64.clear();
                 }
-                match command_sender.send(Command::ProvideFile {
-                    offer: provider_offer,
-                    path: snapshot.clone(),
-                    download_path: Some(downloaded_path.clone()),
-                    completed,
-                }).await {
-                    Err(error) => {
-                        warn!(%error, transfer_id = %transfer_id, "DHT worker stopped before registering the completed download as a provider");
-                        if let Err(cleanup_error) = tokio::fs::remove_file(&snapshot).await && cleanup_error.kind() != ErrorKind::NotFound {
-                            warn!(%cleanup_error, path = %snapshot.display(), "could not remove unregistered completed-download snapshot");
-                        }
+                match register_verified_snapshot(&command_sender, provider_offer, snapshot.clone(), Some(downloaded_path.clone())).await {
+                    Ok(()) => {
+                        success = true;
+                        let _ = download_updates.send(format!("Now seeding {} as a P2P provider", offer.filename));
                     }
-                    Ok(()) => match result.await {
-                        Ok(Ok(())) => {
-                            success = true;
-                            info!(transfer_id = %transfer_id, filename = %offer.filename, "completed P2P download is now a local provider");
-                            let _ = download_updates.send(format!(
-                                "Now seeding {} as a P2P provider; verified plaintext remains at {}.",
-                                offer.filename,
-                                downloaded_path.display()
-                            ));
-                        }
-                        Ok(Err(error)) => {
-                            warn!(%error, transfer_id = %transfer_id, filename = %offer.filename, "could not register completed P2P download as a provider");
-                            let _ = download_updates.send(format!("Downloaded {}, but provider registration failed: {error:#}", offer.filename));
-                        }
-                        Err(error) => warn!(%error, transfer_id = %offer.transfer_id, filename = %offer.filename, "provider registration ended before confirming completed-download seeding"),
-                    },
+                    Err(error) => {
+                        let _ = tokio::fs::remove_file(snapshot).await;
+                        warn!(%error, %transfer_id, "completed download seed registration failed");
+                        let _ = download_updates.send(format!("Downloaded {}, but seed registration failed: {error:#}", offer.filename));
+                    }
                 }
             }
         }
@@ -13997,13 +13946,6 @@ fn provider_key(digest: &str, protocol_version: u8) -> kad::RecordKey {
     kad::RecordKey::new(&key)
 }
 
-
-#[cfg(test)]
-static TEST_ASSUME_PUBLIC_NETWORK: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-#[cfg(test)]
-static TEST_SKIP_EXTERNAL_IP_LOOKUP: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(test)]
 mod tests {
@@ -16624,9 +16566,27 @@ mod tests {
         data_dir: PathBuf,
         downloads_dir: PathBuf,
     ) -> Result<DhtHandle> {
-        TEST_ASSUME_PUBLIC_NETWORK.store(true, std::sync::atomic::Ordering::Relaxed);
-        TEST_SKIP_EXTERNAL_IP_LOOKUP.store(true, std::sync::atomic::Ordering::Relaxed);
-        start_worker(listen_port, None, data_dir, downloads_dir, false, false, false, None).await
+        start_worker(listen_port, None, data_dir, downloads_dir, false, false, WorkerNetwork::LoopbackTest, None).await
+    }
+
+    #[tokio::test]
+    async fn rejected_room_publication_rolls_back_seed_and_catalog() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let port = available_test_port();
+        let worker = start_offline_test_worker(port, dir.path().into(), dir.path().join("Downloads")).await?;
+        wait_for_test_listener(&worker, port).await?;
+        let source = dir.path().join("shared-files").join("rejected.enc");
+        tokio::fs::write(&source, [1; 21]).await?;
+        let offer = seed_offer("publish-rejected", &"a".repeat(64));
+        let result = transfer::publish_provider_snapshot(&worker, offer, &source, async {
+            bail!("room rejected manifest")
+        }).await;
+        assert!(result.unwrap_err().to_string().contains("room rejected manifest"));
+        assert!(worker.seeded_files().is_empty());
+        assert!(!source.exists());
+        worker.shutdown().await?;
+        assert!(ProviderCatalog::load(dir.path()).await?.restore().await.is_empty());
+        Ok(())
     }
 
     fn available_test_port() -> u16 {
@@ -16659,18 +16619,22 @@ mod tests {
         directory.save().await
     }
 
-    async fn wait_for_test_listener(port: u16) -> Result<()> {
+    async fn wait_for_test_listener(worker: &DhtHandle, port: u16) -> Result<()> {
+        let errors = worker.subscribe_errors();
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
+                if let Some(error) = errors.borrow().clone() {
+                    bail!("worker exited before listening on {port}: {error}");
+                }
                 if let Ok(stream) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
                     drop(stream);
-                    return;
+                    return Ok(());
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
         .await
-        .with_context(|| format!("production DHT TCP listener on port {port} did not become ready"))
+        .with_context(|| format!("production DHT TCP listener on port {port} did not become ready"))?
     }
 
     async fn wait_for_test_peer(handle: &DhtHandle, peer_id: &str) -> Result<()> {
@@ -16767,8 +16731,8 @@ mod tests {
         };
 
         let test_result: Result<()> = async {
-            wait_for_test_listener(provider_port).await?;
-            wait_for_test_listener(receiver_port).await?;
+            wait_for_test_listener(&provider, provider_port).await?;
+            wait_for_test_listener(&receiver, receiver_port).await?;
             wait_for_test_peer(&provider, &receiver_id.to_string()).await?;
             wait_for_test_peer(&receiver, &provider_id.to_string()).await?;
 
@@ -16913,8 +16877,8 @@ mod tests {
         // start_worker returns the command handle before its spawned swarm has
         // finished binding. Wait for both TCP listeners before asking either
         // worker to dial, avoiding a startup-order race in this integration test.
-        wait_for_test_listener(provider_port).await?;
-        wait_for_test_listener(receiver_port).await?;
+        wait_for_test_listener(&provider, provider_port).await?;
+        wait_for_test_listener(&receiver, receiver_port).await?;
 
         let provider_id = load_or_create_identity(&provider_data).await?.public().to_peer_id();
         let receiver_id = load_or_create_identity(&receiver_data).await?.public().to_peer_id();
@@ -16936,18 +16900,11 @@ mod tests {
         // over the dedicated libp2p protocol, including the terminal update.
         let reported_progress = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                match recipient_progress.recv().await {
-                    Ok(update)
-                        if update.transfer_id == offer.transfer_id
-                            && update.recipient_peer_id == receiver_id.to_string()
-                            && update.complete =>
-                    {
-                        break Ok(update);
-                    }
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => {
-                        bail!("recipient progress stream closed before completion");
-                    }
+                recipient_progress.changed().await.context("recipient progress closed")?;
+                if let Some(update) = recipient_progress.borrow_and_update().iter()
+                    .find(|u| u.transfer_id == offer.transfer_id
+                        && u.recipient_peer_id == receiver_id.to_string() && u.complete).cloned() {
+                    break Ok::<_, anyhow::Error>(update);
                 }
             }
         })
@@ -16971,7 +16928,7 @@ mod tests {
             receiver_data.clone(),
             receiver_downloads.clone(),
         ).await?;
-        wait_for_test_listener(receiver_port).await?;
+        wait_for_test_listener(&receiver, receiver_port).await?;
         assert!(receiver.seeded_files().iter().any(|file| file.transfer_id == offer.transfer_id));
 
         let third_port = available_test_port();
@@ -16980,7 +16937,7 @@ mod tests {
             third_data.clone(),
             third_downloads.clone(),
         ).await?;
-        wait_for_test_listener(third_port).await?;
+        wait_for_test_listener(&third, third_port).await?;
         let third_id = load_or_create_identity(&third_data).await?.public().to_peer_id();
         let restarted_receiver_id = load_or_create_identity(&receiver_data).await?.public().to_peer_id();
         let restarted_receiver_address = format!(

@@ -468,46 +468,22 @@ pub fn set_relay_only_mode(enabled: bool) -> Result<()> {
     let path = config_path()?;
     let source = fs::read_to_string(&path)
         .with_context(|| format!("could not read configuration at {}", path.display()))?;
-    let updated = upsert_relay_only_mode(&source, enabled);
-    let mut file = OpenOptions::new().write(true).truncate(true).open(&path)
-        .with_context(|| format!("could not open configuration at {} for updating", path.display()))?;
-    file.write_all(updated.as_bytes())
-        .and_then(|()| file.sync_all())
+    let updated = upsert_relay_only_mode(&source, enabled)?;
+    let permissions = fs::metadata(&path)?.permissions();
+    crate::atomic_file::replace(&path, updated.as_bytes(), Some(permissions))
         .with_context(|| format!("could not persist relay.only_mode in {}", path.display()))?;
     RELAY_ONLY_MODE.store(enabled, Ordering::Release);
     Ok(())
 }
 
-fn upsert_relay_only_mode(source: &str, enabled: bool) -> String {
-    let mut lines = source.lines().map(str::to_owned).collect::<Vec<_>>();
-    let value = format!("only_mode = {enabled}");
-    if let Some(section_start) = lines.iter().position(|line| line.trim() == "[relay]") {
-        let section_end = lines.iter().enumerate().skip(section_start + 1)
-            .find_map(|(index, line)| {
-                let trimmed = line.trim();
-                (trimmed.starts_with('[') && trimmed.ends_with(']')).then_some(index)
-            })
-            .unwrap_or(lines.len());
-        if let Some(existing) = (section_start + 1..section_end).find(|index| {
-            lines[*index].trim_start().strip_prefix("only_mode")
-                .is_some_and(|rest| rest.trim_start().starts_with('='))
-        }) {
-            lines[existing] = value;
-        } else {
-            lines.insert(section_start + 1, value);
-        }
-    } else {
-        if !lines.is_empty() && !lines.last().is_some_and(|line| line.is_empty()) {
-            lines.push(String::new());
-        }
-        lines.push("[relay]".to_owned());
-        lines.push(value);
-    }
-    let mut updated = lines.join("\n");
-    if source.ends_with('\n') {
-        updated.push('\n');
-    }
-    updated
+fn upsert_relay_only_mode(source: &str, enabled: bool) -> Result<String> {
+    let mut document: toml_edit::DocumentMut = source.parse()?;
+    let relay = document.entry("relay").or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
+        .as_table_like_mut().context("relay configuration must be a table")?;
+    relay.insert("only_mode", toml_edit::value(enabled));
+    let updated = document.to_string();
+    toml::from_str::<AppConfig>(&updated)?.validate()?;
+    Ok(updated)
 }
 
 /// Get the process configuration. Unit tests and the process-test worker use
@@ -568,11 +544,11 @@ mod tests {
 
     #[test]
     fn relay_only_config_update_preserves_other_settings_and_inserts_missing_key() {
-        let original = "[logging]\nfilter = \"debug\"\n\n[relay]\nserver_enabled = false\n[network]\nlisten_port = 4001\n";
-        let enabled = upsert_relay_only_mode(original, true);
-        assert!(enabled.contains("[relay]\nonly_mode = true\nserver_enabled = false"));
+        let original = "[logging]\nfilter = \"debug\"\n\n[relay] # routing\nserver_enabled = false\n[network]\nlisten_port = 4001\n";
+        let enabled = upsert_relay_only_mode(original, true).unwrap();
+        assert!(toml::from_str::<AppConfig>(&enabled).unwrap().relay.only_mode);
         assert!(enabled.contains("[network]\nlisten_port = 4001"));
-        let disabled = upsert_relay_only_mode(&enabled, false);
+        let disabled = upsert_relay_only_mode(&enabled, false).unwrap();
         assert_eq!(disabled.matches("only_mode = false").count(), 1);
         assert!(!disabled.contains("only_mode = true"));
         assert!(disabled.contains("filter = \"debug\""));
@@ -580,7 +556,7 @@ mod tests {
 
     #[test]
     fn relay_only_config_update_appends_missing_relay_section() {
-        let updated = upsert_relay_only_mode("[network]\nlisten_port = 4001\n", true);
+        let updated = upsert_relay_only_mode("[network]\nlisten_port = 4001\n", true).unwrap();
         assert!(updated.ends_with("[relay]\nonly_mode = true\n"));
     }
 

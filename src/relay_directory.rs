@@ -237,6 +237,48 @@ pub fn snapshot_for_room(
     snapshot_for_room_with_tombstones(room_id, announcements, &[], now)
 }
 
+/// Every mutation invalidates dependent views, including updates through borrowed maps.
+pub struct VersionedMap<K, V> {
+    map: HashMap<K, V>,
+    generation: u64,
+}
+impl<K,V> From<HashMap<K,V>> for VersionedMap<K,V> {
+    fn from(map: HashMap<K,V>) -> Self { Self { map, generation: 0 } }
+}
+impl<K,V> std::ops::Deref for VersionedMap<K,V> {
+    type Target = HashMap<K,V>;
+    fn deref(&self) -> &Self::Target { &self.map }
+}
+impl<K,V> std::ops::DerefMut for VersionedMap<K,V> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.generation = self.generation.wrapping_add(1);
+        &mut self.map
+    }
+}
+
+#[derive(Default)]
+pub struct SnapshotCache {
+    snapshot: Option<RelayDirectorySnapshot>,
+    generations: (u64, u64),
+    expires_at: u64,
+}
+
+impl SnapshotCache {
+    pub fn get(&mut self, room: &str, announcements: &VersionedMap<PeerId, VerifiedAnnouncement>,
+        tombstones: &VersionedMap<String, RelayDirectoryTombstone>, now: u64) -> &RelayDirectorySnapshot {
+        let generations = (announcements.generation, tombstones.generation);
+        if self.generations != generations || now >= self.expires_at
+            || self.snapshot.as_ref().is_none_or(|s| s.room_id != room || now < s.generated_at) {
+            self.expires_at = announcements.values().map(|a| a.expires_at)
+                .chain(tombstones.values().map(|t| t.expires_at)).filter(|&t| t > now).min().unwrap_or(u64::MAX);
+            self.snapshot = Some(snapshot_for_room_with_tombstones(room, announcements,
+                &tombstones.values().cloned().collect::<Vec<_>>(), now));
+            self.generations = generations;
+        }
+        self.snapshot.as_ref().expect("directory cache initialized")
+    }
+}
+
 pub fn snapshot_for_room_with_tombstones(
     room_id: &str,
     announcements: &HashMap<PeerId, VerifiedAnnouncement>,
@@ -266,6 +308,7 @@ pub fn snapshot_for_room_with_tombstones(
         })
         .collect::<Vec<_>>();
     records.sort_by(|left, right| left.peer_id.cmp(&right.peer_id));
+    let total_records = records.len();
     records.truncate(MAX_DIRECTORY_RECORDS);
 
     let mut tombstones = tombstones.iter()
@@ -301,7 +344,7 @@ pub fn snapshot_for_room_with_tombstones(
         room_id: room_id.to_owned(),
         revision,
         generated_at: now,
-        total_records: records.len(),
+        total_records,
         total_tombstones: tombstones.len(),
         next_cursor: None,
         next_tombstone_cursor: None,
@@ -400,6 +443,7 @@ pub fn http_response(status: u16, body: &str) -> String {
         405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Content Too Large",
+        507 => "Insufficient Storage",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
@@ -439,31 +483,36 @@ fn query_usize(path: &str, key: &str) -> Option<usize> {
     })
 }
 
-fn page_snapshot(mut snapshot: RelayDirectorySnapshot, path: &str) -> RelayDirectorySnapshot {
+fn page_snapshot(snapshot: &RelayDirectorySnapshot, path: &str) -> RelayDirectorySnapshot {
     let record_start = query_usize(path, "cursor").unwrap_or(0).min(snapshot.records.len());
     let tombstone_start = query_usize(path, "tombstone_cursor").unwrap_or(0).min(snapshot.tombstones.len());
     let requested = query_usize(path, "limit").unwrap_or(MAX_DIRECTORY_PAGE_SIZE);
     let limit = requested.clamp(1, MAX_DIRECTORY_PAGE_SIZE);
     let record_end = record_start.saturating_add(limit).min(snapshot.records.len());
     let tombstone_end = tombstone_start.saturating_add(limit).min(snapshot.tombstones.len());
-    let all_records = std::mem::take(&mut snapshot.records);
-    let all_tombstones = std::mem::take(&mut snapshot.tombstones);
-    snapshot.total_records = all_records.len();
-    snapshot.total_tombstones = all_tombstones.len();
-    snapshot.next_cursor = (record_end < all_records.len()).then_some(record_end);
-    snapshot.next_tombstone_cursor = (tombstone_end < all_tombstones.len()).then_some(tombstone_end);
-    snapshot.records = all_records[record_start..record_end].to_vec();
-    snapshot.tombstones = all_tombstones[tombstone_start..tombstone_end].to_vec();
-    snapshot
+    RelayDirectorySnapshot {
+        api_version: snapshot.api_version, room_id: snapshot.room_id.clone(),
+        generated_at: snapshot.generated_at, revision: snapshot.revision, snapshot_id: snapshot.snapshot_id.clone(),
+        total_records: snapshot.total_records, total_tombstones: snapshot.total_tombstones,
+        next_cursor: (record_end < snapshot.records.len()).then_some(record_end),
+        next_tombstone_cursor: (tombstone_end < snapshot.tombstones.len()).then_some(tombstone_end),
+        records: snapshot.records[record_start..record_end].to_vec(),
+        tombstones: snapshot.tombstones[tombstone_start..tombstone_end].to_vec(),
+    }
 }
 
 /// Serve one REST request. The caller must perform authenticated selected-room
 /// membership and block-list checks before invoking this function.
+#[cfg(any(test, feature = "swarm-stress"))]
 pub fn handle_http_request(
     raw_request: &str,
     authorized_peer: bool,
     snapshot: Option<RelayDirectorySnapshot>,
 ) -> String {
+    handle_cached_request(raw_request, authorized_peer, snapshot.as_ref())
+}
+
+pub fn handle_cached_request(raw_request: &str, authorized_peer: bool, snapshot: Option<&RelayDirectorySnapshot>) -> String {
     if !authorized_peer {
         return error_response(403, "requesting peer is not authorized in the selected room");
     }
@@ -474,6 +523,9 @@ pub fn handle_http_request(
     let Some(snapshot) = snapshot else {
         return error_response(503, "no selected room is available for relay discovery");
     };
+    if snapshot.total_records > MAX_DIRECTORY_RECORDS {
+        return error_response(507, &format!("room has {} eligible relays; capacity is {MAX_DIRECTORY_RECORDS}", snapshot.total_records));
+    }
     if let Some(expected_snapshot) = query_string(&request.path, "snapshot_id")
         && expected_snapshot != snapshot.snapshot_id
     {
@@ -668,6 +720,17 @@ mod tests {
         assert!(parse_http_request(
             "GET /v1/relay-directory HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
         ).is_err());
+    }
+
+    #[test]
+    fn over_capacity_directory_cannot_report_a_partial_success() {
+        let mut snapshot = fixture_snapshot();
+        snapshot.total_records = MAX_DIRECTORY_RECORDS + 1;
+        let request = build_http_request("GET", "/v1/relays", "");
+        let raw = handle_cached_request(&request, true, Some(&snapshot));
+        let response = parse_http_response(&raw).unwrap();
+        assert_eq!(response.status, 507);
+        assert!(response.body.contains("16385"));
     }
 
     #[test]
@@ -910,11 +973,18 @@ mod tests {
         };
         let mut announcements = HashMap::new();
         announcements.insert(peer, eligible);
+        let mut announcements = VersionedMap::from(announcements);
+        let mut cache = SnapshotCache::default();
+        let withdrawn = VersionedMap::from(HashMap::new());
+        assert_eq!(cache.get(room_id, &announcements, &withdrawn, now).records.len(), 1);
+        assert_eq!(cache.get(room_id, &announcements, &withdrawn, now + 1).generated_at, now);
+        assert!(cache.get(room_id, &announcements, &withdrawn, now + 300).records.is_empty());
         let snapshot = snapshot_for_room(room_id, &announcements, now);
         assert_eq!(snapshot.records.len(), 1);
         assert_eq!(snapshot.records[0].signed_announcement, "signed-original");
 
+        assert_eq!(cache.get(room_id, &announcements, &withdrawn, now).records.len(), 1);
         announcements.values_mut().next().expect("announcement").signed_announcement.clear();
-        assert!(snapshot_for_room(room_id, &announcements, now).records.is_empty());
+        assert!(cache.get(room_id, &announcements, &withdrawn, now + 1).records.is_empty());
     }
 }

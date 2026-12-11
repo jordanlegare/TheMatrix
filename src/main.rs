@@ -2,6 +2,8 @@
 
 #[cfg(feature = "desktop")]
 mod app;
+mod atomic_file;
+mod matrix_fragments;
 mod config;
 mod crypto;
 mod download_store;

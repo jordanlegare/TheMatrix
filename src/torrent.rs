@@ -41,6 +41,7 @@ impl TorrentPhase {
 
 #[derive(Debug, Clone)]
 pub struct TorrentJob {
+    room_id: String,
     pub info_hash: String,
     pub name: String,
     pub completed_bytes: u64,
@@ -58,6 +59,7 @@ pub struct TorrentManager {
 struct TorrentManagerInner {
     output_dir: PathBuf,
     session: OnceCell<Arc<Session>>,
+    imports: tokio::sync::Mutex<()>,
     jobs: RwLock<HashMap<String, TorrentJob>>,
 }
 
@@ -67,6 +69,7 @@ impl TorrentManager {
             inner: Arc::new(TorrentManagerInner {
                 output_dir: downloads_dir.join("torrent-intake"),
                 session: OnceCell::new(),
+                imports: tokio::sync::Mutex::new(()),
                 jobs: RwLock::new(HashMap::new()),
             }),
         }
@@ -135,6 +138,18 @@ impl TorrentManager {
             bail!("torrent metainfo grew beyond the 16 MiB safety limit while being read");
         }
 
+        let info_hash = librqbit::torrent_from_bytes(&bytes)
+            .context("parse torrent metainfo")?.info_hash.as_string();
+        let _import = self.inner.imports.lock().await;
+        let previous = self.inner.jobs.read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner).get(&info_hash).cloned();
+        let shared_files = match previous {
+            Some(job) if job.phase == TorrentPhase::Failed && job.room_id == room_id => job.shared_files,
+            Some(job) if job.phase == TorrentPhase::Failed => 0,
+            Some(job) if job.room_id == room_id => return Ok(job),
+            Some(_) => bail!("this torrent already belongs to a different room intake job"),
+            None => 0,
+        };
         let session = self.session().await?;
         // Each imported torrent gets its own fresh output directory. This avoids
         // overwriting unrelated user files and gives the share step a bounded root.
@@ -149,16 +164,10 @@ impl TorrentManager {
         ).await.context("add .torrent to the BitTorrent download session")?
             .into_handle()
             .context("BitTorrent did not create a downloadable torrent handle")?;
-        handle.wait_until_initialized().await
-            .context("initialize torrent metadata and files")?;
-
-        let info_hash = handle.info_hash().as_string();
-        if let Some(existing) = self.inner.jobs.read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&info_hash)
-            .cloned()
-        {
-            return Ok(existing);
+        if let Err(error) = handle.wait_until_initialized().await {
+            session.delete(TorrentIdOrHash::Id(handle.id()), false).await
+                .context("detach uninitialized torrent")?;
+            return Err(error).context("initialize torrent metadata and files");
         }
 
         let name = handle.name()
@@ -167,12 +176,13 @@ impl TorrentManager {
             .unwrap_or_else(|| "Imported torrent".to_owned());
         let stats = handle.stats();
         let job = TorrentJob {
+            room_id: room_id.clone(),
             info_hash: info_hash.clone(),
             name: name.clone(),
             completed_bytes: stats.progress_bytes,
             total_bytes: stats.total_bytes,
             phase: TorrentPhase::Downloading,
-            shared_files: 0,
+            shared_files,
             error: None,
         };
         self.inner.jobs.write()
@@ -286,7 +296,12 @@ async fn run_torrent(
         }
     };
 
-    for path in &files {
+    // A retry of the same immutable metainfo in the same room resumes its
+    // sorted file list after the last confirmed room publication.
+    let shared_files = inner.jobs.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&info_hash).map_or(0, |job| job.shared_files);
+    for path in files.iter().skip(shared_files) {
         if controller.active_room_id().as_deref() != Some(room_id.as_str())
             || dht.active_room_id().as_deref() != Some(room_id.as_str())
         {

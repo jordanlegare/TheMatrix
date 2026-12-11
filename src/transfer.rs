@@ -71,11 +71,13 @@ impl Drop for TemporarySnapshotCleanup {
     }
 }
 
-async fn register_provider_snapshot(
+pub(crate) async fn publish_provider_snapshot(
     dht: &DhtHandle,
     offer: FileOffer,
     snapshot: &Path,
+    publish: impl std::future::Future<Output = Result<()>>,
 ) -> Result<()> {
+    let transfer_id = offer.transfer_id.clone();
     if let Err(error) = dht.advertise_file(offer, snapshot.to_path_buf()).await {
         // The worker normally removes failed registrations itself. This also
         // covers a worker that stopped before it received the command.
@@ -85,6 +87,11 @@ async fn register_provider_snapshot(
             warn!(%cleanup_error, path = %snapshot.display(), "could not remove unregistered provider snapshot");
         }
         return Err(error).context("could not register encrypted P2P provider snapshot");
+    }
+    if let Err(error) = publish.await {
+        dht.stop_seeding(transfer_id).await
+            .with_context(|| format!("publication failed ({error:#}); provider rollback failed"))?;
+        return Err(error);
     }
     Ok(())
 }
@@ -634,11 +641,13 @@ impl PacketReceiver {
         allowed_senders: Arc<std::sync::RwLock<HashMap<String, bool>>>,
         active_room: Arc<std::sync::RwLock<Option<matrix_sdk::ruma::OwnedRoomId>>>,
     ) {
+        let fragments = Arc::new(Mutex::new(crate::matrix_fragments::Assembler::default()));
         let receiver = self.clone();
         let own_user = client.user_id().map(ToString::to_string);
 
         client.add_event_handler(move |event: SyncRoomMessageEvent, room: matrix_sdk::room::Room| {
             let receiver = receiver.clone();
+            let fragments = fragments.clone();
             let allowed_senders = allowed_senders.clone();
             let active_room = active_room.clone();
             let own_user = own_user.clone();
@@ -662,7 +671,7 @@ impl PacketReceiver {
                     if !is_allowed {
                         return;
                     }
-                    let body = original.content.body().to_owned();
+                    let Ok(Some(body)) = fragments.lock().await.accept(room.room_id().as_str(), &sender, original.content.body()) else { return; };
                     if let Err(error) = receiver.accept_body_from_room(
                         &body,
                         Some(room.room_id().to_string()),
@@ -1623,7 +1632,6 @@ pub async fn send_file_p2p_v2(
         .context("could not atomically install encrypted P2P snapshot")?;
     cleanup.disarm();
 
-    register_provider_snapshot(dht, offer.clone(), &cache_path).await?;
 
     let manifest = WirePacket::Manifest {
         protocol_version: 2,
@@ -1638,7 +1646,7 @@ pub async fn send_file_p2p_v2(
         p2p: true,
         capability_b64: Some(offer.capability_b64.clone()),
     };
-    send_packet(&room, &manifest).await?;
+    publish_provider_snapshot(dht, offer.clone(), &cache_path, send_packet(&room, &manifest)).await?;
     let _ = updates.send(TransferProgress {
         transfer_id: offer.transfer_id.clone(),
         filename: offer.filename.clone(),
@@ -1824,7 +1832,6 @@ pub async fn send_file_p2p(
         .context("could not atomically install encrypted P2P snapshot")?;
     cleanup.disarm();
 
-    register_provider_snapshot(dht, offer.clone(), &cache_path).await?;
     let manifest = WirePacket::ManifestV4 {
         transfer_id: offer.transfer_id.clone(),
         filename: offer.filename.clone(),
@@ -1836,7 +1843,7 @@ pub async fn send_file_p2p(
         nonce_prefix_b64: offer.nonce_b64.clone(),
         recipient_envelopes,
     };
-    send_packet_v4(&room, &manifest).await?;
+    publish_provider_snapshot(dht, offer.clone(), &cache_path, send_packet_v4(&room, &manifest)).await?;
     let _ = updates.send(TransferProgress {
         transfer_id: offer.transfer_id.clone(), filename: offer.filename.clone(),
         direction: TransferDirection::Outgoing, phase: TransferPhase::Offered,
@@ -2178,7 +2185,7 @@ pub async fn send_p2p_v4_matrix_fallback(
     send_packet_v4(room, &WirePacket::MatrixFallbackV4Manifest { offer: offer.clone() }).await?;
     let mut input = tokio::fs::File::open(encrypted_snapshot).await
         .context("open encrypted v4 snapshot for Matrix recovery")?;
-    const MATRIX_V4_RECOVERY_CHUNK_BATCH: u32 = 16;
+    const MATRIX_V4_RECOVERY_CHUNK_BATCH: u32 = 1;
     let mut first_index = 0_u32;
     while first_index < offer.total_chunks {
         let end_index = first_index.saturating_add(MATRIX_V4_RECOVERY_CHUNK_BATCH).min(offer.total_chunks);
@@ -2217,9 +2224,10 @@ pub async fn send_p2p_v4_matrix_fallback(
 async fn send_packet_v4(room: &matrix_sdk::room::Room, packet: &WirePacket) -> Result<()> {
     let json = serde_json::to_string(packet)?;
     let body = format!("{V4_PACKET_PREFIX}{json}");
-    room.send(RoomMessageEventContent::text_plain(body))
-        .await
-        .context("could not send encrypted Matrix P2P v4 manifest")?;
+    for frame in crate::matrix_fragments::frames(body)? {
+        room.send(RoomMessageEventContent::text_plain(frame)).await
+            .context("could not publish encrypted Matrix v4 packet")?;
+    }
     Ok(())
 }
 
@@ -2633,7 +2641,7 @@ mod tests {
     }
 
     #[test]
-    fn maximum_recipient_envelope_manifest_stays_under_room_message_limit() {
+    fn maximum_recipient_manifest_round_trips_across_bounded_room_events() {
         let mut envelopes = Vec::with_capacity(pqc::MAX_RECIPIENT_ENVELOPES);
         for _ in 0..pqc::MAX_RECIPIENT_ENVELOPES {
             envelopes.push(pqc::RecipientKeyEnvelope {
@@ -2664,10 +2672,17 @@ mod tests {
             "{V4_PACKET_PREFIX}{}",
             serde_json::to_string(&packet).expect("serialize maximum-sized v4 manifest"),
         );
-        assert!(
-            body.len() <= 1024 * 1024,
-            "maximum recipient manifest must fit the bounded 1 MiB Matrix room message",
-        );
+        let frames = crate::matrix_fragments::frames(body.clone()).unwrap();
+        assert!(frames.len() > 1);
+        let mut assembler = crate::matrix_fragments::Assembler::default();
+        let mut rebuilt = None;
+        for frame in frames.iter().rev() {
+            assert!(frame.len() < 34 * 1024);
+            rebuilt = assembler.accept("room", "sender", frame).unwrap();
+        }
+        assert_eq!(rebuilt.as_deref(), Some(body.as_str()));
+        let offer = parse_p2p_offer(&rebuilt.unwrap()).unwrap();
+        assert_eq!(pqc::decode_recipient_envelopes(&offer.key_b64).unwrap().len(), pqc::MAX_RECIPIENT_ENVELOPES);
     }
 
     #[tokio::test]

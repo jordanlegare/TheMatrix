@@ -187,7 +187,7 @@ struct TuiApp {
     bootstrap_address_updates: Option<watch::Receiver<Option<String>>>,
     download_updates: Option<broadcast::Receiver<String>>,
     local_bootstrap_address: String,
-    remote_recipient_updates: Option<broadcast::Receiver<RemoteRecipientProgress>>,
+    remote_recipient_updates: Option<watch::Receiver<Vec<RemoteRecipientProgress>>>,
     remote_recipient_progress: Vec<RemoteRecipientProgress>,
     status: String,
     activity: Vec<String>,
@@ -1020,7 +1020,9 @@ impl TuiApp {
         }
         self.bootstrap_address_updates = Some(handle.subscribe_bootstrap_address());
         self.download_updates = Some(handle.subscribe_download_updates());
-        self.remote_recipient_updates = Some(handle.subscribe_remote_recipient_progress());
+        let mut recipient_updates = handle.subscribe_remote_recipient_progress();
+                    self.remote_recipient_progress = recipient_updates.borrow_and_update().clone();
+                    self.remote_recipient_updates = Some(recipient_updates);
         self.dht_transfer_updates = Some(handle.subscribe_transfer_updates());
         for (_, progress) in handle.transfer_status_snapshot() {
             self.upsert_transfer(progress);
@@ -1482,31 +1484,13 @@ impl TuiApp {
             }
         }
         for update in network_updates { self.set_status(update); }
-        let mut recipient_updates = Vec::new();
-        if let Some(receiver) = self.remote_recipient_updates.as_mut() {
-            loop {
-                match receiver.try_recv() {
-                    Ok(update) => recipient_updates.push(update),
-                    Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => break,
-                }
+        if let Some(receiver) = self.remote_recipient_updates.as_mut()
+                && receiver.has_changed().unwrap_or(false)
+            {
+                self.remote_recipient_progress = receiver.borrow_and_update().clone();
             }
-        }
-        for update in recipient_updates {
-            if let Some(existing) = self.remote_recipient_progress.iter_mut().find(|existing| {
-                existing.transfer_id == update.transfer_id && existing.recipient_peer_id == update.recipient_peer_id
-            }) {
-                *existing = update;
-            } else {
-                self.remote_recipient_progress.push(update);
-            }
-        }
-        if self.remote_recipient_progress.len() > 200 {
-            let excess = self.remote_recipient_progress.len() - 200;
-            self.remote_recipient_progress.drain(0..excess);
-        }
 
-        if let Some(error) = self.dht.as_ref().and_then(|dht| {
+            if let Some(error) = self.dht.as_ref().and_then(|dht| {
             let mut receiver = dht.subscribe_errors();
             (*receiver.borrow_and_update()).clone()
         }) && !self.dht_error_reported
