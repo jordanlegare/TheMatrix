@@ -463,6 +463,7 @@ pub struct StressResourceCounts {
 pub struct StressSeedInventoryPeerState {
     pub pending_request_cursors: Vec<u32>,
     pub outstanding_requests: Vec<String>,
+    pub cooldown_remaining_ms: Option<u128>,
     pub consecutive_stalls: u8,
     pub connection_ids: Vec<String>,
     pub refreshing: bool,
@@ -4389,37 +4390,48 @@ async fn run_node(
                 // with unrelated room members.
                 let now = Instant::now();
                 inventory_recent_serving.retain(|peer, last| active_room_peer_ids.contains(peer) && now.saturating_duration_since(*last) < SEED_INVENTORY_STALE_REQUEST_TIMEOUT);
+                // Recover the unfinished intent before releasing any stale wire charge.
+                // Room withdrawal and accepted newer pages invalidate the old dispatch clock.
+                pending_seed_inventory_requests.restore_refresh_intent(
+                    &mut refreshing_seed_inventory_peers, &last_seed_inventory_refresh,
+                    |peer| swarm.is_connected(peer) && peer_has_current_room_authorization(
+                        peer, &active_room_peer_ids, &peer_directory, matrix.is_none()),
+                );
+                pending_seed_inventory_requests.reap_finished_superseded(now, |peer, id| {
+                    swarm.behaviour().seed_inventory.is_pending_outbound(peer, id)
+                });
                 pending_seed_inventory_requests.cooldown.retain(|peer, _| active_room_peer_ids.contains(peer));
                 let ready = pending_seed_inventory_requests.cooldown.iter()
                     .filter_map(|(peer, until)| (*until <= now).then_some(*peer)).collect::<Vec<_>>();
                 for peer in ready {
-                    if swarm.is_connected(&peer) && pending_seed_inventory_requests.can_dispatch(peer, now)
-                        && peer_has_current_room_authorization(&peer, &active_room_peer_ids, &peer_directory, matrix.is_none()) {
-                        pending_seed_inventory_requests.cooldown.remove(&peer);
+                    if !swarm.is_connected(&peer)
+                        || !peer_has_current_room_authorization(&peer, &active_room_peer_ids, &peer_directory, matrix.is_none()) {
+                        continue;
+                    }
+                    pending_seed_inventory_requests.cooldown.remove(&peer);
+                    if inventory_stalls.get(&peer).is_some_and(|stalls| *stalls >= 3) {
+                        inventory_stalls.remove(&peer);
+                    }
+                    // Saturated wire slots still need watchdog service. A global
+                    // admission backlog alone is not evidence this peer stalled.
+                    if pending_seed_inventory_requests.has_full_peer_slots(peer) {
+                        refreshing_seed_inventory_peers.insert(peer);
+                    } else {
                         request_room_seed_inventory(&mut swarm, peer, &mut pending_seed_inventory_requests,
                             &mut refreshing_seed_inventory_peers, &mut last_seed_inventory_refresh, true);
                     }
                 }
                 pending_seed_inventory_requests.refresh_again.retain(|peer| active_room_peer_ids.contains(peer));
                 inventory_stalls.retain(|peer, _| active_room_peer_ids.contains(peer));
-                let stale_peers = refreshing_seed_inventory_peers.iter()
-                    .copied()
-                    .collect::<Vec<_>>();
+                let stale_peers: Vec<_> = refreshing_seed_inventory_peers.iter().copied().collect();
                 for peer_id in stale_peers {
-                    if !active_room_peer_ids.contains(&peer_id)
-                        || !swarm.is_connected(&peer_id)
+                    let delay = inventory_watchdog_delay(&peer_id, inventory_stalls.get(&peer_id).copied().unwrap_or(0));
+                    if !swarm.is_connected(&peer_id)
                         || !peer_has_current_room_authorization(&peer_id, &active_room_peer_ids, &peer_directory, matrix.is_none())
                     {
                         continue;
                     }
-                    if supersede_stale_room_seed_inventory_peer_requests(
-                        &peer_id,
-                        &mut pending_seed_inventory_requests.current,
-                        &mut refreshing_seed_inventory_peers,
-                        &last_seed_inventory_refresh,
-                        now,
-                        inventory_watchdog_delay(&peer_id, inventory_stalls.get(&peer_id).copied().unwrap_or(0)),
-                    ) {
+                    if pending_seed_inventory_requests.recovery_due(&peer_id, last_seed_inventory_refresh.get(&peer_id), now, delay) {
                         let stalls = inventory_stalls.entry(peer_id).or_default();
                         *stalls = stalls.saturating_add(1);
                         let transfer_active = downloads.values().any(|download| download.providers.contains(&peer_id))
@@ -4435,12 +4447,13 @@ async fn run_node(
                         // End the accelerated recovery burst even if reconnect repeatedly fails.
                         if *stalls >= 3 {
                             pending_seed_inventory_requests.cooldown.insert(peer_id, now + Duration::from_secs(60));
-                            *stalls = 0;
+                            // Keep the latest page eligible to complete throughout cooldown.
                             continue;
                         }
                         if inventory_should_reconnect(*stalls, transfer_active) {
                             pending_explicit_seed_inventory_refreshes.insert(peer_id);
                             if swarm.disconnect_peer_id(peer_id).is_ok() {
+                                last_seed_inventory_refresh.insert(peer_id, now);
                                 continue;
                             }
                             pending_explicit_seed_inventory_refreshes.remove(&peer_id);
@@ -4457,6 +4470,8 @@ async fn run_node(
                             stale_after_secs = SEED_INVENTORY_STALE_REQUEST_TIMEOUT.as_secs(),
                             "retrying a stalled room seed inventory exchange"
                         );
+                        clear_room_seed_inventory_peer_requests(&peer_id, &mut pending_seed_inventory_requests.current,
+                            &mut refreshing_seed_inventory_peers);
                         request_room_seed_inventory(
                             &mut swarm,
                             peer_id,
@@ -5371,7 +5386,10 @@ async fn run_node(
                             pending_request_cursors,
                             outstanding_requests: pending_seed_inventory_requests.outstanding.iter()
                                 .filter(|(_, (owner, _))| *owner == peer_id)
-                                .map(|(id, (_, start))| format!("{id:?} age_ms={}", start.elapsed().as_millis())).collect(),
+                                .map(|(id, (_, start))| format!("{id:?} age_ms={} current={} libp2p_pending={}", start.elapsed().as_millis(),
+                                    pending_seed_inventory_requests.current.contains_key(id), swarm.behaviour().seed_inventory.is_pending_outbound(&peer_id, id))).collect(),
+                            cooldown_remaining_ms: pending_seed_inventory_requests.cooldown.get(&peer_id)
+                                .map(|until| until.saturating_duration_since(Instant::now()).as_millis()),
                             consecutive_stalls: inventory_stalls.get(&peer_id).copied().unwrap_or(0),
                             connection_ids: peer_connection_routes.get(&peer_id).into_iter()
                                 .flat_map(|routes| routes.keys().map(ToString::to_string)).collect(),
@@ -7523,7 +7541,7 @@ async fn run_node(
                         // intentionally completed before its dial fails. Consume
                         // that marker here because no ConnectionClosed event follows.
                         completed_inventory_probe_peer_ids.remove(&peer_id);
-                        if inventory_probe_peer_ids.remove(&peer_id) {
+                        if inventory_probe_peer_ids.remove(&peer_id) && !swarm.is_connected(&peer_id) {
                             refreshing_seed_inventory_peers.remove(&peer_id);
                             pending_seed_inventory_requests.current.retain(|_, (peer, _)| *peer != peer_id);
                             room_seed_inventory_by_peer.remove(&peer_id);
@@ -9225,8 +9243,10 @@ async fn run_node(
                                     tracing::debug!(%peer, %connection_id, ?request_id, cursor, "received current inventory response");
                                     if expected_peer == peer && peer_authorized && response.error.is_none()
                                         && response.next_cursor.is_none_or(|next| next > cursor) {
+                                        pending_seed_inventory_requests.cooldown.remove(&peer);
                                         if response.next_cursor.is_none() { inventory_stalls.remove(&peer); }
-                                        last_seed_inventory_refresh.insert(peer, Instant::now());
+                                        let page_received = Instant::now();
+                                        last_seed_inventory_refresh.insert(peer, page_received);
                                         let entries = room_seed_inventory_by_peer.entry(peer).or_default();
                                         if cursor == 0 {
                                             entries.clear();
@@ -9251,7 +9271,7 @@ async fn run_node(
                                                 &peer,
                                                 SeedInventoryRequest { cursor: next_cursor },
                                             );
-                                            pending_seed_inventory_requests.dispatched(next_id, peer, next_cursor, Instant::now());
+                                            pending_seed_inventory_requests.dispatched(next_id, peer, next_cursor, page_received);
                                             tracing::debug!(%peer, ?next_id, cursor = next_cursor, "dispatched inventory continuation");
                                         } else {
                                             refreshing_seed_inventory_peers.remove(&peer);
@@ -11596,10 +11616,42 @@ impl<K> Default for InventoryRequests<K> {
 }
 
 impl<K: Eq + std::hash::Hash + Copy> InventoryRequests<K> {
+    fn reap_finished_superseded(
+        &mut self, now: Instant, pending_on_wire: impl Fn(&libp2p::PeerId, &K) -> bool,
+    ) {
+        self.outstanding.retain(|id, (peer, start)| {
+            self.current.contains_key(id)
+                || now.saturating_duration_since(*start) < SEED_INVENTORY_STALE_REQUEST_TIMEOUT
+                || pending_on_wire(peer, id)
+        });
+    }
+
+    fn restore_refresh_intent(
+        &self,
+        refreshing: &mut HashSet<libp2p::PeerId>,
+        last_refresh: &HashMap<libp2p::PeerId, Instant>,
+        eligible: impl Fn(&libp2p::PeerId) -> bool,
+    ) {
+        for (peer, started) in self.outstanding.values() {
+            if !refreshing.contains(peer) && last_refresh.get(peer) == Some(started) && eligible(peer) {
+                refreshing.insert(*peer);
+            }
+        }
+    }
+
+    fn recovery_due(&self, peer: &libp2p::PeerId, last: Option<&Instant>, now: Instant, delay: Duration) -> bool {
+        self.cooldown.get(peer).is_none_or(|until| now >= *until)
+            && last.is_none_or(|started| now.saturating_duration_since(*started) >= delay)
+    }
+
+    fn has_full_peer_slots(&self, peer: libp2p::PeerId) -> bool {
+        self.outstanding.values().filter(|(owner, _)| *owner == peer).nth(1).is_some()
+    }
+
     fn can_dispatch(&self, peer: libp2p::PeerId, now: Instant) -> bool {
         self.cooldown.get(&peer).is_none_or(|until| now >= *until)
             && self.outstanding.len() < SEED_INVENTORY_MAX_CONCURRENT_STREAMS
-            && self.outstanding.values().filter(|(owner, _)| *owner == peer).take(2).count() < 2
+            && !self.has_full_peer_slots(peer)
     }
 
     fn dispatched(&mut self, id: K, peer: libp2p::PeerId, cursor: u32, now: Instant) {
@@ -11670,24 +11722,6 @@ fn inventory_watchdog_escalates_silent_stalls_but_preserves_transfers() {
     assert!(!inventory_should_reconnect(1, false));
     assert!(inventory_should_reconnect(2, false));
     assert!(!inventory_should_reconnect(u8::MAX, true));
-}
-
-fn supersede_stale_room_seed_inventory_peer_requests<K>(
-    peer_id: &libp2p::PeerId,
-    pending: &mut HashMap<K, (libp2p::PeerId, u32)>,
-    refreshing: &mut HashSet<libp2p::PeerId>,
-    last_refreshed: &HashMap<libp2p::PeerId, Instant>,
-    now: Instant,
-    stale_after: Duration,
-) -> bool {
-    let stale = refreshing.contains(peer_id)
-        && last_refreshed.get(peer_id).is_none_or(|last| {
-            now.saturating_duration_since(*last) >= stale_after
-        });
-    if stale {
-        clear_room_seed_inventory_peer_requests(peer_id, pending, refreshing);
-    }
-    stale
 }
 
 struct RoomSeedInventoryProbeQueue<'a> {
@@ -11913,13 +11947,11 @@ mod tests {
         let delay = inventory_watchdog_delay(&peer, 0);
         for seconds in (0..delay.as_secs()).step_by(3) {
             assert!(refreshing.contains(&peer));
-            assert!(!supersede_stale_room_seed_inventory_peer_requests(
-                &peer, &mut requests.current, &mut refreshing, &last,
-                start + Duration::from_secs(seconds), delay));
+            assert!(!requests.recovery_due(&peer, last.get(&peer), start + Duration::from_secs(seconds), delay));
         }
         let retry = start + delay;
-        assert!(supersede_stale_room_seed_inventory_peer_requests(
-            &peer, &mut requests.current, &mut refreshing, &last, retry, delay));
+        assert!(requests.recovery_due(&peer, last.get(&peer), retry, delay));
+        clear_room_seed_inventory_peer_requests(&peer, &mut requests.current, &mut refreshing);
         assert!(requests.can_dispatch(peer, retry));
         requests.dispatched(2, peer, 0, retry);
         last.insert(peer, retry);
@@ -11928,8 +11960,8 @@ mod tests {
         assert_eq!(requests.completed(&1), None);
         assert_eq!(requests.current.get(&2), Some(&(peer, 0)));
         let second_delay = inventory_watchdog_delay(&peer, 1);
-        assert!(supersede_stale_room_seed_inventory_peer_requests(
-            &peer, &mut requests.current, &mut refreshing, &last, retry + second_delay, second_delay));
+        assert!(requests.recovery_due(&peer, last.get(&peer), retry + second_delay, second_delay));
+        clear_room_seed_inventory_peer_requests(&peer, &mut requests.current, &mut refreshing);
         assert!(inventory_should_reconnect(2, false));
         assert!(!inventory_should_reconnect(2, true));
         assert_eq!(requests.completed(&2), None);
@@ -11955,6 +11987,30 @@ mod tests {
         assert_eq!(inventory_recovery_routes(peer, Some(&record), &known[..2], &direct, false), vec![other]);
         assert!(inventory_recovery_routes(peer, Some(&record), &[learned], &circuit, false).is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn inventory_watchdog_finds_unfinished_wire_request_after_probe_state_is_lost() {
+        let peer = libp2p::PeerId::random();
+        let start = Instant::now();
+        let mut requests = InventoryRequests::default();
+        requests.dispatched(58, peer, 0, start);
+        requests.current.clear();
+        let mut refreshing = HashSet::new();
+        let last = HashMap::from([(peer, start)]);
+        requests.restore_refresh_intent(&mut refreshing, &last, |_| false);
+        assert!(refreshing.is_empty());
+        requests.restore_refresh_intent(&mut refreshing, &last, |_| true);
+        assert_eq!(refreshing, HashSet::from([peer]));
+        let now = start + Duration::from_millis(47_790);
+        requests.reap_finished_superseded(now, |_, _| false);
+        assert!(refreshing.contains(&peer) && requests.recovery_due(&peer, last.get(&peer), now, inventory_watchdog_delay(&peer, 0)));
+        // An accepted newer page, or leaving the room, must not revive old requests.
+        requests.dispatched(59, peer, 0, start);
+        refreshing.clear();
+        requests.restore_refresh_intent(&mut refreshing, &HashMap::from([(peer, now)]), |_| true);
+        requests.restore_refresh_intent(&mut refreshing, &HashMap::new(), |_| true);
+        assert!(refreshing.is_empty());
     }
 
     #[test]
@@ -11997,57 +12053,23 @@ mod tests {
     }
 
     #[test]
-    fn targeted_refresh_supersedes_only_a_stale_inventory_request_for_its_peer() {
-        let target = libp2p::PeerId::random();
-        let other = libp2p::PeerId::random();
-        let now = Instant::now();
-        let mut pending = HashMap::from([
-            (1_u8, (target, 0_u32)),
-            (2_u8, (other, 0_u32)),
-            (3_u8, (target, 64_u32)),
-        ]);
-        let mut refreshing = HashSet::from([target, other]);
-        let last_refreshed = HashMap::from([
-            (target, now - Duration::from_secs(30)),
-            (other, now - Duration::from_secs(30)),
-        ]);
-
-        let superseded = supersede_stale_room_seed_inventory_peer_requests(
-            &target,
-            &mut pending,
-            &mut refreshing,
-            &last_refreshed,
-            now,
-            Duration::from_secs(12),
-        );
-
-        assert!(superseded);
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending.get(&2), Some(&(other, 0)));
-        assert!(!refreshing.contains(&target));
-        assert!(refreshing.contains(&other));
-    }
-
-    #[test]
-    fn targeted_refresh_keeps_a_recent_inventory_request_deduplicated() {
-        let target = libp2p::PeerId::random();
-        let now = Instant::now();
-        let mut pending = HashMap::from([(1_u8, (target, 0_u32))]);
-        let mut refreshing = HashSet::from([target]);
-        let last_refreshed = HashMap::from([(target, now - Duration::from_secs(3))]);
-
-        let superseded = supersede_stale_room_seed_inventory_peer_requests(
-            &target,
-            &mut pending,
-            &mut refreshing,
-            &last_refreshed,
-            now,
-            Duration::from_secs(12),
-        );
-
-        assert!(!superseded);
-        assert_eq!(pending.len(), 1);
-        assert!(refreshing.contains(&target));
+    fn inventory_cooldown_accepts_current_reply_and_reclaims_only_abandoned_slots() {
+        let peer = libp2p::PeerId::random();
+        let start = Instant::now();
+        let delay = SEED_INVENTORY_STALE_REQUEST_TIMEOUT;
+        let now = start + delay;
+        let mut requests = InventoryRequests::default();
+        requests.dispatched(57, peer, 0, start);
+        requests.current.remove(&57);
+        requests.dispatched(58, peer, 0, start);
+        requests.cooldown.insert(peer, now + Duration::from_secs(60));
+        assert!(!requests.recovery_due(&peer, Some(&start), now, delay));
+        requests.reap_finished_superseded(now, |_, _| true);
+        assert!(requests.has_full_peer_slots(peer));
+        requests.reap_finished_superseded(now, |_, _| false);
+        assert!(!requests.has_full_peer_slots(peer));
+        assert_eq!(requests.completed(&58), Some((peer, 0)));
+        assert_eq!(requests.completed(&57), None);
     }
 
     #[test]
