@@ -393,6 +393,7 @@ struct SeedInventoryRequest {
 enum InventoryStreamStage {
     AwaitingNegotiation,
     Assigned,
+    Dispatched,
     HandlerQueued,
     Negotiating,
     Negotiated,
@@ -444,6 +445,7 @@ impl request_response::Codec for InventoryCodec {
         queued: usize, negotiating: usize) {
         let stage = match stage {
             request_response::OutboundStage::Assigned => InventoryStreamStage::Assigned,
+            request_response::OutboundStage::Dispatched => InventoryStreamStage::Dispatched,
             request_response::OutboundStage::HandlerQueued => InventoryStreamStage::HandlerQueued,
             request_response::OutboundStage::Negotiating => InventoryStreamStage::Negotiating,
             request_response::OutboundStage::Negotiated => InventoryStreamStage::Negotiated,
@@ -614,6 +616,7 @@ impl request_response::Codec for FileTransferCodec {
         queued: usize, negotiating: usize) {
         let stage = match stage {
             request_response::OutboundStage::Assigned => InventoryStreamStage::Assigned,
+            request_response::OutboundStage::Dispatched => InventoryStreamStage::Dispatched,
             request_response::OutboundStage::HandlerQueued => InventoryStreamStage::HandlerQueued,
             request_response::OutboundStage::Negotiating => InventoryStreamStage::Negotiating,
             request_response::OutboundStage::Negotiated => InventoryStreamStage::Negotiated,
@@ -1083,9 +1086,11 @@ fn intentional_dial_rejection(error: &libp2p::swarm::DialError) -> bool {
 #[behaviour(to_swarm = "BehaviourEvent")]
 struct Behaviour {
     route_policy: RelayRoutePolicy,
+    // Derived behaviours are polled in declaration order. Dispatch the bounded
+    // file window before discovery traffic can consume another poll.
+    file_transfer: request_response::Behaviour<FileTransferCodec>,
     kademlia: kad::Behaviour<MemoryStore>,
     ping: ping::Behaviour,
-    file_transfer: request_response::Behaviour<FileTransferCodec>,
     recipient_progress: request_response::json::Behaviour<RecipientProgressRequest, RecipientProgressResponse>,
     seed_inventory: request_response::Behaviour<InventoryCodec>,
     inventory_push: request_response::json::Behaviour<InventoryPushPage, InventoryPushAck>,
@@ -16095,6 +16100,44 @@ mod tests {
     }
 
     type TestFileTransfer = request_response::Behaviour<FileTransferCodec>;
+
+    #[tokio::test]
+    async fn cancelled_assignment_does_not_reach_handler_before_recovery_request() {
+        use libp2p::swarm::{ConnectionHandler, ToSwarm};
+        use std::task::{Context, Poll};
+
+        let mut behaviour = TestFileTransfer::new(
+            [(StreamProtocol::new(FILE_TRANSFER_PROTOCOL_V3), request_response::ProtocolSupport::Full)],
+            request_response::Config::default(),
+        );
+        let peer = libp2p::PeerId::random();
+        let connection = ConnectionId::new_unchecked(3);
+        let addr = "/memory/1".parse().unwrap();
+        let mut handler = behaviour.handle_established_inbound_connection(connection, peer, &addr, &addr).unwrap();
+        let mut send = || {
+            let progress = FileStreamControl::new(Instant::now());
+            let id = behaviour.send_request_on_connection(&peer, connection, FileRequest {
+                progress: Some(progress.clone()), protocol_version: 3, sha256: "a".repeat(64),
+                transfer_id: "dispatch".into(), capability_b64: String::new(), recipient_peer_id: String::new(),
+                first_chunk: 0, chunk_count: 1,
+            }).unwrap();
+            (progress, id)
+        };
+        let (old, old_id) = send();
+        let (probe, _) = send();
+        old.abort.abort();
+        assert_eq!(probe.stage.lock().unwrap().0, InventoryStreamStage::Assigned);
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(matches!(behaviour.poll(&mut cx), Poll::Ready(ToSwarm::GenerateEvent(
+            request_response::Event::OutboundFailure { request_id, .. })) if request_id == old_id));
+        assert!(!behaviour.is_pending_outbound(&peer, &old_id));
+        let Poll::Ready(ToSwarm::NotifyHandler { event, .. }) = behaviour.poll(&mut cx) else {
+            panic!("expected live probe to be dispatched");
+        };
+        assert_eq!(probe.stage.lock().unwrap().0, InventoryStreamStage::Dispatched);
+        handler.on_behaviour_event(event);
+        assert_eq!(probe.stage.lock().unwrap().0, InventoryStreamStage::HandlerQueued);
+    }
 
     async fn test_file_swarm() -> Result<(libp2p::Swarm<TestFileTransfer>, Multiaddr)> {
         let mut swarm = SwarmBuilder::with_new_identity()

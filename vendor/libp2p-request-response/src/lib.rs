@@ -87,6 +87,7 @@ pub use codec::Codec;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutboundStage {
     Assigned,
+    Dispatched,
     HandlerQueued,
     Negotiating,
     Negotiated,
@@ -1051,9 +1052,28 @@ where
 
     #[tracing::instrument(level = "trace", name = "NetworkBehaviour::poll", skip(self))]
     fn poll(&mut self, _: &mut Context<'_>) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
-        if let Some(ev) = self.pending_events.pop_front() {
+        while let Some(ev) = self.pending_events.pop_front() {
+            if let ToSwarm::NotifyHandler {
+                peer_id, handler: NotifyHandler::One(connection), event: message,
+            } = &ev {
+                if self.codec.is_outbound_cancelled(&message.request) {
+                    if self.remove_pending_outbound_response(peer_id, *connection, message.request_id) {
+                        return Poll::Ready(ToSwarm::GenerateEvent(Event::OutboundFailure {
+                            peer: *peer_id,
+                            connection_id: *connection,
+                            request_id: message.request_id,
+                            error: OutboundFailure::Io(io::Error::new(io::ErrorKind::Interrupted, "request retired before dispatch")),
+                        }));
+                    }
+                    // Connection closure already reported this request.
+                    continue;
+                }
+                self.codec.outbound_progress(&message.request, *connection, message.request_id,
+                    OutboundStage::Dispatched, 0, 0);
+            }
             return Poll::Ready(ev);
-        } else if self.pending_events.capacity() > EMPTY_QUEUE_SHRINK_THRESHOLD {
+        }
+        if self.pending_events.capacity() > EMPTY_QUEUE_SHRINK_THRESHOLD {
             self.pending_events.shrink_to_fit();
         }
 
