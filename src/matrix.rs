@@ -160,7 +160,7 @@ struct DhtAnnouncementTargets {
 }
 
 // Revalidate every cached record through the same membership, signature, expiry,
- // and manifest checks as a freshly downloaded Matrix event.
+// and manifest checks as a freshly downloaded Matrix event.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ReplayCheckpoint {
     room_id: String,
@@ -1423,14 +1423,16 @@ impl MatrixController {
 
     async fn replay_dht_announcements(&self) -> Result<(Vec<RoomMemberInfo>, Vec<RoomFileOffer>)> {
         let _replay = self.replay_lock.lock().await;
+        let mut catch_up = false;
         loop {
-            if let Some(snapshot) = self.replay_current_history().await? { return Ok(snapshot); }
+            if let Some(snapshot) = self.replay_current_history(catch_up).await? { return Ok(snapshot); }
+            catch_up = true;
         }
     }
 
-    async fn replay_current_history(&self) -> Result<Option<(Vec<RoomMemberInfo>, Vec<RoomFileOffer>)>> {
+    async fn replay_current_history(&self, catch_up: bool) -> Result<Option<(Vec<RoomMemberInfo>, Vec<RoomFileOffer>)>> {
         let generation = self.dht_subscription_generation.load(Ordering::Acquire);
-        let _guard = self.tracker_update_lock.lock().await;
+        let mut guard = Some(self.tracker_update_lock.lock().await);
         let room_id = self.current_room_id()?;
         let room = self.client.get_room(&room_id)
             .context("selected Matrix room is not available for peer tracker replay")?;
@@ -1472,7 +1474,7 @@ impl MatrixController {
             .clone();
         let own_user = self.client.user_id().map(ToString::to_string);
 
-        drop(_guard);
+        if !catch_up { drop(guard.take()); }
         let mut users: Vec<_> = joined_users.iter()
             .filter(|u| allowed_users.get(*u) == Some(&true)).cloned().collect();
         users.sort();
@@ -1484,6 +1486,8 @@ impl MatrixController {
                 .filter(|c| c.room_id == room_id.as_str() && c.users == users),
             Err(_) => None,
         };
+        if checkpoint.is_none() { drop(guard.take()); }
+        let previous_head = checkpoint.as_ref().map(|c| c.head.clone());
         let mut head = None;
         let mut cacheable = true;
         let mut retained = Vec::new();
@@ -1514,6 +1518,12 @@ impl MatrixController {
             let mut messages = Vec::new();
             let mut reached_checkpoint = false;
             for event in page.chunk {
+                let event_type = event.raw().get_field::<String>("type").ok().flatten();
+                if event_type.as_deref() == Some("m.room.redaction") {
+                    // A cached offer or announcement may have been redacted.
+                    checkpoint = None;
+                    drop(guard.take());
+                }
                 if checkpoint.as_ref().is_some_and(|c| event.event_id().is_some_and(|id| id.as_str() == c.head)) {
                     messages.extend(checkpoint.take().unwrap().messages);
                     reached_checkpoint = true;
@@ -1521,7 +1531,7 @@ impl MatrixController {
                 }
                 if let Ok(SyncRoomMessageEvent::Original(original)) = event.raw().deserialize_as_unchecked::<SyncRoomMessageEvent>() {
                     messages.push((original.sender.to_string(), original.content.body().to_owned()));
-                } else if event.raw().get_field::<String>("type").ok().flatten().as_deref() == Some("m.room.encrypted") {
+                } else if event_type.as_deref() == Some("m.room.encrypted") {
                     // A later key import must be able to recover this event.
                     cacheable = false;
                 }
@@ -1596,6 +1606,9 @@ impl MatrixController {
             }
 
             if reached_checkpoint { break; }
+            // An old watermark or a gap must never turn a short locked catch-up
+            // into a deep history scan.
+            drop(guard.take());
             let Some(next_cursor) = page.end else {
                 break;
             };
@@ -1605,7 +1618,7 @@ impl MatrixController {
             cursor = Some(next_cursor);
         }
 
-        if cacheable && !fragments.incomplete() && let Some(head) = head.clone() {
+        if cacheable && head != previous_head && !fragments.incomplete() && let Some(head) = head.clone() {
             let saved = ReplayCheckpoint { room_id: room_id.to_string(), head, users, messages: retained };
             if let Err(error) = crate::atomic_file::replace_private(path, serde_json::to_vec(&saved)?).await {
                 warn!(%error, "could not checkpoint Matrix room replay");
@@ -1614,28 +1627,24 @@ impl MatrixController {
 
         // A callback may have arrived while reading old pages. Commit only a
         // snapshot which still describes the current head, authority and bridge.
-        let _guard = self.tracker_update_lock.lock().await;
+        let held_during_catch_up = guard.is_some();
+        let _guard = match guard {
+            Some(guard) => guard,
+            None => self.tracker_update_lock.lock().await,
+        };
         if self.current_room_id()? != room_id || self.dht_subscription_generation.load(Ordering::Acquire) != generation
             || self.room_peer_tracker.read().map_err(|_| anyhow::anyhow!("tracker lock poisoned"))?.joined_users != joined_users
             || *self.authorized_users.read().map_err(|_| anyhow::anyhow!("authorization lock poisoned"))? != allowed_users {
             return Ok(None);
         }
-        let mut newest = MessagesOptions::backward();
-        newest.limit = 1u32.into();
-        let latest = room.messages(newest).await?;
-        if latest.chunk.first().and_then(|e| e.event_id()).map(ToString::to_string) != head {
-            return Ok(None);
+        if !held_during_catch_up {
+            let mut newest = MessagesOptions::backward();
+            newest.limit = 1u32.into();
+            let latest = room.messages(newest).await?;
+            if latest.chunk.first().and_then(|e| e.event_id()).map(ToString::to_string) != head {
+                return Ok(None);
+            }
         }
-        info!(
-            %room_id,
-            joined_users = joined_users.len(),
-            authorized_users = allowed_users.values().filter(|approved| **approved).count(),
-            verified_peer_states = verified_peer_state_count,
-            unique_peer_states = seen_peers.len(),
-            active_peer_announcements = announcements.len(),
-            skipped_unjoined_or_unauthorized_senders = skipped_peer_sender_count,
-            "replayed Matrix room peer announcements"
-        );
 
         // The pages were read newest-first. Keep the inventory in chronological
         // order so later live offers can evict the oldest entries from its front.
@@ -2103,6 +2112,8 @@ fn timeline_entry(event_id: String, sender: String, body: &str) -> Option<RoomTi
         });
     }
     if body.starts_with(crate::matrix_fragments::PREFIX) || body.starts_with(transfer::PACKET_PREFIX)
+        || body.starts_with(transfer::V3_PACKET_PREFIX)
+        || body.starts_with(transfer::V4_PACKET_PREFIX)
         || body.starts_with(transfer::LEGACY_PACKET_PREFIX)
     {
         // Chunks are implementation traffic, not human-readable chat entries.
@@ -2606,6 +2617,31 @@ mod tests {
             tracker.read().expect("tracker lock").peer_ids_by_user,
             HashMap::from([("@alice:example.org".to_owned(), HashSet::from(["peer-a".to_owned()]))])
         );
+    }
+
+    #[test]
+    fn signed_sequence_orders_same_second_room_events() {
+        let room = "!room:example.org";
+        let user = "@alice:example.org";
+        let key = libp2p::identity::Keypair::generate_ed25519();
+        let peer = key.public().to_peer_id();
+        let address = format!("/ip4/127.0.0.1/tcp/4001/p2p/{peer}");
+        let tracker = Arc::new(RwLock::new(RoomPeerTracker {
+            room_id: Some(room.into()), joined_users: HashSet::from([user.into()]),
+            ..Default::default()
+        }));
+        let signed = |kind, routes, sequence| {
+            let body = crate::discovery::create_announcement_with_pqc_and_relay_load_sequence(
+                &key, user, kind, routes, false, None, None, sequence,
+            ).unwrap();
+            crate::discovery::verify_announcement_details(&body, user).unwrap()
+        };
+        let older = signed("announce", vec![address.clone()], 10);
+        let withdrawal = signed("withdraw", vec![], 11);
+        let newer = signed("announce", vec![address], 12);
+        assert!(record_room_peer_announcement(&tracker, room, &withdrawal));
+        assert!(!record_room_peer_announcement(&tracker, room, &older));
+        assert!(record_room_peer_announcement(&tracker, room, &newer));
     }
 
     #[test]

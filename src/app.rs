@@ -2440,28 +2440,6 @@ fn chat_view(state: &App) -> Element<'_, Message> {
 
 
 
-#[cfg(test)]
-fn upsert_remote_recipient_progress(
-    state: &mut App,
-    updates: Vec<RemoteRecipientProgress>,
-) {
-    for mut update in updates {
-        update.completed_bytes = update.completed_bytes.min(update.total_bytes);
-        if let Some(existing) = state.remote_recipient_progress.iter_mut().find(|item| {
-            item.transfer_id == update.transfer_id
-                && item.recipient_peer_id == update.recipient_peer_id
-        }) {
-            *existing = update;
-        } else {
-            state.remote_recipient_progress.push(update);
-        }
-    }
-    if state.remote_recipient_progress.len() > 200 {
-        let excess = state.remote_recipient_progress.len() - 200;
-        state.remote_recipient_progress.drain(0..excess);
-    }
-}
-
 fn remote_recipient_progress_view(
     updates: &[RemoteRecipientProgress],
 ) -> Element<'_, Message> {
@@ -3828,39 +3806,7 @@ mod downloads_tests {
         assert_eq!(state.transfer_queue[0].provider_count, Some(3));
     }
 
-    #[test]
-    fn remote_recipient_progress_is_keyed_by_transfer_and_peer() {
-        let mut state = App::default();
-        let first = RemoteRecipientProgress {
-            transfer_id: "same-transfer".to_owned(),
-            filename: "sample.bin".to_owned(),
-            recipient_peer_id: "peer-a".to_owned(),
-            completed_bytes: 40,
-            total_bytes: 100,
-            complete: false,
-        };
-        let mut second = first.clone();
-        second.recipient_peer_id = "peer-b".to_owned();
-        second.completed_bytes = 70;
-        upsert_remote_recipient_progress(&mut state, vec![first.clone(), second]);
-        let mut latest = first;
-        latest.completed_bytes = 60;
-        upsert_remote_recipient_progress(&mut state, vec![latest]);
 
-        assert_eq!(state.remote_recipient_progress.len(), 2);
-        assert_eq!(
-            state.remote_recipient_progress.iter()
-                .find(|item| item.recipient_peer_id == "peer-a")
-                .map(|item| item.completed_bytes),
-            Some(60),
-        );
-        assert_eq!(
-            state.remote_recipient_progress.iter()
-                .find(|item| item.recipient_peer_id == "peer-b")
-                .map(|item| item.completed_bytes),
-            Some(70),
-        );
-    }
 
     #[test]
     fn swarm_provider_labels_show_room_identity_and_connection_state() {

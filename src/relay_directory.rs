@@ -973,11 +973,17 @@ mod tests {
         };
         let mut announcements = HashMap::new();
         announcements.insert(peer, eligible);
+        let mut announcements = VersionedMap::from(announcements);
+        let mut cache = SnapshotCache::default();
+        let withdrawn = VersionedMap::from(HashMap::new());
+        assert_eq!(cache.get(room_id, &announcements, &withdrawn, now).records.len(), 1);
+        assert_eq!(cache.get(room_id, &announcements, &withdrawn, now + 1).generated_at, now);
+        assert!(cache.get(room_id, &announcements, &withdrawn, now + 300).records.is_empty());
         let snapshot = snapshot_for_room(room_id, &announcements, now);
         assert_eq!(snapshot.records.len(), 1);
         assert_eq!(snapshot.records[0].signed_announcement, "signed-original");
 
         announcements.values_mut().next().expect("announcement").signed_announcement.clear();
-        assert!(snapshot_for_room(room_id, &announcements, now).records.is_empty());
+        assert!(cache.get(room_id, &announcements, &withdrawn, now + 1).records.is_empty());
     }
 }

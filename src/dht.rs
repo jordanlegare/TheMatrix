@@ -827,6 +827,33 @@ pub struct RemoteRecipientProgress {
     pub complete: bool,
 }
 
+fn record_remote_recipient(state: &watch::Sender<Vec<RemoteRecipientProgress>>, update: RemoteRecipientProgress) {
+    state.send_modify(|recent| {
+        recent.retain(|item| item.transfer_id != update.transfer_id || item.recipient_peer_id != update.recipient_peer_id);
+        if recent.len() >= 200 { recent.remove(0); }
+        recent.push(update);
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn lagging_recipient_watch_retains_terminal_updates() {
+    let (state, mut reader) = watch::channel(Vec::new());
+    let mut update = RemoteRecipientProgress {
+        transfer_id: "a".into(), filename: "a".into(), recipient_peer_id: "peer".into(),
+        completed_bytes: 0, total_bytes: 1000, complete: false,
+    };
+    for bytes in 0..=1000 {
+        update.completed_bytes = bytes;
+        update.complete = bytes == 1000;
+        record_remote_recipient(&state, update.clone());
+    }
+    let mut other = update.clone();
+    other.recipient_peer_id = "other".into();
+    record_remote_recipient(&state, other.clone());
+    assert_eq!(*reader.borrow_and_update(), vec![update, other]);
+}
+
 // Enforce route policy before any application protocol handler can use a
 // connection, including autonomous Kademlia, request-response and DCUtR dials.
 #[derive(Debug)]
@@ -1741,6 +1768,13 @@ enum Command {
         download_path: Option<PathBuf>,
         completed: oneshot::Sender<Result<()>>,
     },
+    ProviderRegistered {
+        offer: FileOffer, path: PathBuf, download_path: Option<PathBuf>,
+        result: Result<()>, completed: oneshot::Sender<Result<()>>,
+    },
+    ProviderUnregistered {
+        transfer_id: String, result: Result<Option<(FileOffer, PathBuf)>>, completed: oneshot::Sender<Result<bool>>,
+    },
     StopSeeding { transfer_id: String, completed: oneshot::Sender<Result<bool>> },
     CompletedDownloadSeedingFinished { transfer_id: String, success: bool },
     DiscoverProviders { offer: FileOffer },
@@ -2330,7 +2364,7 @@ pub async fn start(
         downloads_dir,
         false,
         relay_server_enabled,
-        false,
+        WorkerNetwork::Production,
         None,
     ).await
 }
@@ -2366,7 +2400,7 @@ pub(crate) async fn start_stress_offline_with_downloads_dir(
         downloads_dir,
         false,
         relay_server_enabled,
-        true,
+        WorkerNetwork::LocalStress,
         listener_reservation,
     ).await
 }
@@ -2385,9 +2419,18 @@ pub async fn start_offline_with_downloads_dir(
         downloads_dir,
         false,
         relay_server_enabled,
-        false,
+        WorkerNetwork::Production,
         None,
     ).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerNetwork {
+    Production,
+    #[cfg(feature = "swarm-stress")]
+    LocalStress,
+    #[cfg(test)]
+    LoopbackTest,
 }
 
 // Keep the worker startup inputs explicit: the optional listener lease is only
@@ -2400,7 +2443,7 @@ async fn start_worker(
     downloads_dir: PathBuf,
     offline_auto_download: bool,
     relay_server_enabled: bool,
-    skip_external_network_setup: bool,
+    network: WorkerNetwork,
     port_reservation: Option<StressListenerReservation>,
 ) -> Result<DhtHandle> {
     if listen_port == 0 {
@@ -2478,7 +2521,7 @@ async fn start_worker(
             data_dir,
             downloads_dir,
             offline_auto_download,
-            skip_external_network_setup,
+            network,
             port_reservation,
             rx,
             WorkerChannels {
@@ -4365,7 +4408,7 @@ async fn run_node(
     data_dir: PathBuf,
     downloads_dir: PathBuf,
     offline_auto_download: bool,
-    skip_external_network_setup: bool,
+    network: WorkerNetwork,
     port_reservation: Option<StressListenerReservation>,
     mut commands: mpsc::Receiver<Command>,
     channels: WorkerChannels,
@@ -4415,6 +4458,8 @@ async fn run_node(
     let mut provider_catalog = ProviderCatalog::load(&data_dir).await
         .context("could not load persistent P2P provider catalog")?;
     let restored_providers = provider_catalog.restore().await;
+    let mut idle_catalog = Some(provider_catalog);
+    let mut catalog_write: Option<tokio::task::JoinHandle<(ProviderCatalog, Command)>> = None;
     let _ = seeded_files_tx.send(
         restored_providers.iter().map(|(offer, _)| (
             offer.transfer_id.clone(),
@@ -4491,13 +4536,8 @@ async fn run_node(
     // A discovered public address is only a candidate until AutoNAT verifies it.
     // Unit integration tests bypass this external lookup and inject a local
     // public-NAT assumption so they can exercise the real provider path offline.
-    let skip_external_lookup = {
-        #[cfg(test)]
-        { TEST_SKIP_EXTERNAL_IP_LOOKUP.load(std::sync::atomic::Ordering::Relaxed) }
-        #[cfg(not(test))]
-        { false }
-    };
-    let candidate_address = if skip_external_network_setup || skip_external_lookup {
+    let skip_external_network_setup = network != WorkerNetwork::Production;
+    let candidate_address = if skip_external_network_setup {
         None
     } else {
         match discover_external_address(listen_port).await {
@@ -4620,9 +4660,16 @@ async fn run_node(
     // The stress harness keeps both sockets reserved during directory,
     // identity, and Swarm setup. Release them only just before libp2p binds.
     drop(port_reservation);
+    let test_assume_public = {
+        #[cfg(test)]
+        { network == WorkerNetwork::LoopbackTest }
+        #[cfg(not(test))]
+        { false }
+    };
+    let listen_ip = if test_assume_public { "127.0.0.1" } else { "0.0.0.0" };
     let listen_addresses = [
-        format!("/ip4/0.0.0.0/tcp/{listen_port}"),
-        format!("/ip4/0.0.0.0/udp/{listen_port}/quic-v1"),
+        format!("/ip4/{listen_ip}/tcp/{listen_port}"),
+        format!("/ip4/{listen_ip}/udp/{listen_port}/quic-v1"),
     ];
     for address in listen_addresses {
         let multiaddr: Multiaddr = address.parse()
@@ -4632,7 +4679,7 @@ async fn run_node(
     }
 
     let enable_ipv6 = crate::config::current().network.enable_ipv6;
-    if enable_ipv6 {
+    if enable_ipv6 && !test_assume_public {
         for address in [
             format!("/ip6/::/tcp/{listen_port}"),
             format!("/ip6/::/udp/{listen_port}/quic-v1"),
@@ -4720,12 +4767,6 @@ async fn run_node(
     // This address was previously verified by AutoNAT. Keep it as a short-lived
     // direct fallback if reconnecting causes a transient Private classification.
     let mut last_public_direct_address: Option<(String, u64)> = None;
-    let test_assume_public = {
-        #[cfg(test)]
-        { TEST_ASSUME_PUBLIC_NETWORK.load(std::sync::atomic::Ordering::Relaxed) }
-        #[cfg(not(test))]
-        { false }
-    };
     let mut nat_is_public = test_assume_public;
     let mut current_announcement_addresses = Vec::<String>::new();
     // Relay operators refresh signed capacity snapshots once a minute; ordinary
@@ -6110,8 +6151,19 @@ async fn run_node(
                     total_bytes: offer.total_bytes, provider_count: None, sha256: Some(offer.sha256),
                 });
             }
-            command = commands.recv() => {
-                let Some(command) = command else { break; };
+            command = async {
+                if let Some(task) = &mut catalog_write {
+                    // Keep polling the swarm while committing. Process catalog completions
+                    // before the next command, including shutdown and conflicting updates.
+                    let (catalog, command) = task.await.context("provider catalog writer stopped")?;
+                    idle_catalog = Some(catalog);
+                    catalog_write = None;
+                    Ok::<_, anyhow::Error>(Some(command))
+                } else {
+                    Ok(commands.recv().await)
+                }
+            } => {
+                let Some(command) = command? else { break; };
                 let command = match command {
                     Command::DispatchDownloadRetry { transfer_id, due } => {
                         let Some(retry) = retry_context.take_dispatched_retry(&transfer_id, due) else {
@@ -6124,6 +6176,13 @@ async fn run_node(
                 match command {
                     Command::DispatchDownloadRetry { .. } => unreachable!("retry dispatch normalized above"),
                     Command::ProvideFile { offer, path, download_path, ciphertext_sha256, completed } => {
+                        let mut catalog = idle_catalog.take().context("missing idle provider catalog")?;
+                        catalog_write = Some(tokio::spawn(async move {
+                            let result = catalog.register_verified(offer.clone(), &path, ciphertext_sha256).await;
+                            (catalog, Command::ProviderRegistered { offer, path, download_path, result, completed })
+                        }));
+                    }
+                    Command::ProviderRegistered { offer, path, download_path, result, completed } => {
                         // Keep an independent path for cleanup if registration fails;
                         // the async registration path moves the owned path on success.
                         let cleanup_path = path.clone();
@@ -6132,8 +6191,7 @@ async fn run_node(
                             let protocol_version = offer.protocol_version;
                             let provider = (digest.clone(), protocol_version);
                             let transfer_id = offer.transfer_id.clone();
-                            provider_catalog.register_verified(offer.clone(), &path, ciphertext_sha256).await
-                                .context("could not persist encrypted P2P provider snapshot")?;
+                            result.context("could not persist encrypted P2P provider snapshot")?;
                             provided_files.insert(transfer_id, SharedFile { offer, path, download_path });
                             inventory_push_revision = inventory_push_revision.saturating_add(1);
                             let _ = seeded_files_tx.send(
@@ -6180,9 +6238,16 @@ async fn run_node(
                         let _ = completed.send(result);
                     }
                     Command::StopSeeding { transfer_id, completed } => {
+                        let mut catalog = idle_catalog.take().context("missing idle provider catalog")?;
+                        catalog_write = Some(tokio::spawn(async move {
+                            let result = catalog.unregister(&transfer_id).await;
+                            (catalog, Command::ProviderUnregistered { transfer_id, result, completed })
+                        }));
+                    }
+                    Command::ProviderUnregistered { transfer_id, result, completed } => {
                         let result: Result<bool> = async {
                             let Some((offer, snapshot_path)) =
-                                provider_catalog.unregister(&transfer_id).await?
+                                result?
                             else {
                                 return Ok(false);
                             };
@@ -10494,12 +10559,7 @@ async fn run_node(
                                         total_bytes: request.total_bytes,
                                         complete: request.complete,
                                     };
-                                    remote_recipient_updates.send_modify(|recent| {
-                                        recent.retain(|item| item.transfer_id != update.transfer_id
-                                            || item.recipient_peer_id != update.recipient_peer_id);
-                                        if recent.len() >= 200 { recent.remove(0); }
-                                        recent.push(update);
-                                    });
+                                    record_remote_recipient(&remote_recipient_updates, update);
                                 }
                                 let _ = swarm.behaviour_mut().recipient_progress.send_response(
                                     channel,
@@ -13888,13 +13948,6 @@ fn provider_key(digest: &str, protocol_version: u8) -> kad::RecordKey {
 
 
 #[cfg(test)]
-static TEST_ASSUME_PUBLIC_NETWORK: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-#[cfg(test)]
-static TEST_SKIP_EXTERNAL_IP_LOOKUP: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use base64::engine::general_purpose::STANDARD;
@@ -16513,9 +16566,7 @@ mod tests {
         data_dir: PathBuf,
         downloads_dir: PathBuf,
     ) -> Result<DhtHandle> {
-        TEST_ASSUME_PUBLIC_NETWORK.store(true, std::sync::atomic::Ordering::Relaxed);
-        TEST_SKIP_EXTERNAL_IP_LOOKUP.store(true, std::sync::atomic::Ordering::Relaxed);
-        start_worker(listen_port, None, data_dir, downloads_dir, false, false, false, None).await
+        start_worker(listen_port, None, data_dir, downloads_dir, false, false, WorkerNetwork::LoopbackTest, None).await
     }
 
     fn available_test_port() -> u16 {
@@ -16548,18 +16599,22 @@ mod tests {
         directory.save().await
     }
 
-    async fn wait_for_test_listener(port: u16) -> Result<()> {
+    async fn wait_for_test_listener(worker: &DhtHandle, port: u16) -> Result<()> {
+        let errors = worker.subscribe_errors();
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
+                if let Some(error) = errors.borrow().clone() {
+                    bail!("worker exited before listening on {port}: {error}");
+                }
                 if let Ok(stream) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
                     drop(stream);
-                    return;
+                    return Ok(());
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
         .await
-        .with_context(|| format!("production DHT TCP listener on port {port} did not become ready"))
+        .with_context(|| format!("production DHT TCP listener on port {port} did not become ready"))?
     }
 
     async fn wait_for_test_peer(handle: &DhtHandle, peer_id: &str) -> Result<()> {
@@ -16656,8 +16711,8 @@ mod tests {
         };
 
         let test_result: Result<()> = async {
-            wait_for_test_listener(provider_port).await?;
-            wait_for_test_listener(receiver_port).await?;
+            wait_for_test_listener(&provider, provider_port).await?;
+            wait_for_test_listener(&receiver, receiver_port).await?;
             wait_for_test_peer(&provider, &receiver_id.to_string()).await?;
             wait_for_test_peer(&receiver, &provider_id.to_string()).await?;
 
@@ -16802,8 +16857,8 @@ mod tests {
         // start_worker returns the command handle before its spawned swarm has
         // finished binding. Wait for both TCP listeners before asking either
         // worker to dial, avoiding a startup-order race in this integration test.
-        wait_for_test_listener(provider_port).await?;
-        wait_for_test_listener(receiver_port).await?;
+        wait_for_test_listener(&provider, provider_port).await?;
+        wait_for_test_listener(&receiver, receiver_port).await?;
 
         let provider_id = load_or_create_identity(&provider_data).await?.public().to_peer_id();
         let receiver_id = load_or_create_identity(&receiver_data).await?.public().to_peer_id();
@@ -16853,7 +16908,7 @@ mod tests {
             receiver_data.clone(),
             receiver_downloads.clone(),
         ).await?;
-        wait_for_test_listener(receiver_port).await?;
+        wait_for_test_listener(&receiver, receiver_port).await?;
         assert!(receiver.seeded_files().iter().any(|file| file.transfer_id == offer.transfer_id));
 
         let third_port = available_test_port();
@@ -16862,7 +16917,7 @@ mod tests {
             third_data.clone(),
             third_downloads.clone(),
         ).await?;
-        wait_for_test_listener(third_port).await?;
+        wait_for_test_listener(&third, third_port).await?;
         let third_id = load_or_create_identity(&third_data).await?.public().to_peer_id();
         let restarted_receiver_id = load_or_create_identity(&receiver_data).await?.public().to_peer_id();
         let restarted_receiver_address = format!(

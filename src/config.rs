@@ -478,7 +478,9 @@ pub fn set_relay_only_mode(enabled: bool) -> Result<()> {
 
 fn upsert_relay_only_mode(source: &str, enabled: bool) -> Result<String> {
     let mut document: toml_edit::DocumentMut = source.parse()?;
-    document["relay"]["only_mode"] = toml_edit::value(enabled);
+    let relay = document.entry("relay").or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
+        .as_table_like_mut().context("relay configuration must be a table")?;
+    relay.insert("only_mode", toml_edit::value(enabled));
     let updated = document.to_string();
     toml::from_str::<AppConfig>(&updated)?.validate()?;
     Ok(updated)

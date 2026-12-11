@@ -2640,7 +2640,7 @@ mod tests {
     }
 
     #[test]
-    fn maximum_recipient_envelope_manifest_stays_under_room_message_limit() {
+    fn maximum_recipient_manifest_round_trips_across_bounded_room_events() {
         let mut envelopes = Vec::with_capacity(pqc::MAX_RECIPIENT_ENVELOPES);
         for _ in 0..pqc::MAX_RECIPIENT_ENVELOPES {
             envelopes.push(pqc::RecipientKeyEnvelope {
@@ -2671,10 +2671,17 @@ mod tests {
             "{V4_PACKET_PREFIX}{}",
             serde_json::to_string(&packet).expect("serialize maximum-sized v4 manifest"),
         );
-        assert!(
-            body.len() <= 1024 * 1024,
-            "maximum recipient manifest must fit the bounded 1 MiB Matrix room message",
-        );
+        let frames = crate::matrix_fragments::frames(body.clone()).unwrap();
+        assert!(frames.len() > 1);
+        let mut assembler = crate::matrix_fragments::Assembler::default();
+        let mut rebuilt = None;
+        for frame in frames.iter().rev() {
+            assert!(frame.len() < 34 * 1024);
+            rebuilt = assembler.accept("room", "sender", frame).unwrap();
+        }
+        assert_eq!(rebuilt.as_deref(), Some(body.as_str()));
+        let offer = parse_p2p_offer(&rebuilt.unwrap()).unwrap();
+        assert_eq!(pqc::decode_recipient_envelopes(&offer.key_b64).unwrap().len(), pqc::MAX_RECIPIENT_ENVELOPES);
     }
 
     #[tokio::test]

@@ -24,7 +24,9 @@ pub fn frames(body: String) -> Result<Vec<String>> {
         body.len() <= MAX_PACKET,
         "Matrix packet exceeds maximum size"
     );
-    if body.len() <= SINGLE_EVENT_BYTES {
+    if body.len() <= SINGLE_EVENT_BYTES
+        && serde_json::to_vec(&body)?.len() + 128 <= SINGLE_EVENT_BYTES
+    {
         return Ok(vec![body]);
     }
     let digest = hex::encode(Sha256::digest(body.as_bytes()));
