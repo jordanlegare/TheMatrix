@@ -1782,6 +1782,8 @@ enum Command {
         completed: oneshot::Sender<StressPeerDialAddressState>,
     },
     #[cfg(feature = "swarm-stress")]
+    StressListenerReady { address: Multiaddr, completed: oneshot::Sender<bool> },
+    #[cfg(feature = "swarm-stress")]
     StressRelayReservationState {
         relay_peer_id: libp2p::PeerId,
         completed: oneshot::Sender<StressRelayReservationState>,
@@ -1862,6 +1864,32 @@ impl DhtHandle {
         })).await.context("DHT worker is not running while applying stress room snapshot")?;
         acknowledged.await.context("DHT worker stopped before applying stress room snapshot")?;
         Ok(())
+    }
+
+    #[cfg(feature = "swarm-stress")]
+    pub async fn stress_listener_ready(&self, advertised: &str) -> Result<bool> {
+        let mut address: Multiaddr = advertised.parse().context("invalid stress listener address")?;
+        if !matches!(address.pop(), Some(Protocol::P2p(_))) {
+            bail!("stress announcement is missing the listener peer ID");
+        }
+        let (completed, reply) = oneshot::channel();
+        self.commands.send(Command::StressListenerReady { address, completed }).await
+            .context("DHT worker stopped before the listener readiness check")?;
+        reply.await.context("DHT worker stopped during the listener readiness check")
+    }
+
+    /// A command receiver can close before the worker publishes its terminal error.
+    #[cfg(feature = "swarm-stress")]
+    pub async fn stress_exit_reason(&self) -> String {
+        if !self.commands.is_closed() {
+            return "worker command channel still open".to_owned();
+        }
+        let mut errors = self.errors.clone();
+        match tokio::time::timeout(Duration::from_secs(2), errors.wait_for(Option::is_some)).await {
+            Ok(Ok(reason)) => reason.as_deref().unwrap_or_default().to_owned(),
+            Ok(Err(_)) => "worker exited without publishing an error".to_owned(),
+            Err(_) => "worker closed its command channel before reporting an exit reason".to_owned(),
+        }
     }
 
     /// Stable libp2p identity for this worker.
@@ -2416,7 +2444,7 @@ async fn start_worker(
     let worker_relay_server_enabled_state = relay_server_enabled_state.clone();
     let handle_downloads_dir = downloads_dir.clone();
     tokio::spawn(async move {
-        let result = run_node(
+        let worker = run_node(
             listen_port,
             matrix,
             data_dir,
@@ -2452,8 +2480,11 @@ async fn start_worker(
                 transfer_updates: worker_transfer_updates.clone(),
                 remote_recipient_updates: worker_remote_recipient_updates.clone(),
             },
-        )
-        .await;
+        );
+        #[cfg(feature = "swarm-stress")]
+        let result = tokio::spawn(worker).await.context("DHT worker task terminated").and_then(|result| result);
+        #[cfg(not(feature = "swarm-stress"))]
+        let result = worker.await;
         if let Some(matrix) = worker_matrix {
             matrix.clear_dht_announcement_targets();
         }
@@ -6951,6 +6982,10 @@ async fn run_node(
                                     state.retry_at.map(|until| until.saturating_duration_since(Instant::now()).as_millis()))).collect(),
                             last_dial_error: swarm.behaviour().route_policy.last_dial_error.get(&peer_id).cloned(),
                         });
+                    }
+                    #[cfg(feature = "swarm-stress")]
+                    Command::StressListenerReady { address, completed } => {
+                        let _ = completed.send(swarm.listeners().any(|listener| listener == &address));
                     }
                     #[cfg(feature = "swarm-stress")]
                     Command::StressRelayReservationState { relay_peer_id, completed } => {
