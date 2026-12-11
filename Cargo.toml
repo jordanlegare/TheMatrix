@@ -42,6 +42,8 @@ tracing = "0.1"
 url = "2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 toml = "0.8"
+toml_edit = "0.22"
+tempfile = "3"
 uuid = { version = "1", features = ["v4", "serde"] }
 zeroize = "1.8.1"
 openssl = { version = "0.10.82", features = ["vendored"] }
