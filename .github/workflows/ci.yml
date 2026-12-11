@@ -26,7 +26,7 @@ jobs:
       - name: Compile opt-in local stress runner (no load test)
         run: cargo check --locked --no-default-features --features swarm-stress --all-targets
       - name: Focused swarm regression tests
-        run: cargo test --locked --no-default-features --features swarm-stress stress::tests:: -- --skip forced_relay_recovery_with_inventory_tcp_and_quic
+        run: cargo test --locked --no-default-features --features swarm-stress --bin thematrix stress::tests
       - name: Unit tests
         run: cargo test --locked --features process-test --bins
       - name: Build process and NAT integration images
