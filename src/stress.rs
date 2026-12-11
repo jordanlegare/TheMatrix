@@ -947,24 +947,34 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
 
         let mut finished = HashSet::new();
         let mut failed = HashSet::new();
-        timeout(Duration::from_secs(240), async {
+        let completion = timeout(Duration::from_secs(240), async {
             loop {
                 for index in &consumers {
                     if finished.contains(index) || failed.contains(index) { continue; }
                     let phase = nodes[*index].handle.stress_transfer_phase(&transfer_id);
                     match phase {
                         Some(TransferPhase::Complete) => { finished.insert(*index); }
-                        Some(TransferPhase::Failed | TransferPhase::DiscoveryFailed | TransferPhase::Unavailable) => { failed.insert(*index); }
+                        Some(TransferPhase::Failed | TransferPhase::DiscoveryFailed | TransferPhase::Unavailable | TransferPhase::Cancelled) => { failed.insert(*index); }
                         _ => {}
                     }
                 }
                 if finished.len() + failed.len() == consumers.len() { return; }
                 sleep(Duration::from_millis(250)).await;
             }
-        }).await.context("timed out waiting for live encrypted P2P downloads")?;
-        if !failed.is_empty() || finished.len() != consumers.len() {
-            bail!("live encrypted transfer completed for {}/{} consumers; failed peers: {:?}",
-                finished.len(), consumers.len(), failed);
+        }).await;
+        if completion.is_err() || !failed.is_empty() || finished.len() != consumers.len() {
+            let unfinished = consumers.iter().copied()
+                .filter(|index| !finished.contains(index))
+                .collect::<Vec<_>>();
+            let summary = repeated_cycle_diagnostics(&nodes, &consumers, &transfer_id, &provider_id);
+            let lifecycle = provider_lifecycle_diagnostics(&nodes, &unfinished, &offer).await;
+            let outcome = if completion.is_err() {
+                "timed out waiting for live encrypted P2P downloads (240s)"
+            } else {
+                "live encrypted transfer entered a terminal failure"
+            };
+            bail!("{outcome}; completed={}/{} failed={failed:?} unfinished={unfinished:?}; {summary}; {lifecycle}",
+                finished.len(), consumers.len());
         }
         for index in &consumers {
             let installed = crate::download_store::find_verified_existing_file(
@@ -1080,7 +1090,11 @@ fn repeated_cycle_diagnostics(
         let provider_count = progress.as_ref().and_then(|item| item.provider_count)
             .map(|count| count.to_string()).unwrap_or_else(|| "unknown".to_owned());
         entries.push(format!(
-            "peer={index} phase={phase} bytes={bytes} provider_count={provider_count} connected_to_source={connected} provider_rows={providers:?} active_downloads={} pending_requests={} pending_offer_queries={} queued_offers={} room_offers={} room_discoveries={} worker_error={:?}",
+            "peer={index} id={} phase={phase} bytes={bytes} provider_count={provider_count} connected_to_source={connected} route={:?} source_connected_to_peer={} source_route={:?} provider_rows={providers:?} active_downloads={} pending_requests={} pending_offer_queries={} queued_offers={} room_offers={} room_discoveries={} worker_error={:?}",
+            node.handle.local_peer_id(),
+            node.handle.peer_connection_details().get(provider_id),
+            nodes[0].handle.connected_peer_ids().contains(node.handle.local_peer_id()),
+            nodes[0].handle.peer_connection_details().get(node.handle.local_peer_id()),
             counts.private_worker_state.active_downloads,
             counts.private_worker_state.pending_file_requests,
             counts.private_worker_state.pending_offer_queries,
