@@ -33,6 +33,8 @@ use crate::{
 };
 
 const SCALE_MILESTONES: [usize; 4] = [10, 100, 1_000, 10_000];
+const MAX_SIMULATED_USERS: usize = 1_000_000;
+const USERS_PER_SIMULATED_ROOM: usize = 1_000;
 const STRESS_ROOM_ID: &str = "!thematrix-large-swarm-stress:example.org";
 const SYNTHETIC_TOMBSTONE_RATIO: usize = 10;
 const LIVE_NODE_START_BATCH_SIZE: usize = 8;
@@ -306,26 +308,31 @@ fn synthetic_announcement(index: usize, now: u64) -> (PeerId, VerifiedAnnounceme
     (peer, announcement)
 }
 
-fn benchmark_scale_milestone(peer_count: usize, fanout: usize) -> Result<MilestoneMetrics> {
+struct DirectoryCounts {
+    records: usize,
+    tombstones: usize,
+    pages: usize,
+    response_bytes: usize,
+}
+
+fn exercise_room_directory(room_id: &str, first_user: usize, peer_count: usize) -> Result<DirectoryCounts> {
     if peer_count > relay_directory::MAX_DIRECTORY_RECORDS {
         bail!("milestone {peer_count} exceeds the production room-directory cap of {}",
             relay_directory::MAX_DIRECTORY_RECORDS);
     }
-    let resources_before = ResourceSnapshot::capture();
-    let started = Instant::now();
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let mut announcements = HashMap::with_capacity(peer_count);
     for index in 0..peer_count {
-        let (peer_id, announcement) = synthetic_announcement(index, now);
+        let (peer_id, announcement) = synthetic_announcement(first_user + index, now);
         announcements.insert(peer_id, announcement);
     }
     let tombstone_count = (peer_count / SYNTHETIC_TOMBSTONE_RATIO).max(1);
     let tombstones = (0..tombstone_count).map(|index| {
         let peer_id = PeerId::random();
         RelayDirectoryTombstone {
-            room_id: STRESS_ROOM_ID.to_owned(),
+            room_id: room_id.to_owned(),
             peer_id: peer_id.to_string(),
-            matrix_user_id: format!("@stress-withdrawn-{index}:example.org"),
+            matrix_user_id: format!("@stress-withdrawn-{}:example.org", first_user + index),
             issued_at: now,
             expires_at: now + 900,
             sequence: (now + index as u64 + 1).saturating_mul(1_000_000_000),
@@ -333,10 +340,8 @@ fn benchmark_scale_milestone(peer_count: usize, fanout: usize) -> Result<Milesto
         }
     }).collect::<Vec<_>>();
 
-    let graph = build_sparse_topology(peer_count, fanout);
-    let (edges, min_degree, average_degree, max_degree) = topology_metrics(&graph)?;
     let snapshot = relay_directory::snapshot_for_room_with_tombstones(
-        STRESS_ROOM_ID, &announcements, &tombstones, now,
+        room_id, &announcements, &tombstones, now,
     );
     if snapshot.total_records != peer_count || snapshot.total_tombstones != tombstone_count {
         bail!("directory builder returned {} records and {} tombstones; expected {peer_count} and {tombstone_count}",
@@ -354,6 +359,7 @@ fn benchmark_scale_milestone(peer_count: usize, fanout: usize) -> Result<Milesto
             "/v1/relay-directory?cursor={record_cursor}&tombstone_cursor={tombstone_cursor}&limit={}",
             relay_directory::MAX_DIRECTORY_PAGE_SIZE,
         );
+        let path = format!("{path}&snapshot_id={}", snapshot.snapshot_id);
         let response = relay_directory::handle_http_request(
             &relay_directory::build_http_request("GET", &path, ""),
             true,
@@ -369,6 +375,9 @@ fn benchmark_scale_milestone(peer_count: usize, fanout: usize) -> Result<Milesto
         }
         let page: relay_directory::RelayDirectorySnapshot = serde_json::from_str(&parsed.body)
             .context("decode paginated relay-directory stress page")?;
+        if page.room_id != room_id || page.snapshot_id != snapshot.snapshot_id {
+            bail!("directory response changed room or snapshot at cursors {record_cursor}/{tombstone_cursor}");
+        }
         if page.records.len() > relay_directory::MAX_DIRECTORY_PAGE_SIZE
             || page.tombstones.len() > relay_directory::MAX_DIRECTORY_PAGE_SIZE
         {
@@ -399,6 +408,37 @@ fn benchmark_scale_milestone(peer_count: usize, fanout: usize) -> Result<Milesto
         bail!("pagination covered {}/{} records and {}/{} tombstones",
             records_seen.len(), peer_count, tombstones_seen.len(), tombstone_count);
     }
+    Ok(DirectoryCounts {
+        records: records_seen.len(),
+        tombstones: tombstones_seen.len(),
+        pages,
+        response_bytes,
+    })
+}
+
+fn benchmark_scale_milestone(peer_count: usize, fanout: usize, room_size: usize) -> Result<MilestoneMetrics> {
+    let resources_before = ResourceSnapshot::capture();
+    let started = Instant::now();
+    // Keep all users in one connected topology, including edges across room boundaries.
+    let graph = build_sparse_topology(peer_count, fanout);
+    let (edges, min_degree, average_degree, max_degree) = topology_metrics(&graph)?;
+    let mut directory_records = 0;
+    let mut tombstones = 0;
+    let mut pages = 0;
+    let mut response_bytes = 0;
+    for first_user in (0..peer_count).step_by(room_size) {
+        let count = room_size.min(peer_count - first_user);
+        let room_id = format!("!stress-room-{first_user}:example.org");
+        let room = exercise_room_directory(&room_id, first_user, count)
+            .with_context(|| format!("directory {room_id}, users {first_user}..{}", first_user + count))?;
+        directory_records += room.records;
+        tombstones += room.tombstones;
+        pages += room.pages;
+        response_bytes += room.response_bytes;
+        if peer_count >= 100_000 && directory_records.is_multiple_of(100_000) {
+            println!("[STRESS DIRECTORY] {directory_records}/{peer_count} users paginated");
+        }
+    }
     let elapsed_ms = started.elapsed().as_millis();
     let resources_after = ResourceSnapshot::capture();
     let elapsed_secs = started.elapsed().as_secs_f64().max(0.001);
@@ -408,8 +448,8 @@ fn benchmark_scale_milestone(peer_count: usize, fanout: usize) -> Result<Milesto
         min_degree,
         average_degree,
         max_degree,
-        directory_records: records_seen.len(),
-        tombstones: tombstones_seen.len(),
+        directory_records,
+        tombstones,
         pages,
         response_bytes,
         elapsed_ms,
@@ -1497,6 +1537,18 @@ async fn run_control_plane_scenarios(
             sleep(Duration::from_millis(100)).await;
         }
     }).await.context("blocked peer remained connected after local block action")?;
+    let refreshed = signed_stress_room_snapshot(nodes, graph[client_index].iter().copied(), &HashMap::new()).await?;
+    nodes[client_index].handle.stress_apply_room_snapshot(STRESS_ROOM_ID.to_owned(), refreshed)
+        .await.context("refresh signed room while provider is locally blocked")?;
+    // Observe more than the instant at which the room-update command returned.
+    for _ in 0..20 {
+        if !nodes[client_index].handle.blocked_peer_ids().contains(&provider_id)
+            || nodes[client_index].handle.connected_peer_ids().contains(&provider_id)
+        {
+            bail!("signed room refresh lost local block isolation: client={client_index} provider={provider_id}");
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
     nodes[client_index].handle.set_peer_blocked(provider_id.clone(), false).await
         .context("unblock room peer in the production peer-directory path")?;
     timeout(Duration::from_secs(60), async {
@@ -1887,12 +1939,13 @@ async fn run_forced_relay_circuit(
     // Register a fresh seed only after the direct route is gone. The
     // inventory watchdog now competes with circuit reconnection in the same
     // worker, and the new offer cannot be satisfied by an old direct snapshot.
-    let payload = b"forced relay inventory recovery regression";
+    let mut payload = vec![0u8; 8192];
+    rand::rngs::OsRng.try_fill_bytes(&mut payload).context("generate fresh relay payload")?;
     let transfer_id = format!("thematrix-relay-inventory-{}", uuid::Uuid::new_v4());
     let filename = format!("{transfer_id}.bin");
-    let offer = build_offer(transfer_id.clone(), filename.clone(), payload)?;
+    let offer = build_offer(transfer_id.clone(), filename.clone(), &payload)?;
     let source = nodes[client_index].data_dir.join(&filename);
-    tokio::fs::write(&source, payload).await?;
+    tokio::fs::write(&source, &payload).await?;
     let snapshot = transfer::create_downloaded_provider_snapshot(&nodes[client_index].data_dir, &offer, &source).await?;
     nodes[client_index].handle.advertise_file(offer.clone(), snapshot.clone()).await?;
     let mut next_inventory_refresh = Instant::now();
@@ -2003,6 +2056,49 @@ async fn run_forced_relay_circuit(
             sleep(Duration::from_millis(250)).await;
         }
     }).await.context("fresh seed inventory did not converge over the forced relay circuit")??;
+    let receiver = &nodes[receiver_index];
+    let provider = &nodes[client_index];
+    let diagnostics = || format!(
+        "transfer={transfer_id} receiver={receiver_index} provider={client_index} relay={upstream_relay_index} phase={:?} receiver_route={:?} provider_route={:?} pending_requests={} receiver_error={:?} provider_error={:?} relay_error={:?}",
+        receiver.handle.stress_transfer_phase(&transfer_id),
+        receiver.handle.peer_connection_details().get(&client_peer_id),
+        provider.handle.peer_connection_details().get(&receiver_peer_id),
+        receiver.handle.stress_resource_counts().private_worker_state.pending_file_requests,
+        receiver.handle.worker_error(), provider.handle.worker_error(), nodes[upstream_relay_index].handle.worker_error(),
+    );
+    timeout(Duration::from_secs(120), async {
+        receiver.handle.download_offer_from_room_peers(
+            offer.clone(), STRESS_ROOM_ID.to_owned(), vec![client_peer_id.clone()],
+        ).await.context("request encrypted download from relayed provider")?;
+        loop {
+            for (node, remote) in [(receiver, &client_peer_id), (provider, &receiver_peer_id)] {
+                if node.handle.peer_connection_details().get(remote).is_some_and(|(relayed, _)| !relayed) {
+                    bail!("direct route appeared during circuit-only download");
+                }
+            }
+            match receiver.handle.stress_transfer_phase(&transfer_id) {
+                Some(TransferPhase::Complete) => break,
+                Some(TransferPhase::Failed | TransferPhase::Unavailable | TransferPhase::DiscoveryFailed | TransferPhase::Cancelled) =>
+                    bail!("circuit-only download entered a terminal failure phase"),
+                _ => sleep(Duration::from_millis(100)).await,
+            }
+        }
+        let installed = crate::download_store::find_verified_existing_file(
+            &receiver.downloads_dir, &filename, offer.total_bytes, &offer.sha256,
+        ).await?.context("verified relayed download missing")?;
+        if tokio::fs::read(&installed).await? != payload {
+            bail!("relayed file differs from source bytes");
+        }
+        while !receiver.handle.seeded_files().iter().any(|seed| seed.transfer_id == transfer_id) {
+            sleep(Duration::from_millis(100)).await;
+        }
+        if !receiver.handle.stop_seeding(transfer_id.clone()).await? {
+            bail!("receiver could not stop automatic seed after relayed download");
+        }
+        tokio::fs::remove_file(installed).await?;
+        Ok::<_, anyhow::Error>(())
+    }).await.context("relay download or seed cleanup exceeded 120 seconds")
+        .and_then(|result| result).with_context(diagnostics)?;
     let circuits = nodes[upstream_relay_index].handle
         .stress_relay_circuit_state(&receiver_peer_id, &client_peer_id).await?.active_circuits;
     nodes[client_index].handle.stop_seeding(transfer_id).await?;
@@ -2020,7 +2116,7 @@ async fn run_forced_relay_circuit(
         .context("direct sparse overlay did not recover after relay-circuit scenario")?;
 
     Ok(format!(
-        "PASS: receiver {receiver_index} reconnected to client {client_index} through relay {upstream_relay_index}; both ends report the relayed connection and server observed {circuits} active circuit(s) for this pair; fresh seed inventory enumerated via relay; temporary room authorization restored to sparse membership"
+        "PASS: receiver {receiver_index} reconnected to client {client_index} through relay {upstream_relay_index}; both ends report the relayed connection and server observed {circuits} active circuit(s) for this pair; fresh inventory and verified encrypted payload received via relay; temporary room authorization restored to sparse membership"
     ))
 }
 
@@ -2426,7 +2522,7 @@ fn report_text(metrics: &[MilestoneMetrics], live_summary: &str, settings: &Sett
     let host_cpus = std::thread::available_parallelism().map(|count| count.get().to_string())
         .unwrap_or_else(|_| "unknown".to_owned());
     let mut report = format!(
-        "# TheMatrix staged large-swarm stress report\n\n- Result: **PASS** — all four virtual swarm milestones, live encrypted transfer/restart check, and configured overnight live soak passed.\n- OS/architecture: {}/{}\n- Available logical CPUs: {}\n- Live transport: {}\n- Live nodes: {}\n- Sparse fanout: {}\n- Relay-server role nodes: {}\n- Test file size: {} MiB\n- Repeated transfer cycles: {} (activity interval {} seconds; 0 disables)\n- RSS growth allowance: {}\n- Consecutive over-limit samples: {}\n- Overnight soak duration: {} hours\n- Soak sample interval: {} seconds\n- Restart interval: {} seconds (0 disables)\n- Report generated (UTC epoch seconds): {}\n\n## Virtual scale milestones\n\nThe tiers represent virtual room members in the signed-directory and sparse-topology benchmark. They are not 10,000 simultaneous OS processes or live libp2p sockets. Each tier builds a connected sparse graph, builds the directory, and retrieves every record and tombstone through the production bounded HTTP pagination handler. Synthetic signatures are placeholders for serialization; actual signature verification is checked in the live-node phase.\n\n| Virtual peers | Edges | Degree min/avg/max | Records | Tombstones | Pages | Response MiB | Elapsed s | Records/s | RSS before→after MiB | RSS high-water MiB | Open FDs before→after | CPU ticks |\n|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+        "# TheMatrix staged large-swarm stress report\n\n- Result: **PASS** — all configured virtual swarm milestones, live encrypted transfer/restart check, and configured overnight live soak passed.\n- OS/architecture: {}/{}\n- Available logical CPUs: {}\n- Live transport: {}\n- Live nodes: {}\n- Sparse fanout: {}\n- Relay-server role nodes: {}\n- Test file size: {} MiB\n- Repeated transfer cycles: {} (activity interval {} seconds; 0 disables)\n- RSS growth allowance: {}\n- Consecutive over-limit samples: {}\n- Overnight soak duration: {} hours\n- Soak sample interval: {} seconds\n- Restart interval: {} seconds (0 disables)\n- Report generated (UTC epoch seconds): {}\n\n## Virtual scale milestones\n\nThe tiers represent virtual room members in the signed-directory and sparse-topology benchmark. They are not 10,000 simultaneous OS processes or live libp2p sockets. The optional custom tier processes room directories of up to 1,000 users on one connected graph. Each tier builds its directories and retrieves every record and tombstone through the production bounded HTTP pagination handler. Synthetic signatures are placeholders for serialization; actual signature verification is checked in the live-node phase.\n\n| Virtual peers | Edges | Degree min/avg/max | Records | Tombstones | Pages | Response MiB | Elapsed s | Records/s | RSS before→after MiB | RSS high-water MiB | Open FDs before→after | CPU ticks |\n|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
         env::consts::OS, env::consts::ARCH, host_cpus, settings.transport.to_uppercase(),
         settings.live_nodes, settings.fanout, settings.relay_nodes, settings.file_mib,
         settings.transfer_cycles, settings.activity_interval_secs,
@@ -2486,9 +2582,16 @@ pub async fn run() -> Result<()> {
         SCALE_MILESTONES, settings.live_nodes, settings.transport.to_uppercase());
 
     let mut milestones = Vec::with_capacity(SCALE_MILESTONES.len());
-    for peers in SCALE_MILESTONES {
-        println!("\nStarting {}-peer directory/topology milestone...", peers);
-        let metrics = benchmark_scale_milestone(peers, settings.fanout)
+    let requested_users = number("THEMATRIX_STRESS_USERS", 0usize)?;
+    if requested_users == 1 || requested_users > MAX_SIMULATED_USERS {
+        bail!("THEMATRIX_STRESS_USERS must be 0 (default tiers only) or 2..={MAX_SIMULATED_USERS}");
+    }
+    let extra = (requested_users > 0 && !SCALE_MILESTONES.contains(&requested_users))
+        .then_some(requested_users);
+    for peers in SCALE_MILESTONES.into_iter().chain(extra) {
+        println!("\nStarting {peers}-peer directory/topology milestone...");
+        let room_size = if Some(peers) == extra { USERS_PER_SIMULATED_ROOM } else { peers };
+        let metrics = benchmark_scale_milestone(peers, settings.fanout, room_size)
             .with_context(|| format!("virtual {peers}-peer milestone failed"))?;
         print_milestone(&metrics);
         csv_milestone(&mut csv, &metrics)?;
@@ -2496,7 +2599,7 @@ pub async fn run() -> Result<()> {
 
     }
 
-    println!("\n[STRESS MILESTONE: PASS] 10,000 virtual peers paginated and reconciled successfully.");
+    println!("\n[STRESS MILESTONE: PASS] all configured virtual populations paginated and reconciled successfully.");
     println!("\n[STRESS LIVE STAGE] Starting real libp2p inventory, encrypted transfer, restart recovery, and overnight soak...");
     let live_summary = run_live_network_test(&settings).await
         .context("live libp2p overlay/transfer/restart/overnight validation failed")?;
@@ -2652,6 +2755,16 @@ mod tests {
         for node in &nodes { let _ = node.handle.shutdown().await; }
         let _ = tokio::fs::remove_dir_all(&root).await;
         result
+    }
+
+    #[test]
+    fn simulated_rooms_cover_partial_final_room_and_cross_room_edges() -> Result<()> {
+        let metrics = benchmark_scale_milestone(135, 2, 66)?;
+        assert_eq!(metrics.directory_records, 135);
+        assert_eq!(metrics.edges, 270);
+        assert_eq!(metrics.tombstones, 13);
+        assert_eq!(metrics.pages, 5);
+        Ok(())
     }
 
     #[test]
