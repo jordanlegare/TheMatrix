@@ -217,7 +217,7 @@ pub fn configured_listen_port() -> u16 {
 }
 
 /// Holds an IPv4 TCP/UDP port pair until the stress worker is ready to bind
-/// libp2p's matching listeners. This closes the discovery-to-bind race.
+/// libp2p's matching listeners. The worker releases the pair immediately before binding.
 #[allow(dead_code)]
 pub(crate) struct StressListenerReservation {
     _tcp: TcpListener,
@@ -230,13 +230,13 @@ pub(crate) fn reserve_stress_listener_port() -> Result<(u16, StressListenerReser
     const MAX_ATTEMPTS: usize = 128;
 
     for _ in 0..MAX_ATTEMPTS {
-        let tcp = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))
+        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .context("could not reserve an IPv4 TCP port for a stress worker")?;
         let port = tcp.local_addr()
             .context("could not inspect the reserved IPv4 TCP port")?
             .port();
 
-        let udp = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)) {
+        let udp = match UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
             Ok(socket) => socket,
             Err(error) if error.kind() == ErrorKind::AddrInUse => continue,
             Err(error) => {
@@ -4666,7 +4666,8 @@ async fn run_node(
         #[cfg(not(test))]
         { false }
     };
-    let listen_ip = if test_assume_public { "127.0.0.1" } else { "0.0.0.0" };
+    let loopback_only = network != WorkerNetwork::Production;
+    let listen_ip = if loopback_only { "127.0.0.1" } else { "0.0.0.0" };
     let listen_addresses = [
         format!("/ip4/{listen_ip}/tcp/{listen_port}"),
         format!("/ip4/{listen_ip}/udp/{listen_port}/quic-v1"),
@@ -4679,7 +4680,7 @@ async fn run_node(
     }
 
     let enable_ipv6 = crate::config::current().network.enable_ipv6;
-    if enable_ipv6 && !test_assume_public {
+    if enable_ipv6 && !loopback_only {
         for address in [
             format!("/ip6/::/tcp/{listen_port}"),
             format!("/ip6/::/udp/{listen_port}/quic-v1"),
@@ -11471,6 +11472,7 @@ async fn run_node(
     if let Some(mappings) = upnp_mappings.as_ref() {
         mappings.remove_owned_mappings().await;
     }
+    drop(swarm);
     if let Some(completed) = shutdown_ack {
         let _ = completed.send(());
     }
