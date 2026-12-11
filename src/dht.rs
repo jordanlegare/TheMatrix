@@ -655,10 +655,6 @@ impl From<autonat::Event> for BehaviourEvent {
     }
 }
 
-impl From<std::convert::Infallible> for BehaviourEvent {
-    fn from(event: std::convert::Infallible) -> Self { match event {} }
-}
-
 impl From<dcutr::Event> for BehaviourEvent {
     fn from(event: dcutr::Event) -> Self {
         Self::Dcutr(event)
