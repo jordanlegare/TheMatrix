@@ -57,6 +57,119 @@ const FALLBACK_SEND_COOLDOWN: Duration = Duration::from_secs(30);
 const FALLBACK_ACK_RETRY_DELAY: Duration = Duration::from_secs(10);
 const MAX_FALLBACK_ACKNOWLEDGEMENTS: usize = 10_000;
 const MAX_PROVIDER_DISCOVERY_QUERIES: usize = 32;
+const PROVIDER_RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
+const PROVIDER_PUBLICATION_DEADLINE: Duration = Duration::from_secs(25);
+const PROVIDER_DISCOVERY_DEADLINE: Duration = Duration::from_secs(15);
+const PROVIDER_DISCOVERY_MAX_ATTEMPTS: u8 = 3;
+const PROVIDER_TOPOLOGY_REPUBLISH_INTERVAL: Duration = Duration::from_secs(30);
+const PROVIDER_PERIODIC_REPUBLISH_INTERVAL: Duration = Duration::from_secs(300);
+const MAX_PROVIDER_PUBLICATION_BATCH: usize = 8;
+const MAX_FAILED_PROVIDER_KEYS: usize = 4096;
+const FAILED_PROVIDER_COOLDOWN: Duration = Duration::from_secs(15);
+type ProviderContentKey = (String, u8);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProviderPublicationPhase { Queued, Publishing, Published, Backoff }
+
+#[derive(Debug)]
+struct ProviderPublicationState {
+    phase: ProviderPublicationPhase,
+    queued_at: Instant,
+    retry_at: Instant,
+    started_at: Option<Instant>,
+    last_success: Option<Instant>,
+    failures: u8,
+    topology_generation: u64,
+    last_outcome: String,
+}
+impl ProviderPublicationState {
+    fn new(now: Instant) -> Self {
+        Self { phase: ProviderPublicationPhase::Queued, queued_at: now, retry_at: now,
+            started_at: None, last_success: None, failures: 0, topology_generation: 0,
+            last_outcome: "local seed registered".to_owned() }
+    }
+    fn failed(&mut self, now: Instant, reason: String) {
+        self.failures = self.failures.saturating_add(1);
+        self.phase = ProviderPublicationPhase::Backoff;
+        self.started_at = None;
+        self.retry_at = now + provider_retry_backoff(self.failures);
+        self.queued_at = now;
+        self.last_outcome = reason;
+    }
+    fn started(&mut self, now: Instant, topology_generation: u64) {
+        self.phase = ProviderPublicationPhase::Publishing;
+        self.started_at = Some(now);
+        self.topology_generation = topology_generation;
+        self.last_outcome = "publication query started".to_owned();
+    }
+    fn succeeded(&mut self, now: Instant) {
+        self.phase = ProviderPublicationPhase::Published;
+        self.started_at = None;
+        self.last_success = Some(now);
+        self.failures = 0;
+        self.last_outcome = "publication query completed; remote visibility unverified".to_owned();
+    }
+    fn needs_republish(&self, now: Instant, topology_generation: u64) -> bool {
+        self.phase == ProviderPublicationPhase::Published && self.last_success.is_some_and(|last| {
+            let elapsed = now.saturating_duration_since(last);
+            elapsed >= PROVIDER_PERIODIC_REPUBLISH_INTERVAL ||
+                (self.topology_generation != topology_generation && elapsed >= PROVIDER_TOPOLOGY_REPUBLISH_INTERVAL)
+        })
+    }
+}
+fn provider_retry_backoff(failures: u8) -> Duration {
+    Duration::from_secs(1_u64 << failures.min(3))
+}
+fn provider_key_has_local_seed(provided_files: &HashMap<String, SharedFile>, key: &ProviderContentKey) -> bool {
+    provided_files.values().any(|shared| shared.offer.sha256 == key.0 && shared.offer.protocol_version == key.1)
+}
+fn finish_kad_query(swarm: &mut libp2p::Swarm<Behaviour>, id: kad::QueryId) {
+    if let Some(mut query) = swarm.behaviour_mut().kademlia.query_mut(&id) { query.finish(); }
+}
+
+#[derive(Debug)]
+struct ProviderDiscoveryState {
+    offer: FileOffer,
+    attempts: u8,
+    started_at: Option<Instant>,
+    retry_at: Instant,
+    last_outcome: String,
+}
+impl ProviderDiscoveryState {
+    fn new(offer: FileOffer, now: Instant) -> Self {
+        Self { offer, attempts: 0, started_at: None, retry_at: now, last_outcome: "queued".to_owned() }
+    }
+    fn started(&mut self, now: Instant) {
+        self.attempts = self.attempts.saturating_add(1);
+        self.started_at = Some(now);
+        self.last_outcome = "lookup in flight".to_owned();
+    }
+    fn retry(&mut self, now: Instant, reason: String) -> bool {
+        self.started_at = None;
+        self.last_outcome = reason;
+        self.retry_at = now + provider_retry_backoff(self.attempts);
+        self.attempts < PROVIDER_DISCOVERY_MAX_ATTEMPTS
+    }
+}
+
+#[cfg(feature = "swarm-stress")]
+#[derive(Debug, Clone, Default)]
+pub struct StressProviderLifecycleState {
+    pub local_seed_references: usize,
+    pub publication_completed: bool,
+    pub publication_state: String,
+    pub publication_queries: Vec<String>,
+    pub discovery_state: String,
+    pub discovery_queries: Vec<String>,
+    pub local_provider_records: Vec<String>,
+    pub routing_table_peers: usize,
+    pub connected_peers: usize,
+    pub active_room_members: usize,
+    pub topology_generation: u64,
+    pub server_mode: bool,
+    pub known_addresses: usize,
+    pub failed_provider_cooldowns: Vec<String>,
+}
 // Keep a sparse, bounded set of idle room connections instead of building an
 // all-to-all mesh. File providers are dialed on demand by request-response.
 // Keep a bounded room/bootstrap working set warm; excess idle provider
@@ -426,6 +539,7 @@ struct RelayRoutePolicy {
     required: HashSet<libp2p::PeerId>,
     last_priority_attempt: HashMap<libp2p::PeerId, Instant>,
     route_failures: HashMap<(libp2p::PeerId, Multiaddr), RouteFailure>,
+    failed_content_providers: HashMap<(ProviderContentKey, libp2p::PeerId), Instant>,
     #[cfg(feature = "swarm-stress")]
     denied_pending: HashMap<libp2p::PeerId, usize>,
     #[cfg(feature = "swarm-stress")]
@@ -4102,8 +4216,12 @@ async fn run_node(
     pending_providers.sort_unstable();
     pending_providers.dedup();
     let mut pending_provider_queries: HashMap<kad::QueryId, (String, u8)> = HashMap::new();
-    let mut published_providers = HashSet::<(String, u8)>::new();
-    let mut provider_retry_timer = tokio::time::interval(Duration::from_secs(30));
+    let mut published_providers = HashSet::<ProviderContentKey>::new();
+    let mut provider_publications: HashMap<ProviderContentKey, ProviderPublicationState> =
+        pending_providers.iter().cloned().map(|key| (key, ProviderPublicationState::new(Instant::now()))).collect();
+    let mut provider_topology_generation = 0_u64;
+    let mut provider_retry_timer = tokio::time::interval(PROVIDER_RECOVERY_INTERVAL);
+    provider_retry_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     provider_retry_timer.tick().await;
     let mut provided_files: HashMap<String, SharedFile> = HashMap::new();
     for (offer, path) in restored_providers {
@@ -4169,6 +4287,7 @@ async fn run_node(
         kad::QueryId,
         (FileOffer, HashSet<libp2p::PeerId>),
     > = HashMap::new();
+    let mut standalone_discoveries = HashMap::<String, ProviderDiscoveryState>::new();
     // Live room seed providers are kept only for the active-room download attempt.
     let mut room_seed_providers_by_transfer = HashMap::<String, (String, HashSet<libp2p::PeerId>)>::new();
     let mut downloads: HashMap<String, DownloadState> = HashMap::new();
@@ -4791,12 +4910,76 @@ async fn run_node(
                     let _ = network_available_tx.send(!connected_peer_ids.is_empty());
                 }
             }
-            _ = provider_retry_timer.tick(), if server_mode && !pending_providers.is_empty() => {
-                publish_pending_providers(
-                    &mut swarm,
-                    &mut pending_providers,
-                    &mut pending_provider_queries,
-                );
+            _ = provider_retry_timer.tick() => {
+                let now = Instant::now();
+                let expired: Vec<_> = pending_provider_queries.iter().filter_map(|(id, key)| {
+                    provider_publications.get(key).and_then(|state| state.started_at)
+                        .filter(|started| now.saturating_duration_since(*started) >= PROVIDER_PUBLICATION_DEADLINE)
+                        .map(|_| (*id, key.clone()))
+                }).collect();
+                for (id, key) in expired {
+                    pending_provider_queries.remove(&id);
+                    finish_kad_query(&mut swarm, id);
+                    if let Some(state) = provider_publications.get_mut(&key) {
+                        state.failed(now, "publication watchdog expired".to_owned());
+                    }
+                    queue_pending_provider(&mut pending_providers, key.clone());
+                    tracing::warn!(?id, digest = %key.0, protocol_version = key.1, "Kademlia publication deadline expired");
+                }
+                // Reconcile durable seeds even if the bounded queue was full.
+                // Coalesce topology changes rather than publishing on every dial.
+                for shared in provided_files.values() {
+                    let key = (shared.offer.sha256.clone(), shared.offer.protocol_version);
+                    let state = provider_publications.entry(key.clone()).or_insert_with(|| ProviderPublicationState::new(now));
+                    if state.needs_republish(now, provider_topology_generation) {
+                        state.phase = ProviderPublicationPhase::Queued;
+                        state.queued_at = now;
+                        state.retry_at = now;
+                    }
+                    if matches!(state.phase, ProviderPublicationPhase::Queued | ProviderPublicationPhase::Backoff) {
+                        queue_pending_provider(&mut pending_providers, key);
+                    }
+                }
+                if server_mode && swarm.connected_peers().next().is_some() {
+                    publish_pending_providers(&mut swarm, &mut pending_providers, &mut pending_provider_queries,
+                        &mut provider_publications, provider_topology_generation);
+                }
+                swarm.behaviour_mut().route_policy.failed_content_providers.retain(|_, until| *until > now);
+                let retired: Vec<_> = standalone_discoveries.iter().filter_map(|(transfer_id, state)| {
+                    (cancelled_download_ids.contains(transfer_id)
+                        || completed_transfer_ids.contains(transfer_id)
+                        || downloads.contains_key(transfer_id)
+                        || pending_offer_queries.values().any(|(offer, _, _)| offer.transfer_id == *transfer_id)
+                        || state.offer.origin_room_id.as_ref().is_some_and(|room| active_room_id.as_ref() != Some(room)))
+                        .then_some(transfer_id.clone())
+                }).collect();
+                for transfer_id in retired {
+                    retire_standalone_discovery(&mut swarm, &transfer_id, &mut standalone_discoveries, &mut pending_discovery_queries);
+                }
+                let expired: Vec<_> = pending_discovery_queries.iter().filter_map(|(id, (offer, _))| {
+                    standalone_discoveries.get(&offer.transfer_id).and_then(|state| state.started_at)
+                        .filter(|started| now.saturating_duration_since(*started) >= PROVIDER_DISCOVERY_DEADLINE)
+                        .map(|_| *id)
+                }).collect();
+                for id in expired {
+                    if let Some((offer, providers)) = pending_discovery_queries.remove(&id) {
+                        finish_kad_query(&mut swarm, id);
+                        complete_standalone_discovery(&mut standalone_discoveries, &transfer_updates, &offer,
+                            providers.len(), Some("lookup watchdog expired".to_owned()), now);
+                    }
+                }
+                let mut ready: Vec<_> = standalone_discoveries.iter().filter(|(_, state)| state.started_at.is_none()
+                    && state.retry_at <= now).map(|(transfer_id, state)| (state.retry_at, transfer_id.clone())).collect();
+                ready.sort_unstable();
+                let available = MAX_PROVIDER_DISCOVERY_QUERIES.saturating_sub(pending_discovery_queries.len());
+                for (_, transfer_id) in ready.into_iter().take(available.min(MAX_PROVIDER_PUBLICATION_BATCH)) {
+                    if let Some(state) = standalone_discoveries.get_mut(&transfer_id) {
+                        let query = swarm.behaviour_mut().kademlia.get_providers(provider_key(&state.offer.sha256, state.offer.protocol_version));
+                        state.started(now);
+                        tracing::debug!(?query, %transfer_id, attempt = state.attempts, "dispatched Kademlia availability retry");
+                        pending_discovery_queries.insert(query, (state.offer.clone(), HashSet::new()));
+                    }
+                }
             }
             _ = seed_inventory_timer.tick() => {
                 #[cfg(feature = "swarm-stress")]
@@ -5191,11 +5374,7 @@ async fn run_node(
             _ = &mut fallback_timer, if !connected_to_bootstrap && !fallback_attempted && !server_mode => {
                 promote_to_server(&mut swarm);
                 server_mode = true;
-                publish_pending_providers(
-                    &mut swarm,
-                    &mut pending_providers,
-                    &mut pending_provider_queries,
-                );
+                publish_pending_providers(&mut swarm, &mut pending_providers, &mut pending_provider_queries, &mut provider_publications, provider_topology_generation);
                 fallback_attempted = true;
             }
             command = commands.recv() => {
@@ -5232,34 +5411,16 @@ async fn run_node(
                                 )).collect(),
                             );
 
-                            if pending_provider_queries.values().any(|pending| pending == &provider) {
-                                // Content-addressed provider keys are shared by all
-                                // offers with the same digest and protocol version.
-                                info!(%digest, protocol_version, "Kademlia publication for this content is already in flight");
-                            } else {
-                                pending_providers.retain(|pending| pending != &provider);
-                                if server_mode
-                                    && (nat_is_public || active_relay_address.is_some())
-                                    && pending_provider_queries.len() < MAX_ACTIVE_PROVIDER_PUBLICATION_QUERIES
-                                {
-                                    match swarm.behaviour_mut().kademlia.start_providing(provider_key(&digest, protocol_version)) {
-                                        Ok(query) => {
-                                            pending_provider_queries.insert(query, provider.clone());
-                                            info!(?query, %digest, protocol_version, "announced P2P file provider in Kademlia");
-                                        }
-                                        Err(error) => {
-                                            queue_pending_provider(&mut pending_providers, provider.clone());
-                                            warn!(%error, %digest, protocol_version, "provider announcement queued for retry");
-                                        }
-                                    }
-                                } else if queue_pending_provider(&mut pending_providers, provider) {
-                                    info!(
-                                        %digest,
-                                        protocol_version,
-                                        queued = pending_providers.len(),
-                                        "queued file provider until a Kademlia publication slot is available"
-                                    );
-                                }
+                            // Shared content has one publication state, independently of local persistence.
+                            let now = Instant::now();
+                            let state = provider_publications.entry(provider.clone())
+                                .or_insert_with(|| ProviderPublicationState::new(now));
+                            if matches!(state.phase, ProviderPublicationPhase::Queued | ProviderPublicationPhase::Backoff) {
+                                queue_pending_provider(&mut pending_providers, provider);
+                            }
+                            if server_mode && swarm.connected_peers().next().is_some() {
+                                publish_pending_providers(&mut swarm, &mut pending_providers, &mut pending_provider_queries,
+                                    &mut provider_publications, provider_topology_generation);
                             }
                             Ok(())
                         }.await;
@@ -5289,15 +5450,17 @@ async fn run_node(
                             latest_remote_progress.retain(|(id, _), _| id != &transfer_id);
                             last_progress_sent.retain(|(id, _), _| id != &transfer_id);
                             let provider = (offer.sha256.clone(), offer.protocol_version);
-                            let another_seed_uses_same_content = provided_files.values().any(|shared| {
-                                shared.offer.sha256 == provider.0
-                                    && shared.offer.protocol_version == provider.1
-                            });
+                            let another_seed_uses_same_content = provider_key_has_local_seed(&provided_files, &provider);
                             if !another_seed_uses_same_content {
                                 pending_providers.retain(|pending| pending != &provider);
                                 // Ignore any late completion event for a publication
                                 // query that was started before the user stopped this seed.
-                                pending_provider_queries.retain(|_, pending| pending != &provider);
+                                let retired: Vec<_> = pending_provider_queries.iter().filter_map(|(id, pending)| (pending == &provider).then_some(*id)).collect();
+                                for id in retired {
+                                    pending_provider_queries.remove(&id);
+                                    finish_kad_query(&mut swarm, id);
+                                }
+                                provider_publications.remove(&provider);
                                 swarm.behaviour_mut().kademlia.stop_providing(
                                     &provider_key(&provider.0, provider.1),
                                 );
@@ -7914,11 +8077,7 @@ async fn run_node(
                             spawn_matrix_bridges(controller.clone(), command_sender.clone());
                             matrix = Some(controller);
                             if server_mode {
-                                publish_pending_providers(
-                                    &mut swarm,
-                                    &mut pending_providers,
-                                    &mut pending_provider_queries,
-                                );
+                                publish_pending_providers(&mut swarm, &mut pending_providers, &mut pending_provider_queries, &mut provider_publications, provider_topology_generation);
                             }
                             Ok(())
                         }.await;
@@ -8106,6 +8265,9 @@ async fn run_node(
                         let policy = &mut swarm.behaviour_mut().route_policy;
                         policy.required.remove(&peer_id);
                         policy.last_priority_attempt.remove(&peer_id);
+                        if !connected_peer_ids.contains(&peer_id.to_string()) {
+                            provider_topology_generation = provider_topology_generation.saturating_add(1);
+                        }
                         let _ = network_available_tx.send(true);
                         connected_peer_ids.insert(peer_id.to_string());
                         peer_health_by_id.entry(peer_id.to_string()).or_default();
@@ -8170,11 +8332,7 @@ async fn run_node(
                                 promote_to_server(&mut swarm);
                                 server_mode = true;
                             }
-                            publish_pending_providers(
-                                &mut swarm,
-                                &mut pending_providers,
-                                &mut pending_provider_queries,
-                            );
+                            publish_pending_providers(&mut swarm, &mut pending_providers, &mut pending_provider_queries, &mut provider_publications, provider_topology_generation);
                             info!(%peer_id, relayed = endpoint.is_relayed(), "connected to a Matrix-discovered bootstrap peer");
                         }
                     }
@@ -8720,11 +8878,7 @@ async fn run_node(
                                     }
                                     Err(error) => warn!(%error, "could not publish AutoNAT-verified direct address"),
                                 }
-                                publish_pending_providers(
-                                    &mut swarm,
-                                    &mut pending_providers,
-                                    &mut pending_provider_queries,
-                                );
+                                publish_pending_providers(&mut swarm, &mut pending_providers, &mut pending_provider_queries, &mut provider_publications, provider_topology_generation);
                             }
                             autonat::NatStatus::Private => {
                                 nat_is_public = false;
@@ -8843,11 +8997,7 @@ async fn run_node(
                                 promote_to_server(&mut swarm);
                                 server_mode = true;
                             }
-                            publish_pending_providers(
-                                &mut swarm,
-                                &mut pending_providers,
-                                &mut pending_provider_queries,
-                            );
+                            publish_pending_providers(&mut swarm, &mut pending_providers, &mut pending_provider_queries, &mut provider_publications, provider_topology_generation);
                         }
                     }
                     libp2p::swarm::SwarmEvent::ExpiredListenAddr { listener_id, address } => {
@@ -9126,6 +9276,11 @@ async fn run_node(
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Autonat(event)) => {
                         tracing::debug!(?event, "AutoNAT event");
                     }
+                    libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Kademlia(kad::Event::RoutingUpdated { is_new_peer, old_peer, .. })) => {
+                        if is_new_peer || old_peer.is_some() {
+                            provider_topology_generation = provider_topology_generation.saturating_add(1);
+                        }
+                    }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Kademlia(kad::Event::OutboundQueryProgressed {
                         id,
                         result: kad::QueryResult::StartProviding(Ok(_)),
@@ -9133,13 +9288,12 @@ async fn run_node(
                     })) => {
                         if let Some((digest, protocol_version)) = pending_provider_queries.remove(&id) {
                             published_providers.insert((digest.clone(), protocol_version));
-                            info!(%digest, protocol_version, "Kademlia provider announcement completed");
+                            if let Some(state) = provider_publications.get_mut(&(digest.clone(), protocol_version)) {
+                                state.succeeded(Instant::now());
+                            }
+                            info!(?id, %digest, protocol_version, "Kademlia provider announcement completed");
                             if server_mode && (nat_is_public || active_relay_address.is_some()) {
-                                publish_pending_providers(
-                                    &mut swarm,
-                                    &mut pending_providers,
-                                    &mut pending_provider_queries,
-                                );
+                                publish_pending_providers(&mut swarm, &mut pending_providers, &mut pending_provider_queries, &mut provider_publications, provider_topology_generation);
                             }
                         }
                     }
@@ -9149,8 +9303,11 @@ async fn run_node(
                         ..
                     })) => {
                         if let Some(provider) = pending_provider_queries.remove(&id) {
-                            queue_pending_provider(&mut pending_providers, provider.clone());
-                            warn!(%error, digest = %provider.0, protocol_version = provider.1, "Kademlia provider publication failed; retry queued");
+                            if let Some(state) = provider_publications.get_mut(&provider) {
+                                state.failed(Instant::now(), error.to_string());
+                                queue_pending_provider(&mut pending_providers, provider.clone());
+                            }
+                            warn!(?id, %error, digest = %provider.0, protocol_version = provider.1, "Kademlia provider publication failed; retry queued");
                         }
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Kademlia(kad::Event::OutboundQueryProgressed {
@@ -10712,25 +10869,70 @@ fn queue_pending_provider(
 
 fn publish_pending_providers(
     swarm: &mut libp2p::Swarm<Behaviour>,
-    pending_providers: &mut Vec<(String, u8)>,
-    pending_queries: &mut HashMap<kad::QueryId, (String, u8)>,
+    pending_providers: &mut Vec<ProviderContentKey>,
+    pending_queries: &mut HashMap<kad::QueryId, ProviderContentKey>,
+    states: &mut HashMap<ProviderContentKey, ProviderPublicationState>,
+    topology_generation: u64,
 ) {
-    let available = MAX_ACTIVE_PROVIDER_PUBLICATION_QUERIES
-        .saturating_sub(pending_queries.len());
-    let take = available.min(pending_providers.len());
-    let queued = pending_providers.drain(..take).collect::<Vec<_>>();
-    for (digest, protocol_version) in queued {
-        match swarm.behaviour_mut().kademlia.start_providing(provider_key(&digest, protocol_version)) {
+    let now = Instant::now();
+    let available = MAX_ACTIVE_PROVIDER_PUBLICATION_QUERIES.saturating_sub(pending_queries.len()).min(MAX_PROVIDER_PUBLICATION_BATCH);
+    if available == 0 || swarm.connected_peers().next().is_none() { return; }
+    pending_providers.retain(|key| states.get(key).is_some_and(|state| matches!(state.phase, ProviderPublicationPhase::Queued | ProviderPublicationPhase::Backoff)));
+    pending_providers.sort_by_key(|key| states.get(key).map(|state| state.queued_at));
+    let ready: Vec<_> = pending_providers.iter().filter(|key| states.get(*key).is_some_and(|state| state.retry_at <= now)).take(available).cloned().collect();
+    pending_providers.retain(|key| !ready.contains(key));
+    for key in ready {
+        let Some(state) = states.get_mut(&key) else { continue; };
+        match swarm.behaviour_mut().kademlia.start_providing(provider_key(&key.0, key.1)) {
             Ok(query) => {
-                pending_queries.insert(query, (digest.clone(), protocol_version));
-                info!(?query, %digest, protocol_version, "announced queued file provider in Kademlia");
+                state.started(now, topology_generation);
+                info!(?query, digest = %key.0, protocol_version = key.1, "announced queued file provider in Kademlia");
+                pending_queries.insert(query, key);
             }
             Err(error) => {
-                queue_pending_provider(pending_providers, (digest.clone(), protocol_version));
-                warn!(%error, %digest, protocol_version, "could not announce queued file provider; retained for retry");
+                state.failed(now, error.to_string());
+                warn!(%error, digest = %key.0, protocol_version = key.1, "provider publication retained for retry");
+                queue_pending_provider(pending_providers, key);
             }
         }
     }
+}
+
+fn retire_standalone_discovery(
+    swarm: &mut libp2p::Swarm<Behaviour>, transfer_id: &str,
+    states: &mut HashMap<String, ProviderDiscoveryState>,
+    pending: &mut HashMap<kad::QueryId, (FileOffer, HashSet<libp2p::PeerId>)>,
+) {
+    states.remove(transfer_id);
+    let retired: Vec<_> = pending.iter().filter_map(|(id, (offer, _))| (offer.transfer_id == transfer_id).then_some(*id)).collect();
+    for id in retired {
+        pending.remove(&id);
+        finish_kad_query(swarm, id);
+    }
+}
+
+fn complete_standalone_discovery(
+    states: &mut HashMap<String, ProviderDiscoveryState>,
+    updates: &transfer::TransferUpdateHub,
+    offer: &FileOffer, count: usize, error: Option<String>, now: Instant,
+) {
+    let Some(state) = states.get_mut(&offer.transfer_id) else { return; };
+    let reason = error.clone().unwrap_or_else(|| "lookup returned no authorized providers".to_owned());
+    if count == 0 && state.retry(now, reason.clone()) {
+        tracing::debug!(transfer_id = %offer.transfer_id, attempts = state.attempts, %reason, "retrying Kademlia availability query");
+        return;
+    }
+    let attempts = state.attempts;
+    states.remove(&offer.transfer_id);
+    tracing::info!(transfer_id = %offer.transfer_id, count, attempts, ?error, "Kademlia availability query completed");
+    let _ = updates.send(transfer::TransferProgress {
+        transfer_id: offer.transfer_id.clone(), origin_room_id: offer.origin_room_id.clone(),
+        filename: offer.filename.clone(), direction: transfer::TransferDirection::Incoming,
+        phase: if count > 0 { transfer::TransferPhase::Available }
+            else if error.is_some() { transfer::TransferPhase::DiscoveryFailed }
+            else { transfer::TransferPhase::Unavailable },
+        completed_bytes: 0, total_bytes: offer.total_bytes, provider_count: Some(count), sha256: None,
+    });
 }
 
 /// Record a provider's end-to-end response rate using an exponentially weighted average.
