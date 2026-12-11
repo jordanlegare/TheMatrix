@@ -68,4 +68,7 @@ The package now exposes a Rust library and retains the existing CLI binary. The 
 | Start/stop and persistence | `cargo test --locked --features process-test --test offline_engine` exercises a rejected startup and two real worker lifetimes with one identity and port, observing subscription closure after owner drop and after explicit shutdown. |
 | Existing tests after the target move | CI selects `--lib --bins` for unit tests and `--lib stress::tests` for focused stress tests. Developer stress scripts and release atomic-file tests also select the library. Docker process/NAT tests still launch the binary. |
 
+
+[PR #149](https://github.com/jordanlegare/TheMatrix/pull/149) implementation `99c118d` passed headless and frontend checks, offline lifecycle tests, focused swarm tests and all 11 Docker/process integration cases in [Rust CI](https://github.com/jordanlegare/TheMatrix/actions/runs/48873037446). Clippy flagged a leftover Iced import; the follow-up removes it.
+
 Next M1 work: extract Matrix attach/detach and transfer command ownership from both frontends, then verify bounded subscriptions and cancellation across those transitions. Mobile role profiles, FFI and device acceptance remain later gates.
