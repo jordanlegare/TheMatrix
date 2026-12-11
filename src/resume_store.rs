@@ -161,21 +161,8 @@ pub async fn save_progress(offer: &FileOffer, files: &mut ResumeFiles) -> Result
         received_chunks_bits_b64: Some(encode_received_chunks(&files.received_chunks)),
     };
     let bytes = serde_json::to_vec(&record).context("could not serialize resume state")?;
-    let temporary = files.metadata_path.with_extension(format!("resume.{}.tmp", uuid::Uuid::new_v4()));
-    tokio::fs::write(&temporary, bytes).await.context("could not write resume state")?;
-    restrict_file_permissions(&temporary)?;
-    let metadata_file = tokio::fs::OpenOptions::new().write(true).open(&temporary).await
-        .context("could not open temporary resume state for syncing")?;
-    metadata_file.sync_all().await.context("could not sync temporary resume state")?;
-    #[cfg(windows)]
-    if tokio::fs::try_exists(&files.metadata_path).await.unwrap_or(false) {
-        tokio::fs::remove_file(&files.metadata_path).await
-            .context("could not replace resume state")?;
-    }
-    if let Err(error) = tokio::fs::rename(&temporary, &files.metadata_path).await {
-        let _ = tokio::fs::remove_file(&temporary).await;
-        return Err(error).context("could not atomically save resume state");
-    }
+    crate::atomic_file::replace_private(files.metadata_path.clone(), bytes).await
+        .context("could not atomically save resume state")?;
     files.unsaved_bytes = 0;
     Ok(())
 }

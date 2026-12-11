@@ -50,20 +50,24 @@ impl ProviderCatalog {
         };
 
         match tokio::fs::read(&catalog.catalog_path).await {
-            Ok(bytes) => match serde_json::from_slice::<ProviderCatalogFile>(&bytes) {
-                Ok(saved) if saved.version == CATALOG_VERSION => {
-                    for entry in saved.entries.into_iter() {
-                        if valid_cache_filename(&entry.cache_file)
-                            && entry.ciphertext_sha256.len() == 64
-                            && entry.ciphertext_sha256.bytes().all(|b| b.is_ascii_hexdigit())
-                        {
-                            catalog.entries.insert(entry.offer.transfer_id.clone(), entry);
-                        }
+            Ok(bytes) => {
+                let saved: ProviderCatalogFile = serde_json::from_slice(&bytes)
+                    .context("could not parse provider catalog; original file retained")?;
+                if saved.version != CATALOG_VERSION {
+                    bail!("unsupported provider catalog version {}; original file retained", saved.version);
+                }
+                for entry in saved.entries {
+                    if !valid_cache_filename(&entry.cache_file)
+                        || entry.ciphertext_sha256.len() != 64
+                        || !entry.ciphertext_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        bail!("invalid provider catalog entry; original file retained");
+                    }
+                    if catalog.entries.insert(entry.offer.transfer_id.clone(), entry).is_some() {
+                        bail!("duplicate transfer ID in provider catalog; original file retained");
                     }
                 }
-                Ok(saved) => warn!(version = saved.version, "ignoring unsupported provider catalog version"),
-                Err(error) => warn!(%error, "ignoring corrupt provider catalog; encrypted snapshots were left untouched"),
-            },
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error).context("could not read provider catalog"),
         }
@@ -84,7 +88,12 @@ impl ProviderCatalog {
                     bail!("provider catalog key does not match its transfer manifest");
                 }
                 let metadata = tokio::fs::metadata(&path).await
-                    .context("snapshot is missing")?;
+                    .context("could not inspect snapshot")?;
+                if !metadata.is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData, "snapshot path is not a regular file",
+                    ).into());
+                }
                 if metadata.len() != entry.offer.encrypted_bytes {
                     bail!("snapshot length does not match its manifest");
                 }
@@ -96,22 +105,34 @@ impl ProviderCatalog {
             }.await;
             match result {
                 Ok(()) => restored.push((entry.offer.clone(), path)),
+                Err(error) if error.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() != std::io::ErrorKind::NotFound) => {
+                    warn!(%transfer_id, %error, "retaining unavailable snapshot for the next restore");
+                }
                 Err(error) => {
                     warn!(%transfer_id, %error, "not restoring unavailable or modified P2P provider snapshot");
                     invalid.push(transfer_id.clone());
                 }
             }
         }
-        for transfer_id in invalid {
-            self.entries.remove(&transfer_id);
-        }
-        if let Err(error) = self.save().await {
-            warn!(%error, "could not persist provider catalog after pruning invalid snapshots");
+        if !invalid.is_empty() {
+            let removed: Vec<_> = invalid.into_iter()
+                .filter_map(|id| self.entries.remove_entry(&id))
+                .collect();
+            if let Err(error) = self.save().await {
+                self.entries.extend(removed);
+                warn!(%error, "could not persist provider catalog after pruning invalid snapshots");
+            }
         }
         restored
     }
 
+    #[cfg(test)]
     pub async fn register(&mut self, offer: FileOffer, snapshot: &Path) -> Result<()> {
+        self.register_verified(offer, snapshot, hash_file(snapshot).await?).await
+    }
+
+    pub async fn register_verified(&mut self, offer: FileOffer, snapshot: &Path, ciphertext_sha256: String) -> Result<()> {
         crate::transfer::validate_file_offer(&offer)
             .context("refusing to persist an invalid provider manifest")?;
         let parent = snapshot.parent().context("provider snapshot has no parent directory")?;
@@ -128,7 +149,6 @@ impl ProviderCatalog {
         if metadata.len() != offer.encrypted_bytes {
             bail!("encrypted provider snapshot length does not match its manifest");
         }
-        let ciphertext_sha256 = hash_file(snapshot).await?;
         let transfer_id = offer.transfer_id.clone();
         let previous = self.entries.insert(transfer_id.clone(), ProviderEntry {
             offer,
@@ -175,22 +195,8 @@ impl ProviderCatalog {
             version: CATALOG_VERSION,
             entries,
         }).context("could not serialize provider catalog")?;
-        let temporary = self.catalog_path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
-        tokio::fs::write(&temporary, bytes).await
-            .context("could not write provider catalog")?;
-        restrict_file_permissions(&temporary).await?;
-        #[cfg(windows)]
-        if tokio::fs::try_exists(&self.catalog_path).await.unwrap_or(false) {
-            if let Err(error) = tokio::fs::remove_file(&self.catalog_path).await {
-                let _ = tokio::fs::remove_file(&temporary).await;
-                return Err(error).context("could not replace provider catalog");
-            }
-        }
-        if let Err(error) = tokio::fs::rename(&temporary, &self.catalog_path).await {
-            let _ = tokio::fs::remove_file(&temporary).await;
-            return Err(error).context("could not atomically install provider catalog");
-        }
-        Ok(())
+        crate::atomic_file::replace_private(self.catalog_path.clone(), bytes).await
+            .context("could not atomically install provider catalog")
     }
 }
 
@@ -216,16 +222,6 @@ pub(crate) async fn hash_file(path: &Path) -> Result<String> {
         hasher.update(&buffer[..count]);
     }
     Ok(hex::encode(hasher.finalize()))
-}
-
-async fn restrict_file_permissions(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("could not restrict permissions on {}", path.display()))?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -355,6 +351,17 @@ mod tests {
         assert!(tokio::fs::try_exists(&snapshot).await.expect("inspect source snapshot"));
 
         tokio::fs::remove_dir_all(dir).await.expect("remove test directory");
+    }
+
+    #[tokio::test]
+    async fn incompatible_or_corrupt_catalog_is_preserved_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("provider-catalog.json");
+        for bytes in [br#"{"version":255,"entries":[]}"#.as_slice(), b"truncated"] {
+            tokio::fs::write(&path, bytes).await.unwrap();
+            assert!(ProviderCatalog::load(dir.path()).await.is_err());
+            assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
+        }
     }
 
     #[tokio::test]

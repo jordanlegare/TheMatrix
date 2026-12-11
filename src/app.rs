@@ -183,7 +183,7 @@ pub struct App {
     dht_download_updates: Option<broadcast::Receiver<String>>,
     matrix_transfer_updates: Option<broadcast::Receiver<TransferProgress>>,
     dht_transfer_updates: Option<broadcast::Receiver<TransferProgress>>,
-    remote_recipient_updates: Option<broadcast::Receiver<RemoteRecipientProgress>>,
+    remote_recipient_updates: Option<watch::Receiver<Vec<RemoteRecipientProgress>>>,
     remote_recipient_progress: Vec<RemoteRecipientProgress>,
     transfer_queue: Vec<TransferProgress>,
     torrent_manager: Option<TorrentManager>,
@@ -1231,7 +1231,9 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                     state.bootstrap_address_updates = Some(handle.subscribe_bootstrap_address());
                     state.dht_download_updates = Some(handle.subscribe_download_updates());
                     state.dht_transfer_updates = Some(handle.subscribe_transfer_updates());
-                    state.remote_recipient_updates = Some(handle.subscribe_remote_recipient_progress());
+                    let mut recipient_updates = handle.subscribe_remote_recipient_progress();
+                    state.remote_recipient_progress = recipient_updates.borrow_and_update().clone();
+                    state.remote_recipient_updates = Some(recipient_updates);
                     upsert_transfer_progress(
                         state,
                         handle.transfer_status_snapshot()
@@ -1514,18 +1516,11 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             }
             upsert_transfer_progress(state, transfer_updates);
 
-            let mut recipient_updates = Vec::new();
-            if let Some(receiver) = state.remote_recipient_updates.as_mut() {
-                loop {
-                    match receiver.try_recv() {
-                        Ok(update) => recipient_updates.push(update),
-                        Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::TryRecvError::Empty)
-                        | Err(broadcast::error::TryRecvError::Closed) => break,
-                    }
-                }
+            if let Some(receiver) = state.remote_recipient_updates.as_mut()
+                && receiver.has_changed().unwrap_or(false)
+            {
+                state.remote_recipient_progress = receiver.borrow_and_update().clone();
             }
-            upsert_remote_recipient_progress(state, recipient_updates);
 
             let dht_error = state
                 .dht_errors
@@ -2445,6 +2440,7 @@ fn chat_view(state: &App) -> Element<'_, Message> {
 
 
 
+#[cfg(test)]
 fn upsert_remote_recipient_progress(
     state: &mut App,
     updates: Vec<RemoteRecipientProgress>,

@@ -15,21 +15,23 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Format sources
-        run: cargo fmt --all
+      - name: Check formatting of atomic storage and wire framing
+        run: rustfmt --edition 2024 --check src/atomic_file.rs src/matrix_fragments.rs
       - name: Compile desktop and integration targets
-        run: cargo check --all-targets --features process-test
+        run: cargo check --locked --all-targets --features process-test
       - name: Compile terminal-only frontend (without Iced)
-        run: cargo check --no-default-features --features tui --all-targets
+        run: cargo check --locked --no-default-features --features tui --all-targets
       # Compile the optional local stress runner only. The live swarm/soak is
       # intentionally run by developers on their own machines, never on Actions.
       - name: Compile opt-in local stress runner (no load test)
-        run: cargo check --no-default-features --features swarm-stress --all-targets
+        run: cargo check --locked --no-default-features --features swarm-stress --all-targets
+      - name: Focused swarm regression tests
+        run: cargo test --locked --no-default-features --features swarm-stress stress::tests:: -- --skip forced_relay_recovery_with_inventory_tcp_and_quic
       - name: Unit tests
-        run: cargo test --features process-test --bins
+        run: cargo test --locked --features process-test --bins
       - name: Build process and NAT integration images
         run: |
-          test_binary="$(cargo test --features process-test --test p2p_process --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .target.name == "p2p_process" and .executable != null) | .executable' | tail -n 1)"
+          test_binary="$(cargo test --locked --features process-test --test p2p_process --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .target.name == "p2p_process" and .executable != null) | .executable' | tail -n 1)"
           test -n "$test_binary"
           mkdir -p target/p2p-process
           install -m 0755 "$test_binary" target/p2p-process/p2p_process
@@ -39,6 +41,6 @@ jobs:
         env:
           THEMATRIX_P2P_TEST_DOCKER_IMAGE: thematrix-p2p-process:ci
           THEMATRIX_NAT_ROUTER_IMAGE: thematrix-nat-router:ci
-        run: timeout --signal=TERM --kill-after=30s 12m cargo test --features process-test --test p2p_process -- --test-threads=1 --nocapture
+        run: timeout --signal=TERM --kill-after=30s 12m cargo test --locked --features process-test --test p2p_process -- --test-threads=1 --nocapture
       - name: Clippy
-        run: cargo clippy --all-targets --features process-test -- -D warnings
+        run: cargo clippy --locked --all-targets --features process-test -- -D warnings

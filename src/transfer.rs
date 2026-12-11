@@ -634,11 +634,13 @@ impl PacketReceiver {
         allowed_senders: Arc<std::sync::RwLock<HashMap<String, bool>>>,
         active_room: Arc<std::sync::RwLock<Option<matrix_sdk::ruma::OwnedRoomId>>>,
     ) {
+        let fragments = Arc::new(Mutex::new(crate::matrix_fragments::Assembler::default()));
         let receiver = self.clone();
         let own_user = client.user_id().map(ToString::to_string);
 
         client.add_event_handler(move |event: SyncRoomMessageEvent, room: matrix_sdk::room::Room| {
             let receiver = receiver.clone();
+            let fragments = fragments.clone();
             let allowed_senders = allowed_senders.clone();
             let active_room = active_room.clone();
             let own_user = own_user.clone();
@@ -662,7 +664,7 @@ impl PacketReceiver {
                     if !is_allowed {
                         return;
                     }
-                    let body = original.content.body().to_owned();
+                    let Ok(Some(body)) = fragments.lock().await.accept(room.room_id().as_str(), &sender, original.content.body()) else { return; };
                     if let Err(error) = receiver.accept_body_from_room(
                         &body,
                         Some(room.room_id().to_string()),
@@ -1836,7 +1838,11 @@ pub async fn send_file_p2p(
         nonce_prefix_b64: offer.nonce_b64.clone(),
         recipient_envelopes,
     };
-    send_packet_v4(&room, &manifest).await?;
+    if let Err(error) = send_packet_v4(&room, &manifest).await {
+        dht.stop_seeding(offer.transfer_id.clone()).await
+            .with_context(|| format!("publication failed ({error:#}); provider rollback failed"))?;
+        return Err(error);
+    }
     let _ = updates.send(TransferProgress {
         transfer_id: offer.transfer_id.clone(), filename: offer.filename.clone(),
         direction: TransferDirection::Outgoing, phase: TransferPhase::Offered,
@@ -2178,7 +2184,7 @@ pub async fn send_p2p_v4_matrix_fallback(
     send_packet_v4(room, &WirePacket::MatrixFallbackV4Manifest { offer: offer.clone() }).await?;
     let mut input = tokio::fs::File::open(encrypted_snapshot).await
         .context("open encrypted v4 snapshot for Matrix recovery")?;
-    const MATRIX_V4_RECOVERY_CHUNK_BATCH: u32 = 16;
+    const MATRIX_V4_RECOVERY_CHUNK_BATCH: u32 = 1;
     let mut first_index = 0_u32;
     while first_index < offer.total_chunks {
         let end_index = first_index.saturating_add(MATRIX_V4_RECOVERY_CHUNK_BATCH).min(offer.total_chunks);
@@ -2217,9 +2223,10 @@ pub async fn send_p2p_v4_matrix_fallback(
 async fn send_packet_v4(room: &matrix_sdk::room::Room, packet: &WirePacket) -> Result<()> {
     let json = serde_json::to_string(packet)?;
     let body = format!("{V4_PACKET_PREFIX}{json}");
-    room.send(RoomMessageEventContent::text_plain(body))
-        .await
-        .context("could not send encrypted Matrix P2P v4 manifest")?;
+    for frame in crate::matrix_fragments::frames(body)? {
+        room.send(RoomMessageEventContent::text_plain(frame)).await
+            .context("could not publish encrypted Matrix v4 packet")?;
+    }
     Ok(())
 }
 
