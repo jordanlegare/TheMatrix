@@ -1736,32 +1736,29 @@ async fn run_forced_relay_circuit(
     }
 
     let client_peer_id = nodes[client_index].handle.local_peer_id().to_owned();
-    let mut address_watch = nodes[client_index].handle.subscribe_bootstrap_address();
-    let circuit_address = timeout(Duration::from_secs(90), async {
+    let address_watch = nodes[client_index].handle.subscribe_bootstrap_address();
+    let (circuit_address, upstream_relay_index) = timeout(Duration::from_secs(90), async {
         loop {
-            let accepted = nodes[client_index].handle.stress_resource_counts()
-                .private_worker_state.accepted_client_relay_reservations;
-            let address = address_watch.borrow().clone();
-            if accepted > 0
-                && let Some(address) = address
-                && address.contains("/p2p-circuit/")
-            {
-                return Ok(address);
-            }
             if let Some(error) = nodes[client_index].handle.worker_error() {
                 bail!("relay client worker stopped before reservation acceptance: {error}");
             }
-            address_watch.changed().await.context("relay client bootstrap-address watch closed")?;
+            let advertised = address_watch.borrow().clone();
+            if let Some(address) = advertised
+                && let Some(index) = relay_neighbor_indexes.iter().copied().find(|peer| {
+                    let id = nodes[*peer].handle.local_peer_id();
+                    address.contains(&format!("/p2p/{id}/p2p-circuit/"))
+                })
+            {
+                let relay_id = nodes[index].handle.local_peer_id().to_owned();
+                let state = nodes[client_index].handle.stress_relay_reservation_state(relay_id).await?;
+                if state.address_known && state.accepted {
+                    return Ok((address, index));
+                }
+            }
+            // Reservation events need not change the advertised address.
+            sleep(Duration::from_millis(250)).await;
         }
-    }).await.context(
-        "relay client never exposed an accepted /p2p-circuit address; inspect reservation admission and relay topology selection"
-    )??;
-    let upstream_relay_index = relay_neighbor_indexes.iter().copied()
-        .find(|peer| {
-            let relay_peer_id = nodes[*peer].handle.local_peer_id();
-            circuit_address.contains(&format!("/p2p/{relay_peer_id}/p2p-circuit"))
-        })
-        .context("selected /p2p-circuit route does not name any adjacent relay-server peer; inspect route selection and relay capability admission")?;
+    }).await.context("relay client did not advertise a circuit address with an accepted reservation at the selected adjacent relay within 90s")??;
     let receiver_index = graph[client_index].iter().copied()
         .find(|peer| *peer != upstream_relay_index)
         .context("selected relay client has no distinct receiver peer")?;
@@ -1815,16 +1812,30 @@ async fn run_forced_relay_circuit(
     // The client is the circuit destination. Its accepted reservation provides
     // the /p2p-circuit address that the receiver (the dialer) will use. A dialer
     // does not need its own reservation at the same relay.
-    let client_reservation = nodes[client_index].handle
-        .stress_relay_reservation_state(relay_peer_id.clone()).await?;
-    let server_reservation = nodes[upstream_relay_index].handle
-        .stress_relay_circuit_state(&receiver_peer_id, &client_peer_id).await?;
-    if !client_reservation.address_known || !client_reservation.accepted
-        || !server_reservation.destination_reserved {
-        bail!(
-            "forced relay destination lost its accepted reservation before circuit dialing: relay={relay_peer_id}, client={client_peer_id}, client_state={client_reservation:?}, server_state={server_reservation:?}"
-        );
-    }
+    // Applying the signed snapshots can restart a reservation listener.
+    // The server and the client publish acceptance on separate event loops.
+    let mut last_reservation = None;
+    timeout(Duration::from_secs(60), async {
+        loop {
+            for index in [client_index, upstream_relay_index] {
+                if let Some(error) = nodes[index].handle.worker_error() {
+                    bail!("relay fixture worker {index} stopped during reservation recovery: {error}");
+                }
+            }
+            let (client_state, server_state) = tokio::try_join!(
+                nodes[client_index].handle.stress_relay_reservation_state(relay_peer_id.clone()),
+                nodes[upstream_relay_index].handle.stress_relay_circuit_state(&receiver_peer_id, &client_peer_id),
+            )?;
+            if client_state.address_known && client_state.accepted && server_state.destination_reserved {
+                return Ok::<_, anyhow::Error>(());
+            }
+            last_reservation = Some((client_state, server_state));
+            sleep(Duration::from_millis(250)).await;
+        }
+    }).await.with_context(|| format!(
+        "forced relay reservation did not converge within 60s after the signed room update: transport={} relay={relay_peer_id} destination={client_peer_id} last_client_and_server_states={last_reservation:?}",
+        settings.transport,
+    ))??;
 
     // Fail fast with the exact missing authorization rather than waiting for
     // a circuit dial that the room-membership gate will correctly reject.
