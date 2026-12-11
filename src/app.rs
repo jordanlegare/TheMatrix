@@ -365,7 +365,7 @@ pub fn title(state: &App, id: window::Id) -> String {
 }
 
 pub fn theme(_state: &App, _id: window::Id) -> iced::Theme {
-    iced::Theme::Dark
+    iced::Theme::TokyoNight
 }
 
 pub fn update(state: &mut App, message: Message) -> Task<Message> {
@@ -1911,18 +1911,26 @@ pub fn view(state: &App, window_id: window::Id) -> Element<'_, Message> {
 }
 
 fn login_view(state: &App) -> Element<'_, Message> {
-    container(
+    setup_page(
         column![
-            text("TheMatrix").size(36),
-            text("Secure, encrypted file sharing over Matrix").size(16),
-            text("1 · Sign in").size(24),
+            text("TheMatrix").size(16),
+            text("Sign in to Matrix").size(32),
+            text("Homeserver").size(14),
             text_input("Homeserver URL", &state.homeserver)
                 .on_input(Message::HomeserverChanged),
+            text("Matrix account").size(14),
             text_input("Matrix username or user ID", &state.username)
                 .on_input(Message::UsernameChanged),
+            text("Password").size(14),
             text_input("Matrix password", &state.password)
                 .on_input(Message::PasswordChanged)
-                .secure(true),
+                .secure(true)
+                .on_submit_maybe((!state.busy).then_some(Message::Connect)),
+            button(if state.busy { "Connecting…" } else { "Sign in to Matrix" })
+                .on_press_maybe((!state.busy).then_some(Message::Connect)),
+            text("Your Matrix session is saved locally after a successful login.")
+                .size(13),
+            text("Peer-to-peer network").size(21),
             checkbox(state.relay_mode)
                 .label("Enable Circuit Relay mode for Matrix-connected P2P")
                 .on_toggle_maybe(
@@ -1936,36 +1944,30 @@ fn login_view(state: &App) -> Element<'_, Message> {
             } else {
                 "When enabled, this device can relay peer connections for members of the selected room. Offline P2P has a separate default-on setting in config.toml."
             }).size(12),
-            button(if state.busy { "Connecting…" } else { "Sign in to Matrix" })
-                .on_press_maybe((!state.busy).then_some(Message::Connect)),
-            text("Your Matrix session is saved locally after a successful login.")
-                .size(13),
             button(if state.dht_starting { "Starting offline P2P…" } else if state.dht.is_some() { "Offline P2P is running" } else { "Start offline P2P" })
                 .on_press_maybe((!state.busy && !state.dht_starting && state.dht.is_none()).then_some(Message::StartOfflineP2p)),
             text("Offline mode restores the saved P2P identity, cached room members, and provider snapshots without Matrix. Previously verified membership for the last selected room remains usable offline beyond its original 15-minute announcement lease. Local blocks still apply immediately; Matrix reconnect reconciles room membership.")
                 .size(12),
-            button("Network")
-                .on_press_maybe(state.dht.is_some().then_some(Message::OpenNetwork)),
-            button("Browse cached room seeds")
-                .on_press_maybe((state.dht.is_some() && !state.room_id.is_empty()).then_some(Message::OpenSwarm)),
+            row![
+                button("Network").style(button::secondary)
+                    .on_press_maybe(state.dht.is_some().then_some(Message::OpenNetwork)),
+                button("Browse cached room seeds").style(button::secondary)
+                    .on_press_maybe((state.dht.is_some() && !state.room_id.is_empty()).then_some(Message::OpenSwarm)),
+            ]
+            .spacing(8)
+            .wrap(),
             text(&state._status).size(12),
         ]
-        .spacing(16)
-        .padding(28)
+        .spacing(9)
         .width(Length::Fill),
     )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .center_x(Length::Fill)
-    .center_y(Length::Fill)
-    .into()
 }
 
 fn room_picker_view(state: &App) -> Element<'_, Message> {
-    container(
+    setup_page(
         column![
-            text("TheMatrix").size(32),
-            text("2 · Create or join an encrypted room").size(23),
+            text("TheMatrix").size(16),
+            text("Choose an encrypted room").size(32),
             text(format!("Signed in as {}", state.matrix.as_ref().map(MatrixController::user_id).unwrap_or_else(|| "unknown".to_owned()))).size(14),
             container(
                 column![
@@ -1994,15 +1996,21 @@ fn room_picker_view(state: &App) -> Element<'_, Message> {
             .style(container::rounded_box),
             text("Pending Matrix invitations are accepted automatically. After the room is fully synced, TheMatrix opens it in the chat window.").size(13),
         ]
-        .spacing(18)
-        .padding(28)
+        .spacing(16)
         .width(Length::Fill),
     )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .center_x(Length::Fill)
-    .center_y(Length::Fill)
-    .into()
+}
+
+fn setup_page<'a>(content: iced::widget::Column<'a, Message>) -> Element<'a, Message> {
+    let card = container(content)
+        .padding(24)
+        .width(Length::Fill)
+        .max_width(600)
+        .style(container::rounded_box);
+    scrollable(container(card).padding(16).center_x(Length::Fill))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
 fn chat_view(state: &App) -> Element<'_, Message> {
@@ -2029,6 +2037,7 @@ fn chat_view(state: &App) -> Element<'_, Message> {
         }),
     }
 
+    let shown = visible_members.len();
     let members = visible_members.into_iter().fold(column![], |list, member| {
         let membership = if member.membership == "joined" { "JOINED" } else { "INVITED" };
         let trust = if member.trusted { "TRUSTED" } else { "NOT TRUSTED" };
@@ -2106,6 +2115,12 @@ fn chat_view(state: &App) -> Element<'_, Message> {
         },
     );
 
+    let timeline = if state.room_timeline.is_empty() {
+        timeline.push(text("Send the first message or share a file with this room.").size(14))
+    } else {
+        timeline
+    }.spacing(8);
+
     let file_popup: Element<'_, Message> = container(
         column![
             row![
@@ -2163,12 +2178,7 @@ fn chat_view(state: &App) -> Element<'_, Message> {
         row![
             text(format!("Room members · {}", state.room_members.len())).size(17),
             space().width(Length::Fill),
-            text(format!("{} shown", state.room_members.iter().filter(|member| {
-                let query = state.member_search.trim().to_lowercase();
-                query.is_empty()
-                    || member.display_name.to_lowercase().contains(&query)
-                    || member.user_id.to_lowercase().contains(&query)
-            }).count())).size(11),
+            text(format!("{shown} shown")).size(11),
         ],
         text_input("Search name or Matrix ID", &state.member_search)
             .on_input(Message::MemberSearchChanged),
@@ -2192,7 +2202,9 @@ fn chat_view(state: &App) -> Element<'_, Message> {
                 .width(Length::Fill),
         ]
         .spacing(4),
-        scrollable(members).height(Length::Fill),
+        scrollable(if shown == 0 {
+            members.push(text(if search.is_empty() { "No room members yet." } else { "No members match your search." }).size(14))
+        } else { members }).height(Length::Fill),
     ]
     .spacing(8)
     .height(Length::Fill);
@@ -2220,24 +2232,26 @@ fn chat_view(state: &App) -> Element<'_, Message> {
     .align_y(iced::Alignment::Center);
 
     let composer_actions = row![
-        button("📎").on_press(Message::ToggleFilePopup),
-        button("✉").on_press(Message::ToggleInvitePopup),
-        button("Downloads").on_press(Message::OpenDownloads),
-        button("Network").on_press(Message::OpenNetwork),
+        button("Share file").style(button::secondary).on_press(Message::ToggleFilePopup),
+        button("Invite").style(button::secondary).on_press(Message::ToggleInvitePopup),
+        button("Downloads").style(button::secondary).on_press(Message::OpenDownloads),
+        button("Network").style(button::secondary).on_press(Message::OpenNetwork),
         button(if state.dht_offline {
             "Offline P2P active"
         } else {
             "Disconnect Matrix · keep P2P running"
         })
+        .style(button::secondary)
         .on_press_maybe(
             (state.dht.is_some() && !state.dht_offline && state.matrix.is_some()
                 && !state.busy && !state.dht_starting && !state.dht_attaching)
                 .then_some(Message::StartOfflineP2p),
         ),
-        button("!").on_press(Message::OpenLog),
+        button("Activity").style(button::secondary).on_press(Message::OpenLog),
     ]
     .spacing(8)
-    .align_y(iced::Alignment::Center);
+    .align_y(iced::Alignment::Center)
+    .wrap();
 
     let composer_bar = column![composer_input, composer_actions].spacing(8);
 
@@ -2637,7 +2651,7 @@ fn network_view(state: &App) -> Element<'_, Message> {
             button(if state.dht_offline { "Offline P2P active" } else { "Switch to offline P2P" })
                 .on_press_maybe((state.dht.is_some() && !state.dht_offline && !state.busy && !state.dht_attaching)
                     .then_some(Message::StartOfflineP2p)),
-            button("Close").on_press(Message::CloseNetwork),
+            button("Close").style(button::secondary).on_press(Message::CloseNetwork),
         ],
         row![
             checkbox(state.relay_only_mode)
@@ -3411,7 +3425,7 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
                     .spacing(7),
                     row![
                         space().width(Length::Fill),
-                        button("Close").on_press(Message::CloseDownloads),
+                        button("Close").style(button::secondary).on_press(Message::CloseDownloads),
                     ],
                 ]
                 .spacing(5),
@@ -3593,7 +3607,7 @@ fn swarm_view(state: &App) -> Element<'_, Message> {
                 .width(Length::Fill),
                 column![
                     button("Refresh inventory").on_press(Message::OpenSwarm),
-                    button("Close").on_press(Message::CloseSwarm),
+                    button("Close").style(button::secondary).on_press(Message::CloseSwarm),
                 ].spacing(7),
             ]
             .spacing(14)
@@ -3642,7 +3656,7 @@ fn alert_view(state: &App) -> Element<'_, Message> {
             button("Export diagnostics…").on_press(Message::ExportDiagnostics),
             row![
                 space().width(Length::Fill),
-                button("Close").on_press(Message::CloseAlert),
+                button("Close").style(button::secondary).on_press(Message::CloseAlert),
             ],
         ]
         .spacing(12)
