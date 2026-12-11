@@ -66,7 +66,6 @@ where
 
     requested_outbound: HashMap<OutboundRequestId, OutboundMessage<TCodec>>,
     connection_id: ConnectionId,
-    substream_timeout: Duration,
     /// A channel for receiving inbound requests.
     inbound_receiver: mpsc::Receiver<(
         InboundRequestId,
@@ -110,7 +109,6 @@ where
             pending_outbound: VecDeque::new(),
             requested_outbound: Default::default(),
             connection_id,
-            substream_timeout,
             inbound_receiver,
             inbound_sender,
             pending_events: VecDeque::new(),
@@ -451,16 +449,19 @@ where
         }
 
         // Emit outbound requests.
-        if self.requested_outbound.len() < self.codec.max_negotiating_outbound() {
+        if self.requested_outbound.len() < self.codec.max_negotiating_outbound()
+            && self.pending_outbound.front().map_or(true, |request| self.codec.permit_outbound_negotiation(&request.request)) {
             if let Some(request) = self.pending_outbound.pop_front() {
                 let protocols = request.protocols.clone();
                 let request_id = request.request_id;
                 self.codec.outbound_progress(&request.request, self.connection_id, request_id,
                     crate::OutboundStage::Negotiating, self.pending_outbound.len(), self.requested_outbound.len() + 1);
                 self.requested_outbound.insert(request_id, request);
-                return Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest {
-                    protocol: SubstreamProtocol::new(Protocol { protocols }, request_id).with_timeout(self.substream_timeout),
-                });
+                let protocol = SubstreamProtocol::new(Protocol { protocols }, request_id);
+                let protocol = match self.codec.outbound_negotiation_timeout() {
+                    Some(timeout) => protocol.with_timeout(timeout), None => protocol,
+                };
+                return Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest { protocol });
             }
         }
 
