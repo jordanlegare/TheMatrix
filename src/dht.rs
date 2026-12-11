@@ -817,6 +817,22 @@ pub struct RoomSeededFile {
     pub provider_peer_ids: Vec<String>,
 }
 
+impl RoomSeededFile {
+    /// Include a matching registered local seed in the displayed total. Keep
+    /// the remote inventory itself usable as a list of download candidates.
+    pub fn display_providers(&self, handle: Option<&DhtHandle>) -> Vec<String> {
+        let mut providers = self.provider_peer_ids.clone();
+        if let Some(handle) = handle
+            && handle.seeded_files.borrow().get(&self.offer.transfer_id).is_some_and(|seed|
+                seed.sha256 == self.offer.sha256 && seed.protocol_version == self.offer.protocol_version)
+            && !providers.iter().any(|peer| peer == handle.local_peer_id())
+        {
+            providers.push(handle.local_peer_id().to_owned());
+        }
+        providers
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteRecipientProgress {
     pub transfer_id: String,
@@ -1513,6 +1529,8 @@ fn record_ping_unsupported(health: &mut PeerHealth) {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeededFile {
+    sha256: String,
+    protocol_version: u8,
     pub transfer_id: String,
     pub filename: String,
     pub total_bytes: u64,
@@ -4465,6 +4483,8 @@ async fn run_node(
             offer.transfer_id.clone(),
             SeededFile {
                 transfer_id: offer.transfer_id.clone(),
+                sha256: offer.sha256.clone(),
+                protocol_version: offer.protocol_version,
                 filename: offer.filename.clone(),
                 total_bytes: offer.total_bytes,
                 download_path: None,
@@ -4837,6 +4857,8 @@ async fn run_node(
             transfer_id.clone(),
             SeededFile {
                 transfer_id: transfer_id.clone(),
+                sha256: shared.offer.sha256.clone(),
+                protocol_version: shared.offer.protocol_version,
                 filename: shared.offer.filename.clone(),
                 total_bytes: shared.offer.total_bytes,
                 download_path: shared.download_path.clone(),
@@ -6200,6 +6222,8 @@ async fn run_node(
                                     transfer_id.clone(),
                                     SeededFile {
                                         transfer_id: transfer_id.clone(),
+                                        sha256: shared.offer.sha256.clone(),
+                                        protocol_version: shared.offer.protocol_version,
                                         filename: shared.offer.filename.clone(),
                                         total_bytes: shared.offer.total_bytes,
                                         download_path: shared.download_path.clone(),
@@ -6281,6 +6305,8 @@ async fn run_node(
                                     transfer_id.clone(),
                                     SeededFile {
                                         transfer_id: transfer_id.clone(),
+                                        sha256: shared.offer.sha256.clone(),
+                                        protocol_version: shared.offer.protocol_version,
                                         filename: shared.offer.filename.clone(),
                                         total_bytes: shared.offer.total_bytes,
                                         download_path: shared.download_path.clone(),
@@ -10758,6 +10784,7 @@ async fn run_node(
                                         }
                                     }
                                 }
+                                let record_rejections = rejected;
                                 for tombstone in snapshot.tombstones {
                                     if tombstone.room_id != room_id
                                         || tombstone.signed_announcement.len() > relay_directory::MAX_SIGNED_ANNOUNCEMENT_BYTES
@@ -10791,8 +10818,10 @@ async fn run_node(
                                         .get(&tombstone.peer_id)
                                         .map(|current| current.sequence)
                                         .unwrap_or(0);
+                                    if exact_tombstone && tombstone.sequence <= previous_revision.max(previous_tombstone_revision) {
+                                        continue;
+                                    }
                                     if !exact_tombstone || !locally_bound_owner
-                                        || tombstone.sequence <= previous_revision.max(previous_tombstone_revision)
                                         || peer_directory.is_blocked(&tombstone.peer_id)
                                     {
                                         rejected += 1;
@@ -10872,8 +10901,9 @@ async fn run_node(
                                     peer_directory_dirty = true;
                                 }
                                 if applied > 0 || rejected > 0 {
+                                    let withdrawal_rejections = rejected - record_rejections;
                                     let _ = download_updates.send(format!(
-                                        "Relay directory sync from {peer}: applied {applied} signed record/tombstone updates; rejected {rejected}."
+                                        "Relay directory sync from {peer}: applied {applied} signed record/tombstone updates; rejected {record_rejections} relay records and {withdrawal_rejections} withdrawals."
                                     ));
                                 }
                                 if has_next_page {

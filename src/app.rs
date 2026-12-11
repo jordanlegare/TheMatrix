@@ -2283,7 +2283,7 @@ fn chat_view(state: &App) -> Element<'_, Message> {
                 (item.completed_bytes as f64 / item.total_bytes as f64).clamp(0.0, 1.0) as f32
             };
             let progress: Element<'_, Message> = if is_offer {
-                text("Recipient download progress is not available for P2P offers")
+                text("See Remote recipients for reported download progress")
                     .size(10)
                     .into()
             } else {
@@ -2497,7 +2497,7 @@ fn remote_recipient_progress_view(
 fn upsert_transfer_progress(state: &mut App, updates: Vec<TransferProgress>) {
     for update in updates {
         let previous_phase = state.transfer_queue.iter()
-            .find(|entry| entry.transfer_id == update.transfer_id)
+            .find(|entry| entry.transfer_id == update.transfer_id && entry.direction == update.direction)
             .map(|entry| entry.phase);
         if update.phase == TransferPhase::Transferring
             && previous_phase != Some(TransferPhase::Transferring)
@@ -2510,7 +2510,7 @@ fn upsert_transfer_progress(state: &mut App, updates: Vec<TransferProgress>) {
         if let Some(existing) = state
             .transfer_queue
             .iter_mut()
-            .find(|entry| entry.transfer_id == update.transfer_id)
+            .find(|entry| entry.transfer_id == update.transfer_id && entry.direction == update.direction)
         {
             *existing = update;
         } else {
@@ -2869,7 +2869,7 @@ fn format_duration(seconds: u64) -> String {
 }
 
 fn is_active_transfer_phase(phase: TransferPhase) -> bool {
-    matches!(phase, TransferPhase::Preparing | TransferPhase::Transferring | TransferPhase::Offered)
+    matches!(phase, TransferPhase::Preparing | TransferPhase::Transferring)
 }
 
 /// A failed or exhausted lookup can always be restarted with a manual request.
@@ -2995,17 +2995,10 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
             let cancel_action: Element<'_, Message> = if item.direction == TransferDirection::Incoming
                 && p2p_offer_for_transfer(state, &item.transfer_id)
                     .or_else(|| swarm_offer_for_transfer(state, &item.transfer_id))
-                    .is_some_and(|offer| offer.protocol_version == 3)
+                    .is_some_and(|offer| matches!(offer.protocol_version, 3 | 4))
             {
                 button("Cancel")
                     .on_press(Message::CancelDownload(item.transfer_id.clone()))
-                    .into()
-            } else if item.direction == TransferDirection::Outgoing
-                && item.phase == TransferPhase::Offered
-                && seeded_files.iter().any(|seeded| seeded.transfer_id == item.transfer_id)
-            {
-                button("Cancel upload")
-                    .on_press(Message::StopSeeding(item.transfer_id.clone()))
                     .into()
             } else {
                 space().width(Length::Fixed(0.0)).into()
@@ -3056,13 +3049,13 @@ fn downloads_view(state: &App) -> Element<'_, Message> {
             .map(|item| item.sender.clone())
             .unwrap_or_else(|| "Current room seed inventory".to_owned());
         let progress = state.transfer_queue.iter()
-            .find(|item| item.transfer_id == offer.transfer_id);
+            .find(|item| item.transfer_id == offer.transfer_id && item.direction == TransferDirection::Incoming);
         let mut provider_ids = state.provider_peers_by_transfer
             .get(&offer.transfer_id)
             .cloned()
             .unwrap_or_default();
         if let Some(seed) = room_seed.as_ref() {
-            provider_ids.extend(seed.provider_peer_ids.iter().cloned());
+            provider_ids.extend(seed.display_providers(state.dht.as_ref()));
         }
         provider_ids.retain(|peer_id| !state.blocked_peer_ids.contains(peer_id));
         provider_ids.sort();
@@ -3494,8 +3487,8 @@ fn swarm_view(state: &App) -> Element<'_, Message> {
     let rows = offers.iter().fold(column![], |list, item| {
         let offer = &item.offer;
         let progress = state.transfer_queue.iter()
-            .find(|entry| entry.transfer_id == offer.transfer_id);
-        let mut providers = item.provider_peer_ids.clone();
+            .find(|entry| entry.transfer_id == offer.transfer_id && entry.direction == TransferDirection::Incoming);
+        let mut providers = item.display_providers(state.dht.as_ref());
         providers.retain(|peer| !state.blocked_peer_ids.contains(peer));
         providers.sort();
         providers.dedup();
@@ -3776,7 +3769,7 @@ mod downloads_tests {
         assert!(!is_active_transfer_phase(TransferPhase::DiscoveryFailed));
         assert!(is_active_transfer_phase(TransferPhase::Preparing));
         assert!(is_active_transfer_phase(TransferPhase::Transferring));
-        assert!(is_active_transfer_phase(TransferPhase::Offered));
+        assert!(!is_active_transfer_phase(TransferPhase::Offered));
         assert!(!is_active_transfer_phase(TransferPhase::Available));
     }
 
