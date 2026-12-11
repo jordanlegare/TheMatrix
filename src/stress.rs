@@ -52,7 +52,6 @@ struct NodeSpec {
 
 struct StressNode {
     index: usize,
-    port: u16,
     address: String,
     data_dir: PathBuf,
     downloads_dir: PathBuf,
@@ -520,13 +519,34 @@ async fn start_node(
     };
     Ok(StressNode {
         index: spec.index,
-        port: spec.port,
         address,
         data_dir: spec.data_dir,
         downloads_dir: spec.downloads_dir,
         relay_server: spec.relay_server,
         handle,
     })
+}
+
+async fn restart_node(node: &mut StressNode, transport: &str) -> Result<()> {
+    // Allocate while the old listener is still bound. QUIC endpoints can
+    // retain their UDP socket during draining even after the swarm is dropped.
+    let (port, reservation) = dht::reserve_stress_listener_port()
+        .with_context(|| format!("reserve replacement listener for peer {}", node.index))?;
+    let spec = NodeSpec {
+        index: node.index,
+        port,
+        data_dir: node.data_dir.clone(),
+        downloads_dir: node.downloads_dir.clone(),
+        transport: transport.to_owned(),
+        relay_server: node.relay_server,
+    };
+    let peer_id = node.handle.local_peer_id().to_owned();
+    node.handle.shutdown().await?;
+    *node = start_node(spec, Some(reservation)).await?;
+    if node.handle.local_peer_id() != peer_id {
+        bail!("live peer {} changed identity across restart", node.index);
+    }
+    wait_for_listeners(std::slice::from_ref(node)).await
 }
 
 fn missing_listener_indexes(readiness: &[(usize, bool)]) -> Vec<usize> {
@@ -1032,22 +1052,8 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
         let aggregate_mib = (finished.len() * size) as f64 / (1024.0 * 1024.0);
         let throughput = aggregate_mib / transfer_seconds;
         let restart_index = settings.live_nodes / 2;
-        let stable_peer_id = nodes[restart_index].handle.local_peer_id().to_owned();
-        let restart_spec = NodeSpec {
-            index: nodes[restart_index].index,
-            port: nodes[restart_index].port,
-            data_dir: nodes[restart_index].data_dir.clone(),
-            downloads_dir: nodes[restart_index].downloads_dir.clone(),
-            transport: settings.transport.clone(),
-            relay_server: nodes[restart_index].relay_server,
-        };
-        nodes[restart_index].handle.shutdown().await
-            .context("stop live stress peer for persistence/restart test")?;
-        nodes[restart_index] = start_node(restart_spec, None).await
-            .context("restart live stress peer using its persisted identity")?;
-        if nodes[restart_index].handle.local_peer_id() != stable_peer_id {
-            bail!("live stress peer ID changed after process restart");
-        }
+        restart_node(&mut nodes[restart_index], &settings.transport).await
+            .with_context(|| format!("restart live stress peer {restart_index} using its persisted identity"))?;
         apply_signed_room_views(&nodes, &graph).await?;
         wait_for_overlay(&nodes, &graph).await?;
         let recovered_connections = nodes[restart_index].handle.connected_peer_ids().len();
@@ -2206,27 +2212,12 @@ async fn run_live_soak(
             && started.elapsed() >= restart_at
         {
             let index = next_restart_index % nodes.len();
-            let previous_peer_id = nodes[index].handle.local_peer_id().to_owned();
-            let spec = NodeSpec {
-                index: nodes[index].index,
-                port: nodes[index].port,
-                data_dir: nodes[index].data_dir.clone(),
-                downloads_dir: nodes[index].downloads_dir.clone(),
-                transport: settings.transport.clone(),
-                relay_server: nodes[index].relay_server,
-            };
             println!(
                 "[OVERNIGHT SOAK] restarting node {} after {} seconds",
                 index, started.elapsed().as_secs(),
             );
-            nodes[index].handle.shutdown().await
-                .with_context(|| format!("shutdown soak peer {index}"))?;
-            let restarted = start_node(spec, None).await
+            restart_node(&mut nodes[index], &settings.transport).await
                 .with_context(|| format!("restart soak peer {index}"))?;
-            if restarted.handle.local_peer_id() != previous_peer_id {
-                bail!("soak peer {index} changed Peer ID across restart");
-            }
-            nodes[index] = restarted;
             apply_signed_room_views(nodes, graph).await
                 .context("reapply signed sparse-room snapshot after soak restart")?;
             wait_for_overlay(nodes, graph).await
@@ -2648,6 +2639,37 @@ mod tests {
         tokio::fs::remove_dir_all(root).await?;
         let error = format!("{:#}", result.expect_err("occupied listener must prevent readiness"));
         assert!(error.contains("live peer 128") && error.contains("could not bind required IPv4 DHT listener"), "{error}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn quic_restart_preserves_identity_and_advertises_a_ready_new_listener() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut nodes = Vec::new();
+        for index in 0..2 {
+            let (port, reservation) = dht::reserve_stress_listener_port()?;
+            let dir = root.path().join(index.to_string());
+            nodes.push(start_node(NodeSpec {
+                index, port, data_dir: dir.join("data"), downloads_dir: dir.join("downloads"),
+                transport: "quic".into(), relay_server: false,
+            }, Some(reservation)).await?);
+        }
+        wait_for_listeners(&nodes).await?;
+        let graph = [HashSet::from([1]), HashSet::from([0])];
+        apply_signed_room_views(&nodes, &graph).await?;
+        wait_for_overlay(&nodes, &graph).await?;
+
+        let initial_id = nodes[1].handle.local_peer_id().to_owned();
+        let initial_address = nodes[1].address.clone();
+        restart_node(&mut nodes[1], "quic").await?;
+        assert_eq!(nodes[1].handle.local_peer_id(), initial_id);
+        assert_ne!(nodes[1].address, initial_address);
+        assert!(nodes[1].handle.stress_listener_ready(&nodes[1].address).await?);
+        apply_signed_room_views(&nodes, &graph).await?;
+        wait_for_overlay(&nodes, &graph).await?;
+        for node in nodes {
+            node.handle.shutdown().await?;
+        }
         Ok(())
     }
 
