@@ -537,29 +537,26 @@ async fn wait_for_listeners(nodes: &[StressNode]) -> Result<()> {
     let deadline = Instant::now() + LIVE_NODE_LISTENER_TIMEOUT;
     loop {
         let probes = join_all(nodes.iter().map(|node| async move {
-            (node.index, tokio::time::timeout(
-                Duration::from_secs(2),
-                tokio::net::TcpStream::connect(("127.0.0.1", node.port)),
-            ).await.is_ok_and(|result| result.is_ok()))
-        })).await;
+            let ready = match timeout(Duration::from_secs(2), node.handle.stress_listener_ready(&node.address)).await {
+                Ok(Ok(ready)) => ready,
+                Err(_) => false,
+                Ok(Err(error)) => {
+                    let reason = node.handle.stress_exit_reason().await;
+                    return Err(error).with_context(|| format!(
+                        "live peer {} could not confirm listener {}: {reason}", node.index, node.address,
+                    ));
+                }
+            };
+            Ok((node.index, ready))
+        })).await.into_iter().collect::<Result<Vec<_>>>()?;
         let missing = missing_listener_indexes(&probes);
-
-        for node in nodes {
-            if let Some(error) = node.handle.worker_error() {
-                bail!(
-                    "live stress node {} worker stopped before its TCP listener became ready: {}",
-                    node.index,
-                    error,
-                );
-            }
-        }
 
         if missing.is_empty() {
             return Ok(());
         }
         if Instant::now() >= deadline {
             bail!(
-                "timed out waiting {:?} for live stress-node TCP listeners; still unavailable: {:?}",
+                "timed out waiting {:?} for advertised live stress-node listeners; still unavailable: {:?}",
                 LIVE_NODE_LISTENER_TIMEOUT,
                 missing,
             );
@@ -594,8 +591,13 @@ async fn apply_signed_room_views(nodes: &[StressNode], graph: &[HashSet<usize>])
             // snapshot so the membership-withdrawal scenario tests real policy.
             neighbors.push(announcements[*neighbor].clone());
         }
-        node.handle.stress_apply_room_snapshot(STRESS_ROOM_ID.to_owned(), neighbors).await
-            .with_context(|| format!("apply verified room snapshot to live peer {index}"))?;
+        if let Err(error) = node.handle.stress_apply_room_snapshot(STRESS_ROOM_ID.to_owned(), neighbors).await {
+            let reason = node.handle.stress_exit_reason().await;
+            return Err(error).with_context(|| format!(
+                "apply verified room snapshot to live peer {index} ({}) at {}: {reason}",
+                node.handle.local_peer_id(), node.address,
+            ));
+        }
     }
     Ok(())
 }
@@ -2629,6 +2631,25 @@ pub async fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "uses an occupied local listener port; run explicitly with swarm-stress"]
+    async fn occupied_port_reports_worker_bind_failure_before_room_setup() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("thematrix-bind-{}", uuid::Uuid::new_v4()));
+        let (port, occupied) = dht::reserve_stress_listener_port()?;
+        // Keep the reserving sockets open and independent of the worker.
+        let node = start_node(NodeSpec {
+            index: 128, port, data_dir: root.join("data"), downloads_dir: root.join("downloads"),
+            transport: "quic".to_owned(), relay_server: false,
+        }, None).await?;
+        let result = wait_for_listeners(std::slice::from_ref(&node)).await;
+        let _ = node.handle.shutdown().await;
+        drop(occupied);
+        tokio::fs::remove_dir_all(root).await?;
+        let error = format!("{:#}", result.expect_err("occupied listener must prevent readiness"));
+        assert!(error.contains("live peer 128") && error.contains("could not bind required IPv4 DHT listener"), "{error}");
+        Ok(())
+    }
 
     // Intentionally opt-in: actual local TCP/UDP listeners and circuit relay
     // transports, but no virtual milestones or multi-hour soak.
