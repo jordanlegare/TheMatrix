@@ -551,6 +551,7 @@ impl request_response::Codec for InventoryCodec {
 
 #[derive(Clone)]
 struct FileStreamControl {
+    retried_connection: bool,
     stage: InventoryStreamProgress,
     abort: futures::future::AbortHandle,
     registration: Arc<std::sync::Mutex<Option<futures::future::AbortRegistration>>>,
@@ -565,7 +566,7 @@ impl fmt::Debug for FileStreamControl {
 impl FileStreamControl {
     fn new(now: Instant) -> Self {
         let (abort, registration) = futures::future::AbortHandle::new_pair();
-        Self { stage: inventory_stream_progress(now), abort,
+        Self { retried_connection: false, stage: inventory_stream_progress(now), abort,
             registration: Arc::new(std::sync::Mutex::new(Some(registration))) }
     }
 }
@@ -5169,7 +5170,9 @@ async fn run_node(
                         .any(|(pending_peer, _)| *pending_peer == peer_id);
                     let relay_directory_request_pending =
                         pending_relay_directory_requests.values().any(|pending_peer| *pending_peer == peer_id);
-                    if inventory_request_pending || relay_directory_request_pending {
+                    if inventory_request_pending || relay_directory_request_pending
+                        || inventory_recent_serving.contains_key(&peer_id)
+                        || inventory_uploads.values().any(|owner| *owner == peer_id) {
                         schedule_room_seed_inventory_probe_disconnect(
                             &mut pending_inventory_probe_disconnects,
                             peer_id,
@@ -11263,7 +11266,12 @@ async fn run_node(
                                         );
                                         if inventory_probe_peer_ids.remove(&peer) {
                                             completed_inventory_probe_peer_ids.insert(peer);
-                                            let _ = swarm.disconnect_peer_id(peer);
+                                            if !peer_authorized || !(downloads.values().any(|state| state.providers.contains(&peer))
+                                                || inventory_uploads.values().any(|owner| *owner == peer)
+                                                || inventory_recent_serving.contains_key(&peer)
+                                                || swarm.behaviour().route_policy.pins.contains_key(&peer)) {
+                                                let _ = swarm.disconnect_peer_id(peer);
+                                            }
                                         }
                                         drive_room_seed_inventory_queue(
                                             &mut swarm,
@@ -11503,10 +11511,36 @@ async fn run_node(
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::FileTransfer(request_response::Event::OutboundFailure {
                         request_id,
-                        error,
+                        error, connection_id,
                         ..
                     })) => {
-                        if let Some(pending) = pending_requests.remove(&request_id) {
+                        if let Some(mut pending) = pending_requests.remove(&request_id) {
+                            // A request belongs to one connection. Losing that connection
+                            // does not invalidate the provider on a surviving admitted route.
+                            if matches!(error, request_response::OutboundFailure::ConnectionClosed)
+                                && pending.progress.as_ref().is_some_and(|control| !control.retried_connection)
+                                && let Some(state) = downloads.get(&pending.transfer_id)
+                                && peer_is_allowed_for_offer(&pending.provider, &state.offer, matrix.is_some(), &active_room_peer_ids, &peer_directory)
+                                && let Some(routes) = peer_connection_routes.get(&pending.provider)
+                            {
+                                let mut control = FileStreamControl::new(Instant::now());
+                                control.retried_connection = true;
+                                let alternate = routes.keys().copied().filter(|route| *route != connection_id && !intentionally_closed_routes.contains(route))
+                                    .find_map(|route| {
+                                        let request = file_batch_request(&state.offer, swarm.local_peer_id(), pending.first_chunk,
+                                            pending.chunk_count, control.clone()).ok()?;
+                                        let id = swarm.behaviour_mut().file_transfer.send_request_on_connection(&pending.provider, route, request)?;
+                                        Some((id, route))
+                                    });
+                                if let Some((id, route)) = alternate {
+                                    info!(transfer_id = %pending.transfer_id, provider = %pending.provider, first_chunk = pending.first_chunk,
+                                        %connection_id, replacement = %route, "retrying file batch on surviving connection");
+                                    pending.progress = Some(control);
+                                    pending.started_at = Instant::now();
+                                    pending_requests.insert(id, pending);
+                                    continue;
+                                }
+                            }
                             if matches!(error, request_response::OutboundFailure::Timeout)
                                 && release_timeout_alongside_live_batch(&mut downloads, &mut pending_requests, &pending, Instant::now()) {
                                 continue;
@@ -12061,6 +12095,19 @@ fn file_request_budget_available(worker_requests: usize, transfer_requests: usiz
         && transfer_requests < MAX_TRANSFER_IN_FLIGHT_REQUESTS
 }
 
+fn file_batch_request(
+    offer: &FileOffer, local_peer: &libp2p::PeerId, first_chunk: u32, chunk_count: u32,
+    progress: FileStreamControl,
+) -> Result<FileRequest> {
+    Ok(FileRequest {
+        progress: Some(progress), protocol_version: offer.protocol_version,
+        sha256: offer.sha256.clone(), transfer_id: offer.transfer_id.clone(),
+        capability_b64: pqc::capability_for_file_request(offer)?,
+        recipient_peer_id: if offer.protocol_version == 4 { local_peer.to_string() } else { String::new() },
+        first_chunk, chunk_count,
+    })
+}
+
 fn start_next_batch(
     swarm: &mut libp2p::Swarm<Behaviour>,
     state: &mut DownloadState,
@@ -12114,31 +12161,13 @@ fn start_next_batch(
             break;
         }
 
-        let capability_b64 = match pqc::capability_for_file_request(&state.offer) {
-            Ok(capability) => capability,
+        let progress = FileStreamControl::new(Instant::now());
+        let request = match file_batch_request(&state.offer, swarm.local_peer_id(), first_chunk, chunk_count, progress.clone()) {
+            Ok(request) => request,
             Err(error) => {
-                warn!(
-                    transfer_id = %state.offer.transfer_id,
-                    %error,
-                    "could not prepare recipient-specific P2P file request authorization"
-                );
+                warn!(transfer_id = %state.offer.transfer_id, %error, "could not prepare file request");
                 return;
             }
-        };
-        let progress = FileStreamControl::new(Instant::now());
-        let request = FileRequest {
-            progress: Some(progress.clone()),
-            protocol_version: state.offer.protocol_version,
-            sha256: state.offer.sha256.clone(),
-            transfer_id: state.offer.transfer_id.clone(),
-            capability_b64,
-            recipient_peer_id: if state.offer.protocol_version == 4 {
-                swarm.local_peer_id().to_string()
-            } else {
-                String::new()
-            },
-            first_chunk,
-            chunk_count,
         };
         let addresses = state.provider_addresses.get(&provider).cloned().unwrap_or_default();
         let request_id = swarm.behaviour_mut().file_transfer
@@ -12388,6 +12417,9 @@ fn retry_provider(
     let transfer_id = failed_request.transfer_id.as_str();
     let failed_provider = failed_request.provider;
     if let Some(state) = downloads.get_mut(transfer_id) {
+        warn!(%transfer_id, provider = %failed_provider, first_chunk = failed_request.first_chunk,
+            chunk_count = failed_request.chunk_count, verified_chunks = state.received_chunks.iter().filter(|done| **done).count(),
+            stage = %file_request_stage(&failed_request, Instant::now()), %reason, "retiring file provider");
         context.record_file_failure(&failed_request, reason);
         failed_request.abort();
         let failed_key = ((state.offer.sha256.clone(), state.offer.protocol_version), state.offer.transfer_id.clone(), failed_provider);
