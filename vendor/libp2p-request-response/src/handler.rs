@@ -184,9 +184,17 @@ where
             tracing::warn!(?request_id, "negotiated stream has no pending request");
             return;
         };
+        if self.codec.is_outbound_cancelled(&message.request) {
+            self.pending_events.push_back(Event::OutboundStreamFailed {
+                request_id,
+                error: io::Error::new(io::ErrorKind::Interrupted, "outbound request retired"),
+            });
+            return;
+        }
         self.codec.outbound_progress(&message.request, self.connection_id, request_id,
             crate::OutboundStage::Negotiated, self.pending_outbound.len(), self.requested_outbound.len());
 
+        let registration = self.codec.take_outbound_abort_registration(&message.request);
         let mut codec = self.codec.clone();
         let request_id = message.request_id;
 
@@ -203,6 +211,13 @@ where
             })
         };
 
+        let send = async move {
+            match registration {
+                Some(registration) => futures::future::Abortable::new(send, registration).await
+                    .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "outbound request retired"))?,
+                None => send.await,
+            }
+        };
         if self
             .worker_streams
             .try_push(RequestId::Outbound(request_id), send.boxed())
@@ -387,6 +402,13 @@ where
     }
 
     fn on_behaviour_event(&mut self, request: Self::FromBehaviour) {
+        if self.codec.is_outbound_cancelled(&request.request) {
+            self.pending_events.push_back(Event::OutboundStreamFailed {
+                request_id: request.request_id,
+                error: io::Error::new(io::ErrorKind::Interrupted, "outbound request retired"),
+            });
+            return;
+        }
         self.codec.outbound_progress(&request.request, self.connection_id, request.request_id,
             crate::OutboundStage::HandlerQueued, self.pending_outbound.len() + 1, self.requested_outbound.len());
         self.pending_outbound.push_back(request);
@@ -446,6 +468,18 @@ where
                 request: rq,
                 sender: rs_sender,
             }));
+        }
+
+        // Retired requests must not occupy negotiation slots or remain at
+        // the head of the queue behind a stalled connection.
+        if self.pending_outbound.front().is_some_and(|request|
+            self.codec.is_outbound_cancelled(&request.request)) {
+            if let Some(request) = self.pending_outbound.pop_front() {
+                return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Event::OutboundStreamFailed {
+                    request_id: request.request_id,
+                    error: io::Error::new(io::ErrorKind::Interrupted, "outbound request retired"),
+                }));
+            }
         }
 
         // Emit outbound requests.
