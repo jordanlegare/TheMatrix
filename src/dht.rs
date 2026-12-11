@@ -5404,7 +5404,7 @@ async fn run_node(
                         }
                         // Do not churn a working transport indefinitely. A
                         // bounded breaker admits new trials after a cooling period.
-                        if *stalls >= 4 && *stalls % 4 != 0 {
+                        if *stalls >= 4 && !(*stalls).is_multiple_of(4) {
                             clear_room_seed_inventory_peer_requests(&peer_id, &mut pending_seed_inventory_requests.current, &mut refreshing_seed_inventory_peers);
                             staged_seed_inventory.remove(&peer_id);
                             pending_seed_inventory_requests.admission.entry(peer_id).or_insert(now);
