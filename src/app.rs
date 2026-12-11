@@ -17,7 +17,7 @@ const MAX_AUTOMATIC_PROVIDER_SEARCHES: usize = 32;
 const MAX_EVENT_LOG_ENTRIES: usize = 2_000;
 
 use crate::{
-    paths::app_data_dir,
+    StoragePaths,
     dht::{DhtHandle, PeerHealth, PeerHealthStatus, RemoteRecipientProgress, RoomSeededFile},
     matrix::{
         InviteBatchResult, InviteStatus, MatrixController, MemberPresence, RoomFileOffer,
@@ -997,10 +997,10 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             let homeserver = state.homeserver.clone();
             let username = state.username.clone();
             let password = state.password.clone();
-            let data_dir = app_data_dir();
+            let paths = StoragePaths::desktop();
             return Task::perform(
                 async move {
-                    MatrixController::connect(&homeserver, &username, &password, data_dir)
+                    MatrixController::connect(&homeserver, &username, &password, paths)
                         .await
                         .map_err(|error| format!("{error:#}"))
                 },

@@ -50,3 +50,24 @@ async fn restart_reuses_identity_and_releases_listener_and_subscription() -> Res
         anyhow::Ok(())
     }).await.context("timed out during offline engine restart")?
 }
+
+#[tokio::test]
+async fn cancelled_suspend_is_joined_before_resuming_same_identity() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+    let mut lifecycle = thematrix::OfflineLifecycle::new(options(root.path(), port));
+    timeout(Duration::from_secs(60), async {
+        lifecycle.suspend().await?;
+        let first = lifecycle.resume().await?;
+        assert_eq!(lifecycle.resume().await?.peer_id, first.peer_id);
+        {
+            let suspend = lifecycle.suspend();
+            tokio::pin!(suspend);
+            assert!(futures::poll!(suspend).is_pending());
+        }
+        assert_eq!(lifecycle.resume().await?.peer_id, first.peer_id);
+        lifecycle.suspend().await?;
+        lifecycle.suspend().await?;
+        anyhow::Ok(())
+    }).await.context("timed out during cancelled suspension recovery")?
+}

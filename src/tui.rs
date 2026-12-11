@@ -23,7 +23,7 @@ use ratatui::{
 use tokio::sync::{broadcast, watch};
 
 use crate::{
-    paths::app_data_dir,
+    StoragePaths,
     dht::{DhtHandle, PeerHealthStatus, RemoteRecipientProgress, RoomSeededFile},
     matrix::{
         InviteStatus, MatrixController, MemberPresence, RoomFileOffer, RoomMemberInfo,
@@ -874,7 +874,7 @@ impl TuiApp {
             &self.homeserver,
             &self.username,
             &self.password,
-            app_data_dir(),
+            StoragePaths::desktop(),
         ).await.context("connect to Matrix")?;
         self.password.clear();
         self.auto_download = controller.auto_download_enabled();
