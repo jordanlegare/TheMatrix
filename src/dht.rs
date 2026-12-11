@@ -179,6 +179,10 @@ pub struct StressProviderLifecycleState {
     pub server_mode: bool,
     pub known_addresses: usize,
     pub failed_provider_cooldowns: Vec<String>,
+    pub active_download: Option<String>,
+    pub pending_file_requests: Vec<String>,
+    pub pending_download_queries: Vec<String>,
+    pub serving_file_responses: usize,
 }
 // Keep a sparse, bounded set of idle room connections instead of building an
 // all-to-all mesh. File providers are dialed on demand by request-response.
@@ -6418,6 +6422,24 @@ async fn run_node(
                             failed_provider_cooldowns: swarm.behaviour().route_policy.failed_content_providers.iter()
                                 .filter(|((content, id, _), _)| content == &key && id == &transfer_id)
                                 .map(|((_, _, peer), until)| format!("{peer} retry_ms={}", until.saturating_duration_since(now).as_millis())).collect(),
+                            active_download: downloads.get(&transfer_id).map(|state| format!(
+                                "attempt={} manual={} verified_chunks={}/{} in_flight_chunks={} next_chunk={} providers={:?}",
+                                state.discovery_attempt, state.manual,
+                                state.received_chunks.iter().filter(|received| **received).count(),
+                                state.offer.total_chunks, state.in_flight_chunks.len(),
+                                state.next_chunk, state.providers)),
+                            pending_file_requests: pending_requests.iter()
+                                .filter(|(_, request)| request.transfer_id == transfer_id)
+                                .map(|(id, request)| format!(
+                                    "{id:?} provider={} first_chunk={} chunk_count={} age_ms={}",
+                                    request.provider, request.first_chunk, request.chunk_count,
+                                    now.saturating_duration_since(request.started_at).as_millis()))
+                                .collect(),
+                            pending_download_queries: pending_offer_queries.iter()
+                                .filter(|(_, (offer, _, _))| offer.transfer_id == transfer_id)
+                                .map(|(id, (_, attempt, manual))| format!("{id:?} attempt={attempt} manual={manual}"))
+                                .collect(),
+                            serving_file_responses: inventory_uploads.len(),
                         });
                     }
                     #[cfg(feature = "swarm-stress")]
@@ -6751,8 +6773,19 @@ async fn run_node(
                         let _ = completed.send(result);
                     }
                     Command::DownloadOffer { mut offer, attempt, manual } => {
+                        // A delayed rediscovery from a manual download is still an
+                        // internal retry, not a fresh user action. A competing
+                        // provider lookup can already have restarted this transfer.
+                        let explicit_manual_start = manual && attempt == 0;
+                        if attempt > 0
+                            && (downloads.contains_key(&offer.transfer_id)
+                                || pending_offer_queries.values().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id)
+                                || pending_room_offers.iter().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id))
+                        {
+                            continue;
+                        }
                         if cancelled_download_ids.contains(&offer.transfer_id) {
-                            if manual {
+                            if explicit_manual_start {
                                 cancelled_download_ids.retain(|id| id != &offer.transfer_id);
                             } else {
                                 continue;
@@ -6919,7 +6952,7 @@ async fn run_node(
                             *queued_manual |= manual;
                             continue;
                         }
-                        if manual {
+                        if explicit_manual_start {
                             // A manual retry supersedes a stale automatic attempt.
                             // Verified protocol-v3 chunks remain in the resume journal
                             // and are reopened after this volatile state is retired.
@@ -6933,9 +6966,14 @@ async fn run_node(
                             let had_lookup = pending_offer_queries.values().any(|(pending, _, _)| {
                                 pending.transfer_id == offer.transfer_id
                             });
-                            pending_offer_queries.retain(|_, (pending, _, _)| {
-                                pending.transfer_id != offer.transfer_id
-                            });
+                            let superseded_queries = pending_offer_queries.iter()
+                                .filter(|(_, (pending, _, _))| pending.transfer_id == offer.transfer_id)
+                                .map(|(id, _)| *id)
+                                .collect::<Vec<_>>();
+                            for id in superseded_queries {
+                                pending_offer_queries.remove(&id);
+                                finish_kad_query(&mut swarm, id);
+                            }
                             retire_standalone_discovery(&mut swarm, &offer.transfer_id, &mut standalone_discoveries, &mut pending_discovery_queries);
                             pending_room_offers.retain(|(pending, _, _)| {
                                 pending.transfer_id != offer.transfer_id
