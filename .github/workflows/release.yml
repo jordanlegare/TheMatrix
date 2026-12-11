@@ -100,7 +100,7 @@ jobs:
             libxkbcommon-x11-dev
       - name: Test replacement failure on Windows
         if: runner.os == 'Windows'
-        run: cargo test --locked --release --bin thematrix atomic_file::tests
+        run: cargo test --locked --release --lib atomic_file::tests
       - name: Build desktop and terminal application
         run: cargo build --release --locked
       - name: Package Linux archive

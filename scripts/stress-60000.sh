@@ -15,7 +15,7 @@ export RUST_BACKTRACE=1
 flags=(--release --no-default-features --features swarm-stress)
 cargo build "${flags[@]}" 2>&1 | tee "$out/build.log"
 status=0
-if cargo test "${flags[@]}" --bin thematrix stress::tests:: -- --include-ignored --test-threads=1 \
+if cargo test "${flags[@]}" --lib stress::tests:: -- --include-ignored --test-threads=1 \
     2>&1 | tee "$out/focused-tests.log"; then
     echo "focused PASS" | tee -a "$out/results.txt"
 else

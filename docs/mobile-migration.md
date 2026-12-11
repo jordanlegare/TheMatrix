@@ -55,3 +55,20 @@ The path regressions run in the binary unit suite. To isolate them, run `cargo t
 [PR #148](https://github.com/jordanlegare/TheMatrix/pull/148) implementation commit `a08c772` passed [Ubuntu Rust CI](https://github.com/jordanlegare/TheMatrix/actions/runs/48871479144), including the binary unit suite, focused stress tests, Docker process/NAT integration and Clippy.
 
 **Next action:** review the baseline and proposed decisions. M0 remains open until design review. M1 engine extraction and M2–M8 remain unverified.
+
+## M1 — shared Rust engine (in progress)
+
+The package now exposes a Rust library and retains the existing CLI binary. The first public workflow is the cached offline service. Iced, TUI and headless startup select the same production port, data directory and offline relay policy. The process-test worker uses that startup path with an explicit downloads directory. The stress feature retains its loopback worker configuration and runs against the same library modules. Both frontends use one session shutdown routine. It stops torrent intake, gives the P2P worker time to withdraw and then attempts Matrix cleanup even after a timeout. Matrix sessions, online transfer orchestration and UI state still have frontend-specific ownership.
+
+`OfflineEngine::start` requires a live Tokio runtime and a data directory owned by the caller. Supply a dedicated directory per active identity. Startup returns after identity and cached-room initialization; listener binding happens asynchronously. The snapshot reports local identity, cached room and relay configuration. The bootstrap-address subscription retains one latest value. Dropping the engine requests shutdown; await `shutdown()` before reusing its data root, port or destroying the runtime. Start and shutdown errors preserve their underlying causes. Global desktop configuration and runtime injection are still transitional.
+
+| Gate | Coverage on this branch |
+| --- | --- |
+| Headless build | `cargo check --locked --no-default-features --lib`; CI inspects the normal dependency tree for Iced, rfd, Ratatui and crossterm. |
+| Start/stop and persistence | `cargo test --locked --features process-test --test offline_engine` exercises a rejected startup and two real worker lifetimes with one identity and port, observing subscription closure after owner drop and after explicit shutdown. |
+| Existing tests after the target move | CI selects `--lib --bins` for unit tests and `--lib stress::tests` for focused stress tests. Developer stress scripts and release atomic-file tests also select the library. Docker process/NAT tests still launch the binary. |
+
+
+[PR #149](https://github.com/jordanlegare/TheMatrix/pull/149) implementation `99c118d` passed headless and frontend checks, offline lifecycle tests, focused swarm tests and all 11 Docker/process integration cases in [Rust CI](https://github.com/jordanlegare/TheMatrix/actions/runs/48873037446). Clippy flagged a leftover Iced import; the follow-up removes it.
+
+Next M1 work: extract Matrix attach/detach and transfer command ownership from both frontends, then verify bounded subscriptions and cancellation across those transitions. Mobile role profiles, FFI and device acceptance remain later gates.
