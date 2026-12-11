@@ -472,6 +472,7 @@ pub struct StressSeedInventoryPeerState {
     pub consecutive_stalls: u8,
     pub recovery_phase: String,
     pub admission_age_ms: Option<u128>,
+    pub connection_generation: u64,
     pub worker_poll_lag_ms: u128,
     pub connection_ids: Vec<String>,
     pub refreshing: bool,
@@ -4418,6 +4419,7 @@ async fn run_node(
                 pending_seed_inventory_requests.admission.retain(|peer, _| authorized(peer));
                 pending_seed_inventory_requests.replacements.retain(|peer, _| authorized(peer));
                 pending_seed_inventory_requests.endpoints.retain(|peer, _| authorized(peer) && swarm.is_connected(peer));
+                pending_seed_inventory_requests.generation.retain(|peer, _| authorized(peer));
                 pending_seed_inventory_requests.refresh_again.retain(|peer| authorized(peer));
                 inventory_stalls.retain(|peer, _| authorized(peer));
                 staged_seed_inventory.retain(|peer, _| authorized(peer) && refreshing_seed_inventory_peers.contains(peer));
@@ -4508,7 +4510,7 @@ async fn run_node(
                             pending_explicit_seed_inventory_refreshes.remove(&peer_id);
                         }
                     }
-                    if *stalls >= 3 || !pending_seed_inventory_requests.can_dispatch(peer_id, now) {
+                    if !pending_seed_inventory_requests.can_dispatch(peer_id, now) {
                         // Keep the current response eligible during a short
                         // adaptive backoff. The next scan may recover the link
                         // even if libp2p never emits a failure for this ID.
@@ -5429,13 +5431,15 @@ async fn run_node(
                             pending_request_cursors,
                             outstanding_requests: pending_seed_inventory_requests.outstanding.iter()
                                 .filter(|(_, (owner, _))| *owner == peer_id)
-                                .map(|(id, (_, start))| format!("{id:?} age_ms={} current={} libp2p_pending={}", start.elapsed().as_millis(),
-                                    pending_seed_inventory_requests.current.contains_key(id), swarm.behaviour().seed_inventory.is_pending_outbound(&peer_id, id))).collect(),
+                                 .map(|(id, (_, start))| format!("{id:?} age_ms={} current={} libp2p_pending={} generation={:?}", start.elapsed().as_millis(),
+                                    pending_seed_inventory_requests.current.contains_key(id), swarm.behaviour().seed_inventory.is_pending_outbound(&peer_id, id),
+                                    pending_seed_inventory_requests.request_generation.get(id))).collect(),
                             cooldown_remaining_ms: pending_seed_inventory_requests.cooldown.get(&peer_id)
                                 .map(|until| until.saturating_duration_since(Instant::now()).as_millis()),
                             consecutive_stalls: inventory_stalls.get(&peer_id).copied().unwrap_or(0),
                             recovery_phase: format!("{:?}", pending_seed_inventory_requests.phase(&peer_id, Instant::now())),
                             admission_age_ms: pending_seed_inventory_requests.admission.get(&peer_id).map(|at| at.elapsed().as_millis()),
+                            connection_generation: pending_seed_inventory_requests.generation.get(&peer_id).copied().unwrap_or(0),
                             worker_poll_lag_ms: inventory_worker_poll_lag.as_millis(),
                             connection_ids: peer_connection_routes.get(&peer_id).into_iter()
                                 .flat_map(|routes| routes.keys().map(ToString::to_string)).collect(),
@@ -7561,8 +7565,8 @@ async fn run_node(
                                         if old != connection_id { let _ = swarm.close_connection(old); }
                                     }
                                 }
-                                clear_room_seed_inventory_peer_requests(&peer_id, &mut pending_seed_inventory_requests.current,
-                                    &mut refreshing_seed_inventory_peers);
+                                pending_seed_inventory_requests.advance_generation(peer_id);
+                                refreshing_seed_inventory_peers.remove(&peer_id);
                                 staged_seed_inventory.remove(&peer_id);
                                 pending_seed_inventory_requests.admission.entry(peer_id).or_insert(Instant::now());
                                 pending_seed_inventory_requests.cooldown.insert(peer_id, Instant::now() + SEED_INVENTORY_RECOVERY_SCAN_INTERVAL);
@@ -7752,6 +7756,7 @@ async fn run_node(
                                 pending_seed_inventory_requests.cooldown.remove(&peer_id);
                             }
                             staged_seed_inventory.remove(&peer_id);
+                            pending_seed_inventory_requests.advance_generation(peer_id);
                             inventory_uploads.retain(|_, owner| *owner != peer_id);
                             pending_seed_inventory_requests.outstanding.retain(|_, (owner, _)| *owner != peer_id);
                             // Any outbound inventory request is bound to a live
@@ -9323,7 +9328,10 @@ async fn run_node(
                                     if expected_peer == peer && peer_authorized && response.error.is_none()
                                         && response.next_cursor.is_none_or(|next| next > cursor) {
                                         pending_seed_inventory_requests.cooldown.remove(&peer);
-                                        if response.next_cursor.is_none() { inventory_stalls.remove(&peer); }
+                                        if response.next_cursor.is_none() {
+                                            inventory_stalls.remove(&peer);
+                                            pending_seed_inventory_requests.replacements.remove(&peer);
+                                        }
                                         let page_received = Instant::now();
                                         last_seed_inventory_refresh.insert(peer, page_received);
                                         let entries = staged_seed_inventory.entry(peer).or_default();
@@ -9443,8 +9451,15 @@ async fn run_node(
                         if pending_seed_inventory_requests.completed(&request_id).is_some() {
                             if matches!(error, request_response::OutboundFailure::Timeout | request_response::OutboundFailure::ConnectionClosed | request_response::OutboundFailure::Io(_))
                                 && swarm.is_connected(&peer) {
-                                // Leave the logical refresh active until the watchdog deadline.
-                                // Both silent streams and explicit timeouts share the retry budget.
+                                // A terminal wire event releases its slot immediately.
+                                // Preserve the intent and retry through the fair admission path.
+                                refreshing_seed_inventory_peers.remove(&peer);
+                                staged_seed_inventory.remove(&peer);
+                                let stalls = inventory_stalls.entry(peer).or_default();
+                                *stalls = stalls.saturating_add(1);
+                                // The next request still uses the existing stall budget.
+                                pending_seed_inventory_requests.admission.entry(peer).or_insert(Instant::now());
+                                pending_seed_inventory_requests.cooldown.insert(peer, Instant::now() + inventory_retry_backoff(*stalls));
                                 continue;
                             }
                             refreshing_seed_inventory_peers.remove(&peer);
@@ -11703,6 +11718,8 @@ struct InventoryRequests<K> {
     admission: HashMap<libp2p::PeerId, Instant>,
     replacements: HashMap<libp2p::PeerId, InventoryReplacement>,
     endpoints: HashMap<libp2p::PeerId, HashMap<ConnectionId, Multiaddr>>,
+    generation: HashMap<libp2p::PeerId, u64>,
+    request_generation: HashMap<K, u64>,
 }
 
 impl<K> Default for InventoryRequests<K> {
@@ -11715,11 +11732,22 @@ impl<K> Default for InventoryRequests<K> {
             admission: HashMap::new(),
             replacements: HashMap::new(),
             endpoints: HashMap::new(),
+            generation: HashMap::new(),
+            request_generation: HashMap::new(),
         }
     }
 }
 
 impl<K: Eq + std::hash::Hash + Copy> InventoryRequests<K> {
+    // This is a logical transport generation, not an assertion about which
+    // connection libp2p selected. Only final close or deliberate replacement
+    // invalidates the generation; adding a second route alone does not.
+    fn advance_generation(&mut self, peer: libp2p::PeerId) {
+        let generation = self.generation.entry(peer).or_default();
+        *generation = generation.saturating_add(1);
+        self.current.retain(|_, (owner, _)| *owner != peer);
+    }
+
     fn phase(&self, peer: &libp2p::PeerId, now: Instant) -> InventoryRecoveryPhase {
         if self.replacements.contains_key(peer) { InventoryRecoveryPhase::ReplacingConnection }
         else if self.cooldown.get(peer).is_some_and(|until| now < *until) { InventoryRecoveryPhase::Backoff }
@@ -11744,6 +11772,7 @@ impl<K: Eq + std::hash::Hash + Copy> InventoryRequests<K> {
                 || now.saturating_duration_since(*start) < SEED_INVENTORY_STALE_REQUEST_TIMEOUT
                 || pending_on_wire(peer, id)
         });
+        self.request_generation.retain(|id, _| self.outstanding.contains_key(id));
     }
 
     fn restore_refresh_intent(
@@ -11778,11 +11807,14 @@ impl<K: Eq + std::hash::Hash + Copy> InventoryRequests<K> {
     fn dispatched(&mut self, id: K, peer: libp2p::PeerId, cursor: u32, now: Instant) {
         self.current.insert(id, (peer, cursor));
         self.outstanding.insert(id, (peer, now));
+        self.request_generation.insert(id, self.generation.get(&peer).copied().unwrap_or(0));
     }
 
     fn completed(&mut self, id: &K) -> Option<(libp2p::PeerId, u32)> {
         self.outstanding.remove(id);
-        self.current.remove(id)
+        let generation = self.request_generation.remove(id);
+        let (peer, cursor) = self.current.remove(id)?;
+        (generation == Some(self.generation.get(&peer).copied().unwrap_or(0))).then_some((peer, cursor))
     }
 }
 
@@ -12060,6 +12092,20 @@ mod tests {
             .expect("parse persisted sequence journal");
         assert_eq!(saved_sequences, vec![second, third]);
         tokio::fs::remove_dir_all(directory).await.expect("remove sequence test directory");
+    }
+
+    #[test]
+    fn inventory_replacement_generation_rejects_late_completion_without_losing_new_request() {
+        let peer = libp2p::PeerId::random();
+        let now = Instant::now();
+        let mut requests = InventoryRequests::default();
+        requests.dispatched(1_u32, peer, 0, now);
+        requests.advance_generation(peer);
+        requests.dispatched(2_u32, peer, 0, now);
+        assert_eq!(requests.completed(&1), None);
+        assert_eq!(requests.completed(&2), Some((peer, 0)));
+        assert!(requests.request_generation.is_empty());
+        assert!(requests.outstanding.is_empty());
     }
 
     #[test]
