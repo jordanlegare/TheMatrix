@@ -508,6 +508,9 @@ impl NetworkBehaviour for RelayRoutePolicy {
     ) -> std::result::Result<Vec<Multiaddr>, libp2p::swarm::ConnectionDenied> {
         if let Some(peer) = maybe_peer {
             if !self.allows_dial(peer, addresses, crate::config::relay_only_mode_enabled()) {
+                if self.pins.get(&peer).is_none_or(|pin| !pin.is_empty()) {
+                    self.required.insert(peer);
+                }
                 #[cfg(feature = "swarm-stress")]
                 if self.pins.contains_key(&peer) {
                     let count = self.denied_pending.entry(peer).or_default();
@@ -545,16 +548,15 @@ impl NetworkBehaviour for RelayRoutePolicy {
             }
             FromSwarm::DialFailure(event) => {
                 self.pending.remove(&event.connection_id);
-                if let Some(peer) = event.peer_id {
-                    if let libp2p::swarm::DialError::Transport(errors) = event.error {
-                        for (address, _) in errors {
-                            self.record_route_failure(peer, address, Instant::now());
-                        }
+                if let (Some(peer), libp2p::swarm::DialError::Transport(errors)) = (event.peer_id, event.error) {
+                    for (address, _) in errors {
+                        self.record_route_failure(peer, address, Instant::now());
                     }
-                    #[cfg(feature = "swarm-stress")]
-                    if self.pins.contains_key(&peer) && !intentional_dial_rejection(event.error) {
-                        self.last_dial_error.insert(peer, format!("{:?}", event.error).chars().take(2048).collect());
-                    }
+                }
+                #[cfg(feature = "swarm-stress")]
+                if let Some(peer) = event.peer_id
+                    && self.pins.contains_key(&peer) && !intentional_dial_rejection(event.error) {
+                    self.last_dial_error.insert(peer, format!("{:?}", event.error).chars().take(2048).collect());
                 }
             }
             _ => {}
@@ -7748,10 +7750,23 @@ async fn run_node(
                             if peer_id == *swarm.local_peer_id() {
                                 anyhow::bail!("refusing to disconnect the local Peer ID");
                             }
-                            // Make this idempotent so both endpoints can issue
-                            // the teardown concurrently without racing the remote
-                            // ConnectionClosed event.
-                            if swarm.is_connected(&peer_id) {
+                            // Both fixture endpoints can race teardown. Once
+                            // pinned, close only disallowed connections so a new
+                            // valid circuit is not destroyed by a late command.
+                            if let Some(pin) = swarm.behaviour().route_policy.pins.get(&peer_id) {
+                                let stale: Vec<_> = peer_connection_routes.get(&peer_id).into_iter()
+                                    .flat_map(|routes| routes.iter())
+                                    .filter_map(|(id, (relayed, _))| {
+                                        let endpoint = pending_seed_inventory_requests.endpoints.get(&peer_id)
+                                            .and_then(|routes| routes.get(id));
+                                        (!*relayed || (!pin.is_empty() && endpoint.is_some_and(|address|
+                                            !swarm.behaviour().route_policy.allows_endpoint(peer_id, address, false))))
+                                            .then_some(*id)
+                                    }).collect();
+                                for id in stale {
+                                    if swarm.close_connection(id) { intentionally_closed_routes.insert(id); }
+                                }
+                            } else if swarm.is_connected(&peer_id) {
                                 let _ = swarm.disconnect_peer_id(peer_id);
                             }
                             Ok(())
@@ -8185,6 +8200,11 @@ async fn run_node(
                         dialing_peer_ids.remove(&peer_id);
                         if intentional_dial_rejection(&error) {
                             relay_fallback_pending.remove(&peer_id);
+                            if !swarm.is_connected(&peer_id) && inventory_probe_peer_ids.remove(&peer_id) {
+                                refreshing_seed_inventory_peers.remove(&peer_id);
+                                pending_explicit_seed_inventory_refreshes.insert(peer_id);
+                                pending_seed_inventory_requests.admission.entry(peer_id).or_insert(Instant::now());
+                            }
                             // Local policy denial is not evidence of remote
                             // unreachability; do not grow directory backoff.
                             tracing::debug!(%peer_id, %connection_id, %error, "intentional dial rejection; preserving reconnect intent");
@@ -8248,6 +8268,7 @@ async fn run_node(
                             match swarm.dial(retry) {
                                 Ok(_) => {
                                     relay_fallback_pending.insert(peer_id);
+                                    swarm.behaviour_mut().route_policy.required.insert(peer_id);
                                     dialing_peer_ids.insert(peer_id);
                                     peer_directory.mark_dialing(&peer_id.to_string(), unix_time());
                                     if !bootstrap_ids.contains(&peer_id) { bootstrap_ids.push(peer_id); }
@@ -8305,13 +8326,11 @@ async fn run_node(
                             "P2P connection closed"
                         );
                         let intentional = intentionally_closed_routes.remove(&connection_id);
-                        if intentional {
-                            // This route never entered accepted connection
-                            // metadata (or was explicitly removed on mode change).
-                            // Leave other accepted connections and requests alone.
-                            if !peer_connection_routes.get(&peer_id).is_some_and(|routes| routes.contains_key(&connection_id)) {
-                                continue;
-                            }
+                        // Rejected endpoints never entered accepted metadata.
+                        // Their close must not alter other accepted routes.
+                        if intentional && !peer_connection_routes.get(&peer_id)
+                            .is_some_and(|routes| routes.contains_key(&connection_id)) {
+                            continue;
                         }
                         let preferred = peer_connection_routes
                             .get_mut(&peer_id)
