@@ -832,6 +832,12 @@ pub struct StressPeerDialAddressState {
     pub rejected_connection_endpoints: usize,
     /// Whether the DHT worker currently has a dial attempt outstanding for this peer.
     pub dialing: bool,
+    pub pending_connection_ids: Vec<String>,
+    pub mandatory_reconnect: bool,
+    pub denied_pending_dials: usize,
+    pub priority_dials: u64,
+    pub route_backoff: Vec<String>,
+    pub last_dial_error: Option<String>,
 }
 
 #[cfg(feature = "swarm-stress")]
@@ -3915,6 +3921,7 @@ async fn run_node(
 
     let mut bootstrap_ids = Vec::new();
     let mut dialing_peer_ids = HashSet::<libp2p::PeerId>::new();
+    let mut intentionally_closed_routes = HashSet::<ConnectionId>::new();
     let mut active_room_id: Option<String> = cached_room_id.clone();
     let mut active_room_peer_ids = cached_room_records.iter()
         .filter_map(|record| record.peer_id.parse::<libp2p::PeerId>().ok())
@@ -4345,7 +4352,9 @@ async fn run_node(
                             grace_ms = ROOM_INVENTORY_PROBE_DRAIN_GRACE.as_millis(),
                             "releasing an idle room inventory probe connection after reciprocal exchange grace"
                         );
-                        let _ = swarm.disconnect_peer_id(peer_id);
+                        if !swarm.behaviour().route_policy.pins.contains_key(&peer_id) {
+                            let _ = swarm.disconnect_peer_id(peer_id);
+                        }
                     }
                     queue_capacity_released = true;
                 }
@@ -4938,7 +4947,8 @@ async fn run_node(
                             tracing::info!(%peer_id, %connection_id, ?routes, "prioritized required circuit reconnect");
                         }
                         Err(error) => {
-                            if !intentional_dial_rejection(&error) {
+                            if !intentional_dial_rejection(&error)
+                                && !matches!(&error, libp2p::swarm::DialError::Transport(_)) {
                                 for route in &routes {
                                     swarm.behaviour_mut().route_policy.record_route_failure(peer_id, route, now);
                                 }
@@ -4957,6 +4967,8 @@ async fn run_node(
                     .map(ToString::to_string)
                     .chain(dialing_peer_ids.iter().map(ToString::to_string))
                     .chain(swarm.behaviour().route_policy.pins.keys().map(ToString::to_string))
+                    .chain(swarm.behaviour().route_policy.required.iter().filter(|peer|
+                        swarm.behaviour().route_policy.strict(peer, crate::config::relay_only_mode_enabled())).map(ToString::to_string))
                     .collect::<HashSet<_>>();
                 let mut retry_state_changed = false;
                 // retry_candidates_excluding returns every saved address for
@@ -5912,6 +5924,7 @@ async fn run_node(
                                 let policy = &mut swarm.behaviour_mut().route_policy;
                                 policy.pins.remove(&peer_id);
                                 policy.required.remove(&peer_id);
+                                policy.route_failures.retain(|(owner, _), _| *owner != peer_id);
                                 policy.denied_pending.remove(&peer_id);
                                 policy.denied_established.remove(&peer_id);
                                 policy.last_dial_error.remove(&peer_id);
@@ -5938,8 +5951,17 @@ async fn run_node(
                             rejected_identify_addresses: stress_rejected_identify_addresses
                                 .get(&peer_id).copied().unwrap_or(0),
                             rejected_connection_endpoints: stress_rejected_connection_endpoints
-                                .get(&peer_id).copied().unwrap_or(0),
-                            dialing: dialing_peer_ids.contains(&peer_id),
+                                .get(&peer_id).copied().unwrap_or(0).saturating_add(swarm.behaviour().route_policy.denied_established.get(&peer_id).copied().unwrap_or(0)),
+                            dialing: swarm.behaviour().route_policy.pending_for(&peer_id),
+                            pending_connection_ids: swarm.behaviour().route_policy.pending.iter()
+                                .filter(|(_, owner)| **owner == peer_id).map(|(id, _)| id.to_string()).collect(),
+                            mandatory_reconnect: swarm.behaviour().route_policy.required.contains(&peer_id),
+                            denied_pending_dials: swarm.behaviour().route_policy.denied_pending.get(&peer_id).copied().unwrap_or(0),
+                            priority_dials: swarm.behaviour().route_policy.priority_dials.get(&peer_id).copied().unwrap_or(0),
+                            route_backoff: swarm.behaviour().route_policy.route_failures.iter().filter(|((owner, _), _)| *owner == peer_id)
+                                .map(|((_, route), state)| format!("{route} failures={} retry_ms={:?}", state.failures,
+                                    state.retry_at.map(|until| until.saturating_duration_since(Instant::now()).as_millis()))).collect(),
+                            last_dial_error: swarm.behaviour().route_policy.last_dial_error.get(&peer_id).cloned(),
                         });
                     }
                     #[cfg(feature = "swarm-stress")]
@@ -7383,14 +7405,18 @@ async fn run_node(
                             // Selected upstream relay servers are exempt because the
                             // relay client must maintain a direct control transport to HOP.
                             let direct_connections = peer_connection_routes.iter()
-                                .filter(|(peer_id, _)| !relay_addresses.contains_key(peer_id))
-                                .flat_map(|(_, routes)| routes.iter()
-                                    .filter_map(|(connection_id, (relayed, _))| (!*relayed).then_some(*connection_id)))
+                                .filter(|(peer_id, _)| !swarm.behaviour().route_policy.direct_control_peers.contains(peer_id))
+                                .flat_map(|(peer, routes)| routes.iter()
+                                    .filter_map(move |(connection_id, (relayed, _))| (!*relayed).then_some((*peer, *connection_id))))
                                 .collect::<Vec<_>>();
-                            for connection_id in direct_connections {
+                            for (peer, connection_id) in direct_connections {
+                                intentionally_closed_routes.insert(connection_id);
+                                swarm.behaviour_mut().route_policy.required.insert(peer);
                                 let _ = swarm.close_connection(connection_id);
                             }
                         } else {
+                            let policy = &mut swarm.behaviour_mut().route_policy;
+                            policy.required.retain(|peer| policy.pins.contains_key(peer));
                             // Restore verified, authorized signed/direct routes from
                             // the durable peer directory when returning to direct-first.
                             for record in peer_directory.records() {
@@ -7443,6 +7469,8 @@ async fn run_node(
                                 );
                                 bootstrap_ids.retain(|known| *known != peer_id);
                                 dialing_peer_ids.remove(&peer_id);
+                                swarm.behaviour_mut().route_policy.required.remove(&peer_id);
+                                swarm.behaviour_mut().route_policy.direct_control_peers.remove(&peer_id);
                                 active_room_peer_ids.remove(&peer_id);
                                 if let Some(admission) = swarm.behaviour_mut().peer_admission.as_mut() {
                                     admission.disallow_peer(peer_id);
@@ -7852,6 +7880,13 @@ async fn run_node(
             }
             event = swarm.select_next_some() => {
                 match event {
+                    libp2p::swarm::SwarmEvent::Dialing { peer_id: Some(peer_id), connection_id } => {
+                        // Autonomous and application dials share the same
+                        // connection-ID registry maintained by route_policy.
+                        if swarm.behaviour().route_policy.pending.contains_key(&connection_id) {
+                            dialing_peer_ids.insert(peer_id);
+                        }
+                    }
                     libp2p::swarm::SwarmEvent::ConnectionEstablished {
                         peer_id,
                         connection_id,
@@ -7863,13 +7898,20 @@ async fn run_node(
                         if let Some(allowed_addresses) = stress_forced_peer_dial_addresses.get(&peer_id)
                             && !stress_forced_route_allows_connection(
                                 endpoint.is_relayed(),
-                                endpoint.get_remote_address(),
+                                match &endpoint {
+                                    libp2p::core::ConnectedPoint::Listener { local_addr, .. }
+                                        if !is_relay_circuit_address(endpoint.get_remote_address()) => local_addr,
+                                    _ => endpoint.get_remote_address(),
+                                },
                                 Some(allowed_addresses.as_slice()),
                             )
                         {
                             let rejected = stress_rejected_connection_endpoints.entry(peer_id).or_default();
                             *rejected = rejected.saturating_add(1);
-                            dialing_peer_ids.remove(&peer_id);
+                            if !swarm.behaviour().route_policy.pending_for(&peer_id) {
+                                dialing_peer_ids.remove(&peer_id);
+                            }
+                            intentionally_closed_routes.insert(connection_id);
                             warn!(
                                 %peer_id,
                                 ?connection_id,
@@ -7884,7 +7926,9 @@ async fn run_node(
                             let _ = swarm.close_connection(connection_id);
                             continue;
                         }
-                        dialing_peer_ids.remove(&peer_id);
+                        if !swarm.behaviour().route_policy.pending_for(&peer_id) {
+                            dialing_peer_ids.remove(&peer_id);
+                        }
                         // Any successful connection completes an outstanding
                         // relay fallback attempt, whether the connection arrived
                         // through a circuit or another concurrently completed path.
@@ -7897,6 +7941,8 @@ async fn run_node(
                             && !relay_server_candidate
                         {
                             info!(%peer_id, ?connection_id, "closing direct peer connection because production relay-only mode is enabled");
+                            intentionally_closed_routes.insert(connection_id);
+                            swarm.behaviour_mut().route_policy.required.insert(peer_id);
                             let _ = swarm.close_connection(connection_id);
                             continue;
                         }
@@ -7951,6 +7997,7 @@ async fn run_node(
                             let _ = swarm.disconnect_peer_id(peer_id);
                             continue;
                         }
+                        swarm.behaviour_mut().route_policy.required.remove(&peer_id);
                         let _ = network_available_tx.send(true);
                         connected_peer_ids.insert(peer_id.to_string());
                         peer_health_by_id.entry(peer_id.to_string()).or_default();
@@ -8031,8 +8078,22 @@ async fn run_node(
                             // the next watchdog tick can try a different recovery path.
                             tracing::warn!(%peer_id, %connection_id, "inventory replacement connection failed");
                         }
-                        pending_inventory_probe_disconnects.remove(&peer_id);
+                        if swarm.behaviour().route_policy.pending_for(&peer_id) {
+                            // Failure of an older attempt must not clear another
+                            // live connection attempt or the inventory probe.
+                            dialing_peer_ids.insert(peer_id);
+                            tracing::debug!(%peer_id, %connection_id, %error, "dial failed while another connection attempt remains pending");
+                            continue;
+                        }
                         dialing_peer_ids.remove(&peer_id);
+                        if intentional_dial_rejection(&error) {
+                            relay_fallback_pending.remove(&peer_id);
+                            // Local policy denial is not evidence of remote
+                            // unreachability; do not grow directory backoff.
+                            tracing::debug!(%peer_id, %connection_id, %error, "intentional dial rejection; preserving reconnect intent");
+                            continue;
+                        }
+                        pending_inventory_probe_disconnects.remove(&peer_id);
                         // Consume the marker before deciding whether to fall back.
                         // If this was the circuit attempt itself, do not recursively
                         // start another circuit dial; let bounded reconnect backoff
@@ -8071,6 +8132,7 @@ async fn run_node(
                             .map(|addresses| relay_circuit_transport_addresses(addresses))
                             .unwrap_or_default();
                         if !crate::config::relay_only_mode_enabled()
+                            && !swarm.behaviour().route_policy.required.contains(&peer_id)
                             && should_start_immediate_relay_fallback(
                                 true,
                                 swarm.is_connected(&peer_id),
@@ -8145,6 +8207,15 @@ async fn run_node(
                             ?cause,
                             "P2P connection closed"
                         );
+                        let intentional = intentionally_closed_routes.remove(&connection_id);
+                        if intentional {
+                            // This route never entered accepted connection
+                            // metadata (or was explicitly removed on mode change).
+                            // Leave other accepted connections and requests alone.
+                            if !peer_connection_routes.get(&peer_id).is_some_and(|routes| routes.contains_key(&connection_id)) {
+                                continue;
+                            }
+                        }
                         let preferred = peer_connection_routes
                             .get_mut(&peer_id)
                             .and_then(|routes| {
@@ -8226,7 +8297,7 @@ async fn run_node(
                             // Keep the candidate for the retry loop; dialing state is
                             // cleared only by ConnectionEstablished/OutgoingConnectionError.
                             connected_peer_ids.remove(&peer_id.to_string());
-                            if !completed_inventory_probe_peer_ids.remove(&peer_id) {
+                            if !completed_inventory_probe_peer_ids.remove(&peer_id) && !intentional {
                                 peer_directory.mark_failed(&peer_id.to_string());
                                 peer_directory_dirty = true;
                             }
@@ -8249,7 +8320,17 @@ async fn run_node(
                                     .map(|addresses| relay_circuit_transport_addresses(addresses)).unwrap_or_default(),
                                  peer_is_allowed_in_active_overlay(&peer_id, matrix.is_some(), &active_room_peer_ids, &peer_directory))
                             };
-                            if should_start_immediate_relay_fallback(
+                            let has_circuit = bootstrap_addresses.get(&peer_id)
+                                .is_some_and(|routes| routes.iter().any(is_relay_circuit_address));
+                            let policy = &mut swarm.behaviour_mut().route_policy;
+                            let may_initiate = policy.pins.get(&peer_id).is_none_or(|pin| !pin.is_empty());
+                            if remains_authorized && has_circuit && may_initiate
+                                && (!endpoint.is_relayed() || policy.strict(&peer_id, crate::config::relay_only_mode_enabled()) || recovering) {
+                                policy.required.insert(peer_id);
+                            }
+                            // A forced/required route is serviced by the priority
+                            // scheduler with its independent per-route backoff.
+                            if !policy.pins.contains_key(&peer_id) && should_start_immediate_relay_fallback(
                                 recovering || !endpoint.is_relayed(),
                                 swarm.is_connected(&peer_id),
                                 dialing_peer_ids.contains(&peer_id),
