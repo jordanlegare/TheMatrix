@@ -881,8 +881,8 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
 
         let provider_id = nodes[0].handle.local_peer_id().to_owned();
         let consumers = (1..=settings.transfer_clients).collect::<Vec<_>>();
-        // Allow a complete stale-recovery round: 30s wire timeout, 35s
-        // stale cutoff, up to 5s scan delay, and a fresh request timeout.
+        // Keep the inventory deadline independent of the recovery strategy;
+        // the production worker owns negotiation and response watchdogs.
         let inventory_deadline = Instant::now() + Duration::from_secs(120);
         let mut next_inventory_refresh = Instant::now();
         loop {
@@ -1667,9 +1667,12 @@ async fn run_forced_relay_circuit(
     // does not need its own reservation at the same relay.
     let client_reservation = nodes[client_index].handle
         .stress_relay_reservation_state(relay_peer_id.clone()).await?;
-    if !client_reservation.address_known || !client_reservation.accepted {
+    let server_reservation = nodes[upstream_relay_index].handle
+        .stress_relay_circuit_state(&receiver_peer_id, &client_peer_id).await?;
+    if !client_reservation.address_known || !client_reservation.accepted
+        || !server_reservation.destination_reserved {
         bail!(
-            "forced relay destination lost its accepted reservation before circuit dialing: relay={relay_peer_id}, client={client_peer_id}, state={client_reservation:?}"
+            "forced relay destination lost its accepted reservation before circuit dialing: relay={relay_peer_id}, client={client_peer_id}, client_state={client_reservation:?}, server_state={server_reservation:?}"
         );
     }
 
@@ -1783,8 +1786,26 @@ async fn run_forced_relay_circuit(
         }
     }).await.context("direct endpoint route remained active after bidirectional stress disconnect")??;
 
+    // Register a fresh seed only after the direct route is gone. The
+    // inventory watchdog now competes with circuit reconnection in the same
+    // worker, and the new offer cannot be satisfied by an old direct snapshot.
+    let payload = b"forced relay inventory recovery regression";
+    let transfer_id = format!("thematrix-relay-inventory-{}", uuid::Uuid::new_v4());
+    let filename = format!("{transfer_id}.bin");
+    let offer = build_offer(transfer_id.clone(), filename.clone(), payload)?;
+    let source = nodes[client_index].data_dir.join(&filename);
+    tokio::fs::write(&source, payload).await?;
+    let snapshot = transfer::create_downloaded_provider_snapshot(&nodes[client_index].data_dir, &offer, &source).await?;
+    nodes[client_index].handle.advertise_file(offer.clone(), snapshot.clone()).await?;
+    let mut next_inventory_refresh = Instant::now();
     let reconnect = timeout(Duration::from_secs(90), async {
         loop {
+            if Instant::now() >= next_inventory_refresh {
+                // Exercise targeted recovery without letting the test dial
+                // directly or bypass the production priority scheduler.
+                nodes[receiver_index].handle.refresh_room_seed_inventory_from_peer(client_peer_id.clone()).await?;
+                next_inventory_refresh = Instant::now() + Duration::from_secs(5);
+            }
             let receiver_relayed = nodes[receiver_index].handle.peer_connection_details()
                 .get(&client_peer_id).is_some_and(|(is_relayed, _)| *is_relayed);
             let client_relayed = nodes[client_index].handle.peer_connection_details()
@@ -1827,6 +1848,14 @@ async fn run_forced_relay_circuit(
             .stress_relay_reservation_state(relay_peer_id.clone()).await
             .map(|state| format!("{state:?}"))
             .unwrap_or_else(|error| format!("error:{error:#}"));
+        let circuit_state = nodes[upstream_relay_index].handle
+            .stress_relay_circuit_state(&receiver_peer_id, &client_peer_id).await
+            .map(|state| format!("{state:?}"))
+            .unwrap_or_else(|error| format!("error:{error:#}"));
+        let inventory_state = nodes[receiver_index].handle
+            .stress_seed_inventory_peer_state(client_peer_id.clone()).await
+            .map(|state| format!("{state:?}"))
+            .unwrap_or_else(|error| format!("error:{error:#}"));
         let relay_trust_for_client = nodes[upstream_relay_index].handle
             .stress_peer_trust_level(client_peer_id.clone()).await
             .map(|trust| format!("{trust:?}"))
@@ -1836,7 +1865,7 @@ async fn run_forced_relay_circuit(
             .map(|trust| format!("{trust:?}"))
             .unwrap_or_else(|error| format!("error:{error:#}"));
         bail!(
-            "receiver failed to reconnect through the circuit-only address within 90s; client destination node={client_index} ({client_peer_id}) route={client_route:?} accepted_upstream_reservations={} selected_relay_reservation={client_reservation_state} reverse_dial_addresses={client_dial_state} links={client_links:?}, relay node={upstream_relay_index} ({relay_peer_id}) links={relay_links:?} server_enabled={} server_accepted_reservations={} active_circuits={} relay_trust={{client:{relay_trust_for_client},receiver:{relay_trust_for_receiver}}}, receiver dialer node={receiver_index} ({receiver_peer_id}) route={receiver_route:?} dial_addresses={receiver_dial_state} trust_for_relay={receiver_trust_for_relay} links={receiver_links:?}",
+            "receiver failed to reconnect through the circuit-only address within 90s; client destination node={client_index} ({client_peer_id}) route={client_route:?} accepted_upstream_reservations={} selected_relay_reservation={client_reservation_state} reverse_dial_addresses={client_dial_state} links={client_links:?}, relay node={upstream_relay_index} ({relay_peer_id}) links={relay_links:?} server_enabled={} server_accepted_reservations={} active_circuits={} exact_circuit_state={circuit_state} relay_trust={{client:{relay_trust_for_client},receiver:{relay_trust_for_receiver}}}, receiver dialer node={receiver_index} ({receiver_peer_id}) route={receiver_route:?} dial_addresses={receiver_dial_state} trust_for_relay={receiver_trust_for_relay} links={receiver_links:?} inventory_recovery={inventory_state}",
             client_counts.private_worker_state.accepted_client_relay_reservations,
             nodes[upstream_relay_index].handle.is_relay_server_enabled(),
             relay_counts.relay_server_reservations,
@@ -1847,15 +1876,40 @@ async fn run_forced_relay_circuit(
 
     timeout(Duration::from_secs(30), async {
         loop {
-            let observed = nodes[upstream_relay_index].handle.stress_resource_counts().relay_server_circuits;
-            if observed > 0 { return observed; }
+            let observed = nodes[upstream_relay_index].handle
+                .stress_relay_circuit_state(&receiver_peer_id, &client_peer_id).await?;
+            if observed.active_circuits > 0 { return Ok::<_, anyhow::Error>(observed.active_circuits); }
             sleep(Duration::from_millis(100)).await;
         }
     }).await.context(
-        "upstream relay server did not observe a live circuit after both endpoints reported relayed routes"
-    )?;
+        "upstream relay server did not observe this exact circuit after both endpoints reported relayed routes"
+    )??;
 
-    let circuits = nodes[upstream_relay_index].handle.stress_resource_counts().relay_server_circuits;
+    timeout(Duration::from_secs(120), async {
+        loop {
+            let receiver_relayed = nodes[receiver_index].handle.peer_connection_details()
+                .get(&client_peer_id).is_some_and(|(relayed, _)| *relayed);
+            let client_relayed = nodes[client_index].handle.peer_connection_details()
+                .get(&receiver_peer_id).is_some_and(|(relayed, _)| *relayed);
+            let observed = nodes[upstream_relay_index].handle
+                .stress_relay_circuit_state(&receiver_peer_id, &client_peer_id).await?;
+            let inventory_seen = nodes[receiver_index].handle.room_seed_inventory().iter().any(|entry|
+                entry.offer.transfer_id == transfer_id && entry.provider_peer_ids.contains(&client_peer_id));
+            if receiver_relayed && client_relayed && observed.active_circuits > 0 && inventory_seen {
+                return Ok::<_, anyhow::Error>(());
+            }
+            if Instant::now() >= next_inventory_refresh {
+                nodes[receiver_index].handle.refresh_room_seed_inventory_from_peer(client_peer_id.clone()).await?;
+                next_inventory_refresh = Instant::now() + Duration::from_secs(5);
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    }).await.context("fresh seed inventory did not converge over the forced relay circuit")??;
+    let circuits = nodes[upstream_relay_index].handle
+        .stress_relay_circuit_state(&receiver_peer_id, &client_peer_id).await?.active_circuits;
+    nodes[client_index].handle.stop_seeding(transfer_id).await?;
+    let _ = tokio::fs::remove_file(source).await;
+    let _ = tokio::fs::remove_file(snapshot).await;
     apply_signed_room_views(nodes, graph).await
         .context("restore direct signed room addresses after relay-circuit scenario")?;
     nodes[receiver_index].handle
@@ -1868,7 +1922,7 @@ async fn run_forced_relay_circuit(
         .context("direct sparse overlay did not recover after relay-circuit scenario")?;
 
     Ok(format!(
-        "PASS: receiver {receiver_index} reconnected to client {client_index} through relay {upstream_relay_index}; both ends report the relayed connection and server observed {circuits} active circuit(s); temporary room authorization restored to sparse membership"
+        "PASS: receiver {receiver_index} reconnected to client {client_index} through relay {upstream_relay_index}; both ends report the relayed connection and server observed {circuits} active circuit(s) for this pair; fresh seed inventory enumerated via relay; temporary room authorization restored to sparse membership"
     ))
 }
 
@@ -2363,6 +2417,43 @@ pub async fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Intentionally opt-in: actual local TCP/UDP listeners and circuit relay
+    // transports, but no virtual milestones or multi-hour soak.
+    #[tokio::test]
+    #[ignore = "requires local TCP/QUIC listeners; run explicitly with swarm-stress"]
+    async fn forced_relay_recovery_with_inventory_tcp_and_quic() -> Result<()> {
+        for transport in ["tcp", "quic"] {
+            let root = std::env::temp_dir().join(format!("thematrix-relay-{transport}-{}", uuid::Uuid::new_v4()));
+            let mut settings = Settings::from_env()?;
+            settings.relay_nodes = 1;
+            settings.transport = transport.to_owned();
+            let mut nodes = Vec::new();
+            let result: Result<()> = async {
+                for index in 0..3 {
+                    let (port, reservation) = dht::reserve_stress_listener_port()?;
+                    nodes.push(start_node(NodeSpec {
+                        index, port,
+                        data_dir: root.join(format!("{index}/data")),
+                        downloads_dir: root.join(format!("{index}/downloads")),
+                        transport: transport.to_owned(),
+                        relay_server: index == 0,
+                    }, Some(reservation)).await?);
+                }
+                wait_for_listeners(&nodes).await?;
+                let graph = live_topology(3, 2);
+                apply_signed_room_views(&nodes, &graph).await?;
+                wait_for_overlay(&nodes, &graph).await?;
+                wait_for_relay_reservations(&nodes, &graph, 1).await?;
+                run_forced_relay_circuit(&mut nodes, &graph, &settings).await?;
+                Ok(())
+            }.await;
+            for node in &nodes { let _ = node.handle.shutdown().await; }
+            let _ = tokio::fs::remove_dir_all(&root).await;
+            result.with_context(|| format!("forced relay recovery over {transport}"))?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn cancellation_checkpoint_requires_partial_verified_progress_and_in_flight_work() {
