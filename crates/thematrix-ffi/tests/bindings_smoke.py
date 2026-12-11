@@ -28,7 +28,7 @@ async def smoke(root):
         await engine.suspend()
         assert (await engine.resume()).peer_id == first.peer_id
     finally:
-        await engine.close()
+        await engine.shutdown()
     try:
         await engine.resume()
     except EngineError.Closed:

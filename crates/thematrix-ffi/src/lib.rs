@@ -105,7 +105,7 @@ impl Engine {
         self.request(Command::Suspend).await
     }
 
-    pub async fn close(&self) -> Result<(), EngineError> {
+    pub async fn shutdown(&self) -> Result<(), EngineError> {
         self.request(Command::Close).await
     }
 }
