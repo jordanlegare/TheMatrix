@@ -42,7 +42,7 @@ tracing = "0.1"
 url = "2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 toml = "0.8"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 zeroize = "1.8.1"
 openssl = { version = "0.10.82", features = ["vendored"] }
 
@@ -53,3 +53,7 @@ opt-level = 1
 codegen-units = 16
 lto = false
 strip = true
+
+# Local upstream-compatible request-response handler instrumentation.
+[patch.crates-io]
+libp2p-request-response = { path = "vendor/libp2p-request-response" }

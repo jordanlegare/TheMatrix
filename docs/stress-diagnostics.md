@@ -280,3 +280,66 @@ These tests do not replace the full 256-worker overnight soak. Query deadlines
 are application watchdogs; libp2p may still deliver late terminal events, which
 are ignored by retired query ID. Strict room authorization is unchanged;
 sparse or disconnected routing components can still limit remote discovery.
+
+
+## Connection-handler inventory liveness and independent provider push
+
+The inventory codec previously measured only post-negotiation I/O. The
+local upstream-compatible patch of libp2p-request-response 0.29.0 (rust-libp2p
+tag libp2p-v0.56.0, MIT notices retained) exposes actual request and connection
+IDs at assignment, handler queue, negotiation start/completion/failure.
+Outbound negotiation is correlated by the request ID carried in the upgrade
+rather than a FIFO completion assumption. Only the inventory codec opts into
+the two-negotiation-per-connection limit and 12-second negotiation deadline;
+other codecs keep upstream timeout and negotiation-limit defaults. No change
+to the existing inventory pull wire format is required.
+
+Each request diagnostic now includes its assigned connection ID, stage age,
+and queued/negotiating counts from the handler at that stage. This is not a
+measurement of every competing protocol's live multiplexer queue. Recovery
+records per-route failures and cooldowns, rotates verified signed transport
+alternatives (including QUIC or relay when available), and explicitly targets
+the replacement connection. A complete authorized pull round trip, not a
+successful transport handshake, marks the replacement pull route healthy.
+Avoid closing old connections with active file transfers. Identify Push and
+periodic relay-directory traffic are reduced for recovering peers. Repeated
+stalls enter bounded breaker cooldown before another trial.
+
+The independent `/thematrix/seed-inventory-push/1.0.0` protocol sends
+recipient-filtered, room-bound snapshots from the provider over authenticated
+libp2p connections. It uses 64-offer pages, explicit snapshot IDs, revision,
+connection and cursor binding, acknowledgements, 16 concurrent outbound and
+16 staging sessions, and a 16,384-offer snapshot cap. Catalogue changes
+schedule new pushes; periodic refresh is 30 seconds. Do not publish partial
+or silently truncated snapshots. Room membership is checked at receipt and
+acknowledgement. A completed push retires older pending pull generations
+without marking the failed pull direction healthy. Older peers can still
+use the unchanged pull protocol; unsupported pushes retry at a low rate.
+A complete multiplexer failure can still affect both directions.
+
+Stress assertions now match the exact transfer ID, digest and provider ID.
+New independent runs create a unique state directory beneath
+`THEMATRIX_STRESS_DIR/runs/`. Controlled restarts within one run retain the
+same identities and durable catalogues. To deliberately reuse state from
+previous legacy runs, set `THEMATRIX_STRESS_REUSE_STATE=1`; use a separate
+directory for a deliberate multi-run persistence experiment. Prior files
+are not deleted. Fresh-run peer IDs will differ across independent runs.
+The original 120-second inventory validation deadline is unchanged.
+
+Focused regression:
+```sh
+cargo test --no-default-features --features swarm-stress inventory_push_stages_only_complete_bound_snapshots
+cargo test --no-default-features --features swarm-stress inventory_push_recovers_suppressed_consumer_negotiation -- --ignored --nocapture
+```
+
+The live regression deliberately holds one consumer's pull before outbound
+negotiation at the real handler boundary, verifies that the request reached
+that queue, and then registers a new seed on the provider. Only an actual
+provider-initiated libp2p snapshot may satisfy the exact-transfer assertion.
+This is controlled fault injection, not proof that it reproduces the
+underlying transport bug from a particular field run.
+
+New fields include `inventory_route_failures`,
+`healthy_inventory_connection`, `candidate_inventory_connection`,
+`last_push_received`, `last_push_acknowledged`, and `pending_push_pages`.
+Review the local upstream dependency patch when upgrading libp2p.

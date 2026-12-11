@@ -778,6 +778,20 @@ fn build_offer(transfer_id: String, filename: String, bytes: &[u8]) -> Result<Fi
 }
 
 async fn run_live_network_test(settings: &Settings) -> Result<String> {
+    // Independent invocations must not inherit prior seed catalogues,
+    // transfer receipts or signed room membership. Controlled restarts reuse
+    // the exact NodeSpec paths within this run, including the peer identity.
+    let reuse_state = match env::var("THEMATRIX_STRESS_REUSE_STATE") {
+        Ok(value) if value == "1" => true,
+        Ok(value) if value == "0" => false,
+        Err(env::VarError::NotPresent) => false,
+        Ok(other) => bail!("THEMATRIX_STRESS_REUSE_STATE must be 0 or 1, got {other:?}"),
+        Err(error) => return Err(anyhow::anyhow!("could not read stress state reuse setting: {error}")),
+    };
+    let live_root = if reuse_state { settings.root.clone() }
+        else { settings.root.join("runs").join(uuid::Uuid::new_v4().to_string()) };
+    fs::create_dir_all(&live_root)?;
+    println!("[STRESS LIVE STATE] {} (reuse={reuse_state})", live_root.display());
     let mut nodes = Vec::with_capacity(settings.live_nodes);
     for (batch_number, batch_start) in
         (0..settings.live_nodes).step_by(LIVE_NODE_START_BATCH_SIZE).enumerate()
@@ -791,8 +805,8 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
                 NodeSpec {
                     index,
                     port,
-                    data_dir: settings.root.join(format!("live-peer-{index:04}/data")),
-                    downloads_dir: settings.root.join(format!("live-peer-{index:04}/downloads")),
+                    data_dir: live_root.join(format!("live-peer-{index:04}/data")),
+                    downloads_dir: live_root.join(format!("live-peer-{index:04}/downloads")),
                     transport: settings.transport.clone(),
                     relay_server: index < settings.relay_nodes,
                 },
@@ -888,7 +902,8 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
         loop {
             let missing_consumers = consumers.iter().copied().filter(|index| {
                 !nodes[*index].handle.room_seed_inventory().iter().any(|entry| {
-                    entry.offer.sha256 == offer.sha256
+                    entry.offer.transfer_id == offer.transfer_id
+                        && entry.offer.sha256 == offer.sha256
                         && entry.provider_peer_ids.iter().any(|peer| peer == &provider_id)
                 })
             }).collect::<Vec<_>>();
@@ -2489,6 +2504,68 @@ mod tests {
 
     // Intentionally opt-in: actual local TCP/UDP listeners and circuit relay
     // transports, but no virtual milestones or multi-hour soak.
+    #[tokio::test]
+    #[ignore = "requires local TCP/QUIC listeners; run explicitly with swarm-stress"]
+    async fn inventory_push_recovers_suppressed_consumer_negotiation() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("thematrix-inventory-push-{}", uuid::Uuid::new_v4()));
+        let mut nodes = Vec::new();
+        let result: Result<()> = async {
+            for index in 0..2 {
+                let (port, reservation) = dht::reserve_stress_listener_port()?;
+                nodes.push(start_node(NodeSpec {
+                    index, port, data_dir: root.join(format!("{index}/data")),
+                    downloads_dir: root.join(format!("{index}/downloads")),
+                    transport: "tcp".to_owned(), relay_server: index == 0,
+                }, Some(reservation)).await?);
+            }
+            wait_for_listeners(&nodes).await?;
+            let provider = nodes[0].handle.local_peer_id().to_owned();
+            nodes[1].handle.stress_suppress_inventory_pull(provider.clone()).await?;
+            let graph = live_topology(2, 1);
+            apply_signed_room_views(&nodes, &graph).await?;
+            wait_for_overlay(&nodes, &graph).await?;
+            let bytes = b"fresh seed received without consumer-initiated negotiation";
+            let source = root.join("push-regression.bin");
+            tokio::fs::write(&source, bytes).await?;
+            let offer = build_offer(uuid::Uuid::new_v4().to_string(), "push-regression.bin".to_owned(), bytes)?;
+            let snapshot = transfer::create_downloaded_provider_snapshot(&nodes[0].data_dir, &offer, &source).await?;
+            nodes[1].handle.refresh_room_seed_inventory_from_peer(provider.clone()).await?;
+            // Require the fault to reach the actual handler queue before
+            // registering the seed. No pull can retrieve this new transfer.
+            timeout(Duration::from_secs(20), async {
+                loop {
+                    let state = nodes[1].handle.stress_seed_inventory_peer_state(provider.clone()).await?;
+                    if state.outstanding_requests.iter().any(|request| request.contains("HandlerQueued")) {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    sleep(Duration::from_millis(100)).await;
+                }
+            }).await.context("suppressed pull did not reach the connection handler queue")??;
+            nodes[0].handle.advertise_file(offer.clone(), snapshot).await?;
+            timeout(Duration::from_secs(120), async {
+                loop {
+                    let exact = nodes[1].handle.room_seed_inventory().iter().any(|entry|
+                        entry.offer.transfer_id == offer.transfer_id && entry.offer.sha256 == offer.sha256
+                        && entry.provider_peer_ids.contains(&provider));
+                    let state = nodes[1].handle.stress_seed_inventory_peer_state(provider.clone()).await?;
+                    if exact && state.last_push_received.is_some() {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    sleep(Duration::from_millis(100)).await;
+                }
+            }).await.context("independent provider push did not recover suppressed consumer negotiation")??;
+            let consumer = nodes[1].handle.local_peer_id().to_owned();
+            let source_state = nodes[0].handle.stress_seed_inventory_peer_state(consumer).await?;
+            if source_state.inbound_requests_received != 0 {
+                bail!("fault-injected consumer unexpectedly completed a pull: {source_state:?}");
+            }
+            Ok(())
+        }.await;
+        for node in &nodes { let _ = node.handle.shutdown().await; }
+        let _ = tokio::fs::remove_dir_all(&root).await;
+        result
+    }
+
     #[tokio::test]
     #[ignore = "requires local TCP/QUIC listeners; run explicitly with swarm-stress"]
     async fn forced_relay_recovery_with_inventory_tcp_and_quic() -> Result<()> {
