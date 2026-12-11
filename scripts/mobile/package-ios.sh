@@ -12,7 +12,8 @@ cp "$bindings"/*.h "$headers/"
 cp "$bindings"/*.modulemap "$headers/module.modulemap"
 for target in aarch64-apple-ios aarch64-apple-ios-sim; do
     lib="$root/target/$target/release/libthematrix_ffi.a"
-    xcrun lipo -verify_arch arm64 "$lib"
+    # lipo consumes architecture arguments after -verify_arch; put the archive first.
+    xcrun lipo "$lib" -verify_arch arm64
     xcrun nm -gU "$lib" > "$root/target/mobile/$target-symbols.txt"
     grep 'uniffi_thematrix_ffi_fn_func_engine_api_version' "$root/target/mobile/$target-symbols.txt"
 done
