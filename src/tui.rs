@@ -1610,6 +1610,14 @@ impl TuiApp {
     }
 }
 
+fn panel<'a>() -> Block<'a> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title_style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
+}
+
 fn draw(frame: &mut ratatui::Frame<'_>, app: &mut TuiApp) {
     let area = frame.area();
     let chunks = Layout::default()
@@ -1617,27 +1625,29 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &mut TuiApp) {
         .constraints([
             Constraint::Length(if app.screen == Screen::Chat { 3 } else { 0 }),
             Constraint::Min(8),
-            Constraint::Length(4),
-            Constraint::Length(2),
+            Constraint::Length(if app.input_purpose.is_some() { 4 } else { 3 }),
+            Constraint::Length(1),
         ])
         .split(area);
 
     if app.screen == Screen::Chat {
-        let titles = Tab::ALL.iter().map(|tab| Line::from(tab.title())).collect::<Vec<_>>();
-        let selected = Tab::ALL.iter().position(|tab| *tab == app.tab).unwrap_or(0);
+        let tabs = if area.width < 72 { std::slice::from_ref(&app.tab) } else { &Tab::ALL };
+        let titles = tabs.iter().map(|tab| Line::from(tab.title()));
+        let selected = tabs.iter().position(|tab| *tab == app.tab).unwrap_or(0);
         frame.render_widget(
             Tabs::new(titles)
                 .select(selected)
                 .highlight_style(Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD))
                 .divider(" │ ")
-                .block(Block::default().borders(Borders::ALL).title("TheMatrix · Tab / Shift+Tab switches menus")),
+                .block(panel().title(" TheMatrix · Tab / Shift+Tab ")),
             chunks[0],
         );
     }
 
+    let compact = area.width < 70;
     let body = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(36), Constraint::Min(20)])
+        .direction(if compact { Direction::Vertical } else { Direction::Horizontal })
+        .constraints([Constraint::Length(if compact { 6 } else { (area.width / 3).min(36) }), Constraint::Min(1)])
         .split(chunks[1]);
 
     let items = app.menu_items();
@@ -1659,7 +1669,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &mut TuiApp) {
     };
     frame.render_stateful_widget(
         List::new(menu_rows)
-            .block(Block::default().borders(Borders::ALL).title(menu_title))
+            .block(panel().title(menu_title))
             .highlight_symbol("› ")
             .highlight_style(Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)),
         body[0],
@@ -1673,7 +1683,9 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &mut TuiApp) {
         Screen::Chat => draw_tab_content(frame, body[1], app),
     }
 
-    let prompt = if let Some(purpose) = app.input_purpose {
+    let prompt = if app.confirmation.is_some() {
+        Paragraph::new("")
+    } else if let Some(purpose) = app.input_purpose {
         let value = if purpose == InputPurpose::Password {
             "•".repeat(app.input_value.chars().count())
         } else {
@@ -1693,19 +1705,27 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &mut TuiApp) {
         }
         Paragraph::new(prompt)
             .style(Style::default().fg(Color::Yellow))
-            .block(Block::default().borders(Borders::ALL).title(if is_path_input(purpose) { "Path · Tab completes · Shift+Tab cycles back · Enter accepts" } else { "Input · Enter accepts · Esc cancels" }))
-    } else if let Some(confirmation) = app.confirmation {
-        Paragraph::new(format!("{}  [y] confirm  [n] cancel", confirmation_text(confirmation)))
-            .style(Style::default().fg(Color::Yellow))
-            .block(Block::default().borders(Borders::ALL).title("Confirmation required"))
+            .block(panel().title(if is_path_input(purpose) { "Path" } else { "Input" }))
     } else {
         Paragraph::new(app.status.clone())
-            .block(Block::default().borders(Borders::ALL).title("Status"))
+            .block(panel().title("Status"))
     };
     frame.render_widget(prompt, chunks[2]);
     frame.render_widget(
-        Paragraph::new("Enter: activate  ·  Tab: next menu  ·  Shift+Tab: previous menu  ·  ↑/↓: navigate  ·  Ctrl+C: quit")
-            .style(Style::default().fg(Color::DarkGray)),
+        Paragraph::new(if app.confirmation.is_some() {
+            "Y / Enter confirm   N / Esc cancel"
+        } else if let Some(purpose) = app.input_purpose {
+            if is_path_input(purpose) { "Enter accept   Esc cancel   Tab / Shift+Tab complete" }
+            else if purpose == InputPurpose::ChatDraft { "Enter send   Esc cancel" }
+            else { "Enter accept   Esc cancel" }
+        } else if app.screen == Screen::Chat && compact {
+            "↑↓ actions   Enter select   Tab switch   Q quit"
+        } else if app.screen == Screen::Chat {
+            "↑↓ actions   Enter select   Tab switch   PgUp/PgDn scroll   Q quit"
+        } else {
+            "↑↓ actions   Enter select   Q quit"
+        })
+            .style(Style::default().fg(Color::Gray)),
         chunks[3],
     );
 
@@ -1715,7 +1735,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &mut TuiApp) {
         frame.render_widget(
             Paragraph::new(confirmation_text(confirmation))
                 .wrap(Wrap { trim: true })
-                .block(Block::default().borders(Borders::ALL).title("Confirm")),
+                .block(panel().title("Confirm")),
             popup,
         );
     }
@@ -1731,7 +1751,7 @@ fn draw_login(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
         Line::from(format!("Username   : {}", app.username)),
         Line::from(format!("Password   : {password}")),
         Line::from(""),
-        Line::from("Choose a field in the Startup menu to edit it."),
+        Line::from("Select a field to edit it."),
         Line::from("Connect restores an existing local Matrix session when available."),
         Line::from("Offline P2P can start before Matrix login and attach to a room later."),
         Line::from(format!("Matrix-connected relay server mode: {}", if app.relay_mode { "enabled" } else { "disabled" })),
@@ -1739,7 +1759,7 @@ fn draw_login(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
     ];
     frame.render_widget(
         Paragraph::new(body).wrap(Wrap { trim: false })
-            .block(Block::default().borders(Borders::ALL).title("Sign in")),
+            .block(panel().title("Sign in")),
         area,
     );
 }
@@ -1757,7 +1777,7 @@ fn draw_room_picker(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
     ];
     frame.render_widget(
         Paragraph::new(body).wrap(Wrap { trim: false })
-            .block(Block::default().borders(Borders::ALL).title("Select a room")),
+            .block(panel().title("Select a room")),
         area,
     );
 }
@@ -1768,7 +1788,11 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
         Tab::Chat => {
             let split = Layout::default()
                 .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(76), Constraint::Percentage(24)])
+                .constraints(if area.width < 72 {
+                    [Constraint::Min(0), Constraint::Length(0)]
+                } else {
+                    [Constraint::Percentage(70), Constraint::Percentage(30)]
+                })
                 .split(area);
             let chat_chunks = Layout::default()
                 .direction(Direction::Vertical)
@@ -1777,7 +1801,10 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
             let mut lines = Vec::new();
             for entry in app.timeline.iter().rev().take(200).rev() {
                 match &entry.content {
-                    RoomTimelineContent::Chat { body } => lines.push(Line::from(format!("{}  {}", entry.sender, body))),
+                    RoomTimelineContent::Chat { body } => lines.push(Line::from(vec![
+                        Span::styled(entry.sender.as_str(), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                        Span::raw(format!("  {body}")),
+                    ])),
                     RoomTimelineContent::FileShared { filename, total_bytes } => {
                         lines.push(Line::from(format!("{}  [file] {} · {}", entry.sender, filename, format_bytes(*total_bytes))));
                     }
@@ -1787,7 +1814,7 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
                 lines.push(Line::from("No recent messages. Write a message from the Chat action menu."));
             }
             frame.render_widget(
-                Paragraph::new(lines).wrap(Wrap { trim: true }).scroll((app.content_scroll, 0)).block(Block::default().borders(Borders::ALL).title(title)),
+                Paragraph::new(lines).wrap(Wrap { trim: true }).scroll((app.content_scroll, 0)).block(panel().title(title)),
                 chat_chunks[0],
             );
             frame.render_widget(
@@ -1797,9 +1824,12 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
                     "Select “Write / send chat message” to compose. Enter sends; Esc cancels.".to_owned()
                 })
                     .wrap(Wrap { trim: true })
-                    .block(Block::default().borders(Borders::ALL).title("Encrypted message composer")),
+                    .block(panel().title("Encrypted message composer")),
                 chat_chunks[1],
             );
+            if split[1].width == 0 {
+                return;
+            }
             let members = app.visible_members().into_iter().take(100).map(|member| {
                 let state = if member.membership == "joined" { "joined" } else { "invited" };
                 let ids = app.room_peers.get(&member.user_id);
@@ -1812,7 +1842,7 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
                 Paragraph::new(format!("Filter: {} · Sort: {:?}\n{}", app.member_search, app.member_sort, if members.is_empty() { "No matching room members.".to_owned() } else { members.join("\n") }))
                     .wrap(Wrap { trim: true })
                     .scroll((app.content_scroll, 0))
-                    .block(Block::default().borders(Borders::ALL).title(format!("Members · {}", app.room_members.len()))),
+                    .block(panel().title(format!("Members · {}", app.room_members.len()))),
                 split[1],
             );
         }
@@ -1835,7 +1865,7 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
             }
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true })
                     .scroll((app.content_scroll, 0))
-                .block(Block::default().borders(Borders::ALL).title("Room members and roster tools")), area);
+                .block(panel().title("Room members and roster tools")), area);
         }
         Tab::Transfers => {
             let mut lines = vec![
@@ -1899,7 +1929,7 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
             }
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true })
                     .scroll((app.content_scroll, 0))
-                .block(Block::default().borders(Borders::ALL).title("Transfers and room offers")), area);
+                .block(panel().title("Transfers and room offers")), area);
         }
         Tab::Swarm => {
             let query = app.swarm_search.trim().to_lowercase();
@@ -1939,7 +1969,7 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
             }
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true })
                     .scroll((app.content_scroll, 0))
-                .block(Block::default().borders(Borders::ALL).title("Browse swarm · manual downloads")), area);
+                .block(panel().title("Browse swarm · manual downloads")), area);
         }
         Tab::Network => {
             let relay_directory_records = app.dht.as_ref()
@@ -1979,13 +2009,13 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
             }
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true })
                     .scroll((app.content_scroll, 0))
-                .block(Block::default().borders(Borders::ALL).title("Network · peer health · trust · bootstrap")), area);
+                .block(panel().title("Network · peer health · trust · bootstrap")), area);
         }
         Tab::Activity => {
             let lines = app.activity.iter().rev().take(250).map(|line| Line::from(line.clone())).collect::<Vec<_>>();
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true })
                     .scroll((app.content_scroll, 0))
-                .block(Block::default().borders(Borders::ALL).title("Recent application activity")), area);
+                .block(panel().title("Recent application activity")), area);
         }
         Tab::Settings => {
             let lines = vec![
@@ -2001,7 +2031,7 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
             ];
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true })
                     .scroll((app.content_scroll, 0))
-                .block(Block::default().borders(Borders::ALL).title("Application settings")), area);
+                .block(panel().title("Application settings")), area);
         }
     }
 }
@@ -2316,6 +2346,24 @@ mod tests {
         assert!(lagged);
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].transfer_id, "second");
+    }
+
+    #[test]
+    fn chat_layout_keeps_actions_and_messages_visible_as_terminal_resizes() {
+        use ratatui::backend::TestBackend;
+
+        let mut app = TuiApp { screen: Screen::Chat, ..TuiApp::default() };
+        for width in [56, 80, 132] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let screen = buffer.content.chunks(usize::from(width))
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                .collect::<Vec<_>>().join("\n");
+            assert!(screen.contains("Actions"), "{width} columns");
+            assert!(screen.contains("No recent messages"), "{width} columns");
+            assert_eq!(screen.contains("Members ·"), width == 132);
+        }
     }
 
     #[tokio::test]
