@@ -1195,16 +1195,34 @@ async fn run_repeated_transfer_cycle(
                 .with_context(|| format!("start Kademlia provider discovery on client {index}"))?;
         }
         let discovery = timeout(Duration::from_secs(60), async {
+            let mut next_refresh = Instant::now() + Duration::from_secs(5);
+            let mut refresh_rounds = 0;
             loop {
-                let all_found = consumers.iter().all(|index| {
-                    nodes[*index].handle.provider_peers()
+                let missing: Vec<_> = consumers.iter().copied().filter(|index| {
+                    !nodes[*index].handle.provider_peers()
                         .get(&transfer_id)
                         .is_some_and(|providers| providers.iter().any(|peer| peer == &provider_id))
-                });
-                if all_found { return Ok(()); }
-                for index in &consumers {
+                }).collect();
+                if missing.is_empty() { return Ok(()); }
+                for index in &missing {
                     if let Some(error) = nodes[*index].handle.worker_error() {
                         bail!("client {index} worker stopped during Kademlia provider discovery: {error}");
+                    }
+                }
+                // A content key can contain an older seed from another
+                // transfer. Production cannot know the expected source ID,
+                // so only re-query positive terminal results missing it.
+                // Empty or timed-out lookups must use production retries.
+                if refresh_rounds < 3 && Instant::now() >= next_refresh {
+                    next_refresh = Instant::now() + Duration::from_secs(5);
+                    refresh_rounds += 1;
+                    for index in missing {
+                        let state = nodes[index].handle.stress_provider_lifecycle_state(&offer).await?;
+                        if state.discovery_state.starts_with("terminal")
+                            && nodes[index].handle.provider_peers().get(&transfer_id)
+                                .is_some_and(|providers| !providers.is_empty()) {
+                            nodes[index].handle.discover_providers(offer.clone()).await?;
+                        }
                     }
                 }
                 sleep(Duration::from_millis(100)).await;
