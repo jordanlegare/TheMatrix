@@ -170,3 +170,55 @@ active transfers survive recovery and obsolete request accounting returns to
 baseline. The deterministic tests exercise deadline separation, wire
 compatibility, generation invalidation, admission ordering and bounded backoff;
 they do not replace live transport or overnight validation.
+
+
+## Forced Circuit Relay v2 reconnect lifecycle
+
+A reservation is not proof of an established circuit. The forced fixture now
+checks the exact destination reservation at the selected relay, then validates
+both endpoints' admitted relayed routes, the exact source/destination circuit
+on that relay, and enumeration of a fresh seed over the pinned route. Its
+90-second reconnect deadline is unchanged; fresh inventory has its own
+existing 120-second validation window.
+
+Production route admission is enforced before protocol handlers are attached.
+Strict peers reject direct/mixed/addressless autonomous dial attempts;
+explicitly authorized upstream relay control peers retain their direct
+connection exemption. DCUtR's direct upgrade attempts cannot establish a
+strict endpoint connection. Ordinary direct-first peers retain DCUtR and
+immediate relay fallback. Route-denied or duplicate dials do not advance the
+peer's transport-failure backoff. Each outstanding dial is tracked by its
+libp2p connection ID; a competing failed dial cannot clear another attempt.
+
+Required circuit recovery has a bounded eight-peer priority budget ahead of
+idle overlay expansion. It rechecks authorization and signed room routes,
+orders waiting peers by oldest attempt and uses independent per-circuit-route
+failure backoff (2, 4, then at most 8 seconds). The remote reservation is
+validated by the HOP handshake; an advertised route alone cannot establish
+remote reservation freshness.
+
+New fields in a forced-circuit failure:
+
+| Field | Interpretation |
+|---|---|
+| pending_connection_ids | Exact outstanding libp2p dials for the endpoint |
+| mandatory_reconnect / priority_dials | Required reconnect intent and number of scheduled priority dials |
+| denied_pending_dials | Autonomous or explicit dials rejected before transport establishment |
+| rejected_connection_endpoints | Negotiated endpoints rejected by policy, not successful routes |
+| route_backoff / last_dial_error | Circuit-address-specific failures and retry time; last transport error |
+| accepted_age_ms | Time since last local reservation acceptance/renewal event; not an independently negotiated expiry |
+| exact_circuit_state | Relay-side destination reservation and per-pair accepted, denied, failed, closed and active circuit counts |
+| inventory_recovery | Concurrent inventory request stage and watchdog state |
+
+Run deterministic policy tests and the opt-in three-node TCP/QUIC fixture:
+
+```sh
+cargo test --no-default-features --features swarm-stress relay_route_policy_
+cargo test --no-default-features --features swarm-stress forced_relay_recovery_with_inventory_tcp_and_quic -- --ignored --nocapture
+```
+
+The fixture runs the same production worker with TCP and QUIC advertised
+topologies. Libp2p may reuse an established relay control connection, so a
+transport configuration alone does not prove that every underlying hop used
+that transport. The full stress run remains necessary to verify contention
+at scale, repeated restart and overnight resource behavior.
