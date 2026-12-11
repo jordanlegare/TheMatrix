@@ -2,6 +2,37 @@
 
 All notable changes to TheMatrix are documented here. Versions follow the repository's Cargo package version.
 
+## [1.1.0] — 2026-12-11
+
+Minor release following v1.0.5, incorporating merged PRs #127–#132.
+
+### Desktop and terminal workflows
+
+- Apply a Tokyo Night palette to Iced, make sign-in and room selection scrollable, and provide a labeled wrapping chat toolbar and contextual empty states (#131).
+- Adapt TUI menus and member sidebar to terminal width, highlight senders, show context-sensitive shortcuts, and cover chat rendering at 56, 80 and 132 columns (#131).
+
+### Provider discovery and live room inventory
+
+- Track Kademlia publication separately from local seed registration; retire stale queries, bound retries, coalesce periodic/topology-driven republication and retry standalone provider lookups without discarding partial positive results (#127).
+- Audit sparse authorized routes and scope provider failures to the relevant content/transfer/provider. Preserve actual remote Kademlia provider assertions (#127).
+- Correlate request-response negotiation with exact request and connection IDs; validate signed alternate routes before tearing down existing connections when feasible (#128).
+- Add independent provider-initiated, bounded paginated inventory snapshots, preserving the existing pull protocol, room authorization and recipient filtering (#128).
+
+### Encrypted download lifecycle and file-stream liveness
+
+- Prevent delayed retries from restarting active downloads or reviving cancelled intent. Retire superseded Kademlia queries (#129).
+- Reuse exact authorized live seeds for eligible room-bound manual retries; retain the generic Kademlia path when no usable direct candidate exists. Bound and deduplicate retry dispatch with cancellation and stale-token rejection (#130).
+- Limit concurrent tracked file requests to eight per provider across worker downloads, 24 per transfer and 64 per worker; rotate provider selection and periodically refill blocked work (#132).
+- Instrument the production file codec, limit concurrent negotiations per connection, retire queued requests and abort negotiated request/response futures on cancellation, supersession or failed-provider retirement where possible (#132). Keep the existing wire protocol, cryptographic checks and room authorization.
+- Negotiations already underway remain bounded by their timeout; retired disconnected-dial messages may remain queued until resolution. Lower request windows can reduce peak high-bandwidth/high-latency throughput.
+
+### Diagnostics, testing and distribution
+
+- Add per-key publication/discovery diagnostics, exact transfer failure and retry state, request/connection/codec stage telemetry, isolated stress-run state, and deterministic and targeted live TCP regressions (#127–#132).
+- Retain the existing stress success criteria and 240-second initial transfer deadline; a successful overnight large-swarm soak and resolution of the original intermittent stalls are not established by these changes.
+- Build native Linux and Windows x86-64 packages containing both interfaces, documentation, license, changelog and SHA-256 verification manifest.
+- The project has not received an independent security audit. The 10,000-peer milestone is virtual; the live harness supports up to 256 in-process workers, not 10,000 simultaneous machines.
+
 ## [1.0.5] — 2026-12-10
 
 Production patch release following v1.0.2; includes merged recovery and stress improvements through PR #125.

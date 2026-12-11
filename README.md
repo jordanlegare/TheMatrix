@@ -1,32 +1,34 @@
 # TheMatrix
 
-**Version 1.0.5 — Production patch release**
+**Version 1.1.0 — Minor release**
 
 [![Rust CI](https://github.com/jordanlegare/TheMatrix/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jordanlegare/TheMatrix/actions/workflows/ci.yml)
-![Version](https://img.shields.io/badge/version-1.0.5-brightgreen?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.1.0-brightgreen?style=flat-square)
 [![License](https://img.shields.io/github/license/jordanlegare/TheMatrix?style=flat-square)](LICENSE)
 [![Top language](https://img.shields.io/github/languages/top/jordanlegare/TheMatrix?style=flat-square)](https://github.com/jordanlegare/TheMatrix)
 [![Last commit](https://img.shields.io/github/last-commit/jordanlegare/TheMatrix/main?style=flat-square)](https://github.com/jordanlegare/TheMatrix/commits/main)
 [![Stars](https://img.shields.io/github/stars/jordanlegare/TheMatrix?style=flat-square)](https://github.com/jordanlegare/TheMatrix/stargazers)
 [![Contributors](https://img.shields.io/github/contributors/jordanlegare/TheMatrix?style=flat-square)](https://github.com/jordanlegare/TheMatrix/graphs/contributors)
 
-The [GitHub Releases page](https://github.com/jordanlegare/TheMatrix/releases) provides native x86-64 Linux and Windows packages. The v1.0.5 release workflow builds `thematrix-1.0.5-linux-x86_64.tar.gz` and `thematrix-1.0.5-windows-x86_64.zip`, includes the README, changelog, license, and platform documentation in each archive, and publishes `SHA256SUMS.txt` for verification. Pull requests build both platform packages for validation; merging the versioned change to `main` publishes the GitHub Release. Build from source using the steps below if you prefer.
+The [GitHub Releases page](https://github.com/jordanlegare/TheMatrix/releases) provides native x86-64 Linux and Windows packages. The v1.1.0 release workflow builds `thematrix-1.1.0-linux-x86_64.tar.gz` and `thematrix-1.1.0-windows-x86_64.zip`, includes the README, changelog, license, and platform documentation in each archive, and publishes `SHA256SUMS.txt` for verification. Pull requests build both platform packages for validation; merging the versioned change to `main` publishes the GitHub Release. Extract the archive into a writable directory (first launch creates `config.toml` beside the executable), then run `./thematrix` on Linux or `thematrix.exe` on Windows. Add `--tui` to use the terminal interface. Build from source using the steps below if you prefer.
 
 TheMatrix is a file-sharing application built around **end-to-end encrypted Matrix rooms** and **peer-to-peer (P2P) file transfers**. Matrix provides the account, encrypted room, chat, and membership context. libp2p carries encrypted file chunks between peers over direct connections by default, immediately retries known signed Circuit Relay v2 paths when an outbound connection fails, and supports an operator-selectable relay-only routing policy.
 
 Use the Iced desktop application for a graphical workspace, or start the Ratatui terminal interface with `--tui`. Both modes use the same account session, selected room, peer identity, transfer engine, and local configuration.
 
-> **Production release notice:** v1.0.5 is a production patch release following v1.0.2. It is not an independent security certification. The project has not received an external security audit, and automated network tests cannot establish compatibility with every home router, carrier-grade NAT, firewall, or ISP. Keep independent backups and do not use TheMatrix as the sole copy of important data.
+> **Production release notice:** v1.1.0 is a minor release following v1.0.5. It is not an independent security certification. The project has not received an external security audit, and automated network tests cannot establish compatibility with every home router, carrier-grade NAT, firewall, or ISP. Keep independent backups and do not use TheMatrix as the sole copy of important data.
 
-## What's new in v1.0.5
+## What's new in v1.1.0
 
-- **Automatic relay recovery and relay-only mode:** Direct-first networking retries signed Circuit Relay v2 routes after direct-path failure. Optional relay-only mode is configured in `config.toml` (off by default) or the desktop network settings. Strict route admission prevents incompatible direct upgrades while allowing required relay-control links.
-- **More resilient live swarm inventory:** Inventory exchanges distinguish waiting for capacity, opening a negotiated substream and receiving a response. Recovery uses bounded adaptive backoff, connection generations, prioritized retries and verified alternative routes when feasible. Previously validated inventories remain visible through transient failures until a complete replacement snapshot arrives or authorization is withdrawn.
-- **Large-swarm resource and scheduling improvements:** Bounded request and connection budgets, ordered inventory scheduling, cleanup of transient transfer and discovery state, and additional memory, socket and worker diagnostics improve diagnosis under sustained load.
-- **More detailed relay diagnostics and stress coverage:** Track circuit outcomes, outstanding connection IDs, reservation acceptance age and per-route retry status. The opt-in harness includes membership changes, cancellation/retry, restart, inventory and forced-relay recovery scenarios, including a dedicated three-node TCP/QUIC regression.
-- **Linux and Windows packages:** Native x86-64 archives contain the desktop and terminal application, documentation, license and changelog. Verify downloads against `SHA256SUMS.txt`.
+- **Desktop and terminal usability:** The Iced desktop now uses a Tokyo Night palette, scrollable sign-in and room-selection forms, a labeled chat toolbar that wraps in narrow windows, and contextual empty-state guidance. The Ratatui terminal adapts its menu and member sidebar to available width, highlights senders, and displays context-specific shortcuts.
+- **More reliable live swarm inventory:** Connection-aware pull requests, validated alternative routes, and independent provider-initiated paginated inventory snapshots improve recovery from stalled substreams while preserving room authorization and recipient filtering.
+- **Kademlia publication and discovery recovery:** Bounded publication retries, topology-triggered republication, standalone provider lookup retries, and per-content diagnostics distinguish local seed registration from successful remote discovery.
+- **Encrypted download retry and cancellation:** Manual room-seed retries reuse exact authorized live inventory where available. Transfer-keyed retry ownership, stale-token rejection, query retirement, and nonblocking retry dispatch prevent competing or cancelled attempts from restarting downloads.
+- **Bounded file-stream concurrency:** File requests are limited to eight per provider across worker downloads, 24 per transfer and 64 per worker. The instrumented file codec tracks negotiation and I/O progress; retired queued requests and negotiated request/response futures are cancelled where possible. These limits govern concurrent requests, not room membership or the number of available seeders.
+- **Stress diagnostics and regression coverage:** More precise request, connection, provider and retry telemetry; isolated stress runs; exact fresh-seed checks; and targeted live TCP and inventory fault-injection regressions. See [docs/stress-diagnostics.md](docs/stress-diagnostics.md).
+- **Linux and Windows packages:** Native x86-64 archives include both desktop and terminal interfaces, documentation, license and changelog. Verify archives using `SHA256SUMS.txt`.
 
-The 10,000-peer milestone remains a virtual directory/topology benchmark; the live swarm harness supports up to 256 actual in-process workers. The latest recovery changes do not constitute a verified overnight soak or an independent security audit. See [CHANGELOG.md](CHANGELOG.md) for release details.
+The 10,000-peer milestone remains a virtual directory/topology benchmark; the live swarm harness supports up to 256 actual in-process workers. The recovery changes do not establish that the previously observed live transfer stalls are fully resolved. A completed overnight soak and independent security audit remain unverified. Bounded request windows may reduce peak throughput on high-latency links. See [CHANGELOG.md](CHANGELOG.md) for release details.
 
 ## What you can do
 
