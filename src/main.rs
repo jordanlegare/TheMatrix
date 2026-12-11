@@ -11,6 +11,7 @@ mod dht;
 mod discovery;
 mod matrix;
 pub mod peer_manager;
+mod paths;
 mod pqc;
 mod provider_store;
 mod relay_directory;
@@ -93,9 +94,7 @@ fn main() -> anyhow::Result<()> {
         // Keep tracing output out of the alternate-screen UI. Matrix and libp2p
         // logs go to a file so background sync/network activity cannot corrupt
         // the user's terminal chat display.
-        let log_dir = dirs::data_local_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("thematrix");
+        let log_dir = paths::app_data_dir();
         std::fs::create_dir_all(&log_dir)
             .context("create TheMatrix log directory for terminal mode")?;
         let log_file = std::fs::OpenOptions::new()
@@ -167,9 +166,7 @@ fn main() -> anyhow::Result<()> {
 /// selected-room identity, provider snapshots, and automatic reseeding survive
 /// process restarts; SIGINT performs a graceful worker shutdown.
 async fn run_offline_service() -> anyhow::Result<()> {
-    let data_dir = dirs::data_local_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("thematrix");
+    let data_dir = paths::app_data_dir();
     let relay_enabled = config::current().relay.offline_server_enabled;
     let handle = dht::start_offline(
         config::current().network.listen_port,

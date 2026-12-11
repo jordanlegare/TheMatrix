@@ -1,0 +1,55 @@
+# TheMatrix 2.0 migration tracker
+
+## M0 — baseline and architecture (design review pending)
+
+Baseline: [main at 95f6ccc](https://github.com/jordanlegare/TheMatrix/commit/95f6ccc13af1c29abc9d44fa565868a7ce8333d6), package 1.1.2. The latest merged release was [PR 147](https://github.com/jordanlegare/TheMatrix/pull/147). No implementation PR was open at initial inspection. This milestone centralizes the existing local data path used by Iced, Ratatui, terminal logging and the offline service. Choosing a different root would strand identities, sessions and provider snapshots. The resolver tests cover the OS root, the lowercase directory name and the temporary-directory fallback.
+
+### Parity checklist for extraction
+
+Each row is an existing workflow that a shared engine must preserve. The symbols identify where to begin following an operation from presentation to the production worker.
+
+| Workflow | Current entry and owner | Observable contract |
+| --- | --- | --- |
+| Launch and authentication | `main.rs` dispatches Iced or Ratatui. `app::update` and `TuiApp` drive `MatrixController::connect` | Restore the Matrix session and crypto store or authenticate. Retain CLI help, feature errors and mutually exclusive modes. |
+| Room and chat | `matrix.rs` create/join encrypted room, room snapshot, authorize/invite, send chat and leave with notice | Apply authoritative membership, local authorization and block decisions to the attached DHT. Preserve encrypted discovery and withdrawal. |
+| Share and receive | Frontends select files and offers. `MatrixController::share_file_p2p`, `dht.rs`, `transfer.rs`, `crypto.rs`, `pqc.rs` own the data path | Keep v2/v3 readers and v4 device envelopes, authenticated 24 KiB chunks and final integrity checks. Matrix fallback remains bounded and recipient-scoped for v4. |
+| Transfer lifecycle | Frontends track progress, retries and seeding. `DhtHandle` handles provider discovery, download cancellation and stop-seeding. `resume_store.rs`, `download_store.rs`, `provider_store.rs` persist results | Preserve committed verified chunks, collision-safe export and reseeding. Continue on a working authorized provider connection between batches, including beyond the first 96 KiB. |
+| Torrent intake | Both frontends invoke `TorrentManager` in `torrent.rs` | Preserve desktop intake and explicit sharing decisions. Separate optional mobile intake in a later dependency audit. |
+| Relays, discovery and blocks | `discovery.rs`, `peer_manager.rs`, `dht.rs`, `relay_directory.rs` and the network settings UI | Direct-first by default. Relay-only permits direct upstream reservation connections. Advertise accepted routes, honor withdrawals and local blocks, retain authenticated directory exchange over Yamux. |
+| Offline transitions and service | `MatrixController::pause_for_offline` and `attach_dht`; headless `run_offline_service` calls `dht::start_offline` | Retain the live swarm across Matrix detach, cached trust while offline, authoritative refresh on reattach, and worker shutdown on Ctrl+C. |
+| Diagnostics and load | `run_process_test_worker`, `tests/p2p_process.rs` and feature-gated `stress::run` | Keep production worker entry points, request/connection IDs, bounded counters and the vendored request-response handler instrumentation. |
+
+### Storage, protocol and build inventory
+
+- `config.rs` resolves executable-adjacent TOML, installs an `AppConfig` in a process-wide `OnceLock` and maintains an atomic relay-only override. The logging subscriber is also process-wide. DHT verification slots and the discovery-sequence lock currently span workers. Consider cross-engine coordination before moving these into instance state.
+- Under the OS local-data root, `matrix-store`, `matrix-session.json`, authorization preferences, libp2p and PQC private identities, discovery sequence, peer directory, directory tombstones, encrypted snapshots, provider catalogue and pending seed/fallback journals must survive upgrades. The pending seed journal can contain unwrapped secrets. Keep ownership, permissions and atomic replacement behavior. User downloads follow OS Downloads, then home/Downloads, then data-dir/Downloads, each with the TheMatrix subdirectory. Resume v2 stores a compact verified-chunk bitmap and reads v1 records.
+- Preserve signed `THEMATRIX_DISCOVERY/1` and legacy bootstrap readers, Identify `/thematrix/1.0.0`, file-transfer protocols 2/3/4, and existing inventory, progress and relay-directory negotiation. TCP/Noise/Yamux, QUIC, Kademlia, AutoNAT, DCUtR and Circuit Relay v2 share the production swarm. See [discovery](matrix-peer-discovery.md) and [resilience](network-resilience.md) for admission and routing contracts.
+- Cargo currently builds one binary (edition 2024, Rust 1.96 minimum). Default features select Iced/rfd and Ratatui/crossterm. TUI-only excludes desktop. Process workers and the stress runner are opt-in. Disabling GUI features still retains matrix-sdk E2EE and bundled SQLite, vendored OpenSSL, Tokio, libp2p, igd-next and librqbit. Native C toolchains and desktop windowing/file-picker dependencies need separate target checks before M3.
+
+### Proposed architecture decisions for review
+
+| Decision | Reason and consequence | Verification before adoption |
+| --- | --- | --- |
+| M1: introduce a library facade in the existing package, then split workspace crates incrementally | Both frontends already share protocol modules but own controller lifetimes and transfer state separately. Preserve the binary and CLI while moving one workflow at a time. | Build each feature set, run process/NAT and stress regressions and inspect the headless dependency tree. |
+| M1/M2: one engine owns a bounded runtime, worker cancellation and joined shutdown | Phone processes can die without a final callback. Treat durable checkpoints as the restore boundary. Expose immutable snapshots and bounded event streams with resync after lag. | Exercise repeated start/stop, lag, abrupt restart and membership changes. |
+| M3: typed, versioned UniFFI surface, subject to a target-build proof | Swift and Kotlin can use the same commands and opaque handles. Keep keys, mutable protocol handles and file contents on the Rust side. | Verify generated bindings, error mapping, cancellation and disposal on simulator and emulator. |
+| M2/M4: explicit mobile, full-node and infrastructure roles | Existing offline-server default serves desktop operators. A mobile profile needs relay-server opt-out by default, policy-aware resource limits and restoration after handoff. | Measure active transfers and reservation recovery under network/power changes before setting mobile budgets. |
+| M2: inject platform paths and a secret-wrapping adapter | Preserve desktop TOML and existing identities. Mobile platforms provide sandbox paths and Keychain/Keystore wrapping. Implement migration, deletion and backup semantics before enabling mobile storage. | Test upgrade and interrupted replacement, revoked access, storage exhaustion and identity continuity. |
+
+### Verification and next gate
+
+[Baseline Rust CI on Ubuntu](https://github.com/jordanlegare/TheMatrix/actions/runs/48865922041) passed all steps on the baseline SHA, including the Docker process/NAT run. Reproduce using [.github/workflows/ci.yml](../.github/workflows/ci.yml), including both Docker image builds and the two image environment variables before the integration test.
+
+```sh
+rustfmt --edition 2024 --check src/atomic_file.rs src/matrix_fragments.rs
+cargo check --locked --all-targets --features process-test
+cargo check --locked --no-default-features --features tui --all-targets
+cargo check --locked --no-default-features --features swarm-stress --all-targets
+cargo test --locked --no-default-features --features swarm-stress --bin thematrix stress::tests
+cargo test --locked --features process-test --bins
+cargo clippy --locked --all-targets --features process-test -- -D warnings
+```
+
+The path regressions run in the binary unit suite. To isolate them, run `cargo test --locked --features process-test --bin thematrix paths::tests`. The editing environment has no Cargo or rustc. Windows atomic-replacement verification belongs to the release workflow. The eight-hour TCP/QUIC soaks, a dedicated 600 MB transfer and physical mobile runs are separate evidence; see [stress coverage](large-swarm-stress.md) and [diagnostics](stress-diagnostics.md).
+
+**Next action:** review the baseline and proposed decisions. M0 remains open until design review. M1 engine extraction and M2–M8 remain unverified.

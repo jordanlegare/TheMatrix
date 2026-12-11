@@ -17,6 +17,7 @@ const MAX_AUTOMATIC_PROVIDER_SEARCHES: usize = 32;
 const MAX_EVENT_LOG_ENTRIES: usize = 2_000;
 
 use crate::{
+    paths::app_data_dir,
     dht::{DhtHandle, PeerHealth, PeerHealthStatus, RemoteRecipientProgress, RoomSeededFile},
     matrix::{
         InviteBatchResult, InviteStatus, MatrixController, MemberPresence, RoomFileOffer,
@@ -3669,12 +3670,6 @@ fn open_window(kind: WindowKind, close_after: Option<window::Id>) -> Task<Messag
         kind,
         close_after,
     })
-}
-
-fn app_data_dir() -> PathBuf {
-    dirs::data_local_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("thematrix")
 }
 
 fn room_participant_file_contents(room_id: &str, user_ids: &[String]) -> String {
