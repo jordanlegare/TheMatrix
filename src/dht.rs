@@ -3544,6 +3544,7 @@ struct ScheduledDownloadRetry {
     attempt: u8,
     manual: bool,
     due: Instant,
+    dispatched: bool,
 }
 
 struct RetryProviderContext {
@@ -3560,8 +3561,12 @@ impl RetryProviderContext {
         let mut scheduled = self.scheduled.lock().expect("download retry queue lock");
         let id = offer.transfer_id.clone();
         if let Some(existing) = scheduled.get_mut(&id) {
-            existing.attempt = existing.attempt.max(attempt);
-            existing.manual |= manual;
+            // An already enqueued command owns this dispatch. Duplicate
+            // failures must not mutate the attempt carried by that command.
+            if !existing.dispatched {
+                existing.attempt = existing.attempt.max(attempt);
+                existing.manual |= manual;
+            }
             return;
         }
         if scheduled.len() >= queued_p2p_download_limit().saturating_add(active_p2p_download_limit()).max(1) {
@@ -3580,13 +3585,13 @@ impl RetryProviderContext {
             return;
         }
         scheduled.insert(id, ScheduledDownloadRetry {
-            offer, attempt, manual, due: Instant::now() + LOOKUP_RETRY_DELAY,
+            offer, attempt, manual, due: Instant::now() + LOOKUP_RETRY_DELAY, dispatched: false,
         });
     }
 
     fn dispatch_due_download_retries(&self, now: Instant) {
         let mut scheduled = self.scheduled.lock().expect("download retry queue lock");
-        let mut due: Vec<_> = scheduled.iter().filter(|(_, retry)| retry.due <= now)
+        let mut due: Vec<_> = scheduled.iter().filter(|(_, retry)| !retry.dispatched && retry.due <= now)
             .map(|(id, retry)| (retry.due, id.clone())).collect();
         due.sort_unstable();
         for (_, id) in due.into_iter().take(16) {
@@ -3598,7 +3603,9 @@ impl RetryProviderContext {
             }).is_err() {
                 break;
             }
-            scheduled.remove(&id);
+            if let Some(retry) = scheduled.get_mut(&id) {
+                retry.dispatched = true;
+            }
         }
     }
 
@@ -6563,13 +6570,15 @@ async fn run_node(
                                 .collect(),
                             pending_download_queries: pending_offer_queries.iter()
                                 .filter(|(_, (offer, _, _))| offer.transfer_id == transfer_id)
-                                .map(|(id, (_, attempt, manual))| format!("{id:?} attempt={attempt} manual={manual}"))
+                                .map(|(id, (_, attempt, manual))| format!(
+                                    "{id:?} attempt={attempt} manual={manual} age_ms={:?}",
+                                    download_query_started.get(id).map(|started| now.saturating_duration_since(*started).as_millis())))
                                 .collect(),
                             serving_file_responses: inventory_uploads.len(),
                             scheduled_download_retry: retry_context.scheduled.lock().expect("download retry queue lock")
                                 .get(&transfer_id).map(|retry| format!(
-                                    "attempt={} manual={} due_ms={}", retry.attempt, retry.manual,
-                                    retry.due.saturating_duration_since(now).as_millis())),
+                                    "attempt={} manual={} dispatched={} due_ms={}", retry.attempt, retry.manual,
+                                    retry.dispatched, retry.due.saturating_duration_since(now).as_millis())),
                             last_file_failure: retry_context.last_failures.lock().expect("file failure history lock")
                                 .iter().rev().find(|(id, _)| id == &transfer_id).map(|(_, reason)| reason.clone()),
                         });
@@ -6909,8 +6918,8 @@ async fn run_node(
                         // internal retry, not a fresh user action. A competing
                         // provider lookup can already have restarted this transfer.
                         let explicit_manual_start = manual && attempt == 0;
-                        if explicit_manual_start {
-                            retry_context.take_download_retry(&offer.transfer_id);
+                        if explicit_manual_start || attempt > 0 {
+                            let _ = retry_context.take_download_retry(&offer.transfer_id);
                         }
                         if attempt > 0 && manual && offer.origin_room_id.as_ref()
                             .is_some_and(|room| active_room_id.as_ref() != Some(room))
@@ -14525,6 +14534,38 @@ mod tests {
             nonce_b64: base64::engine::general_purpose::STANDARD.encode([8_u8; 4]),
             capability_b64: base64::engine::general_purpose::STANDARD.encode([9_u8; 32]),
         }
+    }
+
+    #[test]
+    fn download_retry_queue_retains_intent_during_command_backpressure() {
+        let (command_sender, mut commands) = mpsc::channel(1);
+        let (updates, _) = broadcast::channel(1);
+        let (provider_peers, _) = watch::channel(HashMap::new());
+        let context = RetryProviderContext {
+            updates,
+            transfer_updates: transfer::TransferUpdateHub::new(1),
+            command_sender,
+            provider_peers,
+            scheduled: std::sync::Mutex::new(HashMap::new()),
+            last_failures: std::sync::Mutex::new(VecDeque::new()),
+        };
+        let offer = seed_offer("target", &"a".repeat(64));
+        context.command_sender.try_send(Command::DownloadOffer {
+            offer: offer.clone(), attempt: 0, manual: true,
+        }).expect("fill command channel");
+        context.schedule_download_retry(offer.clone(), 1, true, 0);
+        context.schedule_download_retry(offer, 2, true, 0);
+        let now = Instant::now() + LOOKUP_RETRY_DELAY + Duration::from_secs(1);
+        context.dispatch_due_download_retries(now);
+        assert!(!context.scheduled.lock().unwrap()["target"].dispatched);
+        let _ = commands.try_recv().expect("drain occupied command");
+        context.dispatch_due_download_retries(now);
+        assert!(context.scheduled.lock().unwrap()["target"].dispatched);
+        context.dispatch_due_download_retries(now);
+        assert!(matches!(commands.try_recv(), Ok(Command::DownloadOffer { attempt: 2, manual: true, .. })));
+        assert!(commands.try_recv().is_err());
+        assert!(context.take_download_retry("target").is_some());
+        assert!(context.scheduled.lock().unwrap().is_empty());
     }
 
     #[test]
