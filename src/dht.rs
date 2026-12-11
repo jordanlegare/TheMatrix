@@ -4902,11 +4902,11 @@ async fn run_node(
                     let Some((offer, attempt, manual)) = queued_download_offers.pop_front() else {
                         break;
                     };
-                    if command_sender.send(Command::DownloadOffer {
+                    if command_sender.try_send(Command::DownloadOffer {
                         offer: offer.clone(),
                         attempt,
                         manual,
-                    }).await.is_err() {
+                    }).is_err() {
                         queued_download_offers.push_front((offer, attempt, manual));
                         break;
                     }
@@ -14592,6 +14592,14 @@ mod tests {
         assert!(retry.manual);
         assert!(context.take_dispatched_retry(&transfer_id, due).is_none());
         assert!(context.scheduled.lock().unwrap().is_empty());
+
+        context.schedule_download_retry(seed_offer("cancelled", &"b".repeat(64)), 1, true, 0);
+        context.dispatch_due_download_retries(Instant::now() + LOOKUP_RETRY_DELAY + Duration::from_secs(1));
+        let Ok(Command::DispatchDownloadRetry { transfer_id, due }) = commands.try_recv() else {
+            panic!("expected cancellable retry dispatch");
+        };
+        assert!(context.take_download_retry(&transfer_id).is_some());
+        assert!(context.take_dispatched_retry(&transfer_id, due).is_none());
     }
 
     #[test]
