@@ -32,6 +32,7 @@ jobs:
       - name: Verify stress-core through generated host ABI functions
         run: |
           bash -n scripts/stress-core.sh
+          bash scripts/test-stress-core-launcher.sh
           flags=(--locked --no-default-features -p thematrix-ffi --features stress-core --bin stress-core)
           cargo test "${flags[@]}" -- --include-ignored --test-threads=1 --nocapture
           for transport in tcp quic; do

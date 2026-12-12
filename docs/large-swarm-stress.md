@@ -22,7 +22,7 @@ Run the following from the checkout root on a dedicated development machine. All
 bash scripts/stress-core.sh
 ```
 
-The launcher mirrors `scripts/stress-60000.sh`. It runs all nine focused swarm tests including the opt-in socket cases, plus session-order, request-token and worker-role regressions. TCP adds the 60,000 simulated users to the standard directory tiers. QUIC repeats the standard tiers. Each transport uses 256 live workers, fanout 8, 16 relay servers, eight transfer clients, 15 MiB files, 32 cycles at 900-second intervals, 30-second samples and restarts every 7,200 seconds for eight hours. The launcher attempts both transports even after a test or transport failure and returns nonzero if any failed.
+The launcher mirrors `scripts/stress-60000.sh`. It runs all nine focused swarm tests including the opt-in socket cases, plus session-order, request-token and worker-role regressions. TCP adds the 60,000 simulated users to the standard directory tiers. QUIC repeats the standard tiers. Each transport uses 256 live workers, fanout 8, 16 relay servers, eight transfer clients, 15 MiB files, 32 cycles at 900-second intervals, 30-second samples and restarts every 7,200 seconds for eight hours. The launcher is fail-fast: a failed build, focused test suite or transport stops the run with its nonzero pipeline exit status. TCP failure skips QUIC; a QUIC failure stops the run immediately. The failed suite and its evidence path remain on screen. The launcher never clears the terminal.
 
 Each run writes the Git commit, available version tags, build and focused logs, results and per-transport evidence under `thematrix-stress-run/core-*/`. Keep the worker state private because it contains identities. On a version-tagged checkout the launcher checks the linked Rust core version against the first local v-number tag pointing at HEAD. Set `THEMATRIX_STRESS_CORE_TAG=v1.1.2` to select or require an expected version even in an untagged build. The executable also requires SDK API 2. It creates no Git tags.
 
@@ -41,7 +41,16 @@ The full run also invokes developer-only UniFFI operations for directory reconci
 
 Both modes use production Network API v1 alongside Engine API v2. The runner retrieves the same Network object type as an app calling `await engine.network()`. For each worker it compares identity, relay role and connection state with the fixture. Each consumer refreshes inventory, reads transfer IDs and seed metadata, rejects an incorrect digest, then queues its download using the production SDK. The core independently verifies installed bytes. The client compares the SDK receipt with the fixture size, checks that the previous worker handle fails after suspension, observes the replacement and tests actual block/disconnect and unblock/reconnect.
 
-Read the last `peer=N operation=...` line in each transport's `run.log` and the errors that follow. Each successful operation includes elapsed milliseconds. A failing operation exits nonzero.
+The CLI prints a fixed-width status column immediately after `[stress-core]`: `RUN` marks a stage in progress, green `PASS` indicates success, and red `FAILED` indicates failure. Both completed stages and peer operations include elapsed milliseconds; failures include their original error context. The overall result includes session cleanup. Successful per-peer resource samples remain aggregated once per sweep; individual sample failures are reported explicitly.
+
+```text
+[stress-core] RUN     stage=inventory
+[stress-core] PASS    stage=inventory elapsed_ms=1250
+[stress-core] PASS    peer=1 operation=seed elapsed_ms=8
+[stress-core] FAILED  peer=255 operation=download elapsed_ms=30000 error=...
+```
+
+These are illustrative rows, not measured results. Color is enabled only for terminal output; set `NO_COLOR=1` to disable it. The launcher colors the terminal copy after saving plain stress-core output in each transport's `run.log`; `results.txt` uses the same status column with `suite=build`, `suite=focused`, `suite=tcp` and `suite=quic` for attempted suites only. Search for `FAILED` to locate failures quickly. A failing operation still exits nonzero and existing detailed diagnostics and CSV reports are unchanged.
 
 | Observation | Where to investigate first |
 | --- | --- |

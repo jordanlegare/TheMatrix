@@ -18,14 +18,39 @@ if [[ -s "$out/tags.txt" ]]; then
         exit 1
     }
 fi
+# Keep ANSI sequences out of the saved logs. Color only the terminal
+# copy after tee; the Rust executable itself sees a non-terminal pipe.
+render_results() {
+    if [[ -t 1 && -z ${NO_COLOR:-} && ${TERM:-} != dumb ]]; then
+        local green=$'\033[32m' red=$'\033[31m' reset=$'\033[0m'
+        sed -u -e "s/^\(\[stress-core\] \)\(PASS  \)/\1${green}\2${reset}/" \
+               -e "s/^\(\[stress-core\] \)\(FAILED\)/\1${red}\2${reset}/"
+    else
+        cat
+    fi
+}
+
+record_result() {
+    printf '[stress-core] %-6s  suite=%s\n' "$1" "$2" | tee -a "$out/results.txt" | render_results
+}
+
+stop_on_failure() {
+    local status=$1 suite=$2 log=$3
+    record_result FAILED "$suite"
+    printf 'Stopped after %s failed (exit %s). Evidence: %s\n' "$suite" "$status" "$log" >&2
+    exit "$status"
+}
+
 flags=(--locked --release --no-default-features -p thematrix-ffi --features stress-core --bin stress-core)
-cargo build "${flags[@]}" 2>&1 | tee "$out/build.log"
-status=0
-if cargo test "${flags[@]}" -- --include-ignored --test-threads=1 2>&1 | tee "$out/focused-tests.log"; then
-    echo "focused PASS" | tee -a "$out/results.txt"
+if cargo build "${flags[@]}" 2>&1 | tee "$out/build.log"; then
+    record_result PASS build
 else
-    echo "focused FAIL" | tee -a "$out/results.txt"
-    status=1
+    stop_on_failure "$?" build "$out/build.log"
+fi
+if cargo test "${flags[@]}" -- --include-ignored --test-threads=1 2>&1 | tee "$out/focused-tests.log"; then
+    record_result PASS focused
+else
+    stop_on_failure "$?" focused "$out/focused-tests.log"
 fi
 unset THEMATRIX_STRESS_OUTPUT THEMATRIX_STRESS_REPORT THEMATRIX_STRESS_SOAK_OUTPUT THEMATRIX_STRESS_WORKER_OUTPUT
 for transport in tcp quic; do
@@ -40,11 +65,9 @@ for transport in tcp quic; do
        THEMATRIX_STRESS_TRANSFER_CYCLES=32 THEMATRIX_STRESS_ACTIVITY_INTERVAL_SECS=900 \
        THEMATRIX_STRESS_HOURS=8 THEMATRIX_STRESS_SAMPLE_SECS=30 \
        THEMATRIX_STRESS_RESTART_EVERY_SECS=7200 \
-       cargo run "${flags[@]}" 2>&1 | tee "$dir/run.log"; then
-        echo "$transport PASS" | tee -a "$out/results.txt"
+       cargo run "${flags[@]}" 2>&1 | tee "$dir/run.log" | render_results; then
+        record_result PASS "$transport"
     else
-        echo "$transport FAIL" | tee -a "$out/results.txt"
-        status=1
+        stop_on_failure "$?" "$transport" "$dir/run.log"
     fi
 done
-exit "$status"

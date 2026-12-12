@@ -1,6 +1,7 @@
 //! Native client of the generated UniFFI C ABI. No core or DHT imports.
 //! UniFFI owns the layout, future handles and serialization of the records.
 use std::{
+    io::{self, IsTerminal},
     mem::ManuallyDrop,
     sync::{Mutex, mpsc},
     time::{Duration, Instant},
@@ -247,11 +248,74 @@ impl Drop for Network {
     }
 }
 
+// Keep the status at a fixed column, even when peer indices and operation
+// names vary. Pad the plain label before adding ANSI sequences.
+#[derive(Clone, Copy)]
+enum ReportStatus {
+    Running,
+    Pass,
+    Failed,
+}
+
+fn status_field(status: ReportStatus, color: bool) -> String {
+    let (label, ansi) = match status {
+        ReportStatus::Running => ("RUN", ""),
+        ReportStatus::Pass => ("PASS", "\x1b[32m"),
+        ReportStatus::Failed => ("FAILED", "\x1b[31m"),
+    };
+    if color && !ansi.is_empty() {
+        format!("{ansi}{label:<6}\x1b[0m")
+    } else {
+        format!("{label:<6}")
+    }
+}
+
+fn color_enabled() -> bool {
+    io::stdout().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
+        && std::env::var_os("TERM").is_none_or(|value| value != "dumb")
+}
+
+fn report_line(
+    status: ReportStatus,
+    label: &str,
+    elapsed_ms: Option<u128>,
+    error: Option<&str>,
+    color: bool,
+) -> String {
+    let mut line = format!("[stress-core] {}  {label}", status_field(status, color));
+    if let Some(ms) = elapsed_ms {
+        line.push_str(&format!(" elapsed_ms={ms}"));
+    }
+    if let Some(error) = error {
+        line.push_str(&format!(" error={error}"));
+    }
+    line
+}
+
+fn report_result<T>(label: &str, started: Instant, result: &Result<T>) {
+    let status = if result.is_ok() { ReportStatus::Pass } else { ReportStatus::Failed };
+    println!("{}", report_line(
+        status, label, Some(started.elapsed().as_millis()),
+        result.as_ref().err().map(String::as_str), color_enabled(),
+    ));
+}
+
+fn stage<T>(name: &str, call: impl FnOnce() -> Result<T>) -> Result<T> {
+    let label = format!("stage={name}");
+    println!("{}", report_line(ReportStatus::Running, &label, None, None, color_enabled()));
+    let started = Instant::now();
+    let result = call();
+    report_result(&label, started, &result);
+    result
+}
+
 fn at<T>(index: u32, operation: &str, call: impl FnOnce() -> Result<T>) -> Result<T> {
     let started = Instant::now();
-    let value = call().map_err(|e| format!("peer={index} operation={operation} {e}"))?;
-    println!("[stress-core] peer={index} operation={operation} PASS elapsed_ms={}", started.elapsed().as_millis());
-    Ok(value)
+    let label = format!("peer={index} operation={operation}");
+    let result = call().map_err(|e| format!("{label} {e}"));
+    report_result(&label, started, &result);
+    result
 }
 
 fn prepare() -> Result<api::Workload> {
@@ -454,7 +518,15 @@ fn drive(scenario: impl FnOnce() -> Result<()> + Send) -> Result<()> {
             })?)?;
             let Some(call) = next else { continue };
             let result = if call.action == "sample" {
-                service(&call).map_err(|e| format!("peer={} sample={} {e}", call.index, call.bytes))
+                // Successful samples are summarized by the core once per sweep;
+                // report individual failures without flooding the overnight log.
+                let started = Instant::now();
+                let label = format!("peer={} sample={}", call.index, call.bytes);
+                let result = service(&call).map_err(|e| format!("{label} {e}"));
+                if result.is_err() {
+                    report_result(&label, started, &result);
+                }
+                result
             } else {
                 at(call.index, &call.action, || service(&call))
             };
@@ -488,8 +560,8 @@ fn run(check: bool) -> Result<()> {
         macro_rules! step {
             ($function:ident) => {{
                 let name = stringify!($function);
-                println!("[stress-core] {name}");
-                checked(name, |status| api::$function(status))?;
+                let short_name = name.strip_prefix("uniffi_thematrix_ffi_fn_func_stress_").unwrap_or(name);
+                stage(short_name, || checked(name, |status| api::$function(status)))?;
             }};
         }
         if !check {
@@ -499,11 +571,11 @@ fn run(check: bool) -> Result<()> {
         step!(uniffi_thematrix_ffi_fn_func_stress_signed_room);
         step!(uniffi_thematrix_ffi_fn_func_stress_reservations);
         step!(uniffi_thematrix_ffi_fn_func_stress_seed);
-        let plan = prepare()?;
+        let plan = stage("prepare_sdk", prepare)?;
         step!(uniffi_thematrix_ffi_fn_func_stress_inventory);
-        queue(&plan)?;
+        stage("queue_sdk", || queue(&plan))?;
         step!(uniffi_thematrix_ffi_fn_func_stress_download);
-        verify_progress(&plan)?;
+        stage("verify_sdk_progress", || verify_progress(&plan))?;
         let middle = plan.peers.len() as u32 / 2;
         let checkpoint_index = if plan.relays.contains(&middle) { 1 } else { middle };
         let old = Network::open(checkpoint_index)?;
@@ -539,15 +611,15 @@ fn run(check: bool) -> Result<()> {
         step!(uniffi_thematrix_ffi_fn_func_stress_finish);
         Ok(())
     })();
-    let closed = checked("stress_close", |s| api::uniffi_thematrix_ffi_fn_func_stress_close(s));
+    let closed = stage("close", || checked("stress_close", |s| api::uniffi_thematrix_ffi_fn_func_stress_close(s)));
     result.and(closed)
 }
 
 fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     match args.as_slice() {
-        [] => run(false),
-        [flag] if flag == "--check" => run(true),
+        [] => stage("full_soak", || run(false)),
+        [flag] if flag == "--check" => stage("short_check", || run(true)),
         _ => Err("usage: stress-core [--check]".to_owned()),
     }
 }
@@ -555,6 +627,38 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reporting_keeps_status_and_detail_columns_aligned() {
+        let pass = report_line(ReportStatus::Pass, "peer=1 operation=seed", Some(12), None, false);
+        let fail = report_line(ReportStatus::Failed, "peer=255 operation=download", Some(42), Some("timeout"), false);
+        let running = report_line(ReportStatus::Running, "stage=soak", None, None, false);
+        assert_eq!(pass, "[stress-core] PASS    peer=1 operation=seed elapsed_ms=12");
+        assert_eq!(fail, "[stress-core] FAILED  peer=255 operation=download elapsed_ms=42 error=timeout");
+        assert_eq!(running, "[stress-core] RUN     stage=soak");
+        assert_eq!(pass.find("peer="), fail.find("peer="));
+        assert_eq!(pass.find("peer="), running.find("stage="));
+    }
+
+    #[test]
+    fn reporting_colors_only_the_status_field_and_resets() {
+        for (status, ansi) in [(ReportStatus::Pass, "\x1b[32m"), (ReportStatus::Failed, "\x1b[31m")] {
+            let plain = report_line(status, "stage=soak", Some(1), None, false);
+            let colored = report_line(status, "stage=soak", Some(1), None, true);
+            assert!(!plain.contains('\x1b'));
+            assert!(colored.starts_with(&format!("[stress-core] {ansi}")));
+            assert!(colored.contains("\x1b[0m  stage=soak"));
+            assert_eq!(colored.replace(ansi, "").replace("\x1b[0m", ""), plain);
+        }
+    }
+
+    #[test]
+    fn reporting_preserves_failed_operation_result() {
+        let result = at(7, "download", || Err::<(), _>("timeout".to_owned()));
+        assert_eq!(result.unwrap_err(), "peer=7 operation=download timeout");
+        assert_eq!(stage("check", || Ok(42)), Ok(42));
+        assert_eq!(stage("check", || Err::<(), _>("failed".into())), Err("failed".into()));
+    }
 
     fn focused(case: u8) -> Result<()> {
         drive(|| checked("stress_focused", |s| api::uniffi_thematrix_ffi_fn_func_stress_focused(case, s)))
