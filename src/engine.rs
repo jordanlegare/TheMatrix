@@ -147,7 +147,8 @@ pub struct OfflineLifecycle {
     options: OfflineOptions,
     state: LifecycleState,
     mobile: bool,
-    loopback_only: bool,
+    #[cfg(feature = "stress-core")]
+    stress_listener: Option<dht::StressListenerReservation>,
 }
 
 enum LifecycleState {
@@ -158,7 +159,11 @@ enum LifecycleState {
 
 impl OfflineLifecycle {
     pub fn new(options: OfflineOptions) -> Self {
-        Self { options, state: LifecycleState::Suspended, mobile: false, loopback_only: false }
+        Self {
+            options, state: LifecycleState::Suspended, mobile: false,
+            #[cfg(feature = "stress-core")]
+            stress_listener: None,
+        }
     }
 
     /// Use the production transports and signed relay client without serving
@@ -168,15 +173,31 @@ impl OfflineLifecycle {
             options: OfflineOptions::with_paths(paths, port, false),
             state: LifecycleState::Suspended,
             mobile: true,
-            loopback_only: false,
+            #[cfg(feature = "stress-core")]
+            stress_listener: None,
         }
     }
 
-    /// Keep developer SDK probes off public interfaces without changing
-    /// relay or Kademlia policy for the mobile role.
-    #[cfg(feature = "swarm-stress")]
-    pub fn mobile_stress(paths: StoragePaths, port: u16) -> Self {
-        Self { loopback_only: true, ..Self::mobile(paths, port) }
+    /// Bind the next resume to the harness's reserved loopback sockets.
+    #[cfg(feature = "stress-core")]
+    pub(crate) fn prepare_stress_listener(
+        &mut self,
+        port: u16,
+        reservation: dht::StressListenerReservation,
+    ) -> Result<()> {
+        anyhow::ensure!(matches!(self.state, LifecycleState::Suspended), "worker still active");
+        self.options.listen_port = port;
+        self.stress_listener = Some(reservation);
+        Ok(())
+    }
+
+    /// Only the in-crate scenario driver may use the engine's existing worker.
+    #[cfg(feature = "stress-core")]
+    pub(crate) fn stress_handle(&self) -> Result<dht::DhtHandle> {
+        match &self.state {
+            LifecycleState::Running(engine) => Ok(engine.handle.clone()),
+            _ => anyhow::bail!("core worker is not running"),
+        }
     }
 
     /// Completes on terminal worker failure. Suspended services have no worker.
@@ -197,19 +218,39 @@ impl OfflineLifecycle {
             return Ok(engine.snapshot());
         }
         self.finish_suspension().await?;
-        let engine = if self.mobile {
-            let options = self.options.clone();
-            let downloads = options.downloads_dir.context("missing mobile downloads directory")
-                .map_err(OfflineError::Start)?;
-            let handle = dht::start_mobile(options.listen_port, self.loopback_only, options.data_dir, downloads)
-                .await.map_err(OfflineError::Start)?;
-            OfflineEngine::from_worker(handle).await?
-        } else {
-            OfflineEngine::start(self.options.clone()).await?
-        };
+        #[cfg(feature = "stress-core")]
+        let reservation = self.stress_listener.take();
+        #[cfg(not(feature = "stress-core"))]
+        let reservation = None;
+        let engine = self.start_engine(reservation).await?;
         let snapshot = engine.snapshot();
         self.state = LifecycleState::Running(Box::new(engine));
         Ok(snapshot)
+    }
+
+    async fn start_engine(
+        &self,
+        reservation: Option<dht::StressListenerReservation>,
+    ) -> Result<OfflineEngine, OfflineError> {
+        let options = self.options.clone();
+        if self.mobile {
+            let downloads = options.downloads_dir.context("missing mobile downloads directory")
+                .map_err(OfflineError::Start)?;
+            let handle = dht::start_mobile(options.listen_port, reservation, options.data_dir, downloads)
+                .await.map_err(OfflineError::Start)?;
+            return OfflineEngine::from_worker(handle).await;
+        }
+        #[cfg(feature = "stress-core")]
+        if let Some(reservation) = reservation {
+            let downloads = options.downloads_dir.context("missing stress downloads directory")
+                .map_err(OfflineError::Start)?;
+            let handle = dht::start_stress_offline_with_downloads_dir(
+                options.listen_port, options.data_dir, downloads,
+                options.relay_server_enabled, Some(reservation),
+            ).await.map_err(OfflineError::Start)?;
+            return OfflineEngine::from_worker(handle).await;
+        }
+        OfflineEngine::start(options).await
     }
 
     pub async fn suspend(&mut self) -> Result<(), OfflineError> {

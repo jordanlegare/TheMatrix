@@ -14,8 +14,7 @@ path = "src/bindgen.rs"
 required-features = ["bindgen"]
 
 [features]
-# Developer host only. Never include the stress surface in mobile SDK packages.
-stress-core = ["thematrix/swarm-stress"]
+stress-core = ["thematrix/stress-core"]
 bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
 
 [dependencies]
@@ -23,3 +22,8 @@ thematrix = { path = "../..", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 thiserror = "2"
 uniffi = { version = "=0.33.0", default-features = false, features = ["macro-scaffolding"] }
+
+[[bin]]
+name = "stress-core"
+path = "src/stress_core.rs"
+required-features = ["stress-core"]

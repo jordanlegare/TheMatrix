@@ -31,11 +31,8 @@ pub use engine::{OfflineEngine, OfflineError, OfflineLifecycle, OfflineOptions, 
 pub use launch::run_application;
 pub use paths::StoragePaths;
 
-// The opt-in host SDK reads the version from the linked core, not the FFI package.
-#[cfg(feature = "swarm-stress")]
-pub use stress::run_sdk_stress;
+#[cfg(feature = "stress-core")]
+pub use stress::core::{CoreStress, Step as CoreStep};
 
-#[cfg(feature = "swarm-stress")]
-pub fn stress_core_build() -> (&'static str, Option<&'static str>) {
-    (env!("CARGO_PKG_VERSION"), option_env!("THEMATRIX_STRESS_CORE_REVISION"))
-}
+#[cfg(feature = "stress-core")]
+pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");

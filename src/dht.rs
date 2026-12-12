@@ -2498,12 +2498,13 @@ pub async fn start_offline_with_downloads_dir(
 
 pub(crate) async fn start_mobile(
     listen_port: u16,
-    loopback_only: bool,
+    reservation: Option<StressListenerReservation>,
     data_dir: PathBuf,
     downloads_dir: PathBuf,
 ) -> Result<DhtHandle> {
     start_worker(
-        listen_port, None, data_dir, downloads_dir, false, false, WorkerNetwork::Mobile { loopback_only }, None,
+        listen_port, None, data_dir, downloads_dir, false, false,
+        WorkerNetwork::Mobile { loopback_only: reservation.is_some() }, reservation,
     ).await
 }
 

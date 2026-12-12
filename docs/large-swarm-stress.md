@@ -14,28 +14,6 @@ It has two different scale classes. They must not be confused:
 
 The live workers use the production DHT and libp2p code. They are not separate OS processes or machines. A signed synthetic room snapshot goes through the production DHT room-update command, but does not invoke the Matrix SDK or a real homeserver. Overlay neighbors are admitted only by these signed snapshots; the harness must not add them through `add_bootstrap_address`, because explicit operator trust is intentionally preserved when a peer leaves a room. At the beginning of each run, the harness removes only each `live-peer-*/data/peer-directory.json` cache to discard explicit-bootstrap trust left by older stress runs. It retains the persistent identity key and provider seed snapshots so restart tests still cover those durable records.
 
-## stress-core through the generated SDK
-
-On Linux or macOS with Git, Cargo and Python 3.9+, run the short check first. Use a checkout with local release tags available for release verification.
-
-```sh
-bash scripts/stress-core.sh --check
-
-# Local full run, eight hours per transport by default
-bash scripts/stress-core.sh
-
-# Require an exact release checkout for a single transport
-THEMATRIX_STRESS_CORE_TAG=v1.1.2 THEMATRIX_STRESS_TRANSPORT=tcp bash scripts/stress-core.sh --check
-```
-
-The launcher builds the opt-in `thematrix-ffi/stress-core` host library and generates a matching UniFFI Python binding. It checks SDK API 2 and compares the **linked Rust core** version and revision against locked Cargo metadata and Git HEAD. Development commits can be untagged. Local `v[0-9]*` tags pointing at HEAD must match `v<Cargo version>`. Set `THEMATRIX_STRESS_CORE_TAG` to require that specific tag to exist locally. Tracked edits mark the build dirty and disallow release verification. These checks identify accidental mismatches. They do not authenticate a release or create a Git tag.
-
-The SDK uses loopback listeners for this feature. It starts, suspends, resumes and closes each peer in batches of up to four, preserving the SDK runtime limit. A blocking developer-only SDK call then runs the shared Rust swarm harness with those exact storage roots. Every worker must match its SDK peer ID before signed room setup. The SDK reopens the identities after shutdown. Normal SDK builds omit these stress exports. Transfers, role simulation and fault injection remain inside the Rust harness. The check does not claim native application or Matrix homeserver coverage.
-
-- `--check` uses two clients, signed overlay formation, a worker restart and reconnection over TCP and QUIC. It skips the directory tiers, transfer workload, relay scenarios and soak. Host CI runs only this bounded regression.
-- The full run uses the same virtual tiers, live inventory, encrypted transfers, lifecycle, authorization changes, configured relay scenarios, restarts, resource budgets and soak as `--swarm-stress`. It also checks peer IDs in the worker CSV. The normal stress workload settings below apply. The SDK uses its built-in config defaults. Set `THEMATRIX_STRESS_TRANSPORT=tcp` or `quic` to select one transport. Both run by default, even if the first fails.
-- Each invocation creates a private run directory under `target/stress-core` or the parent given by `THEMATRIX_STRESS_DIR`. The launcher overrides state reuse and output file paths to isolate transports. Read `results.txt` and each transport's `stress-core.json` and `run.log`. Full runs also write the existing CSV and Markdown reports. A passing core report alone cannot certify the final SDK restoration. Check the launcher exit code. Keep generated identities and logs private.
-
 ## Million-user protocol stress run
 
 ```sh

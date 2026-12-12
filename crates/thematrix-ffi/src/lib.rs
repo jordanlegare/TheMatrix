@@ -11,8 +11,7 @@ uniffi::setup_scaffolding!();
 
 // Each handle owns a runtime. Different storage roots must not allow an
 // embedding application to create an unlimited number of worker threads.
-const MAX_RUNTIMES: u32 = 4;
-static RUNTIMES: Semaphore = Semaphore::const_new(MAX_RUNTIMES as usize);
+static RUNTIMES: Semaphore = Semaphore::const_new(4);
 
 #[uniffi::export]
 pub fn engine_api_version() -> u32 {
@@ -100,6 +99,11 @@ impl Engine {
         }
         let slot = RUNTIMES.try_acquire().map_err(|_| EngineError::Busy)?;
         let (paths, locks) = storage::acquire(data_dir.into(), downloads_dir.into())?;
+        #[cfg(feature = "stress-core")]
+        let lifecycle = stress_api::take_probe(&paths, port)?
+            .unwrap_or_else(|| OfflineLifecycle::mobile(paths, port));
+        #[cfg(not(feature = "stress-core"))]
+        let lifecycle = OfflineLifecycle::mobile(paths, port);
         let (closing, close) = watch::channel(false);
         let (updates, status) = watch::channel(EngineStatus {
             revision: 0,
@@ -121,10 +125,6 @@ impl Engine {
                 if ready.send(()).is_err() {
                     return;
                 }
-                #[cfg(feature = "stress-core")]
-                let lifecycle = OfflineLifecycle::mobile_stress(paths, port);
-                #[cfg(not(feature = "stress-core"))]
-                let lifecycle = OfflineLifecycle::mobile(paths, port);
                 let clean = runtime.block_on(serve(
                     lifecycle,
                     receiver,
@@ -276,48 +276,5 @@ async fn serve(
     lifecycle.suspend().await.is_ok()
 }
 
-// Only the opt-in developer library has this blocking host API. Keep it out
-// of the normal Engine contract and production Android/iOS symbol tables.
 #[cfg(feature = "stress-core")]
-#[derive(uniffi::Record)]
-pub struct StressCoreBuild {
-    pub version: String,
-    pub revision: String,
-}
-
-#[cfg(feature = "stress-core")]
-#[uniffi::export]
-pub fn stress_core_build() -> StressCoreBuild {
-    let (version, revision) = thematrix::stress_core_build();
-    StressCoreBuild {
-        version: version.to_owned(),
-        revision: revision.unwrap_or_default().to_owned(),
-    }
-}
-
-#[cfg(feature = "stress-core")]
-#[derive(Debug, thiserror::Error, uniffi::Error)]
-pub enum StressCoreError {
-    #[error("close all SDK engines before starting the swarm")]
-    Busy,
-    #[error("core stress failed, see the local stress log")]
-    Failed,
-}
-
-#[cfg(feature = "stress-core")]
-#[uniffi::export]
-pub fn stress_core(peer_ids: Vec<String>, check_only: bool) -> Result<(), StressCoreError> {
-    let _exclusive = RUNTIMES
-        .try_acquire_many(MAX_RUNTIMES)
-        .map_err(|_| StressCoreError::Busy)?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| StressCoreError::Failed)?;
-    runtime
-        .block_on(thematrix::run_sdk_stress(peer_ids, check_only))
-        .map_err(|error| {
-            eprintln!("[STRESS CORE FAILURE] {error:#}");
-            StressCoreError::Failed
-        })
-}
+pub mod stress_api;

@@ -157,9 +157,3 @@ Follow-ups `f173a6b` and `bb99926` attempted Android SDK provisioning and correc
 | Linux, `bash scripts/mobile/validate-android-app.sh` | Stopped at `ANDROID_HOME: Set ANDROID_HOME to the local Android SDK`. No Gradle, adb or Rust tools available here. Kotlin tests, SDK, APK, emulator and physical-device gates unverified. |
 
 Next run the [local Android procedure](mobile-sdk-local.md#android-foreground-app-m5-partial) and record results, including accessibility and process restart. Extend the shared API for secure login and device verification, rooms, messaging and transfers. Keystore wrapping, URI import/export, notifications, permitted transfer lifecycle, relay settings and end-to-end exchange with desktop and relay peers remain open.
-
-## M7 — foundational SDK stress coverage (partial)
-
-The [stress-core launcher](large-swarm-stress.md#stress-core-through-the-generated-sdk) checks the host SDK and linked Rust build together. It compares SDK-created identities with actual live workers before signed room setup and reopens them after shutdown. The opt-in full mode retains the swarm scenarios and checks the worker samples. See `scripts/stress_core.py`, `src/stress.rs` and the [host binding workflow](../.github/workflows/ffi.yml).
-
-Linux local checks passed for `python3 -B scripts/test_stress_core.py` and `bash -n scripts/stress-core.sh`. The local check stopped at missing Cargo. Use the PR's host CI for the generated binding and two-peer regression. Full TCP and QUIC soaks, physical handoff, mobile power and device acceptance remain outstanding.
