@@ -22,6 +22,8 @@ Use the Iced desktop application for a graphical workspace, or start the Ratatui
 
 The [SDK guide and API reference](docs/sdk.md) shows how to embed TheMatrix’s Rust engine in Kotlin or Swift through UniFFI. **Engine v2** starts and stops offline P2P networking and restores the local peer identity. **Network v1** lets your app inspect connections and relay routes, list available files, discover providers, download and cancel transfers, manage seeding, and block or unblock peers.
 
+On Linux x86_64, run `bash scripts/prerequisite-install.sh --check` to inspect your Android toolchain, then `bash scripts/prerequisite-install.sh` for [guided setup](docs/mobile-sdk-local.md#guided-setup).
+
 Build the [Android AAR or iOS Swift package](docs/mobile-sdk-local.md) locally. The Android app now [upgrades device identity storage](docs/mobile-sdk-local.md#android-identity-migration) on startup. Older builds cannot reopen upgraded profiles. Android integrators should use `unlockAndroidIdentity` before `resume()`. After `resume()`, call `network()` to get a handle for the running worker. A fresh profile has no trusted room peers. Matrix sign-in and room setup are outside the offline SDK.
 
 ## What's new in v1.1.2

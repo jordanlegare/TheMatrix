@@ -8,6 +8,32 @@ Install Python 3.9 or later for archive checks. Run from the repository root at 
 
 ## Android — Linux x86_64
 
+### Guided setup
+
+Run from the repository root as the developer who will build the APK. Use Bash without sudo.
+
+```bash
+bash scripts/prerequisite-install.sh --check
+bash scripts/prerequisite-install.sh
+```
+
+The first command reports missing tools without installing anything. A report with gaps exits 1. The interactive command checks each dependency before offering installation, manual setup, skip or quit. Choose **m** to work in another terminal or Android Studio. Return and press Enter to recheck. If a new PATH, KVM group membership or firmware change requires a fresh login, quit and rerun. APT and DNF packages and KVM access changes require separate approval. Other distributions can install system packages manually. Google licence prompts stay interactive.
+
+The helper verifies downloaded Gradle, Rustup and Android CLI archives against pinned SHA-256 values. The optional local Temurin 17 download uses Adoptium release metadata. Existing SDK paths can be supplied via ANDROID_HOME. Set JAVA_HOME and GRADLE_HOME for custom locations. Gradle goes under ~/.local/opt when missing. Android Studio itself is optional. Use a disposable emulator because the connected tests install and remove packages.
+
+If you chose to save the environment, load it in your current terminal and follow the displayed emulator instructions. The helper offers an optional Bash startup line. It never changes release signing keys.
+
+```bash
+source "${XDG_CONFIG_HOME:-$HOME/.config}/thematrix/android-env.sh"
+adb devices
+# Use the emulator serial printed during setup. Disconnect other test devices.
+bash scripts/mobile/validate-android-app.sh
+```
+
+A successful audit checks tools and emulator availability. The separate validation runs the actual builds and device tests. See [Android foreground app](#android-foreground-app-m5-partial) for APK installation and [identity protection](#android-identity-migration) before launching. Run `python3 scripts/mobile/test_prerequisites.py` as an ordinary Linux user to exercise installer prompts with temporary tools.
+
+### Manual setup
+
 Install Rust (repository minimum 1.96), a JDK 17, the normal native build prerequisites (C/C++ compiler, make, Perl, pkg-config), unzip, Android Studio or Android command-line tools, and Gradle 8.10.2. Enable hardware virtualization/KVM for the emulator. Obtain tools from the [Android developer site](https://developer.android.com/studio) and [Gradle distribution site](https://gradle.org/releases/).
 
 Set the actual local SDK directory; the example is the Android Studio default on Linux:
