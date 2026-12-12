@@ -174,6 +174,7 @@ pub struct MatrixController {
     client: Client,
     sync_shutdown: watch::Sender<bool>,
     sync_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    sync_finished: watch::Receiver<bool>,
     room_keys_shutdown: watch::Sender<bool>,
     room_keys_stopped: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
     room_id: Arc<RwLock<Option<OwnedRoomId>>>,
@@ -301,6 +302,17 @@ impl MatrixController {
                 }).await.context("join Matrix session persistence")?
                     .context("install new Matrix session without replacing existing credentials")?;
             }
+        }
+
+        // Restoring a MatrixSession is a local SDK operation, not proof that
+        // its token is still valid. Check the account and perform initial sync
+        // before mobile exposes rooms or authorizes a network worker.
+        if mobile.is_some() {
+            let who = client.whoami().await.context("validate Matrix access token")?;
+            anyhow::ensure!(client.user_id().is_some_and(|id| id == who.user_id.as_ref()),
+                "Matrix session account mismatch");
+            client.sync_once(SyncSettings::default().timeout(std::time::Duration::ZERO))
+                .await.context("initial mobile Matrix synchronization")?;
         }
 
         let authorized_path = data_dir.join("authorized-users.json");
@@ -578,6 +590,7 @@ impl MatrixController {
         // mid-response can interrupt crypto-store writes while the room is being left.
         let (sync_shutdown, sync_shutdown_rx) = watch::channel(false);
         let sync_client = client.clone();
+        let (sync_finished_tx, sync_finished) = watch::channel(false);
         let sync_task = tokio::spawn(async move {
             let result = sync_client
                 .sync_with_callback(SyncSettings::default(), move |_| {
@@ -595,6 +608,7 @@ impl MatrixController {
                 Ok(()) => info!("Matrix sync loop stopped cleanly"),
                 Err(sync_error) => error!(error = %sync_error, "Matrix sync loop stopped"),
             }
+            sync_finished_tx.send_replace(true);
         });
         let sync_task = Arc::new(Mutex::new(Some(sync_task)));
 
@@ -603,6 +617,7 @@ impl MatrixController {
             client,
             sync_shutdown,
             sync_task,
+            sync_finished,
             room_keys_shutdown,
             room_keys_stopped,
             room_id,
@@ -702,8 +717,29 @@ impl MatrixController {
             .collect()
     }
 
+    pub(crate) async fn sync_stopped(&self) {
+        let mut finished = self.sync_finished.clone();
+        let _ = finished.wait_for(|value| *value).await;
+    }
+
     pub(crate) async fn authorize_selected_room(&self) -> Result<()> {
-        self.ensure_all_members_authorized(&self.current_room_id()?).await
+        let id = self.current_room_id()?;
+        let room = self.client.get_room(&id).context("selected room is unavailable")?;
+        anyhow::ensure!(room.state() == matrix_sdk::RoomState::Joined,
+            "current Matrix membership is not joined");
+        anyhow::ensure!(room.latest_encryption_state().await?.is_encrypted(),
+            "room encryption is not confirmed");
+        self.ensure_all_members_authorized(&id).await
+    }
+
+    pub(crate) async fn join_mobile_room(&self, id: &str) -> Result<()> {
+        let parsed = matrix_sdk::ruma::RoomOrAliasId::parse(id).context("invalid Matrix room ID or alias")?;
+        let room = self.client.join_room_by_id_or_alias(&parsed, &[]).await
+            .context("could not join the Matrix room")?;
+        room.enable_encryption().await.context("could not enable end-to-end encryption")?;
+        *self.room_id.write().map_err(|_| anyhow::anyhow!("room state lock poisoned"))? =
+            Some(room.room_id().to_owned());
+        Ok(())
     }
 
     pub fn user_id(&self) -> String {
