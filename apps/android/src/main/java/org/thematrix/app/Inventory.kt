@@ -3,10 +3,17 @@ package org.thematrix.app
 import org.thematrix.engine.LocalPhase
 
 sealed interface Inspection {
-    data class Local(val after: String = "") : Inspection
+    data class Local(val after: String = "", val filter: TransferFilter = TransferFilter.ALL) : Inspection
     data class Control(val page: Local, val item: LocalItem, val operation: LocalOperation) : Inspection
     data class Page(val offset: UInt = 0u, val refresh: Boolean = false) : Inspection
-    data class Detail(val id: String, val offset: UInt) : Inspection
+    data class Detail(
+        val id: String,
+        val offset: UInt,
+        val localPage: Local? = null,
+        val providerOffset: Int = 0
+    ) : Inspection {
+        fun back(): Inspection = localPage ?: Page(offset)
+    }
     data class Blocks(val offset: UInt = 0u) : Inspection
     data class SetBlocked(val peer: String, val blocked: Boolean) : Inspection
     data class Action(
@@ -19,12 +26,27 @@ sealed interface Inspection {
 
 enum class Operation { DISCOVER, DOWNLOAD, CANCEL, STOP_SEEDING }
 
-fun Inspection.Action.validate(currentDigest: String, providers: List<String>) {
-    require(digest == currentDigest)
-    if (operation == Operation.DOWNLOAD) require(provider != null && provider in providers)
-}
+fun Inspection.Action.matchesOffer(currentDigest: String, providers: List<String>) =
+    digest == currentDigest && (operation != Operation.DOWNLOAD || (provider != null && provider in providers))
 
-data class Provider(val id: String, val route: String, val blocked: Boolean)
+data class Provider(val id: String, val route: String, val blocked: Boolean, val discovered: Boolean = false)
+
+const val PROVIDER_PAGE_SIZE = 8
+
+fun Inspection.Detail.forProviderCount(count: Int): Inspection.Detail =
+    if (providerOffset in 0 until count) this else copy(providerOffset = 0)
+
+enum class TransferFilter(val title: String) {
+    ALL("All"), ACTIVE("Active"), RETRY("Needs attention"), COMPLETE("Complete"), SEEDING("Seeding");
+
+    fun matches(row: LocalItem) = when (this) {
+        ALL -> true
+        ACTIVE -> row.active
+        RETRY -> row.failed && row.canDownload
+        COMPLETE -> row.phase == LocalPhase.COMPLETE
+        SEEDING -> row.seeding
+    }
+}
 
 enum class LocalOperation { CANCEL, STOP_SEEDING }
 
@@ -45,6 +67,12 @@ data class LocalItem(
         phase == LocalPhase.DISCOVERY_FAILED || phase == LocalPhase.UNAVAILABLE
     val fraction get() = if (phase == null || total == 0uL) null
         else (completed.toDouble() / total.toDouble()).toFloat().coerceIn(0f, 1f)
+
+    fun allows(operation: Operation) = when (operation) {
+        Operation.DOWNLOAD, Operation.DISCOVER -> canDownload
+        Operation.CANCEL -> active
+        Operation.STOP_SEEDING -> seeding
+    }
 
     fun allows(operation: LocalOperation) = when (operation) {
         LocalOperation.CANCEL -> active
@@ -76,7 +104,8 @@ sealed interface Inventory {
         val items: List<LocalItem>,
         val notice: String? = null
     ) : Inventory {
-        val next get() = if (items.size == 64) Inspection.Local(items.last().id) else null
+        val visible get() = items.filter(page.filter::matches)
+        val next get() = if (items.size == 64) page.copy(after = items.last().id) else null
     }
     data object Loading : Inventory
     data object Unavailable : Inventory
@@ -101,5 +130,18 @@ sealed interface Inventory {
         val providers: List<Provider>,
         val discovered: Int,
         val notice: String? = null
-    ) : Inventory
+    ) : Inventory {
+        val previousProviders get() = if (selection.providerOffset > 0)
+            selection.copy(providerOffset = (selection.providerOffset - PROVIDER_PAGE_SIZE).coerceAtLeast(0))
+            else null
+        val nextProviders get() = if (providers.isNotEmpty() && selection.providerOffset + providers.size < providerCount)
+            selection.copy(providerOffset = selection.providerOffset + providers.size) else null
+
+        fun allows(request: Inspection.Action): Boolean {
+            if (selection != request.selection || digest != request.digest) return false
+            if (!local.allows(request.operation)) return false
+            return request.operation != Operation.DOWNLOAD ||
+                providers.any { it.id == request.provider && !it.blocked }
+        }
+    }
 }

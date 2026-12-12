@@ -190,6 +190,10 @@ class SessionTest {
         session.inspect(page)
         testScheduler.advanceUntilIdle()
         val stop = Inspection.Control(page, seed, LocalOperation.STOP_SEEDING)
+        session.filterTransfers(TransferFilter.ACTIVE)
+        session.inspect(stop.copy(page = page.copy(filter = TransferFilter.ACTIVE)))
+        session.filterTransfers(TransferFilter.ALL)
+        assertEquals(local, session.inventory.value)
         session.inspect(stop.copy(page = Inspection.Local("older")))
         session.inspect(stop.copy(item = seed.copy(id = "withdrawn")))
         session.inspect(Inspection.Control(page, done, LocalOperation.CANCEL))
@@ -224,9 +228,51 @@ class SessionTest {
     @Test
     fun staleDigestAndWithdrawnProviderRejectDownload() {
         val action = Inspection.Action(Inspection.Detail("id", 0u), "digest", Operation.DOWNLOAD, "peer")
-        action.validate("digest", listOf("peer"))
-        org.junit.Assert.assertTrue(runCatching { action.validate("new", listOf("peer")) }.isFailure)
-        org.junit.Assert.assertTrue(runCatching { action.validate("digest", listOf("other")) }.isFailure)
+        assertEquals(true, action.matchesOffer("digest", listOf("peer")))
+        assertEquals(false, action.matchesOffer("new", listOf("peer")))
+        assertEquals(false, action.matchesOffer("digest", listOf("other")))
+        assertEquals(false, action.copy(provider = null).matchesOffer("digest", listOf("peer")))
+    }
+
+    @Test
+    fun localFiltersKeepOriginalCursorAndDoNotInferCompletion() {
+        val running = LocalItem("00", LocalPhase.TRANSFERRING, 8uL, 8uL, false)
+        val done = running.copy(id = "01", phase = LocalPhase.COMPLETE, seeding = true)
+        val cancelled = running.copy(id = "02", phase = LocalPhase.CANCELLED)
+        val seeds = List(61) { LocalItem("seed-$it", null, 0uL, 0uL, true) }
+        val rows = listOf(running, done, cancelled) + seeds
+        val page = Inspection.Local("0", TransferFilter.RETRY)
+        val local = Inventory.Local(page, rows)
+        assertEquals(listOf(cancelled), local.visible)
+        assertEquals(page.copy(after = "seed-60"), local.next)
+        assertEquals(listOf(running), rows.filter(TransferFilter.ACTIVE::matches))
+        assertEquals(listOf(done), rows.filter(TransferFilter.COMPLETE::matches))
+        assertEquals(62, rows.count(TransferFilter.SEEDING::matches))
+        assertEquals(page, Inspection.Detail(cancelled.id, 0u, page).back())
+        assertEquals(Inspection.Page(64u), Inspection.Detail(cancelled.id, 64u).back())
+    }
+
+    @Test
+    fun providerPagesRejectHiddenBlockedAndStaleChoices() {
+        val selected = Inspection.Detail("id", 0u, Inspection.Local("cursor", TransferFilter.RETRY))
+        val item = LocalItem("id", LocalPhase.FAILED, 3uL, 8uL, false)
+        val peers = List(8) { Provider("p$it", "Direct", it == 0, true) }
+        val first = Inventory.Detail(selected, 8uL, 9, item, "digest", peers, 8)
+        val action = Inspection.Action(selected, "digest", Operation.DOWNLOAD, "p1")
+        assertEquals(true, first.allows(action))
+        assertEquals(false, first.allows(action.copy(provider = "p0")))
+        assertEquals(false, first.allows(action.copy(provider = "p8")))
+        assertEquals(false, first.copy(local = item.copy(seeding = true)).allows(action))
+        val next = checkNotNull(first.nextProviders)
+        assertEquals(8, next.providerOffset)
+        val last = first.copy(selection = next, providers = listOf(Provider("p8", "Via relay", false)))
+        assertEquals(null, last.nextProviders)
+        assertEquals(selected, last.previousProviders)
+        assertEquals(false, last.allows(action))
+        assertEquals(true, last.allows(action.copy(selection = next, provider = "p8")))
+        assertEquals(selected, next.forProviderCount(8))
+        assertEquals(selected, next.forProviderCount(0))
+        assertEquals(next, next.forProviderCount(9))
     }
 
     @Test
