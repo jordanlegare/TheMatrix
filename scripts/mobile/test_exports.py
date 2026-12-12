@@ -1,6 +1,7 @@
 """Host-only contract checks. No mobile toolchain needed."""
 
 from pathlib import Path
+import re
 import runpy
 import unittest
 
@@ -21,6 +22,30 @@ HEADER = "\n".join(f"void {name}(void);" for name in NAMES)
 
 
 class ExportsTest(unittest.TestCase):
+    def test_native_smoke_call_sites(self):
+        # Source guard only. The emulator/simulator runs remain local gates.
+        sdk = Path(__file__).resolve().parents[2] / "sdk"
+        for path in (sdk / "android/src/androidTest/java/org/thematrix/sdk/EngineSmokeTest.kt",
+                     sdk / "ios/Tests/EngineSmokeTests/EngineSmokeTests.swift"):
+            source = re.sub(r"//.*", "", path.read_text())
+            for symbol in NAMES:
+                match = re.fullmatch(
+                    r"uniffi_thematrix_ffi_fn_(func|method_engine|method_network|constructor_engine)_(.+)",
+                    symbol,
+                )
+                if not match:
+                    continue
+                kind, name = match.groups()
+                words = name.split("_")
+                call = words[0] + "".join(word.title() for word in words[1:])
+                if kind == "constructor_engine":
+                    self.assertEqual(name, "new")
+                    call = "Engine"
+                elif kind.startswith("method_"):
+                    call = kind.removeprefix("method_") + "." + call
+                with self.subTest(path=path.name, symbol=symbol):
+                    self.assertRegex(source, r"\b" + re.escape(call) + r"\s*\(")
+
     def test_both_object_formats(self):
         for prefix in ("", "_"):
             symbols = "\n".join(f"00000 T {prefix}{name}" for name in NAMES)
@@ -30,6 +55,10 @@ class ExportsTest(unittest.TestCase):
         symbols = "\n".join(f"00000 T {name}" for name in NAMES[:-1])
         with self.assertRaisesRegex(ValueError, "missing SDK exports"):
             verify(HEADER, symbols + f"\n     U {NAMES[-1]}")
+
+    def test_unreviewed_call(self):
+        with self.assertRaisesRegex(ValueError, "unreviewed SDK calls"):
+            verify(HEADER + "\nvoid uniffi_thematrix_ffi_fn_method_network_new_action(void);", "")
 
     def test_stale_binding(self):
         with self.assertRaisesRegex(ValueError, "missing SDK declarations"):

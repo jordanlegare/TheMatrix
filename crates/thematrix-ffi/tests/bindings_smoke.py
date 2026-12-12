@@ -1,6 +1,9 @@
 """Exercise generated bindings against the real Rust worker on the build host."""
 
 import asyncio
+from contextlib import ExitStack
+import re
+from unittest.mock import patch
 from pathlib import Path
 import socket
 import subprocess
@@ -66,6 +69,8 @@ async def smoke(root):
         first = await engine.resume()
         network = await engine.network()
         assert network.snapshot().peer_id == first.peer_id
+        own = network.peer_state(first.peer_id)
+        assert not own.blocked and not own.connected and not own.relayed
         assert network.progress("absent") is None
         await network.refresh()
         assert network.transfer_ids(0) == []
@@ -129,4 +134,29 @@ if __name__ == "__main__":
             subprocess.run([sys.executable, scripts / "test_exports.py"], check=True)
             subprocess.run([sys.executable, scripts / "check-exports.py",
                             bindings / "TheMatrixEngineFFI.h", symbols], check=True)
-        asyncio.run(asyncio.wait_for(smoke(Path(root)), timeout=90))
+        bindings = Path(thematrix_ffi.__file__).resolve().parent
+        header = (bindings / "TheMatrixEngineFFI.h").read_text()
+        expected = set(re.findall(
+            r"\b(uniffi_thematrix_ffi_fn_(?:func|constructor|method)_\w+)\s*\(", header
+        ))
+        assert expected and not any("_func_stress_" in name for name in expected)
+        runner = (Path(__file__).resolve().parents[1] / "src/stress_core.rs").read_text()
+        missing = expected - set(re.findall(r"\buniffi_thematrix_ffi_fn_\w+", runner))
+        assert not missing, f"stress-core missing SDK references: {sorted(missing)}"
+
+        # Count only actual ABI invocations. Never retain arguments or results.
+        called = set()
+
+        def trace(name, target):
+            def invoke(*args):
+                called.add(name)
+                return target(*args)
+            return invoke
+
+        with ExitStack() as stack:
+            lib = thematrix_ffi._UniffiLib
+            for name in expected:
+                stack.enter_context(patch.object(lib, name, trace(name, getattr(lib, name))))
+            asyncio.run(asyncio.wait_for(smoke(Path(root)), timeout=90))
+        assert expected == called, f"untested SDK calls: {sorted(expected - called)}"
+        print(f"Invoked all {len(called)} production UniFFI SDK calls")

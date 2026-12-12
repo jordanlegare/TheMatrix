@@ -113,3 +113,9 @@ Cancelling a Kotlin coroutine or Swift task can leave a submitted operation in f
 ## Verification
 
 See the [Android smoke test](../sdk/android/src/androidTest/java/org/thematrix/sdk/EngineSmokeTest.kt), [iOS smoke test](../sdk/ios/Tests/EngineSmokeTests/EngineSmokeTests.swift) and [generated host binding tests](../crates/thematrix-ffi/tests/bindings_smoke.py). The [stress-core guide](large-swarm-stress.md#stress-core-through-uniffi) covers host checks and overnight TCP and QUIC runs. Synthetic rooms and forced relay controls are developer-only. Track native validation separately in the [migration tracker](mobile-migration.md).
+
+### Production call coverage
+
+The current SDK has 22 public calls across two version queries, the Engine constructor, six Engine methods and thirteen Network methods. The host smoke test intercepts calls to the generated Python binding's real native library and checks invocation against the generated C header. It records symbol names only. New calls require a contract update in `scripts/mobile/check-exports.py`, native smoke call sites in both languages, a host invocation and a reference in `stress_core.rs`. Run `python3 scripts/mobile/test_exports.py` for the source and symbol tests. Only the local Android and iOS validation commands compile and exercise the mobile clients.
+
+The empty-profile tests check typed rejection of unknown transfers and self-blocks. The stress runner additionally checks an Engine-owned Network before and after suspension, and uses its developer-only fixtures for real authorized transfers. Calling every entry point does not exercise every outcome. Matrix login, device verification, room administration, chat, outbound file import and relay settings still lack production SDK operations. Keep synthetic membership and workload controls out of mobile builds.

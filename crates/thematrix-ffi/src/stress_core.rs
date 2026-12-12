@@ -50,7 +50,7 @@ extern "C" fn wake(token: u64, state: RustFuturePoll) {
 }
 
 // Safety: call sites pair each generated method with its exact UniFFI
-// return family (RustBuffer or void). Each future is freed exactly once.
+// return family (RustBuffer, u64 object handle or void). Each future is freed exactly once.
 unsafe fn complete<T>(
     name: &str,
     handle: Handle,
@@ -93,6 +93,22 @@ impl Engine {
     fn status(&self) -> Result<EngineStatus> {
         let handle = self.reference()?;
         decode(checked("status", |s| sdk::uniffi_thematrix_ffi_fn_method_engine_status(handle, s))?)
+    }
+
+    fn network(&self) -> Result<Network> {
+        let future = sdk::uniffi_thematrix_ffi_fn_method_engine_network(self.reference()?);
+        // UniFFI 0.33 lowers an async object result to the u64 future family.
+        // Successful completion transfers one owned Network reference to Drop.
+        unsafe {
+            let raw = complete(
+                "engine.network",
+                future,
+                sdk::ffi_thematrix_ffi_rust_future_poll_u64,
+                sdk::ffi_thematrix_ffi_rust_future_complete_u64,
+                sdk::ffi_thematrix_ffi_rust_future_free_u64,
+            )?;
+            Handle::from_raw(raw).map(Network).ok_or_else(|| "missing SDK network handle".into())
+        }
     }
 
     fn record<T: Lift<UniFfiTag, FfiType = RustBuffer>>(&self, name: &str, future: Handle) -> Result<T> {
@@ -157,7 +173,17 @@ fn checkpoint() -> Result<()> {
         {
             return Err("SDK identity, role or lifecycle mismatch".to_owned());
         }
+        let network = engine.network()?;
+        let state = network.snapshot()?;
+        if state.peer_id != snapshot.peer_id || state.relay_server != snapshot.relay_server_enabled {
+            return Err("Engine.network returned a different identity or relay role".into());
+        }
         engine.command("suspend", sdk::uniffi_thematrix_ffi_fn_method_engine_suspend)?;
+        match network.snapshot() {
+            Err(e) if e == "network.snapshot: SDK Stopped" => {}
+            Err(e) => return Err(e),
+            Ok(_) => return Err("Engine.network remained live after suspend".into()),
+        }
         if engine.status()?.phase != EnginePhase::Suspended {
             return Err("SDK did not suspend".to_owned());
         }
