@@ -42,9 +42,9 @@ build_app() {
                 shift ;;
             -h|--help)
                 echo 'Usage: bash scripts/mobile/build-android.sh [--update] [--avd NAME] [--build-only]'
-                echo 'Build, export and launch a debug APK on a disposable x86_64 emulator.'
+                echo 'Build and export a signed device release APK, then build and launch a debug APK on a disposable x86_64 emulator.'
                 echo 'Use --update to fast-forward a clean main checkout before building.'
-                echo 'Use --build-only to export the APK without starting or contacting an emulator.'
+                echo 'Use --build-only to export both APKs without starting or contacting an emulator.'
                 echo 'For full SDK and app tests, run scripts/mobile/validate-android-app.sh separately.'
                 return ;;
             *) fail "Unknown argument: $1. See --help." ;;
@@ -73,8 +73,8 @@ build_app() {
     if [[ -n ${JAVA_HOME:-} ]]; then export PATH="$JAVA_HOME/bin:$PATH"; fi
     export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
     detect_gradle
-    echo '[2/3] Building Rust SDK and assembling the Android debug APK'
-    bash scripts/mobile/validate-android-app.sh --build-only --export-apk
+    echo '[2/3] Building Rust SDK, signed device release APK, then emulator debug APK'
+    bash scripts/mobile/validate-android-app.sh --build-only --export-apk --device-apk
     if (( build_only )); then
         echo 'APK build and export complete; emulator installation skipped.'
         return

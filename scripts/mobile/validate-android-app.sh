@@ -3,17 +3,45 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 build_only=0
 export_apk=0
+device_apk=0
 for arg in "$@"; do
     case "$arg" in
         --build-only) build_only=1 ;;
         --export-apk) export_apk=1 ;;
+        --device-apk) device_apk=1 ;;
         *) echo "Unknown argument: $arg" >&2; exit 2 ;;
     esac
 done
+if (( device_apk && !export_apk )); then
+    echo '--device-apk requires --export-apk' >&2; exit 2
+fi
 if (( build_only )); then
     bash scripts/mobile/validate-local.sh android --build-only
 else
     bash scripts/mobile/validate-local.sh android
+fi
+verify_native_apk() {
+    local entries abi lib
+    entries=$(unzip -Z1 "$1")
+    for abi in arm64-v8a x86_64; do
+        for lib in libthematrix_ffi.so libjnidispatch.so; do
+            grep -Fx "lib/$abi/$lib" <<< "$entries"
+        done
+        # A stale incremental package can have the correct filenames but old binaries.
+        if ! unzip -p "$1" "lib/$abi/libthematrix_ffi.so" |
+            cmp - "target/mobile/jniLibs/$abi/libthematrix_ffi.so"; then
+            echo "APK does not contain the verified $abi Rust library. Export cancelled." >&2
+            exit 1
+        fi
+    done
+}
+if (( device_apk )); then
+    (cd apps/android && gradle :assembleRelease --stacktrace --console=plain)
+    release_apks=(apps/android/build/outputs/apk/release/*-unsigned.apk)
+    [[ ${#release_apks[@]} == 1 && -s ${release_apks[0]} ]] ||
+        { echo 'Expected exactly one unsigned release APK.' >&2; exit 1; }
+    verify_native_apk "${release_apks[0]}"
+    bash scripts/mobile/sign-android-release.sh "${release_apks[0]}"
 fi
 (
     cd apps/android
@@ -57,18 +85,7 @@ fi
 apks=(apps/android/build/outputs/apk/debug/*.apk)
 [[ ${#apks[@]} == 1 && -s ${apks[0]} ]] || { echo "Expected exactly one debug APK." >&2; exit 1; }
 apk=${apks[0]}
-entries=$(unzip -Z1 "$apk")
-for abi in arm64-v8a x86_64; do
-    for lib in libthematrix_ffi.so libjnidispatch.so; do
-        grep -Fx "lib/$abi/$lib" <<< "$entries"
-    done
-    # A stale incremental package can have the correct filenames but old binaries.
-    if ! unzip -p "$apk" "lib/$abi/libthematrix_ffi.so" |
-        cmp - "target/mobile/jniLibs/$abi/libthematrix_ffi.so"; then
-        echo "APK does not contain the verified $abi Rust library. Export cancelled." >&2
-        exit 1
-    fi
-done
+verify_native_apk "$apk"
 sha256sum "$apk"
 if (( export_apk )); then
     dest="$HOME/Downloads/TheMatrix/APK"

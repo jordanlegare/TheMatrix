@@ -279,3 +279,7 @@ Following #179, Android opens the room timeline with a bottom composer, task pag
 ### M5 — Android system navigation (partial)
 
 Replaces fixed parent Back navigation with bounded, saved route history and delegates root Back to Android. Native Home/Recents remain system-owned; configuration recreation no longer stops the application-owned session, and native engine exit observers use the IO dispatcher. Existing true-background shutdown and protected session storage remain unchanged. Added local Compose/UI Automator system-button regressions and [device checks](mobile-sdk-local.md#android-system-navigation-checks). Native compilation and emulator/physical-device evidence remain open; M5 is not complete.
+
+### M5 — Signed physical-device APK build (partial)
+
+The local Android launcher assembles and verifies a non-debuggable signed release APK before assembling the emulator debug APK. Local signing credentials remain outside the repository, are reused across builds, and are checked against the previous release certificate. Added offline launcher regression cases and a documented sideload workflow. Actual APK signing, native compilation, emulator or physical-device installation remain unverified; M5 remains open.

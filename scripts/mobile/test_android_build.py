@@ -14,7 +14,7 @@ class AndroidBuild(unittest.TestCase):
         self.root = Path(temp.name)
         self.mobile = self.root / "scripts/mobile"
         self.mobile.mkdir(parents=True)
-        for script in ("build-android.sh", "validate-android-app.sh"):
+        for script in ("build-android.sh", "validate-android-app.sh", "sign-android-release.sh"):
             shutil.copy(Path(__file__).with_name(script), self.mobile)
         (self.mobile.parent / "prerequisite-install.sh").write_text('[[ $1 == --check-build ]]\n')
         (self.mobile / "validate-local.sh").write_text(
@@ -45,6 +45,9 @@ if [[ $1 == --version ]]; then echo Gradle 8.10.2; exit 0; fi
 echo "$PWD $*" >> "$HOME/log"
 [[ $PWD == "$HOME/apps/android" && $MODE != failed ]] || exit 1
 case "$*" in
+    ":assembleRelease --stacktrace --console=plain")
+        [[ $MODE != release-failed ]] || exit 1
+        cp "$HOME/fixture.apk" "$RELEASE_APK" ;;
     ":assembleDebug --stacktrace --console=plain")
         if [[ $MODE == package-* ]]; then
             echo "> Task :packageDebug FAILED" >&2
@@ -79,6 +82,40 @@ sleep 6
         (tools / "gradle").rename(self.gradle_bin)
         self.gradle_link = tools / "gradle"
         self.gradle_link.symlink_to(self.gradle_bin)
+        signing = self.root / "sdk/build-tools/35.0.0"
+        signing.mkdir(parents=True)
+        for directory, name, script in (
+            (tools, "keytool", r'''
+echo keytool >> "$HOME/sign-log"
+while (($#)); do
+    if [[ $1 == -keystore ]]; then shift; printf key > "$1"; fi
+    shift
+done
+'''),
+            (signing, "zipalign", r'''
+if [[ $1 == -c ]]; then exit 0; fi
+cp "${@: -2:1}" "${@: -1}"
+'''),
+            (signing, "apksigner", r'''
+case "$1" in
+    sign)
+        [[ $MODE != signing-failed ]] || exit 1
+        while (($#)); do
+            if [[ $1 == --out ]]; then shift; output=$1; fi
+            if [[ $# == 1 ]]; then cp "$1" "$output"; fi
+            shift
+        done ;;
+    verify) echo 'Signer #1 certificate SHA-256 digest: fixture' ;;
+    *) exit 1 ;;
+esac
+'''),
+        ):
+            tool = directory / name
+            tool.write_text("#!/bin/bash\n" + script + "\n")
+            tool.chmod(0o755)
+        self.release_apk = self.root / "apps/android/build/outputs/apk/release/test-unsigned.apk"
+        self.release_apk.parent.mkdir(parents=True)
+        self.release_output = self.root / "Downloads/TheMatrix/TheMatrix-release.apk"
         self.apk = self.root / "apps/android/build/outputs/apk/debug/test app.apk"
         self.apk.parent.mkdir(parents=True)
         self.fixture = self.root / "fixture.apk"
@@ -95,7 +132,7 @@ sleep 6
         result = subprocess.run(
             ["bash", str(self.mobile / "build-android.sh"), *args], cwd=self.root.parent,
             env=dict(HOME=str(self.root), PATH="/usr/bin:/bin", MODE=mode, APK=str(self.apk),
-                     AVD=avd, TMPDIR=str(self.root)),
+                     AVD=avd, TMPDIR=str(self.root), RELEASE_APK=str(self.release_apk)),
             capture_output=True, text=True, timeout=12)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result
@@ -115,7 +152,9 @@ sleep 6
         log = (self.root / "log").read_text()
         self.assertIn(f"{self.root}/apps/android :assembleDebug --stacktrace --console=plain", log)
         self.assertNotIn(":connectedDebugAndroidTest", log)
+        self.assertLess(log.index(":assembleRelease"), log.index(":assembleDebug"))
         self.assertLess(log.index(":assembleDebug"), log.index("install -r"))
+        self.assertEqual(self.fixture.read_bytes(), self.release_output.read_bytes())
         self.assertIn("install -r", log)
         self.assertIn("am start -W -n org.thematrix.app/.MainActivity", log)
 
@@ -133,7 +172,8 @@ sleep 6
         self.launch("phone", ("--build-only",))
         self.assertEqual(self.fixture.read_bytes(), self.output.read_bytes())
         self.assertEqual((self.root / "log").read_text().splitlines(),
-                         [f"{self.root}/apps/android :assembleDebug --stacktrace --console=plain"])
+                         [f"{self.root}/apps/android :assembleRelease --stacktrace --console=plain",
+                          f"{self.root}/apps/android :assembleDebug --stacktrace --console=plain"])
 
     def test_gradle_home_resolves_path_symlink(self):
         self.launch(args=("--build-only",))
@@ -172,8 +212,8 @@ sleep 6
         self.launch("package-recover", ("--build-only",))
         self.assertEqual(self.output.read_bytes(), self.fixture.read_bytes())
         calls = (self.root / "log").read_text().splitlines()
-        self.assertEqual(len(calls), 2)
-        self.assertTrue(calls[1].endswith("--rerun-tasks --no-build-cache"))
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(calls[2].endswith("--rerun-tasks --no-build-cache"))
         logs = list((self.root / "target/mobile").glob("assemble-debug.*.log"))
         self.assertEqual(len(logs), 1)
         self.assertIn(":packageDebug FAILED", logs[0].read_text())
@@ -211,9 +251,37 @@ sleep 6
             with self.subTest(mode=mode):
                 self.launch(mode, success=False)
                 log = self.root / "log"
-                self.assertEqual(log.read_text().count(":assembleDebug"), 1)
+                self.assertEqual(log.read_text().count(":assembleDebug"), 0 if mode == "failed" else 1)
                 log.unlink()
                 self.assertFalse(self.output.exists())
+
+    def test_release_signing_key_reused(self):
+        self.launch(args=("--build-only",))
+        key = self.root / ".config/thematrix/android-release-signing/release.p12"
+        before = key.read_bytes()
+        self.launch(args=("--build-only",))
+        self.assertEqual(key.read_bytes(), before)
+        self.assertEqual((self.root / "sign-log").read_text().splitlines(), ["keytool"])
+
+    def test_release_failure_never_starts_debug(self):
+        self.launch("release-failed", ("--build-only",), success=False)
+        self.assertNotIn(":assembleDebug", (self.root / "log").read_text())
+        self.assertFalse(self.release_output.exists())
+
+    def test_signing_failure_preserves_release_and_skips_debug(self):
+        self.launch(args=("--build-only",))
+        previous = self.release_output.read_bytes()
+        (self.root / "log").unlink()
+        self.launch("signing-failed", ("--build-only",), success=False)
+        self.assertEqual(self.release_output.read_bytes(), previous)
+        self.assertNotIn(":assembleDebug", (self.root / "log").read_text())
+
+    def test_missing_key_does_not_replace_existing_release(self):
+        self.launch(args=("--build-only",))
+        shutil.rmtree(self.root / ".config/thematrix/android-release-signing")
+        self.launch(args=("--build-only",), success=False)
+        self.assertTrue(self.release_output.exists())
+        self.assertEqual((self.root / "sign-log").read_text().splitlines(), ["keytool"])
 
     def test_preserve_previous_build_on_failure(self):
         self.output.parent.mkdir(parents=True)
