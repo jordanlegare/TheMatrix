@@ -309,7 +309,7 @@ impl MatrixController {
         // before mobile exposes rooms or authorizes a network worker.
         if mobile.is_some() {
             let who = client.whoami().await.context("validate Matrix access token")?;
-            anyhow::ensure!(client.user_id().is_some_and(|id| id == who.user_id.as_ref()),
+            anyhow::ensure!(client.user_id().is_some_and(|id| id.as_str() == who.user_id.as_str()),
                 "Matrix session account mismatch");
             client.sync_once(SyncSettings::default().timeout(std::time::Duration::ZERO))
                 .await.context("initial mobile Matrix synchronization")?;
