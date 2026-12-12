@@ -1,6 +1,58 @@
 //! A view of one running worker generation. No wire offers leave the core.
 use crate::{dht::DhtHandle, transfer::TransferPhase};
 
+use crate::transfer::{TransferDirection, TransferProgress};
+
+pub struct LocalTransfer {
+    pub transfer_id: String,
+    pub phase: Option<TransferPhase>,
+    pub completed: u64,
+    pub total: u64,
+    pub seeding: bool,
+}
+
+impl LocalTransfer {
+    fn from_state(id: &str, progress: Option<&TransferProgress>, seeding: bool) -> Self {
+        Self {
+            transfer_id: id.to_owned(),
+            phase: progress.map(|row| row.phase),
+            completed: progress.map_or(0, |row| row.completed_bytes),
+            total: progress.map_or(0, |row| row.total_bytes),
+            seeding,
+        }
+    }
+}
+
+// Merge only the smallest eligible IDs. Never clone provider records or expose
+// filenames, local paths, room IDs or keys. A seed alone is not a download receipt.
+pub(crate) fn local_page<'a>(
+    after: &str,
+    incoming: impl Iterator<Item = &'a TransferProgress>,
+    seeds: impl Iterator<Item = &'a str>,
+) -> Vec<LocalTransfer> {
+    let mut page = std::collections::BTreeMap::new();
+    let downloads = incoming
+        .filter(|row| row.direction == TransferDirection::Incoming)
+        .map(|row| (row.transfer_id.as_str(), Some(row)));
+    for (id, progress) in downloads.chain(seeds.map(|id| (id, None))) {
+        if id <= after || id.len() > 512 {
+            continue;
+        }
+        let entry = page.entry(id).or_insert((None, false));
+        if progress.is_some() {
+            entry.0 = progress;
+        } else {
+            entry.1 = true;
+        }
+        if page.len() > 64 {
+            page.pop_last();
+        }
+    }
+    page.into_iter()
+        .map(|(id, (progress, seeding))| LocalTransfer::from_state(id, progress, seeding))
+        .collect()
+}
+
 pub struct NetworkSession(pub(crate) DhtHandle);
 
 pub struct NetworkState {
@@ -108,7 +160,26 @@ impl NetworkSession {
     }
 
     pub fn seeding(&self, id: &str) -> Result<bool, NetworkFailure> {
-        Ok(self.running()?.seeded_files().iter().any(|seed| seed.transfer_id == id))
+        Ok(self.running()?.is_seeding(id))
+    }
+
+    pub fn local_transfers(&self, after: &str) -> Result<Vec<LocalTransfer>, NetworkFailure> {
+        let worker = self.running()?;
+        if after.len() > 512 {
+            return Err(NetworkFailure::Rejected);
+        }
+        Ok(worker.local_transfer_page(after))
+    }
+
+    pub fn local_transfer(&self, id: &str) -> Result<Option<LocalTransfer>, NetworkFailure> {
+        let worker = self.running()?;
+        if id.is_empty() || id.len() > 512 {
+            return Err(NetworkFailure::Rejected);
+        }
+        let progress = worker.download_progress(id);
+        let seeding = worker.is_seeding(id);
+        Ok((progress.is_some() || seeding)
+            .then(|| LocalTransfer::from_state(id, progress.as_ref(), seeding)))
     }
 
     pub async fn cancel(&self, id: String) -> Result<bool, NetworkFailure> {
@@ -158,5 +229,43 @@ impl NetworkSession {
             return Err(NetworkFailure::Rejected);
         }
         worker.set_peer_blocked(id, blocked).await.map_err(|_| NetworkFailure::Rejected)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_transfer_pages_preserve_receipts_without_remote_offers() {
+        let mut incoming = TransferProgress {
+            transfer_id: "045".into(),
+            origin_room_id: None,
+            filename: "private".into(),
+            direction: TransferDirection::Incoming,
+            phase: TransferPhase::Transferring,
+            completed_bytes: 7,
+            total_bytes: 7,
+            provider_count: None,
+            sha256: None,
+        };
+        let mut outgoing = incoming.clone();
+        outgoing.transfer_id = "000-outgoing".into();
+        outgoing.direction = TransferDirection::Outgoing;
+        outgoing.phase = TransferPhase::Complete;
+        let seeds: Vec<_> = (0..70).rev().map(|i| format!("{i:03}")).collect();
+        let first = local_page("", [&incoming, &outgoing].into_iter(), seeds.iter().map(String::as_str));
+        assert_eq!(first.len(), 64);
+        assert_eq!(first[1].transfer_id, "001");
+        assert_eq!(first[1].phase, None);
+        assert_eq!(first[45].phase, Some(TransferPhase::Transferring));
+        assert!(first[45].seeding);
+        let second = local_page(&first[63].transfer_id, [&incoming].into_iter(), seeds.iter().map(String::as_str));
+        assert_eq!(second.len(), 6);
+        assert_eq!(second[0].transfer_id, "064");
+        incoming.phase = TransferPhase::Cancelled;
+        let retained = local_page("", [&incoming].into_iter(), std::iter::empty());
+        assert!(!retained[0].seeding);
+        assert_eq!(retained[0].phase, Some(TransferPhase::Cancelled));
     }
 }

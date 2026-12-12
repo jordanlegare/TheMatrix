@@ -437,10 +437,49 @@ fn queue(plan: &api::Workload) -> Result<()> {
     Ok(())
 }
 
+fn verify_local(network: &Network, id: &str, receipt: Option<u64>) -> Result<()> {
+    let h = network.reference()?;
+    let row: Option<net::LocalTransfer> = decode(checked("network.local_transfer", |s| {
+        net::uniffi_thematrix_ffi_fn_method_network_local_transfer(h, input(id), s)
+    })?)?;
+    let row = row.ok_or("missing local SDK row")?;
+    if let Some(bytes) = receipt {
+        if row.phase != Some(net::LocalPhase::Complete) || row.completed != bytes || row.total != bytes {
+            return Err("local transfer disagrees with completed download".into());
+        }
+    } else if !row.seeding {
+        return Err("local transfer omitted source seeding state".into());
+    }
+    let mut after = String::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        let h = network.reference()?;
+        let page: Vec<net::LocalTransfer> = decode(checked("network.local_transfers", |s| {
+            net::uniffi_thematrix_ffi_fn_method_network_local_transfers(h, input(&after), s)
+        })?)?;
+        if page.len() > 64 || page.windows(2).any(|w| w[0].transfer_id >= w[1].transfer_id)
+            || page.first().is_some_and(|first| first.transfer_id <= after)
+        {
+            return Err("invalid local transfer page".into());
+        }
+        if page.iter().any(|item| item.transfer_id == id && item.phase == row.phase
+            && item.completed == row.completed && item.total == row.total
+            && (receipt.is_some() || item.seeding)) {
+            return Ok(());
+        }
+        if page.len() < 64 { break; }
+        after = page[63].transfer_id.clone();
+    }
+    Err("local transfer missing from SDK pages".into())
+}
+
 fn verify_progress(plan: &api::Workload) -> Result<()> {
+    at(0, "local_seed", || verify_local(&Network::open(0)?, &plan.transfer_id, None))?;
     for index in 1..=plan.consumers {
         at(index, "progress", || {
-            let p = Network::open(index)?.progress(&plan.transfer_id)?.ok_or("missing SDK receipt")?;
+            let network = Network::open(index)?;
+            verify_local(&network, &plan.transfer_id, Some(plan.bytes))?;
+            let p = network.progress(&plan.transfer_id)?.ok_or("missing SDK receipt")?;
             if !p.complete || p.failed || p.completed != plan.bytes || p.total != plan.bytes {
                 return Err(format!("verified file disagrees with SDK receipt {}/{} complete={} failed={}",
                     p.completed, p.total, p.complete, p.failed));

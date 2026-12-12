@@ -60,6 +60,46 @@ pub struct PeerState {
     pub relayed: bool,
 }
 
+#[derive(Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum LocalPhase {
+    Preparing, Discovering, DiscoveryFailed, Transferring, Available, Unavailable,
+    FallbackPending, Offered, Complete, Failed, Cancelled,
+}
+
+#[derive(uniffi::Record)]
+pub struct LocalTransfer {
+    pub transfer_id: String,
+    pub phase: Option<LocalPhase>,
+    pub completed: u64,
+    pub total: u64,
+    pub seeding: bool,
+}
+
+impl From<thematrix::LocalTransfer> for LocalTransfer {
+    fn from(row: thematrix::LocalTransfer) -> Self {
+        use thematrix::TransferPhase as Phase;
+        Self {
+            transfer_id: row.transfer_id,
+            phase: row.phase.map(|phase| match phase {
+                Phase::Preparing => LocalPhase::Preparing,
+                Phase::Discovering => LocalPhase::Discovering,
+                Phase::DiscoveryFailed => LocalPhase::DiscoveryFailed,
+                Phase::Transferring => LocalPhase::Transferring,
+                Phase::Available => LocalPhase::Available,
+                Phase::Unavailable => LocalPhase::Unavailable,
+                Phase::FallbackPending => LocalPhase::FallbackPending,
+                Phase::Offered => LocalPhase::Offered,
+                Phase::Complete => LocalPhase::Complete,
+                Phase::Failed => LocalPhase::Failed,
+                Phase::Cancelled => LocalPhase::Cancelled,
+            }),
+            completed: row.completed,
+            total: row.total,
+            seeding: row.seeding,
+        }
+    }
+}
+
 #[derive(uniffi::Object)]
 pub struct Network {
     pub(crate) session: NetworkSession,
@@ -124,6 +164,14 @@ impl Network {
     pub async fn stop_seeding(&self, transfer_id: String) -> Result<bool, NetworkError> {
         let _slot = self.commands.try_acquire().map_err(|_| NetworkError::Busy)?;
         Ok(self.session.stop_seeding(transfer_id).await?)
+    }
+
+    pub fn local_transfers(&self, after: String) -> Result<Vec<LocalTransfer>, NetworkError> {
+        Ok(self.session.local_transfers(&after)?.into_iter().map(Into::into).collect())
+    }
+
+    pub fn local_transfer(&self, transfer_id: String) -> Result<Option<LocalTransfer>, NetworkError> {
+        Ok(self.session.local_transfer(&transfer_id)?.map(Into::into))
     }
 
     pub fn progress(&self, transfer_id: String) -> Result<Option<Progress>, NetworkError> {

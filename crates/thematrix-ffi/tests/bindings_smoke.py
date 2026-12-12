@@ -79,6 +79,10 @@ async def smoke(root):
         assert network.blocked_peers(0) == []
         own = network.peer_state(first.peer_id)
         assert not own.blocked and not own.connected and not own.relayed
+        assert network.local_transfers("") == []
+        assert network.local_transfer("absent") is None
+        with raises(thematrix_ffi.NetworkError.Rejected):
+            network.local_transfers("x" * 513)
         assert network.progress("absent") is None
         await network.refresh()
         assert network.transfer_ids(0) == []
@@ -113,6 +117,10 @@ async def smoke(root):
         await engine.suspend()
         with raises(thematrix_ffi.NetworkError.Stopped):
             network.snapshot()
+        with raises(thematrix_ffi.NetworkError.Stopped):
+            network.local_transfers("")
+        with raises(thematrix_ffi.NetworkError.Stopped):
+            network.local_transfer("absent")
         assert (await change).revision > running.revision
         await engine.suspend()
         assert engine.status().phase == EnginePhase.SUSPENDED

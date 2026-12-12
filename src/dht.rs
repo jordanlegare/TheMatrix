@@ -2146,6 +2146,20 @@ impl DhtHandle {
         (self.connected_peer_ids.borrow().len(), self.room_seed_inventory.borrow().len())
     }
 
+    pub(crate) fn local_transfer_page(&self, after: &str) -> Vec<crate::LocalTransfer> {
+        let updates = self.transfer_updates.snapshot();
+        let seeds = self.seeded_files.borrow();
+        crate::network::local_page(
+            after,
+            updates.iter().map(|(_, row)| row),
+            seeds.keys().map(String::as_str),
+        )
+    }
+
+    pub(crate) fn is_seeding(&self, id: &str) -> bool {
+        self.seeded_files.borrow().contains_key(id)
+    }
+
     pub(crate) fn download_progress(&self, id: &str) -> Option<transfer::TransferProgress> {
         self.transfer_updates.incoming_for(id)
     }
