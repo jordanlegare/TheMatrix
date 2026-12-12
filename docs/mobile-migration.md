@@ -107,15 +107,22 @@ Each live handle owns one runtime with two async worker threads and up to four b
 
 Local Linux x86-64 evidence: Rust 1.100.1 built a UniFFI 0.33.0 scaffolding probe. `cargo check -p thematrix-ffi --lib` then passed against the actual headless engine. The headless build reported 58 warnings, including transfer and UI-facing functions unused in this feature set.
 
-### M3 target builds and SDK smoke tests
+### M3 target builds and SDK smoke tests — local developer acceptance
 
-The Engine bindings workflow cross-links Android arm64/x86-64 against NDK 28.2.13676358 (API 26) and iOS arm64 device/simulator against Xcode 16.4. It checks exported contract symbols and architectures, packages JNI libraries and Kotlin bindings into an AAR, and packages the Rust static libraries, headers, module map and generated Swift overlay as a local Swift package with an XCFramework. Android consumers require JNA 5.17.0 (Android AAR) and kotlinx-coroutines-android 1.10.1 on the runtime classpath. The Gradle build uses AGP 8.8.2 and Gradle 8.10.2.
+Per maintainer direction, Android and iOS cross-compilation, SDK packaging, native emulator/simulator tests and mobile artifact creation are local-only. GitHub Actions retains the host Rust and UniFFI regression tests; mobile toolchains and mobile artifacts are not installed, compiled or uploaded by CI. This policy also applies to future mobile milestones. See [local mobile SDK installation and validation](mobile-sdk-local.md) for prerequisites and commands.
 
-The Android instrumentation and Swift XCTest suites call the generated API on the emulator/simulator, start the actual offline engine, suspend and restore its peer identity, and await shutdown. Artifacts are uploaded from their smoke jobs only after the respective tests pass. Physical-device handoff and mixed-peer transfer evidence belong to M4. These are internal SDK packages; distribution and signing remain gated.
+| Gate | Current evidence / next action |
+| --- | --- |
+| Host Rust and UniFFI bindings | Existing CI evidence below; verify new host-only PR checks. |
+| Android arm64/x86-64, NDK 28.2.13676358/API 26, Gradle 8.10.2 | Run `bash scripts/mobile/validate-local.sh android` on a Linux x86-64 developer machine with Android SDK 35 and an emulator. Local results pending. |
+| Android AAR architecture, API symbols and instrumentation | Mandatory in the local script; artifact copied to a validated output directory only after tests pass. Local results pending. |
+| iOS arm64 device and simulator, Xcode 16.4 | Run `bash scripts/mobile/validate-local.sh ios` on an Apple-silicon Mac with a selected iOS simulator. Local results pending. |
+| iOS XCFramework architecture, API symbols and XCTest | Mandatory in the local script; archive created only after tests pass. Local results pending. |
 
+The Android and iOS tests exercise the generated API against the actual offline engine, including suspension, persisted peer identity restoration and shutdown. No tests or architecture checks are waived. M3 remains in progress until both local native smoke tests have evidence; a green host CI run is not mobile acceptance. Physical-device handoff and mixed-peer transfer evidence belong to M4; native applications and distribution remain later milestones.
 
 #### PR #153 CI evidence and corrections
 
 [Engine bindings run 48875727534](https://github.com/jordanlegare/TheMatrix/actions/runs/48875727534) on `068f6cf`: host bindings and both iOS Rust target builds passed. Both Android target jobs failed before Cargo with `sdkmanager: command not found` (exit 127); Android smoke was skipped. iOS packaging failed with `lipo: unknown architecture specification flag` because the archive path followed the architecture list; simulator tests were skipped. Rust CI passed separately in [run 48875727538](https://github.com/jordanlegare/TheMatrix/actions/runs/48875727538).
 
-Follow-ups `f173a6b` and `bb99926` explicitly provision Java and Android SDK tooling in both Android jobs, retain the pinned NDK, install API 35 build prerequisites, and correct the iOS archive verification invocation. All architecture, exported symbol, native lifecycle and artifact checks remain mandatory. The corrected PR head still requires successful Android cross-builds, Android emulator execution, iOS packaging and simulator execution; M3 remains in progress. No new native smoke result is claimed until the follow-up CI completes.
+Follow-ups `f173a6b` and `bb99926` attempted Android SDK provisioning and corrected iOS archive verification. [Subsequent Engine bindings run](https://github.com/jordanlegare/TheMatrix/actions/runs/48881136149) remained red; [Rust CI](https://github.com/jordanlegare/TheMatrix/actions/runs/48881136162) passed. The maintainer subsequently moved all native mobile validation to local machines, not a waiver of native acceptance. Record the exact local commit, tool versions, commands, outputs and artifact checksums before closing M3.
