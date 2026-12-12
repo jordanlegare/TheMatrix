@@ -71,9 +71,6 @@ async def smoke(root):
             await engine.matrix_command(thematrix_ffi.MatrixAction.SNAPSHOT())
         with raises(EngineError.MatrixRejected):
             await engine.matrix_command(thematrix_ffi.MatrixAction.CREATE_ROOM())
-        with raises(EngineError.MatrixRejected):
-            await engine.matrix_command(thematrix_ffi.MatrixAction.CONNECT(
-                "https://matrix.example.invalid", "test", "not-a-real-password", False))
         await engine.configure_relay_only(True)
         first = await engine.resume()
         with raises(EngineError.Busy):
@@ -135,13 +132,6 @@ async def smoke(root):
             await engine.unlock_identity(b"")
         await engine.unlock_identity(profile_key)
         assert (data / "mobile-identity-v1.bin").is_file()
-        with raises(EngineError.MatrixRejected):
-            await engine.matrix_command(thematrix_ffi.MatrixAction.CONNECT(
-                "http://matrix.example.invalid", "test", "not-a-real-password", False))
-        with raises(EngineError.MatrixRejected):
-            await engine.matrix_command(thematrix_ffi.MatrixAction.CONNECT(
-                "https://matrix.example.invalid", "", "", True))
-        assert not (data / "mobile-matrix-session-v1.bin").exists()
         await engine.configure_relay_only(False)
         assert (await engine.resume()).peer_id == first.peer_id
     finally:
@@ -160,6 +150,27 @@ async def smoke(root):
         assert (await replacement.resume()).peer_id == first.peer_id
     finally:
         await replacement.shutdown()
+
+    rejected_data = root / "rejected-online"
+    rejected = Engine(str(rejected_data), str(root / "rejected-downloads"), port)
+    try:
+        with raises(EngineError.MatrixRejected):
+            await rejected.matrix_command(thematrix_ffi.MatrixAction.CONNECT(
+                "https://matrix.example.invalid", "test", "not-a-real-password", False))
+        await rejected.unlock_identity(profile_key)
+        with raises(EngineError.MatrixRejected):
+            await rejected.matrix_command(thematrix_ffi.MatrixAction.CONNECT(
+                "http://matrix.example.invalid", "test", "not-a-real-password", False))
+        with raises(EngineError.MatrixRejected):
+            await rejected.matrix_command(thematrix_ffi.MatrixAction.CONNECT(
+                "https://matrix.example.invalid", "", "", True))
+        assert not (rejected_data / "mobile-matrix-session-v1.bin").exists()
+        with raises(EngineError.StartFailed):
+            await rejected.resume()
+        with raises(EngineError.NotRunning):
+            await rejected.network()
+    finally:
+        await rejected.shutdown()
 
 
 if __name__ == "__main__":
