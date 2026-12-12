@@ -13,6 +13,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -209,12 +211,15 @@ internal fun RoutingPanel(session: Session, busy: Boolean, relayOnly: Boolean, a
         val next = !relayOnly
         session.matrixCommand(MatrixAction.RelayOnly(next)) { applied(next) }
     }, enabled = !busy) { Text(if (relayOnly) "Use direct first" else "Switch to relay only") }
-    OutlinedTextField(address, { address = it.take(2048) }, Modifier.fillMaxWidth(),
-        label = { Text("Bootstrap address ending in /p2p/peer-ID") }, singleLine = true)
-    OutlinedButton({
+    val canAdd = !busy && address.contains("/p2p/")
+    fun addPeer() {
+        if (!canAdd) return
         val submitted = address
         session.matrixCommand(MatrixAction.Bootstrap(submitted.trim())) { if (address == submitted) address = "" }
-    }, enabled = !busy && address.contains("/p2p/")) { Text("Add bootstrap peer") }
+    }
+    MatrixInput("Bootstrap address ending in /p2p/peer-ID", address, { address = it.take(2048) },
+        type = KeyboardType.Uri, action = ImeAction.Go, submit = ::addPeer)
+    OutlinedButton(::addPeer, enabled = canAdd) { Text("Add bootstrap peer") }
 }
 
 @Composable

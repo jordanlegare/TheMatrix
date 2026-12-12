@@ -207,3 +207,12 @@ Build and launch using `bash scripts/mobile/build-android.sh`. Use an existing M
 5. Exercise live relay-only and direct-first changes, a bad bootstrap address, block/unblock, cancellation, retry and stop seeding. Verify actual routes and that only upstream relay control can stay direct in relay-only mode.
 
 Android currently pages the first 256 known rooms and members in groups of 40. Manual room and user ID entry remains available. Torrent intake and relay serving remain desktop functions. Android exports a summary without identifiers and uses P2P without Matrix media fallback for outbound shares. Test **Keep P2P and disconnect Matrix** with active seeds. The peer suffix must remain stable, relay serving must remain off and chat must disappear. Change routing in offline mode and confirm the same worker remains active. Inspect **Save diagnostics without identifiers** for counts only.
+
+### Android keyboard checks
+
+Run `bash scripts/mobile/validate-android-app.sh` on the disposable API 35 emulator with a software keyboard enabled. With a physical keyboard attached, check **Show virtual keyboard** in Android’s physical keyboard settings. The app respects system input settings. The instrumentation suite checks actual IME visibility on API 30+, including dismissing and tapping the still-focused username field again.
+
+- Tap each field directly and check that the cursor stays visible above the keyboard in portrait and landscape. Use Next from homeserver to username to password. Go uses the same checks as Connect.
+- In the room picker, Go submits an eligible ID or alias. In Chat, Send submits a nonblank message within the byte limit. Check that a failed send retains the draft.
+- Search dismisses the keyboard while keeping the live member or file filter. Done on a Matrix user ID leaves invitation and authorization to the explicit controls.
+- Go on a bootstrap address invokes Add bootstrap peer only when enabled. Verify the same behavior in online and offline mode.
