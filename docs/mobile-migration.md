@@ -267,3 +267,7 @@ Following #176, the maintainer reported a generic startup failure. The Android M
 ### M5 — debug APK packaging recovery (partial)
 
 The maintainer reported `:packageDebug` failing after 117 declarations were verified. The follow-up stack trace confirmed `java.lang.OutOfMemoryError: Java heap space`. The app now skips redundant Gradle stripping of Cargo's release library, sets a 4 GiB Gradle heap limit with two workers, records stack traces and retries eligible packaging failures once without incremental state. Export compares both Rust binaries with the staged inputs. All 35 mobile script tests passed, including simulated heap exhaustion, persistent and recoverable failures and stale native payloads. [Real APK validation](mobile-sdk-local.md#diagnose-debug-apk-packaging) remains open on the Android workstation.
+
+### M5 — Android first profile publication (partial)
+
+The Android SDK now moves the synced encrypted profile into place without a hard link. A prior failed install can reuse its Keystore alias. Missing keys, missing or malformed profile files and storage failures have separate guidance. [Emulator verification](mobile-sdk-local.md#android-first-profile-retry) of the new alias-only retry regression, in-place upgrade and live sign-in remains open.

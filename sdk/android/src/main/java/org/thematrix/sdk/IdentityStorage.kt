@@ -20,6 +20,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.thematrix.engine.Engine
 
+// The engine lease excludes other processes. Serialize callers sharing a handle
+// from alias lookup through verification, before the suspending Rust call.
+private val profileLock = Any()
+
+enum class ProfileProblem { MISSING_ENVELOPE, MISSING_KEY, INVALID_ENVELOPE }
+
+class ProfileStorageException internal constructor(val problem: ProfileProblem) : Exception()
+
 private const val STORE = "AndroidKeyStore"
 private const val TRANSFORM = "AES/GCM/NoPadding"
 private const val IV_SIZE = 12
@@ -32,6 +40,16 @@ private const val TAG_SIZE = 16
  * A profile name must be stable, unique within this app and never reused.
  */
 suspend fun Engine.unlockAndroidIdentity(context: Context, dataDir: File) = withContext(Dispatchers.IO) {
+    val secret = synchronized(profileLock) { openProfile(context, dataDir) }
+    try {
+        check(secret.size == KEY_SIZE)
+        unlockIdentity(secret)
+    } finally {
+        secret.fill(0)
+    }
+}
+
+private fun openProfile(context: Context, dataDir: File): ByteArray {
     val root = context.noBackupFilesDir.canonicalFile
     require(dataDir.canonicalFile.parentFile == root && !Files.isSymbolicLink(dataDir.toPath()))
     val name = dataDir.name
@@ -41,12 +59,15 @@ suspend fun Engine.unlockAndroidIdentity(context: Context, dataDir: File) = with
     val store = KeyStore.getInstance(STORE).apply { load(null) }
     val fresh = Files.notExists(envelope.toPath(), LinkOption.NOFOLLOW_LINKS)
     if (fresh) {
-        check(Files.notExists(File(dataDir, "mobile-identity-v1.bin").toPath(), LinkOption.NOFOLLOW_LINKS))
+        if (!Files.notExists(File(dataDir, "mobile-identity-v1.bin").toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            throw ProfileStorageException(ProfileProblem.MISSING_ENVELOPE)
+        }
     }
     val wrappingKey = if (store.containsAlias(alias)) {
-        checkNotNull(store.getKey(alias, null) as? SecretKey)
+        store.getKey(alias, null) as? SecretKey
+            ?: throw ProfileStorageException(ProfileProblem.MISSING_KEY)
     } else {
-        check(fresh)
+        if (!fresh) throw ProfileStorageException(ProfileProblem.MISSING_KEY)
         KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, STORE).run {
             init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
                 .setKeySize(256)
@@ -68,7 +89,9 @@ suspend fun Engine.unlockAndroidIdentity(context: Context, dataDir: File) = with
         Os.close(dir)
     }
     // Verify the installed envelope before Rust can migrate legacy files.
-    check(Files.isRegularFile(envelope.toPath(), LinkOption.NOFOLLOW_LINKS))
+    if (!Files.isRegularFile(envelope.toPath(), LinkOption.NOFOLLOW_LINKS) ||
+        envelope.length() != (IV_SIZE + KEY_SIZE + TAG_SIZE).toLong()
+    ) throw ProfileStorageException(ProfileProblem.INVALID_ENVELOPE)
     val bytes = ByteArray(IV_SIZE + KEY_SIZE + TAG_SIZE)
     DataInputStream(envelope.inputStream()).use {
         it.readFully(bytes)
@@ -77,19 +100,14 @@ suspend fun Engine.unlockAndroidIdentity(context: Context, dataDir: File) = with
     val cipher = Cipher.getInstance(TRANSFORM)
     cipher.init(Cipher.DECRYPT_MODE, wrappingKey, GCMParameterSpec(TAG_SIZE * 8, bytes, 0, IV_SIZE))
     cipher.updateAAD(domain)
-    val secret = cipher.doFinal(bytes, IV_SIZE, KEY_SIZE + TAG_SIZE)
-    try {
-        check(secret.size == KEY_SIZE)
-        unlockIdentity(secret)
-    } finally {
-        secret.fill(0)
-    }
+    return cipher.doFinal(bytes, IV_SIZE, KEY_SIZE + TAG_SIZE)
 }
 
 private fun publishEnvelope(file: File, key: SecretKey, domain: ByteArray) {
     val cipher = Cipher.getInstance(TRANSFORM)
     cipher.init(Cipher.ENCRYPT_MODE, key)
-    check(cipher.iv.size == IV_SIZE)
+    val iv = cipher.iv
+    check(iv.size == IV_SIZE)
     cipher.updateAAD(domain)
     val secret = ByteArray(KEY_SIZE)
     val wrapped = try {
@@ -102,12 +120,14 @@ private fun publishEnvelope(file: File, key: SecretKey, domain: ByteArray) {
     val temp = File.createTempFile("profile-", ".tmp", parent)
     try {
         FileOutputStream(temp).use {
-            it.write(cipher.iv)
+            it.write(iv)
             it.write(wrapped)
             it.fd.sync()
         }
-        // Publish without ever replacing a previous profile key.
-        Os.link(temp.absolutePath, file.absolutePath)
+        // Android denies hard links for ordinary apps. Both files are siblings
+        // under the profile lease and profileLock. Leave REPLACE_EXISTING and
+        // ATOMIC_MOVE unset (ATOMIC_MOVE may replace an existing destination).
+        Files.move(temp.toPath(), file.toPath())
     } finally {
         temp.delete()
     }

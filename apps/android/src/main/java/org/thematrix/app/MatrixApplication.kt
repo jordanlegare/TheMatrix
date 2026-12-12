@@ -9,6 +9,8 @@ import kotlinx.coroutines.withContext
 import org.thematrix.engine.Engine
 import org.thematrix.engine.EngineException
 import org.thematrix.sdk.AndroidTls
+import org.thematrix.sdk.ProfileProblem
+import org.thematrix.sdk.ProfileStorageException
 import kotlinx.coroutines.CancellationException
 import org.thematrix.engine.LocalTransfer
 import org.thematrix.sdk.unlockAndroidIdentity
@@ -58,8 +60,21 @@ private class NativeWorker(private val app: Application) : Worker {
             throw StartupFailure("Android invalidated the profile key. Keep app data for recovery.")
         } catch (_: EngineException.StorageUnavailable) {
             throw StartupFailure("The protected peer identity could not be opened. Check free space and keep app data for recovery.")
-        } catch (_: Exception) {
-            throw StartupFailure("Android Keystore could not open the profile. Unlock the device, check free space and retry. Keep app data for recovery.")
+        } catch (error: ProfileStorageException) {
+            val issue = when (error.problem) {
+                ProfileProblem.MISSING_ENVELOPE -> "The encrypted profile key file is missing."
+                ProfileProblem.MISSING_KEY -> "The original Android Keystore key is unavailable."
+                ProfileProblem.INVALID_ENVELOPE -> "The encrypted profile key file is invalid."
+            }
+            throw StartupFailure("$issue Keep app data for recovery.")
+        } catch (_: javax.crypto.AEADBadTagException) {
+            throw StartupFailure("The profile key failed authentication. Keep app data for recovery.")
+        } catch (error: android.system.ErrnoException) {
+            throw StartupFailure("Android could not sync profile storage (errno ${error.errno}). Keep app data and retry.")
+        } catch (error: java.io.IOException) {
+            throw StartupFailure("Cannot read or save the profile (${error.javaClass.simpleName}). Check free space and keep app data.")
+        } catch (error: Exception) {
+            throw StartupFailure("Profile unlock failed (${error.javaClass.simpleName}). Keep app data for recovery.")
         }
         handle.configureRelayOnly(relayOnly)
         return handle
