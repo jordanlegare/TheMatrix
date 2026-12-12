@@ -8,9 +8,11 @@ fi
 set -uo pipefail
 case ${1:-} in
     --check) audit=1 ;;
+    --check-build) audit=2 ;;
     '') audit=0 ;;
     --help|-h)
-        echo 'Usage: bash scripts/prerequisite-install.sh [--check]'
+        echo 'Usage: bash scripts/prerequisite-install.sh [--check|--check-build]'
+        echo 'Use --check-build to audit compilation prerequisites without requiring KVM or an AVD.'
         echo 'Set ANDROID_HOME, JAVA_HOME or GRADLE_HOME first for custom locations.'
         echo 'Exit 0 = prerequisites found, 1 = missing, 2 = unsupported or cancelled.'
         exit 0 ;;
@@ -272,8 +274,10 @@ sdk_check() {
         aarch64-linux-android26-clang++ x86_64-linux-android26-clang++ llvm-ar llvm-ranlib llvm-nm llvm-readelf; do
         if [[ ! -x $llvm/$t ]]; then sdk_needed+=("ndk;$ndk"); break; fi
     done
-    [[ -x $sdk/emulator/emulator ]] || sdk_needed+=(emulator)
-    [[ -s $sdk/system-images/android-35/google_apis/x86_64/system.img ]] || sdk_needed+=("$image")
+    if (( audit != 2 )); then
+        [[ -x $sdk/emulator/emulator ]] || sdk_needed+=(emulator)
+        [[ -s $sdk/system-images/android-35/google_apis/x86_64/system.img ]] || sdk_needed+=("$image")
+    fi
     if (( ${#sdk_needed[@]} )); then
         printf '  Missing SDK package: %s\n' "${sdk_needed[@]}"
         return 1
@@ -310,7 +314,9 @@ kvm_install() {
         pause
     fi
 }
-step 'KVM hardware acceleration and current user access' kvm_check kvm_install
+if (( audit != 2 )); then
+    step 'KVM hardware acceleration and current user access' kvm_check kvm_install
+fi
 
 avd_check() {
     [[ -x $sdk/emulator/emulator ]] || return 1
@@ -352,7 +358,9 @@ avd_install() {
     echo 'Use the default hardware profile or answer the avdmanager questions.'
     "$tools/avdmanager" create avd -n "$avd" -k "$image"
 }
-step 'Disposable Android emulator profile (thematrix-m3)' avd_check avd_install
+if (( audit != 2 )); then
+    step 'Disposable Android emulator profile (thematrix-m3)' avd_check avd_install
+fi
 
 if (( ${#missing[@]} )); then
     printf '\nOutstanding prerequisites:\n'
@@ -360,7 +368,11 @@ if (( ${#missing[@]} )); then
     echo 'Complete these steps and rerun the installer. No build was started.'
     exit 1
 fi
-echo 'Static prerequisites found. A running x86_64 emulator is required for validation.'
+if (( audit == 2 )); then
+    echo 'Android compilation prerequisites found. Emulator setup was not checked.'
+else
+    echo 'Static prerequisites found. A running x86_64 emulator is required for validation.'
+fi
 (( !audit )) || exit 0
 
 write_environment() {
@@ -431,4 +443,4 @@ if ask 'Check running emulators with adb and optionally start one?'; then
 fi
 echo 'From the repository root, with only your disposable emulator connected:'
 printf '  bash scripts/mobile/build-android.sh --avd %q\n' "$avd"
-echo 'This tests, exports to ~/Downloads/TheMatrix/APK and launches the debug APK. No release key is used.'
+echo 'This builds, exports to ~/Downloads/TheMatrix/APK and launches the debug APK. No release key is used.'

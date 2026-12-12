@@ -5,6 +5,13 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 root=$(pwd)
 export CARGO_TARGET_DIR="$root/target"
 platform=${1:-}
+build_only=0
+if [[ $# -eq 2 && $platform == android && $2 == --build-only ]]; then
+    build_only=1
+elif [[ $# -ne 1 ]]; then
+    echo 'Usage: bash scripts/mobile/validate-local.sh android [--build-only] | ios' >&2
+    exit 2
+fi
 case "$platform" in
     android)
         [[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]] || {
@@ -14,13 +21,15 @@ case "$platform" in
         export PATH="$ANDROID_HOME/platform-tools:$PATH"
         command -v gradle >/dev/null
         gradle --version | grep -Fx 'Gradle 8.10.2'
-        adb get-state | grep -Fx device
-        [[ "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" == 1 ]] || {
-            echo "Start an Android emulator and select it with ANDROID_SERIAL if needed." >&2; exit 2;
-        }
-        [[ "$(adb shell getprop ro.product.cpu.abi | tr -d '\r')" == x86_64 ]] || {
-            echo "Use an x86_64 Android emulator." >&2; exit 2;
-        }
+        if (( !build_only )); then
+            adb get-state | grep -Fx device
+            [[ "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" == 1 ]] || {
+                echo "Start an Android emulator and select it with ANDROID_SERIAL if needed." >&2; exit 2;
+            }
+            [[ "$(adb shell getprop ro.product.cpu.abi | tr -d '\r')" == x86_64 ]] || {
+                echo "Use an x86_64 Android emulator." >&2; exit 2;
+            }
+        fi
         host_lib=libthematrix_ffi.so
         ;;
     ios)
@@ -34,7 +43,7 @@ case "$platform" in
         export IPHONEOS_DEPLOYMENT_TARGET=15.0
         ;;
     *)
-        echo "Usage: bash scripts/mobile/validate-local.sh android|ios" >&2; exit 2 ;;
+        echo "Usage: bash scripts/mobile/validate-local.sh android [--build-only] | ios" >&2; exit 2 ;;
 esac
 
 git rev-parse HEAD
@@ -59,13 +68,19 @@ mkdir -p target/mobile/bindings
 cp -R "$stage/kotlin" "$stage/swift" target/mobile/bindings/
 
 # A fresh output directory is populated only after all checks pass.
-dist=$(mktemp -d "$root/target/mobile/validated-$platform.XXXXXX")
+if (( !build_only )); then
+    dist=$(mktemp -d "$root/target/mobile/validated-$platform.XXXXXX")
+fi
 case "$platform" in
     android)
         rustup target add aarch64-linux-android x86_64-linux-android
         rm -rf "$root/target/mobile/jniLibs"
         bash scripts/mobile/build-android.sh aarch64-linux-android
         bash scripts/mobile/build-android.sh x86_64-linux-android
+        if (( build_only )); then
+            echo 'Android SDK bindings and native libraries built (device validation not run).'
+            exit 0
+        fi
         gradle -p sdk/android :assembleRelease
         set -- "$root"/sdk/android/build/outputs/aar/*-release.aar
         [[ $# -eq 1 && -s "$1" ]] || { echo "Expected one release AAR" >&2; exit 1; }

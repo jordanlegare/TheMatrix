@@ -1,5 +1,4 @@
 """Offline launcher checks. No SDK, Git checkout updates or real device access."""
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -17,9 +16,9 @@ class AndroidBuild(unittest.TestCase):
         self.mobile.mkdir(parents=True)
         for script in ("build-android.sh", "validate-android-app.sh"):
             shutil.copy(Path(__file__).with_name(script), self.mobile)
-        (self.mobile.parent / "prerequisite-install.sh").write_text('[[ $1 == --check ]]\n')
+        (self.mobile.parent / "prerequisite-install.sh").write_text('[[ $1 == --check-build ]]\n')
         (self.mobile / "validate-local.sh").write_text(
-            '[[ $1 == android && $ANDROID_SERIAL == emulator-5554 ]]\n')
+            '[[ $1 == android && ( $# == 1 || $2 == --build-only ) ]]\n')
         envfile = self.root / ".config/thematrix/android-env.sh"
         envfile.parent.mkdir(parents=True)
         envfile.write_text('export ANDROID_HOME="$HOME/sdk"\n')
@@ -40,7 +39,15 @@ case "$*" in
     *'am start'*) exit 0 ;;
     *) exit 99 ;;
 esac''',
-            "gradle": 'echo "$*" >> "$HOME/log"; [[ $MODE != failed ]]',
+            "gradle": r'''
+echo "$PWD $*" >> "$HOME/log"
+[[ $PWD == "$HOME/apps/android" && $MODE != failed ]] || exit 1
+case "$*" in
+    :assembleDebug) cp "$HOME/fixture.apk" "$APK" ;;
+    ":testDebugUnitTest :connectedDebugAndroidTest") exit 0 ;;
+    *) exit 1 ;;
+esac
+''',
             "emulator": r'''
 if [[ $1 == -list-avds ]]; then echo "$AVD"; exit; fi
 [[ $1 == -avd && $2 == "$AVD" ]] || exit 1
@@ -53,7 +60,8 @@ sleep 6
             path.chmod(0o755)
         self.apk = self.root / "apps/android/build/outputs/apk/debug/test app.apk"
         self.apk.parent.mkdir(parents=True)
-        with zipfile.ZipFile(self.apk, "w") as apk:
+        self.fixture = self.root / "fixture.apk"
+        with zipfile.ZipFile(self.fixture, "w") as apk:
             for abi in ("arm64-v8a", "x86_64"):
                 for lib in ("libthematrix_ffi.so", "libjnidispatch.so"):
                     apk.writestr(f"lib/{abi}/{lib}", b"stub")
@@ -80,7 +88,9 @@ sleep 6
         self.launch()
         self.assertEqual(self.apk.read_bytes(), self.output.read_bytes())
         log = (self.root / "log").read_text()
-        self.assertIn(":connectedDebugAndroidTest", log)
+        self.assertIn(f"{self.root}/apps/android :assembleDebug", log)
+        self.assertNotIn(":connectedDebugAndroidTest", log)
+        self.assertLess(log.index(":assembleDebug"), log.index("install -r"))
         self.assertIn("install -r", log)
         self.assertIn("am start -W -n org.thematrix.app/.MainActivity", log)
 
@@ -91,17 +101,37 @@ sleep 6
     def test_refuse_phone_and_unexpected_emulator(self):
         self.launch("phone", success=False)
         self.launch(avd="personal", success=False)
-        self.assertNotIn(":assembleDebug", (self.root / "log").read_text())
+        self.assertTrue(self.output.is_file())
+        self.assertNotIn("install -r", (self.root / "log").read_text())
+
+    def test_build_only_without_device_access(self):
+        self.launch("phone", ("--build-only",))
+        self.assertEqual(self.fixture.read_bytes(), self.output.read_bytes())
+        self.assertEqual((self.root / "log").read_text().splitlines(),
+                         [f"{self.root}/apps/android :assembleDebug"])
+
+    def test_full_validator_still_runs_tests(self):
+        result = subprocess.run(
+            ["bash", str(self.mobile / "validate-android-app.sh"), "--export-apk"],
+            cwd=self.root.parent,
+            env=dict(HOME=str(self.root), PATH=f"{self.root}/sdk/platform-tools:/usr/bin:/bin",
+                     MODE="", APK=str(self.apk)),
+            capture_output=True, text=True, timeout=12)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.root / "log").read_text().splitlines(),
+                         [f"{self.root}/apps/android :assembleDebug",
+                          f"{self.root}/apps/android :testDebugUnitTest :connectedDebugAndroidTest"])
+        self.assertEqual(self.fixture.read_bytes(), self.output.read_bytes())
 
     def test_preserve_previous_build_on_failure(self):
         self.output.parent.mkdir(parents=True)
         self.output.write_bytes(b"old")
         self.launch("failed", success=False)
         extra = self.apk.with_name("extra.apk")
-        shutil.copy(self.apk, extra)
+        shutil.copy(self.fixture, extra)
         self.launch(success=False)
         extra.unlink()
-        self.apk.write_bytes(b"corrupt")
+        self.fixture.write_bytes(b"corrupt")
         self.launch(success=False)
         self.assertEqual(self.output.read_bytes(), b"old")
         self.assertNotIn("install -r", (self.root / "log").read_text())
