@@ -101,12 +101,12 @@ Gate: headless core compiles without GUI dependencies, existing frontend and pro
 - [ ] Implement role profiles, suspend/resume, network changes, metered/low-power policy and clean worker shutdown.
 Gate: repeated start/stop, crash restart, interrupted write, storage exhaustion and authorization-change tests pass; bounded resource use.
 
-### M3 — P0: UniFFI and cross-compilation
+### M3 — P0: UniFFI and local mobile cross-compilation
 - [ ] Introduce FFI crate and generate Swift/Kotlin interfaces from one Rust API; version API and test error/callback/cancellation handling.
 - [ ] Audit matrix-sdk, libp2p, vendored OpenSSL, bundled SQLite, Tokio, igd-next, librqbit and other transitive dependencies. Make desktop-only/optional facilities feature-gated; retain security and required protocols.
-- [ ] Add pinned Android NDK/Gradle and macOS/Xcode build jobs; support aarch64-linux-android and x86_64-linux-android, aarch64-apple-ios and aarch64-apple-ios-sim (additional targets only if needed).
+- [ ] Document pinned local Android NDK/Gradle and macOS/Xcode installations and developer build commands; support aarch64-linux-android and x86_64-linux-android, aarch64-apple-ios and aarch64-apple-ios-sim (additional targets only if needed).
 - [ ] Package Android AAR with JNI libraries/Kotlin bindings, iOS XCFramework with static library/headers/module map and Swift bindings; verify architectures and symbol/link consistency.
-Gate: reproducible target builds plus actual binding smoke tests on Android emulator and iOS simulator, not merely cargo check. Record blockers with exact commands/errors.
+Gate: reproducible local target builds plus actual binding smoke tests on a local Android emulator and iOS simulator, not merely cargo check. The maintainer provisions SDKs and runs these commands on developer-owned hardware (Android on Linux or supported local hosts; iOS on an Apple-silicon Mac with Xcode). GitHub Actions must not cross-compile Android/iOS targets, run mobile emulators/simulators, package/upload mobile SDKs or require these jobs for PR CI. Retain host-side Rust and UniFFI regression checks. Record the exact local commands, commit, toolchain versions, results and blockers; native gates remain open without evidence. Apply the local-only mobile build policy to subsequent milestones unless the maintainer explicitly changes it.
 
 ### M4 — P0: Mobile networking resilience
 - [ ] Support Wi-Fi/cellular transitions, IPv4/IPv6, CGNAT, valid relay reservation recovery, direct-first/relay-only semantics and DHT client profiles.
@@ -132,7 +132,7 @@ Gate: simulator plus physical-device exchange with desktop, Android and relay; s
 Gate: zero integrity/security violations; no lost committed verified chunks; bounded steady-state resource usage and documented quantitative budgets measured against baseline. Distinguish failures, environmental constraints and regressions.
 
 ### M8 — P1: Release and retirement
-- [ ] Preserve Linux/Windows headless/desktop artifacts and checksums; add SDK artifacts, Android APK/AAB and signed iOS distribution where credentials/authorization exist.
+- [ ] Preserve Linux/Windows headless/desktop artifacts and checksums; add locally built SDK artifacts, Android APK/AAB and signed iOS distribution where credentials/authorization exist; do not compile mobile artifacts on GitHub Actions.
 - [ ] Update release metadata for workspace versions, lockfile, paths, triggers, packaging and tags; prefer structured Cargo metadata over fragile first-version-line parsing.
 - [ ] Review encryption export compliance, privacy/data disclosures, third-party licensing, torrent intake, copyright policy and app store requirements. Keep torrent intake optional/off on mobile until evaluated; no automatic content sharing without authorization.
 - [ ] Update README, CHANGELOG, migration guides, supported capabilities and known limitations. Document rollout/rollback and data migration. Retire Iced/Ratatui only after maintainer approval and demonstrated parity.
@@ -149,7 +149,7 @@ Inspect actual workflows before running commands; adapt paths/package flags once
     cargo test --locked --features process-test --bins
     cargo clippy --locked --all-targets --features process-test -- -D warnings
 
-Run relevant rustfmt checks (existing CI checks atomic_file.rs and matrix_fragments.rs); expand formatting checks for migrated code without unrelated mass reformatting. Preserve Docker process/NAT integration and Windows atomic replacement testing. After extraction, add locked workspace/core tests, no-GUI feature checks, generated bindings consistency and mobile target builds. Inspect feature trees to confirm mobile does not pull Iced/Ratatui. Test real network failures; deterministic tests should use bounded timeouts, ephemeral ports, explicit readiness and reproducible seeds where feasible. Do not hide regressions by increasing timeout, disabling tests, reducing stress coverage, suppressing warnings globally or swallowing errors.
+Run relevant rustfmt checks (existing CI checks atomic_file.rs and matrix_fragments.rs); expand formatting checks for migrated code without unrelated mass reformatting. Preserve Docker process/NAT integration and Windows atomic replacement testing. After extraction, add locked workspace/core tests, no-GUI feature checks, generated bindings consistency in CI, and mobile target builds on developer-owned machines only. Inspect feature trees to confirm mobile does not pull Iced/Ratatui. Test real network failures; deterministic tests should use bounded timeouts, ephemeral ports, explicit readiness and reproducible seeds where feasible. Do not hide regressions by increasing timeout, disabling tests, reducing stress coverage, suppressing warnings globally or swallowing errors.
 
 Developer soak baseline (not a mandatory CI workload):
 
