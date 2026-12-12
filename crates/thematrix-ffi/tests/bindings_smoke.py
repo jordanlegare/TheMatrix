@@ -14,6 +14,9 @@ from thematrix_ffi import Engine, EngineError, EnginePhase, engine_api_version
 
 async def smoke(root):
     assert engine_api_version() == 2
+    assert thematrix_ffi.network_api_version() == 1
+    assert not hasattr(thematrix_ffi, "stress_open")
+    assert not hasattr(thematrix_ffi, "stress_network")
     raises = TestCase().assertRaises
     data, downloads = root / "state", root / "downloads"
     for state, dest, port in [
@@ -58,7 +61,26 @@ async def smoke(root):
         assert engine.status().phase == EnginePhase.FAILED
 
     try:
+        with raises(EngineError.NotRunning):
+            await engine.network()
         first = await engine.resume()
+        network = await engine.network()
+        assert network.snapshot().peer_id == first.peer_id
+        assert network.progress("absent") is None
+        await network.refresh()
+        assert network.transfer_ids(0) == []
+        assert network.providers("absent") == []
+        assert not network.seeding("absent")
+        assert not await network.cancel("absent")
+        assert not await network.stop_seeding("absent")
+        with raises(thematrix_ffi.NetworkError.UnknownSeed):
+            await network.discover("absent", "invalid")
+        with raises(thematrix_ffi.NetworkError.UnknownSeed):
+            network.seed("absent")
+        with raises(thematrix_ffi.NetworkError.UnknownSeed):
+            await network.download("absent", "invalid", "invalid")
+        with raises(thematrix_ffi.NetworkError.Rejected):
+            await network.set_blocked(first.peer_id, True)
         assert first.peer_id and not first.relay_server_enabled
         running = await engine.wait_for_change(initial.revision)
         assert running.phase == EnginePhase.RUNNING
@@ -76,6 +98,8 @@ async def smoke(root):
         await asyncio.gather(*pending, return_exceptions=True)
         change = asyncio.create_task(engine.wait_for_change(running.revision))
         await engine.suspend()
+        with raises(thematrix_ffi.NetworkError.Stopped):
+            network.snapshot()
         assert (await change).revision > running.revision
         await engine.suspend()
         assert engine.status().phase == EnginePhase.SUSPENDED

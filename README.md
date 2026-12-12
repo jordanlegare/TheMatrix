@@ -323,6 +323,12 @@ A single room with more than 16,384 eligible relay records receives HTTP 507 fro
 
 ## Development and tests
 
+Run `bash scripts/stress-core.sh` for the [native UniFFI version of the 60,000-user stress workload](docs/large-swarm-stress.md#stress-core-through-uniffi). It runs the focused tests and two eight-hour live stages with 256 peers each. For a short host check use the following command.
+
+```sh
+cargo run --locked --release --no-default-features -p thematrix-ffi --features stress-core --bin stress-core -- --check
+```
+
 The repository's normal CI checks formatting, desktop and terminal compilation, unit tests, multi-process network integration, and Clippy. CI also runs the deterministic regression tests in the optional `swarm-stress` feature. The live swarm workload and overnight soak run locally. Run them locally; see [Large-swarm stress testing](docs/large-swarm-stress.md) and [Stress failure diagnosis](docs/stress-diagnostics.md).
 
 ```sh

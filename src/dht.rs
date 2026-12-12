@@ -2035,6 +2035,14 @@ impl DhtHandle {
         self.transfer_updates.subscribe()
     }
 
+    pub(crate) fn network_counts(&self) -> (usize, usize) {
+        (self.connected_peer_ids.borrow().len(), self.room_seed_inventory.borrow().len())
+    }
+
+    pub(crate) fn download_progress(&self, id: &str) -> Option<transfer::TransferProgress> {
+        self.transfer_updates.incoming_for(id)
+    }
+
     pub fn transfer_status_snapshot(&self) -> Vec<(std::time::Instant, transfer::TransferProgress)> {
         self.transfer_updates.snapshot()
     }
@@ -2498,18 +2506,20 @@ pub async fn start_offline_with_downloads_dir(
 
 pub(crate) async fn start_mobile(
     listen_port: u16,
+    reservation: Option<StressListenerReservation>,
     data_dir: PathBuf,
     downloads_dir: PathBuf,
 ) -> Result<DhtHandle> {
     start_worker(
-        listen_port, None, data_dir, downloads_dir, false, false, WorkerNetwork::Mobile, None,
+        listen_port, None, data_dir, downloads_dir, false, false,
+        WorkerNetwork::Mobile { loopback_only: reservation.is_some() }, reservation,
     ).await
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WorkerNetwork {
     Production,
-    Mobile,
+    Mobile { loopback_only: bool },
     #[cfg(feature = "swarm-stress")]
     LocalStress,
     #[cfg(test)]
@@ -4629,7 +4639,7 @@ async fn run_node(
     // public-NAT assumption so they can exercise the real provider path offline.
     // Mobile participates in the production swarm without router port mappings,
     // external IP lookup or promotion to a routing/relay server.
-    let mobile = network == WorkerNetwork::Mobile;
+    let mobile = matches!(network, WorkerNetwork::Mobile { .. });
     let skip_external_network_setup = network != WorkerNetwork::Production;
     let candidate_address = if skip_external_network_setup {
         None
@@ -4762,7 +4772,9 @@ async fn run_node(
         #[cfg(not(test))]
         { false }
     };
-    let loopback_only = !matches!(network, WorkerNetwork::Production | WorkerNetwork::Mobile);
+    let loopback_only = !matches!(
+        network, WorkerNetwork::Production | WorkerNetwork::Mobile { loopback_only: false }
+    );
     let listen_ip = if loopback_only { "127.0.0.1" } else { "0.0.0.0" };
     let listen_addresses = [
         format!("/ip4/{listen_ip}/tcp/{listen_port}"),

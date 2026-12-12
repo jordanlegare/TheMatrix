@@ -14,6 +14,54 @@ It has two different scale classes. They must not be confused:
 
 The live workers use the production DHT and libp2p code. They are not separate OS processes or machines. A signed synthetic room snapshot goes through the production DHT room-update command, but does not invoke the Matrix SDK or a real homeserver. Overlay neighbors are admitted only by these signed snapshots; the harness must not add them through `add_bootstrap_address`, because explicit operator trust is intentionally preserved when a peer leaves a room. At the beginning of each run, the harness removes only each `live-peer-*/data/peer-directory.json` cache to discard explicit-bootstrap trust left by older stress runs. It retains the persistent identity key and provider seed snapshots so restart tests still cover those durable records.
 
+## Stress-core through UniFFI
+
+Run the following from the checkout root on a dedicated development machine. Allow at least 16 hours for both transports plus compilation, focused tests and setup.
+
+```sh
+bash scripts/stress-core.sh
+```
+
+The launcher mirrors `scripts/stress-60000.sh`. It runs all nine focused swarm tests including the opt-in socket cases, plus session-order, request-token and worker-role regressions. TCP adds the 60,000 simulated users to the standard directory tiers. QUIC repeats the standard tiers. Each transport uses 256 live workers, fanout 8, 16 relay servers, eight transfer clients, 15 MiB files, 32 cycles at 900-second intervals, 30-second samples and restarts every 7,200 seconds for eight hours. The launcher attempts both transports even after a test or transport failure and returns nonzero if any failed.
+
+Each run writes the Git commit, available version tags, build and focused logs, results and per-transport evidence under `thematrix-stress-run/core-*/`. Keep the worker state private because it contains identities. On a version-tagged checkout the launcher checks the linked Rust core version against the first local v-number tag pointing at HEAD. Set `THEMATRIX_STRESS_CORE_TAG=v1.1.2` to select or require an expected version even in an untagged build. The executable also requires SDK API 2. It creates no Git tags.
+
+For a single transport, use the existing environment variables below. Omit `-- --check` to run the full scenario sequence with those settings.
+
+```sh
+THEMATRIX_STRESS_TRANSPORT=quic cargo run --locked --release --no-default-features \
+  -p thematrix-ffi --features stress-core --bin stress-core -- --check
+```
+
+The native Rust executable calls generated UniFFI C ABI functions only for engine and scenario operations. It checks call statuses, lifts records, polls asynchronous futures and releases handles. The SDK's normal Engine API handles a checkpoint on a real participant's saved identity. The runner verifies resume, status changes, suspend, shutdown and rejoining the overlay. The short check uses two loopback peers, an initial verified 1 MiB download and a repeat download through one iteration of the soak. It skips directory benchmarks, relay roles, membership churn, forced circuit, timed restarts, active cancellation and Kademlia cycles.
+
+The full run also invokes developer-only UniFFI operations for directory reconciliation, startup, signed membership, reservations, seeding, inventory, encrypted download, restart, churn, forced circuit, soak and reporting. These reuse the swarm scenario implementations inside Rust. Individual DHT operations remain internal. Mobile clients use the mobile lifecycle and relay workers use the server-capable lifecycle. The opt-in exports are absent from ordinary SDK builds. Physical devices, homeserver login and mobile packaging require separate validation.
+
+### Locating SDK failures
+
+Both modes use production Network API v1 alongside Engine API v2. The runner retrieves the same Network object type as an app calling `await engine.network()`. For each worker it compares identity, relay role and connection state with the fixture. Each consumer refreshes inventory, reads transfer IDs and seed metadata, rejects an incorrect digest, then queues its download using the production SDK. The core independently verifies installed bytes. The client compares the SDK receipt with the fixture size, checks that the previous worker handle fails after suspension, observes the replacement and tests actual block/disconnect and unblock/reconnect.
+
+Read the last `peer=N operation=...` line in each transport's `run.log` and the errors that follow. Each successful operation includes elapsed milliseconds. A failing operation exits nonzero.
+
+| Observation | Where to investigate first |
+| --- | --- |
+| UniFFI status, invalid return, version mismatch or future timeout | Generated ABI, record decoding, wake/complete handling and worker responsiveness |
+| SDK UnknownSeed, Rejected, Busy or Stopped | Inventory freshness, provider authorization, command capacity or handle generation |
+| Inventory confirmed but SDK omits the ID, or receipt disagrees with verified bytes | SDK snapshot mapping and retained incoming progress |
+| Shared scenario fails before SDK comparison | Core worker diagnostics, reservation, transport and resource evidence |
+
+### SDK coverage during the soak
+
+The scenario thread requests one SDK operation at a time. The native client obtains a generation-specific Network through UniFFI, calls the generated method and replies with the matching request token. A missing reply, dropped client, failed SDK call or invalid token fails the stage. No SDK call is made while holding the request queue lock.
+
+- The 256-worker profile uses relay workers 0 and 8 through 22. Consumers 1 through 7 exercise mobile policy, and consumer 8 also serves as a routing peer. This preserves 16 servers and eight direct consumers.
+- Every resource sample reads every live worker through the SDK, checks identity and prints the number of successful checks. Restarted workers must provide fresh handles.
+- Each repeated transfer checks live inventory, queues a download, compares receipts with independently verified bytes, checks automatic seeding and stops the consumer and provider seeds. Cycle 1 tests partial cancellation and manual retry. Cycles 2 and 3 check Kademlia discovery and provider results through the SDK before exercising the generic manual download fixture.
+- The forced circuit checks the SDK's relayed flag on both endpoints before the receiver requests the payload. Core-side checks independently require a real circuit and verify installed plaintext.
+- The first SDK cycle starts immediately. A 900-second interval therefore schedules all 32 actions inside eight hours. Missing a scheduled cycle fails the run. The original swarm launcher keeps its timing.
+
+Synthetic room authority, listener reservations, encrypted source fixtures, generic manual Kademlia downloads, circuit forcing, worker replacement, resource counters and independent disk checks remain developer-only operations. No synthetic trust injection is exposed in the mobile SDK. A failed comparison narrows the investigation without proving root cause.
+
 ## Million-user protocol stress run
 
 ```sh

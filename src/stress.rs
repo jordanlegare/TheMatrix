@@ -32,6 +32,10 @@ use crate::{
     transfer::{self, FileOffer, TransferPhase},
 };
 
+#[cfg(feature = "stress-core")]
+#[path = "stress_core.rs"]
+pub mod core;
+
 const SCALE_MILESTONES: [usize; 4] = [10, 100, 1_000, 10_000];
 const MAX_SIMULATED_USERS: usize = 1_000_000;
 const USERS_PER_SIMULATED_ROOM: usize = 1_000;
@@ -57,9 +61,73 @@ struct StressNode {
     downloads_dir: PathBuf,
     relay_server: bool,
     handle: DhtHandle,
+    #[cfg(feature = "stress-core")]
+    owner: Option<crate::OfflineLifecycle>,
+}
+
+impl StressNode {
+    async fn request_file(&self, offer: &FileOffer, provider: &str, manual: bool) -> Result<()> {
+        #[cfg(feature = "stress-core")]
+        if self.owner.is_some() {
+            let action = if manual { "manual" } else { "download" };
+            self.sdk(action, provider, Some(offer), offer.total_bytes).await?;
+            return Ok(());
+        }
+        if manual {
+            self.handle.download_offer(offer.clone()).await
+        } else {
+            self.handle.download_offer_from_room_peers(
+                offer.clone(), STRESS_ROOM_ID.to_owned(), vec![provider.to_owned()],
+            ).await
+        }
+    }
+
+    async fn discover(&self, offer: &FileOffer) -> Result<()> {
+        #[cfg(feature = "stress-core")]
+        if self.owner.is_some() {
+            self.sdk("discover", "", Some(offer), 0).await?;
+            return Ok(());
+        }
+        self.handle.discover_providers(offer.clone()).await
+    }
+
+    async fn cancel(&self, offer: &FileOffer) -> Result<bool> {
+        #[cfg(feature = "stress-core")]
+        if self.owner.is_some() {
+            return self.sdk("cancel", "", Some(offer), 0).await;
+        }
+        self.handle.cancel_download(offer.transfer_id.clone()).await
+    }
+
+    async fn unseed(&self, offer: &FileOffer) -> Result<bool> {
+        #[cfg(feature = "stress-core")]
+        if self.owner.is_some() {
+            return self.sdk("stop_seeding", "", Some(offer), 0).await;
+        }
+        self.handle.stop_seeding(offer.transfer_id.clone()).await
+    }
+
+    async fn block(&self, peer: &str, blocked: bool) -> Result<()> {
+        #[cfg(feature = "stress-core")]
+        if self.owner.is_some() {
+            self.sdk(if blocked { "block" } else { "unblock" }, peer, None, 0).await?;
+            return Ok(());
+        }
+        self.handle.set_peer_blocked(peer.to_owned(), blocked).await
+    }
+
+    async fn stop(&mut self) -> Result<()> {
+        #[cfg(feature = "stress-core")]
+        if let Some(engine) = self.owner.as_mut() {
+            engine.suspend().await?;
+            return Ok(());
+        }
+        self.handle.shutdown().await
+    }
 }
 
 struct Settings {
+    short_check: bool,
     live_nodes: usize,
     fanout: usize,
     transport: String,
@@ -151,7 +219,7 @@ impl Settings {
             bail!("THEMATRIX_STRESS_SAMPLE_SECS must be between 1 and 3600");
         }
         Ok(Self {
-            live_nodes, fanout, transport, transfer_clients, file_mib,
+            short_check: false, live_nodes, fanout, transport, transfer_clients, file_mib,
             relay_nodes, transfer_cycles, activity_interval_secs,
             max_rss_growth_mib, max_growth_consecutive_samples,
             soak_hours, sample_secs, restart_every_secs, root,
@@ -511,20 +579,26 @@ async fn start_node(
     let handle = dht::start_stress_offline_with_downloads_dir(
         spec.port, spec.data_dir.clone(), spec.downloads_dir.clone(), spec.relay_server, listener_reservation,
     ).await.with_context(|| format!("start live stress node {}", spec.index))?;
+    Ok(node_with_handle(spec, handle))
+}
+
+fn node_with_handle(spec: NodeSpec, handle: DhtHandle) -> StressNode {
     let peer_id = handle.local_peer_id().to_owned();
     let address = if spec.transport == "quic" {
         format!("/ip4/127.0.0.1/udp/{}/quic-v1/p2p/{peer_id}", spec.port)
     } else {
         format!("/ip4/127.0.0.1/tcp/{}/p2p/{peer_id}", spec.port)
     };
-    Ok(StressNode {
+    StressNode {
         index: spec.index,
         address,
         data_dir: spec.data_dir,
         downloads_dir: spec.downloads_dir,
         relay_server: spec.relay_server,
         handle,
-    })
+        #[cfg(feature = "stress-core")]
+        owner: None,
+    }
 }
 
 async fn restart_node(node: &mut StressNode, transport: &str) -> Result<()> {
@@ -541,8 +615,15 @@ async fn restart_node(node: &mut StressNode, transport: &str) -> Result<()> {
         relay_server: node.relay_server,
     };
     let peer_id = node.handle.local_peer_id().to_owned();
-    node.handle.shutdown().await?;
-    *node = start_node(spec, Some(reservation)).await?;
+    node.stop().await?;
+    #[cfg(feature = "stress-core")]
+    let replacement = match node.owner.take() {
+        Some(owner) => core::resume_node(spec, reservation, Some(owner)).await?,
+        None => start_node(spec, Some(reservation)).await?,
+    };
+    #[cfg(not(feature = "stress-core"))]
+    let replacement = start_node(spec, Some(reservation)).await?;
+    *node = replacement;
     if node.handle.local_peer_id() != peer_id {
         bail!("live peer {} changed identity across restart", node.index);
     }
@@ -839,7 +920,26 @@ fn build_offer(transfer_id: String, filename: String, bytes: &[u8]) -> Result<Fi
     Ok(offer)
 }
 
-async fn run_live_network_test(settings: &Settings) -> Result<String> {
+#[derive(Clone, Copy)]
+enum Harness {
+    Swarm,
+    #[cfg(feature = "stress-core")]
+    Core,
+}
+
+async fn start_reserved(
+    spec: NodeSpec,
+    reservation: dht::StressListenerReservation,
+    harness: Harness,
+) -> Result<StressNode> {
+    match harness {
+        Harness::Swarm => start_node(spec, Some(reservation)).await,
+        #[cfg(feature = "stress-core")]
+        Harness::Core => core::resume_node(spec, reservation, None).await,
+    }
+}
+
+async fn start_live_nodes(settings: &Settings, harness: Harness) -> Result<Vec<StressNode>> {
     // Independent invocations must not inherit prior seed catalogues,
     // transfer receipts or signed room membership. Controlled restarts reuse
     // the exact NodeSpec paths within this run, including the peer identity.
@@ -870,7 +970,11 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
                     data_dir: live_root.join(format!("live-peer-{index:04}/data")),
                     downloads_dir: live_root.join(format!("live-peer-{index:04}/downloads")),
                     transport: settings.transport.clone(),
-                    relay_server: index < settings.relay_nodes,
+                    relay_server: match harness {
+                        Harness::Swarm => index < settings.relay_nodes,
+                        #[cfg(feature = "stress-core")]
+                        Harness::Core => core::relay(index, settings),
+                    },
                 },
                 reservation,
             ));
@@ -898,7 +1002,7 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
 
         let batch_indexes = batch_specs.iter().map(|(spec, _)| spec.index).collect::<Vec<_>>();
         let batch_results = join_all(batch_specs.into_iter().map(|(spec, reservation)| {
-            start_node(spec, Some(reservation))
+            start_reserved(spec, reservation, harness)
         })).await;
         let mut batch_nodes = Vec::with_capacity(batch_indexes.len());
         let mut batch_error = None;
@@ -906,22 +1010,21 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
             match started {
                 Ok(node) => batch_nodes.push(node),
                 Err(error) => {
-                    batch_error = Some(error.context(format!(
+                    batch_error.get_or_insert_with(|| error.context(format!(
                         "start live stress node {index} in startup batch {batch_number}",
                     )));
-                    break;
                 }
             }
         }
         if let Some(error) = batch_error {
-            for node in batch_nodes.iter().chain(nodes.iter()) {
-                let _ = node.handle.shutdown().await;
+            for node in batch_nodes.iter_mut().chain(nodes.iter_mut()) {
+                let _ = node.stop().await;
             }
             return Err(error);
         }
         if let Err(error) = wait_for_listeners(&batch_nodes).await {
-            for node in batch_nodes.iter().chain(nodes.iter()) {
-                let _ = node.handle.shutdown().await;
+            for node in batch_nodes.iter_mut().chain(nodes.iter_mut()) {
+                let _ = node.stop().await;
             }
             return Err(error).with_context(|| format!(
                 "live stress-node startup batch {batch_number} did not become ready"
@@ -931,6 +1034,182 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
     }
     nodes.sort_by_key(|node| node.index);
 
+    Ok(nodes)
+}
+
+struct Fixture {
+    payload: Vec<u8>,
+    offer: FileOffer,
+    source: PathBuf,
+    snapshot: PathBuf,
+    provider: String,
+}
+
+async fn seed_fixture(nodes: &[StressNode], settings: &Settings) -> Result<Fixture> {
+    let size = settings.file_mib.checked_mul(1024 * 1024)
+        .context("live stress file size overflow")?;
+    let payload = (0..size)
+        .map(|index| ((index.wrapping_mul(31).wrapping_add(17)) % 251) as u8)
+        .collect::<Vec<_>>();
+    let transfer_id = format!("thematrix-live-stress-{}", uuid::Uuid::new_v4());
+    let filename = format!("thematrix-live-stress-{}.bin", &transfer_id[0..8]);
+    let offer = build_offer(transfer_id.clone(), filename.clone(), &payload)?;
+    let source = nodes[0].data_dir.join(&filename);
+    tokio::fs::write(&source, &payload).await.context("write live stress source file")?;
+    let snapshot = transfer::create_downloaded_provider_snapshot(&nodes[0].data_dir, &offer, &source)
+        .await.context("create encrypted live stress provider snapshot")?;
+    nodes[0].handle.advertise_file(offer.clone(), snapshot.clone()).await
+        .context("register live stress file provider")?;
+
+    Ok(Fixture {
+        payload, offer, source, snapshot, provider: nodes[0].handle.local_peer_id().to_owned(),
+    })
+}
+
+async fn confirm_inventory(nodes: &[StressNode], settings: &Settings, fixture: &Fixture) -> Result<()> {
+    let offer = &fixture.offer;
+    let transfer_id = offer.transfer_id.clone();
+    let provider_id = nodes[0].handle.local_peer_id().to_owned();
+    let consumers = (1..=settings.transfer_clients).collect::<Vec<_>>();
+    // Keep the inventory deadline independent of the recovery strategy;
+    // the production worker owns negotiation and response watchdogs.
+    let inventory_deadline = Instant::now() + Duration::from_secs(120);
+    let mut next_inventory_refresh = Instant::now();
+    loop {
+        let missing_consumers = consumers.iter().copied().filter(|index| {
+            !nodes[*index].handle.room_seed_inventory().iter().any(|entry| {
+                entry.offer.transfer_id == offer.transfer_id
+                    && entry.offer.sha256 == offer.sha256
+                    && entry.provider_peer_ids.iter().any(|peer| peer == &provider_id)
+            })
+        }).collect::<Vec<_>>();
+        if missing_consumers.is_empty() {
+            break;
+        }
+        if Instant::now() >= inventory_deadline {
+            let diagnostics = live_seed_inventory_diagnostics(
+                nodes,
+                &missing_consumers,
+                &provider_id,
+                &transfer_id,
+                &offer.sha256,
+            ).await;
+            bail!(
+                "live peers did not enumerate the actual libp2p seed inventory within 120 seconds; consumers still missing provider {provider_id}: {missing_consumers:?}; {diagnostics}"
+            );
+        }
+        // The automatic connection probe may have happened before the new
+        // seed was registered. Refresh only the known source peer rather than
+        // fanning a full inventory request set out across every room neighbor
+        // on each retry. The DHT worker deduplicates while a request is live;
+        // if the peer is disconnected, it queues a bounded authorized probe.
+        if Instant::now() >= next_inventory_refresh {
+            for index in &missing_consumers {
+                nodes[*index].handle.refresh_room_seed_inventory_from_peer(provider_id.clone()).await
+                    .with_context(|| format!(
+                        "refresh live seed inventory on consumer node {index} from provider {provider_id}"
+                    ))?;
+            }
+            next_inventory_refresh = Instant::now() + Duration::from_secs(3);
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+    Ok(())
+}
+
+async fn verify_downloads(nodes: &[StressNode], settings: &Settings, fixture: &mut Fixture) -> Result<f64> {
+    let offer = &fixture.offer;
+    let provider_id = fixture.provider.clone();
+    let consumers = (1..=settings.transfer_clients).collect::<Vec<_>>();
+    let download_started = Instant::now();
+    for index in &consumers {
+        nodes[*index].handle.download_offer_from_room_peers(
+            offer.clone(), STRESS_ROOM_ID.to_owned(), vec![provider_id.clone()],
+        ).await.with_context(|| format!("queue encrypted test download on live peer {index}"))?;
+    }
+
+    verify_queued_downloads(nodes, settings, fixture, download_started).await
+}
+
+async fn verify_queued_downloads(
+    nodes: &[StressNode], settings: &Settings, fixture: &mut Fixture, download_started: Instant,
+) -> Result<f64> {
+    let offer = &fixture.offer;
+    let transfer_id = offer.transfer_id.clone();
+    let filename = offer.filename.clone();
+    let provider_id = fixture.provider.clone();
+    let payload = std::mem::take(&mut fixture.payload);
+    let size = payload.len();
+    let consumers = (1..=settings.transfer_clients).collect::<Vec<_>>();
+    let mut finished = HashSet::new();
+    let mut failed = HashSet::new();
+    let completion = timeout(Duration::from_secs(240), async {
+        loop {
+            for index in &consumers {
+                if finished.contains(index) || failed.contains(index) { continue; }
+                let phase = nodes[*index].handle.stress_transfer_phase(&transfer_id);
+                match phase {
+                    Some(TransferPhase::Complete) => { finished.insert(*index); }
+                    Some(TransferPhase::Failed | TransferPhase::DiscoveryFailed | TransferPhase::Unavailable | TransferPhase::Cancelled) => { failed.insert(*index); }
+                    _ => {}
+                }
+            }
+            if finished.len() + failed.len() == consumers.len() { return; }
+            sleep(Duration::from_millis(250)).await;
+        }
+    }).await;
+    if completion.is_err() || !failed.is_empty() || finished.len() != consumers.len() {
+        let unfinished = consumers.iter().copied()
+            .filter(|index| !finished.contains(index))
+            .collect::<Vec<_>>();
+        let summary = repeated_cycle_diagnostics(nodes, &consumers, &transfer_id, &provider_id);
+        let lifecycle = provider_lifecycle_diagnostics(nodes, &unfinished, &offer).await;
+        let outcome = if completion.is_err() {
+            "timed out waiting for live encrypted P2P downloads (240s)"
+        } else {
+            "live encrypted transfer entered a terminal failure"
+        };
+        bail!("{outcome}; completed={}/{} failed={failed:?} unfinished={unfinished:?}; {summary}; {lifecycle}",
+            finished.len(), consumers.len());
+    }
+    for index in &consumers {
+        let installed = crate::download_store::find_verified_existing_file(
+            &nodes[*index].downloads_dir, &filename, offer.total_bytes, &offer.sha256,
+        ).await.context("verify live stress download on consumer")?
+            .with_context(|| format!("live stress download missing on peer {index}"))?;
+        let bytes = tokio::fs::read(installed).await.context("read verified live stress download")?;
+        if bytes != payload {
+            bail!("live stress download on peer {index} differs from source content");
+        }
+    }
+    let transfer_seconds = download_started.elapsed().as_secs_f64().max(0.001);
+    let aggregate_mib = (finished.len() * size) as f64 / (1024.0 * 1024.0);
+    let throughput = aggregate_mib / transfer_seconds;
+    Ok(throughput)
+}
+
+async fn recover_peer(nodes: &mut [StressNode], graph: &[HashSet<usize>], settings: &Settings, restart_index: usize) -> Result<(usize, usize, usize)> {
+    restart_node(&mut nodes[restart_index], &settings.transport).await
+        .with_context(|| format!("restart live stress peer {restart_index} using its persisted identity"))?;
+    apply_signed_room_views(nodes, graph).await?;
+    wait_for_overlay(nodes, graph).await?;
+    let recovered_connections = nodes[restart_index].handle.connected_peer_ids().len();
+    let min_degree = graph[restart_index].len();
+    if recovered_connections < min_degree {
+        bail!("restarted peer recovered only {recovered_connections}/{min_degree} neighbor connections");
+    }
+
+    Ok((restart_index, recovered_connections, min_degree))
+}
+
+async fn cleanup_fixture(nodes: &[StressNode], fixture: &Fixture) {
+    let _ = nodes[0].handle.stop_seeding(fixture.offer.transfer_id.clone()).await;
+    let _ = tokio::fs::remove_file(&fixture.source).await;
+    let _ = tokio::fs::remove_file(&fixture.snapshot).await;
+}
+
+async fn run_live_network_test(settings: &Settings) -> Result<String> {
+    let mut nodes = start_live_nodes(settings, Harness::Swarm).await?;
     let result: Result<String> = async {
         let graph = live_topology(nodes.len(), settings.fanout);
         apply_signed_room_views(&nodes, &graph).await?;
@@ -940,129 +1219,11 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
         let actual_connections: usize = nodes.iter()
             .map(|node| node.handle.connected_peer_ids().len()).sum();
 
-        let size = settings.file_mib.checked_mul(1024 * 1024)
-            .context("live stress file size overflow")?;
-        let payload = (0..size)
-            .map(|index| ((index.wrapping_mul(31).wrapping_add(17)) % 251) as u8)
-            .collect::<Vec<_>>();
-        let transfer_id = format!("thematrix-live-stress-{}", uuid::Uuid::new_v4());
-        let filename = format!("thematrix-live-stress-{}.bin", &transfer_id[0..8]);
-        let offer = build_offer(transfer_id.clone(), filename.clone(), &payload)?;
-        let source = nodes[0].data_dir.join(&filename);
-        tokio::fs::write(&source, &payload).await.context("write live stress source file")?;
-        let snapshot = transfer::create_downloaded_provider_snapshot(&nodes[0].data_dir, &offer, &source)
-            .await.context("create encrypted live stress provider snapshot")?;
-        nodes[0].handle.advertise_file(offer.clone(), snapshot.clone()).await
-            .context("register live stress file provider")?;
-
-        let provider_id = nodes[0].handle.local_peer_id().to_owned();
-        let consumers = (1..=settings.transfer_clients).collect::<Vec<_>>();
-        // Keep the inventory deadline independent of the recovery strategy;
-        // the production worker owns negotiation and response watchdogs.
-        let inventory_deadline = Instant::now() + Duration::from_secs(120);
-        let mut next_inventory_refresh = Instant::now();
-        loop {
-            let missing_consumers = consumers.iter().copied().filter(|index| {
-                !nodes[*index].handle.room_seed_inventory().iter().any(|entry| {
-                    entry.offer.transfer_id == offer.transfer_id
-                        && entry.offer.sha256 == offer.sha256
-                        && entry.provider_peer_ids.iter().any(|peer| peer == &provider_id)
-                })
-            }).collect::<Vec<_>>();
-            if missing_consumers.is_empty() {
-                break;
-            }
-            if Instant::now() >= inventory_deadline {
-                let diagnostics = live_seed_inventory_diagnostics(
-                    &nodes,
-                    &missing_consumers,
-                    &provider_id,
-                    &transfer_id,
-                    &offer.sha256,
-                ).await;
-                bail!(
-                    "live peers did not enumerate the actual libp2p seed inventory within 120 seconds; consumers still missing provider {provider_id}: {missing_consumers:?}; {diagnostics}"
-                );
-            }
-            // The automatic connection probe may have happened before the new
-            // seed was registered. Refresh only the known source peer rather than
-            // fanning a full inventory request set out across every room neighbor
-            // on each retry. The DHT worker deduplicates while a request is live;
-            // if the peer is disconnected, it queues a bounded authorized probe.
-            if Instant::now() >= next_inventory_refresh {
-                for index in &missing_consumers {
-                    nodes[*index].handle.refresh_room_seed_inventory_from_peer(provider_id.clone()).await
-                        .with_context(|| format!(
-                            "refresh live seed inventory on consumer node {index} from provider {provider_id}"
-                        ))?;
-                }
-                next_inventory_refresh = Instant::now() + Duration::from_secs(3);
-            }
-            sleep(Duration::from_millis(250)).await;
-        }
-        let download_started = Instant::now();
-        for index in &consumers {
-            nodes[*index].handle.download_offer_from_room_peers(
-                offer.clone(), STRESS_ROOM_ID.to_owned(), vec![provider_id.clone()],
-            ).await.with_context(|| format!("queue encrypted test download on live peer {index}"))?;
-        }
-
-        let mut finished = HashSet::new();
-        let mut failed = HashSet::new();
-        let completion = timeout(Duration::from_secs(240), async {
-            loop {
-                for index in &consumers {
-                    if finished.contains(index) || failed.contains(index) { continue; }
-                    let phase = nodes[*index].handle.stress_transfer_phase(&transfer_id);
-                    match phase {
-                        Some(TransferPhase::Complete) => { finished.insert(*index); }
-                        Some(TransferPhase::Failed | TransferPhase::DiscoveryFailed | TransferPhase::Unavailable | TransferPhase::Cancelled) => { failed.insert(*index); }
-                        _ => {}
-                    }
-                }
-                if finished.len() + failed.len() == consumers.len() { return; }
-                sleep(Duration::from_millis(250)).await;
-            }
-        }).await;
-        if completion.is_err() || !failed.is_empty() || finished.len() != consumers.len() {
-            let unfinished = consumers.iter().copied()
-                .filter(|index| !finished.contains(index))
-                .collect::<Vec<_>>();
-            let summary = repeated_cycle_diagnostics(&nodes, &consumers, &transfer_id, &provider_id);
-            let lifecycle = provider_lifecycle_diagnostics(&nodes, &unfinished, &offer).await;
-            let outcome = if completion.is_err() {
-                "timed out waiting for live encrypted P2P downloads (240s)"
-            } else {
-                "live encrypted transfer entered a terminal failure"
-            };
-            bail!("{outcome}; completed={}/{} failed={failed:?} unfinished={unfinished:?}; {summary}; {lifecycle}",
-                finished.len(), consumers.len());
-        }
-        for index in &consumers {
-            let installed = crate::download_store::find_verified_existing_file(
-                &nodes[*index].downloads_dir, &filename, offer.total_bytes, &offer.sha256,
-            ).await.context("verify live stress download on consumer")?
-                .with_context(|| format!("live stress download missing on peer {index}"))?;
-            let bytes = tokio::fs::read(installed).await.context("read verified live stress download")?;
-            if bytes != payload {
-                bail!("live stress download on peer {index} differs from source content");
-            }
-        }
-        let transfer_seconds = download_started.elapsed().as_secs_f64().max(0.001);
-        let aggregate_mib = (finished.len() * size) as f64 / (1024.0 * 1024.0);
-        let throughput = aggregate_mib / transfer_seconds;
-        let restart_index = settings.live_nodes / 2;
-        restart_node(&mut nodes[restart_index], &settings.transport).await
-            .with_context(|| format!("restart live stress peer {restart_index} using its persisted identity"))?;
-        apply_signed_room_views(&nodes, &graph).await?;
-        wait_for_overlay(&nodes, &graph).await?;
-        let recovered_connections = nodes[restart_index].handle.connected_peer_ids().len();
-        let min_degree = graph[restart_index].len();
-        if recovered_connections < min_degree {
-            bail!("restarted peer recovered only {recovered_connections}/{min_degree} neighbor connections");
-        }
-
-        drop(payload);
+        let mut fixture = seed_fixture(&nodes, settings).await?;
+        confirm_inventory(&nodes, settings, &fixture).await?;
+        let throughput = verify_downloads(&nodes, settings, &mut fixture).await?;
+        let (restart_index, recovered_connections, min_degree) =
+            recover_peer(&mut nodes, &graph, settings, settings.live_nodes / 2).await?;
         let control_plane_summary = run_control_plane_scenarios(&mut nodes, &graph).await
             .context("signed room churn / peer block-unblock control-plane scenarios failed")?;
         let forced_relay_summary = run_forced_relay_circuit(&mut nodes, &graph, settings).await
@@ -1072,18 +1233,16 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
             &mut nodes,
             &graph,
             settings,
-            &transfer_id,
-            &provider_id,
-            &source,
+            &fixture.offer.transfer_id,
+            &fixture.provider,
+            &fixture.source,
         ).await.context("overnight live overlay/resource soak failed")?;
-        let _ = nodes[0].handle.stop_seeding(transfer_id.clone()).await;
-        let _ = tokio::fs::remove_file(source).await;
-        let _ = tokio::fs::remove_file(snapshot).await;
+        cleanup_fixture(&nodes, &fixture).await;
 
         Ok(format!(
             "PASS: {} live libp2p nodes over {}; sparse overlay {} aggregate connections; relay-server roles {}; {} encrypted transfers completed, {:.2} aggregate MiB/s; restarted peer {} retained Peer ID and recovered {}/{} neighbors. Control plane: {}. Relay reservations: {}. Overnight soak: {}",
             nodes.len(), settings.transport.to_uppercase(), actual_connections, settings.relay_nodes,
-            finished.len(), throughput, restart_index, recovered_connections, min_degree,
+            settings.transfer_clients, throughput, restart_index, recovered_connections, min_degree,
             control_plane_summary, relay_summary, soak_summary,
         ))
     }.await;
@@ -1242,6 +1401,13 @@ async fn run_repeated_transfer_cycle(
         repeated_cycle_diagnostics(nodes, &consumers, &transfer_id, &provider_id),
     ))??;
 
+    #[cfg(feature = "stress-core")]
+    if nodes[0].owner.is_some() {
+        for &index in &consumers {
+            nodes[index].sdk("inventory", &provider_id, Some(&offer), offer.total_bytes).await?;
+        }
+    }
+
     // One cycle explicitly exercises the standalone Kademlia availability-query
     // API before the room-seed download command. This distinguishes provider
     // publication/discovery failures from room-inventory failures.
@@ -1268,7 +1434,7 @@ async fn run_repeated_transfer_cycle(
             }
         }
         for index in &consumers {
-            nodes[*index].handle.discover_providers(offer.clone()).await
+            nodes[*index].discover(&offer).await
                 .with_context(|| format!("start Kademlia provider discovery on client {index}"))?;
         }
         let discovery = timeout(Duration::from_secs(60), async {
@@ -1298,7 +1464,7 @@ async fn run_repeated_transfer_cycle(
                         if state.discovery_state.starts_with("terminal")
                             && nodes[index].handle.provider_peers().get(&transfer_id)
                                 .is_some_and(|providers| !providers.is_empty()) {
-                            nodes[index].handle.discover_providers(offer.clone()).await?;
+                            nodes[index].discover(&offer).await?;
                         }
                     }
                 }
@@ -1315,16 +1481,13 @@ async fn run_repeated_transfer_cycle(
     }
 
     for index in &consumers {
-        if matches!(cycle, 1 | 2) {
-            nodes[*index].handle.download_offer(offer.clone()).await
-                .with_context(|| format!("start generic manual Kademlia download on peer {index} in cycle {cycle}"))?;
-        } else {
-            nodes[*index].handle.download_offer_from_room_peers(
-                offer.clone(),
-                STRESS_ROOM_ID.to_owned(),
-                vec![provider_id.clone()],
-            ).await.with_context(|| format!("start room-authorized direct seed download on peer {index} in cycle {cycle}"))?;
+        let manual = matches!(cycle, 1 | 2);
+        #[cfg(feature = "stress-core")]
+        if manual && nodes[*index].owner.is_some() {
+            nodes[*index].sdk("providers", &provider_id, Some(&offer), 0).await?;
         }
+        nodes[*index].request_file(&offer, &provider_id, manual).await
+            .with_context(|| format!("start download on peer {index} in cycle {cycle} (manual={manual})"))?;
     }
 
     // A live cancellation exercises the active/queued cleanup path. Manual retry
@@ -1361,7 +1524,7 @@ async fn run_repeated_transfer_cycle(
                 }
 
                 for (index, verified_bytes) in partial_in_flight_consumers(&candidates) {
-                    let cancelled = nodes[index].handle.cancel_download(transfer_id.clone()).await
+                    let cancelled = nodes[index].cancel(&offer).await
                         .context("cancel repeated-cycle transfer at partial-progress checkpoint")?;
                     if cancelled {
                         return Ok((index, verified_bytes));
@@ -1392,11 +1555,7 @@ async fn run_repeated_transfer_cycle(
                 sleep(Duration::from_millis(50)).await;
             }
         }).await.context("cancelled transfer never published its terminal status")?;
-        nodes[cancel_index].handle.download_offer_from_room_peers(
-            offer.clone(),
-            STRESS_ROOM_ID.to_owned(),
-            vec![provider_id.clone()],
-        ).await.context("manually retry cancelled transfer")?;
+        nodes[cancel_index].request_file(&offer, &provider_id, false).await.context("manually retry cancelled transfer")?;
         timeout(Duration::from_secs(30), async {
             loop {
                 match nodes[cancel_index].handle.stress_transfer_phase(&transfer_id) {
@@ -1485,7 +1644,11 @@ async fn run_repeated_transfer_cycle(
     }).await.with_context(|| format!("cycle {cycle}: automatic seed handoff did not complete"))?;
 
     for index in &consumers {
-        let stopped = nodes[*index].handle.stop_seeding(transfer_id.clone()).await
+        #[cfg(feature = "stress-core")]
+        if nodes[*index].owner.is_some() {
+            nodes[*index].sdk("receipt", "", Some(&offer), offer.total_bytes).await?;
+        }
+        let stopped = nodes[*index].unseed(&offer).await
             .with_context(|| format!("stop auto-seed on consumer {index} after cycle {cycle}"))?;
         if !stopped {
             bail!("cycle {cycle}: consumer {index} did not unregister its automatic seed");
@@ -1500,7 +1663,7 @@ async fn run_repeated_transfer_cycle(
                 .context("remove temporary repeated-cycle plaintext after seeding test")?;
         }
     }
-    if !nodes[0].handle.stop_seeding(transfer_id.clone()).await
+    if !nodes[0].unseed(&offer).await
         .context("remove repeated-cycle source provider")?
     {
         bail!("cycle {cycle}: source provider did not unregister its seed");
@@ -1532,7 +1695,7 @@ async fn run_control_plane_scenarios(
 
     // Exercise local block/unblock decisions and confirm the worker reports the
     // exact policy state before waiting for the room-authorized reconnect.
-    nodes[client_index].handle.set_peer_blocked(provider_id.clone(), true).await
+    nodes[client_index].block(&provider_id, true).await
         .context("block room peer in the production peer-directory path")?;
     if !nodes[client_index].handle.blocked_peer_ids().contains(&provider_id) {
         bail!("block-peer action returned successfully but the blocked-peer watch snapshot did not update");
@@ -1557,7 +1720,7 @@ async fn run_control_plane_scenarios(
         }
         sleep(Duration::from_millis(100)).await;
     }
-    nodes[client_index].handle.set_peer_blocked(provider_id.clone(), false).await
+    nodes[client_index].block(&provider_id, false).await
         .context("unblock room peer in the production peer-directory path")?;
     timeout(Duration::from_secs(60), async {
         loop {
@@ -2086,9 +2249,12 @@ async fn run_forced_relay_circuit(
         receiver.handle.worker_error(), provider.handle.worker_error(), nodes[upstream_relay_index].handle.worker_error(),
     );
     timeout(Duration::from_secs(120), async {
-        receiver.handle.download_offer_from_room_peers(
-            offer.clone(), STRESS_ROOM_ID.to_owned(), vec![client_peer_id.clone()],
-        ).await.context("request encrypted download from relayed provider")?;
+        #[cfg(feature = "stress-core")]
+        if receiver.owner.is_some() {
+            receiver.sdk("relay", &client_peer_id, None, 0).await?;
+            provider.sdk("relay", &receiver_peer_id, None, 0).await?;
+        }
+        receiver.request_file(&offer, &client_peer_id, false).await.context("request encrypted download from relayed provider")?;
         loop {
             for (node, remote) in [(receiver, &client_peer_id), (provider, &receiver_peer_id)] {
                 if node.handle.peer_connection_details().get(remote).is_some_and(|(relayed, _)| !relayed) {
@@ -2111,7 +2277,11 @@ async fn run_forced_relay_circuit(
         while !receiver.handle.seeded_files().iter().any(|seed| seed.transfer_id == transfer_id) {
             sleep(Duration::from_millis(100)).await;
         }
-        if !receiver.handle.stop_seeding(transfer_id.clone()).await? {
+        #[cfg(feature = "stress-core")]
+        if receiver.owner.is_some() {
+            receiver.sdk("receipt", "", Some(&offer), offer.total_bytes).await?;
+        }
+        if !receiver.unseed(&offer).await? {
             bail!("receiver could not stop automatic seed after relayed download");
         }
         tokio::fs::remove_file(installed).await?;
@@ -2120,7 +2290,7 @@ async fn run_forced_relay_circuit(
         .and_then(|result| result).with_context(diagnostics)?;
     let circuits = nodes[upstream_relay_index].handle
         .stress_relay_circuit_state(&receiver_peer_id, &client_peer_id).await?.active_circuits;
-    nodes[client_index].handle.stop_seeding(transfer_id).await?;
+    nodes[client_index].unseed(&offer).await?;
     let _ = tokio::fs::remove_file(source).await;
     let _ = tokio::fs::remove_file(snapshot).await;
     apply_signed_room_views(nodes, graph).await
@@ -2185,6 +2355,15 @@ async fn run_live_soak(
     };
     let mut next_activity = (settings.activity_interval_secs > 0)
         .then_some(Duration::from_secs(settings.activity_interval_secs));
+    // Start the first SDK cycle immediately. With the 8h/900s profile
+    // this leaves room for action 32 before the end of the soak.
+    #[cfg(feature = "stress-core")]
+    let sdk_soak = nodes[0].owner.is_some();
+    #[cfg(not(feature = "stress-core"))]
+    let sdk_soak = false;
+    if sdk_soak && next_activity.is_some() {
+        next_activity = Some(Duration::ZERO);
+    }
     let mut activity_cycles = 0usize;
     let mut sample = 0_u64;
     let mut restarts = 0_u64;
@@ -2268,10 +2447,22 @@ async fn run_live_soak(
             && started.elapsed() >= activity_at
             && activity_cycles < settings.transfer_cycles
         {
-            run_repeated_transfer_cycle(nodes, settings, reusable_source_path, activity_cycles)
+            // Short host checks exercise the repeat path without requiring
+            // an in-flight cancellation window on a tiny loopback fixture.
+            let cycle = if settings.short_check { 3 } else { activity_cycles };
+            run_repeated_transfer_cycle(nodes, settings, reusable_source_path, cycle)
                 .await.with_context(|| format!("periodic transfer/seed lifecycle action {}", activity_cycles + 1))?;
             activity_cycles += 1;
             next_activity = Some(activity_at + Duration::from_secs(settings.activity_interval_secs));
+        }
+
+        #[cfg(feature = "stress-core")]
+        if sdk_soak {
+            for node in nodes.iter() {
+                node.sdk("sample", node.handle.local_peer_id(), None, sample + 1).await?;
+            }
+            println!("[stress-core] SDK sample={} checked={} restarts={} cycles={}",
+                sample + 1, nodes.len(), restarts, activity_cycles);
         }
 
         // Count-only snapshots avoid allocating and sorting whole peer, inventory,
@@ -2480,10 +2671,21 @@ async fn run_live_soak(
             );
         }
 
+        if settings.short_check {
+            break;
+        }
         let remaining = duration.saturating_sub(started.elapsed());
         sleep(sample_interval.min(remaining)).await;
     }
 
+    if sdk_soak && settings.activity_interval_secs > 0 {
+        let expected = settings.transfer_cycles.min(
+            duration.as_secs().div_ceil(settings.activity_interval_secs) as usize
+        );
+        if activity_cycles != expected {
+            bail!("incomplete SDK soak: ran {activity_cycles}/{expected} scheduled cycles");
+        }
+    }
     let average_degree = if degree_samples == 0 {
         0.0
     } else {
@@ -2507,8 +2709,8 @@ async fn run_live_soak(
         Some(average_degree),
     )?;
     Ok(format!(
-        "{}h, {} samples, {} controlled restarts, {} periodic transfer/auto-seed/cancel cycles, minimum per-node degree {}, mean per-node degree {:.2}, {} zero-degree samples, client relay reservations {}, server reservations {}, circuits {}; CSV {}",
-        settings.soak_hours,
+        "{}, {} samples, {} controlled restarts, {} periodic transfer/auto-seed/cancel cycles, minimum per-node degree {}, mean per-node degree {:.2}, {} zero-degree samples, client relay reservations {}, server reservations {}, circuits {}; CSV {}",
+        if settings.short_check { "short check".to_owned() } else { format!("{}h", settings.soak_hours) },
         sample,
         restarts,
         activity_cycles,
@@ -2565,8 +2767,7 @@ fn report_text(metrics: &[MilestoneMetrics], live_summary: &str, settings: &Sett
     report
 }
 
-pub async fn run() -> Result<()> {
-    let settings = Settings::from_env()?;
+fn run_directory(settings: &Settings) -> Result<Vec<MilestoneMetrics>> {
     fs::create_dir_all(&settings.root)
         .with_context(|| format!("create stress data root {}", settings.root.display()))?;
     if let Some(parent) = settings.csv_output.parent()
@@ -2604,6 +2805,13 @@ pub async fn run() -> Result<()> {
     }
 
     println!("\n[STRESS MILESTONE: PASS] all configured virtual populations paginated and reconciled successfully.");
+    csv.flush()?;
+    Ok(milestones)
+}
+
+pub async fn run() -> Result<()> {
+    let settings = Settings::from_env()?;
+    let milestones = run_directory(&settings)?;
     println!("\n[STRESS LIVE STAGE] Starting real libp2p inventory, encrypted transfer, restart recovery, and overnight soak...");
     let live_summary = run_live_network_test(&settings).await
         .context("live libp2p overlay/transfer/restart/overnight validation failed")?;
@@ -2619,13 +2827,11 @@ pub async fn run() -> Result<()> {
 }
 
 
-#[cfg(test)]
-mod tests {
+#[cfg(any(test, feature = "stress-core"))]
+mod focused {
     use super::*;
 
-    #[tokio::test]
-    #[ignore = "uses an occupied local listener port; run explicitly with swarm-stress"]
-    async fn occupied_port_reports_worker_bind_failure_before_room_setup() -> Result<()> {
+    pub(super) async fn occupied_port_reports_worker_bind_failure_before_room_setup() -> Result<()> {
         let root = std::env::temp_dir().join(format!("thematrix-bind-{}", uuid::Uuid::new_v4()));
         let (port, occupied) = dht::reserve_stress_listener_port()?;
         // Keep the reserving sockets open and independent of the worker.
@@ -2642,17 +2848,16 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn quic_restart_preserves_identity_and_advertises_a_ready_new_listener() -> Result<()> {
+    pub(super) async fn quic_restart_preserves_identity_and_advertises_a_ready_new_listener(harness: Harness) -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut nodes = Vec::new();
         for index in 0..2 {
             let (port, reservation) = dht::reserve_stress_listener_port()?;
             let dir = root.path().join(index.to_string());
-            nodes.push(start_node(NodeSpec {
+            nodes.push(start_reserved(NodeSpec {
                 index, port, data_dir: dir.join("data"), downloads_dir: dir.join("downloads"),
                 transport: "quic".into(), relay_server: false,
-            }, Some(reservation)).await?);
+            }, reservation, harness).await?);
         }
         wait_for_listeners(&nodes).await?;
         let graph = [HashSet::from([1]), HashSet::from([0])];
@@ -2667,27 +2872,25 @@ mod tests {
         assert!(nodes[1].handle.stress_listener_ready(&nodes[1].address).await?);
         apply_signed_room_views(&nodes, &graph).await?;
         wait_for_overlay(&nodes, &graph).await?;
-        for node in nodes {
-            node.handle.shutdown().await?;
+        for mut node in nodes {
+            node.stop().await?;
         }
         Ok(())
     }
 
     // Intentionally opt-in: actual local TCP/UDP listeners and circuit relay
     // transports, but no virtual milestones or multi-hour soak.
-    #[tokio::test]
-    #[ignore = "requires local TCP/QUIC listeners; run explicitly with swarm-stress"]
-    async fn inventory_push_recovers_suppressed_consumer_negotiation() -> Result<()> {
+    pub(super) async fn inventory_push_recovers_suppressed_consumer_negotiation(harness: Harness) -> Result<()> {
         let root = std::env::temp_dir().join(format!("thematrix-inventory-push-{}", uuid::Uuid::new_v4()));
         let mut nodes = Vec::new();
         let result: Result<()> = async {
             for index in 0..2 {
                 let (port, reservation) = dht::reserve_stress_listener_port()?;
-                nodes.push(start_node(NodeSpec {
+                nodes.push(start_reserved(NodeSpec {
                     index, port, data_dir: root.join(format!("{index}/data")),
                     downloads_dir: root.join(format!("{index}/downloads")),
                     transport: "tcp".to_owned(), relay_server: index == 0,
-                }, Some(reservation)).await?);
+                }, reservation, harness).await?);
             }
             wait_for_listeners(&nodes).await?;
             let provider = nodes[0].handle.local_peer_id().to_owned();
@@ -2732,14 +2935,12 @@ mod tests {
             }
             Ok(())
         }.await;
-        for node in &nodes { let _ = node.handle.shutdown().await; }
+        for node in &mut nodes { let _ = node.stop().await; }
         let _ = tokio::fs::remove_dir_all(&root).await;
         result
     }
 
-    #[tokio::test]
-    #[ignore = "requires local TCP/QUIC listeners; run explicitly with swarm-stress"]
-    async fn forced_relay_recovery_with_inventory_tcp_and_quic() -> Result<()> {
+    pub(super) async fn forced_relay_recovery_with_inventory_tcp_and_quic(harness: Harness) -> Result<()> {
         for transport in ["tcp", "quic"] {
             let root = std::env::temp_dir().join(format!("thematrix-relay-{transport}-{}", uuid::Uuid::new_v4()));
             let mut settings = Settings::from_env()?;
@@ -2749,13 +2950,13 @@ mod tests {
             let result: Result<()> = async {
                 for index in 0..3 {
                     let (port, reservation) = dht::reserve_stress_listener_port()?;
-                    nodes.push(start_node(NodeSpec {
+                    nodes.push(start_reserved(NodeSpec {
                         index, port,
                         data_dir: root.join(format!("{index}/data")),
                         downloads_dir: root.join(format!("{index}/downloads")),
                         transport: transport.to_owned(),
                         relay_server: index == 0,
-                    }, Some(reservation)).await?);
+                    }, reservation, harness).await?);
                 }
                 wait_for_listeners(&nodes).await?;
                 let graph = live_topology(3, 2);
@@ -2765,39 +2966,48 @@ mod tests {
                 run_forced_relay_circuit(&mut nodes, &graph, &settings).await?;
                 Ok(())
             }.await;
-            for node in &nodes { let _ = node.handle.shutdown().await; }
+            for node in &mut nodes { let _ = node.stop().await; }
             let _ = tokio::fs::remove_dir_all(&root).await;
             result.with_context(|| format!("forced relay recovery over {transport}"))?;
         }
         Ok(())
     }
 
-    #[tokio::test]
-    #[ignore = "requires local TCP/UDP listeners; run explicitly with swarm-stress"]
-    async fn kademlia_repeated_and_unique_content_lifecycle() -> Result<()> {
+    pub(super) async fn kademlia_repeated_and_unique_content_lifecycle(harness: Harness) -> Result<()> {
         let root = std::env::temp_dir().join(format!("thematrix-provider-lifecycle-{}", uuid::Uuid::new_v4()));
         let mut settings = Settings::from_env()?;
         settings.live_nodes = 3;
         settings.fanout = 2;
         settings.transfer_clients = 2;
-        settings.relay_nodes = 1;
+        // A mobile worker never promotes to a Kademlia server. Keep a
+        // second routing peer so provider publication has a remote store.
+        settings.relay_nodes = match harness {
+            Harness::Swarm => 1,
+            #[cfg(feature = "stress-core")]
+            Harness::Core => 2,
+        };
         settings.transport = "tcp".to_owned();
         let mut nodes = Vec::new();
         let result: Result<()> = async {
             for index in 0..3 {
                 let (port, reservation) = dht::reserve_stress_listener_port()?;
-                nodes.push(start_node(NodeSpec {
+                nodes.push(start_reserved(NodeSpec {
                     index, port, data_dir: root.join(format!("{index}/data")),
                     downloads_dir: root.join(format!("{index}/downloads")),
-                    transport: settings.transport.clone(), relay_server: index == 0,
-                }, Some(reservation)).await?);
+                    transport: settings.transport.clone(), relay_server: index == 0 || (index == 2 && settings.relay_nodes == 2),
+                }, reservation, harness).await?);
             }
             wait_for_listeners(&nodes).await?;
             let graph = live_topology(3, 2);
             apply_signed_room_views(&nodes, &graph).await?;
             wait_for_overlay(&nodes, &graph).await?;
-            wait_for_relay_reservations(&nodes, &graph, 1).await?;
+            wait_for_relay_reservations(&nodes, &graph, settings.relay_nodes).await?;
             let source = root.join("shared-content.bin");
+            #[cfg(feature = "stress-core")]
+            if matches!(harness, Harness::Core) {
+                tokio::fs::write(&source, vec![0x37_u8; 15 * 1024 * 1024]).await?;
+                run_repeated_transfer_cycle(&mut nodes, &settings, &source, 0).await?;
+            }
             tokio::fs::write(&source, vec![0x5a_u8; 1024 * 1024]).await?;
             // Republish the same digest after the previous lifecycle removed it;
             // then verify a completely new content-addressed record.
@@ -2806,13 +3016,12 @@ mod tests {
             run_repeated_transfer_cycle(&mut nodes, &settings, &source, 2).await?;
             Ok(())
         }.await;
-        for node in &nodes { let _ = node.handle.shutdown().await; }
+        for node in &mut nodes { let _ = node.stop().await; }
         let _ = tokio::fs::remove_dir_all(&root).await;
         result
     }
 
-    #[test]
-    fn simulated_rooms_cover_partial_final_room_and_cross_room_edges() -> Result<()> {
+    pub(super) fn simulated_rooms_cover_partial_final_room_and_cross_room_edges() -> Result<()> {
         let metrics = benchmark_scale_milestone(135, 2, 66)?;
         assert_eq!(metrics.directory_records, 135);
         assert_eq!(metrics.edges, 270);
@@ -2821,8 +3030,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn cancellation_checkpoint_requires_partial_verified_progress_and_in_flight_work() {
+    pub(super) fn cancellation_checkpoint_requires_partial_verified_progress_and_in_flight_work() {
         let mut progress = transfer::TransferProgress {
             transfer_id: "stress-cancel-checkpoint".to_owned(),
             origin_room_id: Some(STRESS_ROOM_ID.to_owned()),
@@ -2848,8 +3056,7 @@ mod tests {
         assert!(!has_partial_in_flight_progress(&progress, 1));
     }
 
-    #[test]
-    fn cancellation_checkpoint_selects_any_active_consumer_not_a_completed_first_client() {
+    pub(super) fn cancellation_checkpoint_selects_any_active_consumer_not_a_completed_first_client() {
         let make_progress = |phase, completed_bytes| transfer::TransferProgress {
             transfer_id: "stress-cancel-selection".to_owned(),
             origin_room_id: Some(STRESS_ROOM_ID.to_owned()),
@@ -2878,8 +3085,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn restored_seed_inventory_targets_only_direct_sparse_room_neighbors() {
+    pub(super) fn restored_seed_inventory_targets_only_direct_sparse_room_neighbors() {
         let graph = build_sparse_topology(10, 3);
         let neighbors = sparse_room_neighbor_indexes(&graph, 0);
 
@@ -2894,6 +3100,60 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "uses an occupied local listener port; run explicitly with swarm-stress"]
+    async fn occupied_port_reports_worker_bind_failure_before_room_setup() -> Result<()> {
+        focused::occupied_port_reports_worker_bind_failure_before_room_setup().await
+    }
+
+    #[tokio::test]
+    async fn quic_restart_preserves_identity_and_advertises_a_ready_new_listener() -> Result<()> {
+        focused::quic_restart_preserves_identity_and_advertises_a_ready_new_listener(Harness::Swarm).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local TCP/QUIC listeners; run explicitly with swarm-stress"]
+    async fn inventory_push_recovers_suppressed_consumer_negotiation() -> Result<()> {
+        focused::inventory_push_recovers_suppressed_consumer_negotiation(Harness::Swarm).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local TCP/QUIC listeners; run explicitly with swarm-stress"]
+    async fn forced_relay_recovery_with_inventory_tcp_and_quic() -> Result<()> {
+        focused::forced_relay_recovery_with_inventory_tcp_and_quic(Harness::Swarm).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local TCP/UDP listeners; run explicitly with swarm-stress"]
+    async fn kademlia_repeated_and_unique_content_lifecycle() -> Result<()> {
+        focused::kademlia_repeated_and_unique_content_lifecycle(Harness::Swarm).await
+    }
+
+    #[test]
+    fn simulated_rooms_cover_partial_final_room_and_cross_room_edges() -> Result<()> {
+        focused::simulated_rooms_cover_partial_final_room_and_cross_room_edges()
+    }
+
+    #[test]
+    fn cancellation_checkpoint_requires_partial_verified_progress_and_in_flight_work() {
+        focused::cancellation_checkpoint_requires_partial_verified_progress_and_in_flight_work()
+    }
+
+    #[test]
+    fn cancellation_checkpoint_selects_any_active_consumer_not_a_completed_first_client() {
+        focused::cancellation_checkpoint_selects_any_active_consumer_not_a_completed_first_client()
+    }
+
+    #[test]
+    fn restored_seed_inventory_targets_only_direct_sparse_room_neighbors() {
+        focused::restored_seed_inventory_targets_only_direct_sparse_room_neighbors()
+    }
+}
 
 #[cfg(test)]
 mod startup_tests {

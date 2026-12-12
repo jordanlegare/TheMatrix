@@ -1,6 +1,8 @@
 //! Versioned offline lifecycle bindings. Each handle owns one runtime.
 
 mod storage;
+pub mod network;
+use network::Network;
 
 use std::sync::Arc;
 
@@ -34,6 +36,8 @@ pub enum EngineError {
     ShutdownFailed,
     #[error("application storage is unavailable")]
     StorageUnavailable,
+    #[error("resume the engine first")]
+    NotRunning,
 }
 
 #[derive(uniffi::Record)]
@@ -74,6 +78,7 @@ fn publish(status: &watch::Sender<EngineStatus>, phase: EnginePhase) {
 type Reply<T> = oneshot::Sender<Result<T, EngineError>>;
 
 enum Command {
+    Network(Reply<Arc<Network>>),
     Resume(Reply<EngineSnapshot>),
     Suspend(Reply<()>),
 }
@@ -99,6 +104,11 @@ impl Engine {
         }
         let slot = RUNTIMES.try_acquire().map_err(|_| EngineError::Busy)?;
         let (paths, locks) = storage::acquire(data_dir.into(), downloads_dir.into())?;
+        #[cfg(feature = "stress-core")]
+        let lifecycle = stress_api::take_probe(&paths, port)?
+            .unwrap_or_else(|| OfflineLifecycle::mobile(paths, port));
+        #[cfg(not(feature = "stress-core"))]
+        let lifecycle = OfflineLifecycle::mobile(paths, port);
         let (closing, close) = watch::channel(false);
         let (updates, status) = watch::channel(EngineStatus {
             revision: 0,
@@ -121,7 +131,7 @@ impl Engine {
                     return;
                 }
                 let clean = runtime.block_on(serve(
-                    OfflineLifecycle::mobile(paths, port),
+                    lifecycle,
                     receiver,
                     close,
                     &updates,
@@ -145,6 +155,10 @@ impl Engine {
             status,
             observers: Semaphore::new(8),
         }))
+    }
+
+    pub async fn network(&self) -> Result<Arc<Network>, EngineError> {
+        self.request(Command::Network).await
     }
 
     pub async fn resume(&self) -> Result<EngineSnapshot, EngineError> {
@@ -228,6 +242,9 @@ async fn serve(
             command = receiver.recv() => command,
         };
         match command {
+            Some(Command::Network(reply)) => {
+                let _ = reply.send(lifecycle.network().map(Network::wrap).ok_or(EngineError::NotRunning));
+            }
             Some(Command::Resume(reply)) => {
                 if reply.is_closed() {
                     continue;
@@ -270,3 +287,6 @@ async fn serve(
     publish(updates, EnginePhase::Closing);
     lifecycle.suspend().await.is_ok()
 }
+
+#[cfg(feature = "stress-core")]
+pub mod stress_api;
