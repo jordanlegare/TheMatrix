@@ -45,7 +45,15 @@ internal fun RoomScreen(
 ) {
     val online = view != null
     val home = if (online) Page.CHAT else Page.FILES
-    var page by rememberSaveable(online) { mutableStateOf(home) }
+    // Save route names only (never messages, credentials or room identifiers).
+    // Keep the root as the exit destination and bound repeated tab visits.
+    var history by rememberSaveable(online) { mutableStateOf(arrayListOf(home.name)) }
+    val route = history.takeIf { it.firstOrNull() == home.name }
+        ?.mapNotNull { name -> Page.entries.firstOrNull { it.name == name } }
+        ?.takeIf { online || it.none { item -> item == Page.CHAT || item == Page.PEOPLE || item == Page.ROSTER } }
+        ?: listOf(home)
+    val page = route.last()
+    val previous = route.getOrNull(route.lastIndex - 1)
     var draft by remember(view?.roomId) { mutableStateOf("") }
     var connections by remember { mutableStateOf<ULong?>(null) }
     val focus = LocalFocusManager.current
@@ -54,10 +62,20 @@ internal fun RoomScreen(
     var compact by remember { mutableStateOf(prefs.getBoolean("compact", false)) }
     val colors = MaterialTheme.colorScheme
     fun go(next: Page) {
+        if (next == page) return
         focus.clearFocus()
-        page = next
+        val nextRoute = if (next == home) listOf(home)
+            else listOf(home) + (route.drop(1) + next).takeLast(31)
+        history = ArrayList(nextRoute.map { it.name })
     }
-    BackHandler(page != home) { go(page.parent ?: home) }
+    fun back() {
+        if (previous == null) return
+        focus.clearFocus()
+        history = ArrayList(route.dropLast(1).map { it.name })
+    }
+    // At the root the callback is disabled: ComponentActivity/Android owns
+    // system Back, including moving the launcher task to the background.
+    BackHandler(enabled = previous != null, onBack = ::back)
     LaunchedEffect(view?.roomId) {
         if (view != null) view.roomId?.let {
             prefs.edit().putString("room", roomHint(view.userId, it)).apply()
@@ -91,8 +109,8 @@ internal fun RoomScreen(
         Surface(color = colors.surface) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                page.parent?.let { parent ->
-                    IconButton({ go(parent) }) { Icon(Icons.Default.ArrowBack, "Back to ${parent.title}") }
+                previous?.let { destination ->
+                    IconButton(::back) { Icon(Icons.Default.ArrowBack, "Back to ${destination.title}") }
                 }
                 Column(Modifier.weight(1f).padding(start = 4.dp)) {
                     Text(if (page == Page.CHAT) view?.roomId.orEmpty() else page.title,

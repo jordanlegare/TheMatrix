@@ -225,7 +225,7 @@ private class NativeWorker(private val app: Application) : Worker {
         )
     }
 
-    override suspend fun awaitMatrixExit() {
+    override suspend fun awaitMatrixExit() = withContext(Dispatchers.IO) {
         val handle = checkNotNull(engine)
         var status = handle.status()
         while (status.phase == EnginePhase.SUSPENDED) {
@@ -233,7 +233,7 @@ private class NativeWorker(private val app: Application) : Worker {
         }
     }
 
-    override suspend fun awaitExit() {
+    override suspend fun awaitExit() = withContext(Dispatchers.IO) {
         val handle = checkNotNull(engine)
         var status = handle.status()
         while (status.phase == EnginePhase.RUNNING) {
