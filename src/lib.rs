@@ -44,3 +44,6 @@ pub use network::{DownloadState, NetworkFailure, NetworkSession, NetworkState, S
 
 mod mobile_identity;
 pub use mobile_identity::IdentityKey;
+
+mod mobile_matrix;
+pub use mobile_matrix::{MobileMatrixAction, MobileMatrixView, MobileMatrixRoom, MobileMatrixMember, MobileMatrixMessage};
