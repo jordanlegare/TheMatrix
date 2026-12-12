@@ -40,11 +40,12 @@ impl NetworkSession {
 
     pub fn state(&self) -> Result<NetworkState, NetworkFailure> {
         let worker = self.running()?;
+        let (connections, inventory_entries) = worker.network_counts();
         Ok(NetworkState {
             peer_id: worker.local_peer_id().to_owned(),
             relay_server: worker.is_relay_server_enabled(),
-            connections: worker.connected_peer_ids().len() as u64,
-            inventory_entries: worker.room_seed_inventory().len() as u64,
+            connections: connections as u64,
+            inventory_entries: inventory_entries as u64,
         })
     }
 
@@ -94,6 +95,41 @@ impl NetworkSession {
             .await.map_err(|_| NetworkFailure::Rejected)
     }
 
+    pub async fn discover(&self, id: &str, digest: &str) -> Result<(), NetworkFailure> {
+        let seed = self.lookup(id)?;
+        if seed.offer.sha256 != digest {
+            return Err(NetworkFailure::UnknownSeed);
+        }
+        self.0.discover_providers(seed.offer).await.map_err(|_| NetworkFailure::Rejected)
+    }
+
+    pub fn providers(&self, id: &str) -> Result<Vec<String>, NetworkFailure> {
+        Ok(self.running()?.provider_peers().remove(id).unwrap_or_default())
+    }
+
+    pub fn seeding(&self, id: &str) -> Result<bool, NetworkFailure> {
+        Ok(self.running()?.seeded_files().iter().any(|seed| seed.transfer_id == id))
+    }
+
+    pub async fn cancel(&self, id: String) -> Result<bool, NetworkFailure> {
+        self.running()?.cancel_download(id).await.map_err(|_| NetworkFailure::Rejected)
+    }
+
+    pub async fn stop_seeding(&self, id: String) -> Result<bool, NetworkFailure> {
+        self.running()?.stop_seeding(id).await.map_err(|_| NetworkFailure::Rejected)
+    }
+
+    // The generic download fixture deliberately exercises a different path
+    // from production room downloads. Never expose it in mobile builds.
+    #[cfg(feature = "stress-core")]
+    pub async fn stress_manual(&self, id: &str, digest: &str) -> Result<(), NetworkFailure> {
+        let seed = self.lookup(id)?;
+        if seed.offer.sha256 != digest {
+            return Err(NetworkFailure::UnknownSeed);
+        }
+        self.0.download_offer(seed.offer).await.map_err(|_| NetworkFailure::Rejected)
+    }
+
     pub fn progress(&self, id: &str) -> Result<Option<DownloadState>, NetworkFailure> {
         Ok(self.running()?.download_progress(id).map(|row| DownloadState {
             completed: row.completed_bytes,
@@ -104,9 +140,10 @@ impl NetworkSession {
         }))
     }
 
-    pub fn peer_state(&self, id: &str) -> Result<(bool, bool), NetworkFailure> {
+    pub fn peer_state(&self, id: &str) -> Result<(bool, bool, bool), NetworkFailure> {
         let worker = self.running()?;
-        Ok((worker.connected_peer_ids().contains(id), worker.blocked_peer_ids().contains(id)))
+        Ok((worker.connected_peer_ids().contains(id), worker.blocked_peer_ids().contains(id),
+            worker.peer_connection_details().get(id).is_some_and(|(relayed, _)| *relayed)))
     }
 
     pub async fn set_blocked(&self, id: String, blocked: bool) -> Result<(), NetworkFailure> {

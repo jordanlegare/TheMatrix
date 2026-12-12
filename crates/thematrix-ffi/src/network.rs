@@ -57,11 +57,12 @@ pub struct Progress {
 pub struct PeerState {
     pub connected: bool,
     pub blocked: bool,
+    pub relayed: bool,
 }
 
 #[derive(uniffi::Object)]
 pub struct Network {
-    session: NetworkSession,
+    pub(crate) session: NetworkSession,
     commands: Semaphore,
 }
 
@@ -102,6 +103,29 @@ impl Network {
         Ok(self.session.download(&transfer_id, &digest, provider).await?)
     }
 
+    pub async fn discover(&self, transfer_id: String, digest: String) -> Result<(), NetworkError> {
+        let _slot = self.commands.try_acquire().map_err(|_| NetworkError::Busy)?;
+        Ok(self.session.discover(&transfer_id, &digest).await?)
+    }
+
+    pub fn providers(&self, transfer_id: String) -> Result<Vec<String>, NetworkError> {
+        Ok(self.session.providers(&transfer_id)?)
+    }
+
+    pub fn seeding(&self, transfer_id: String) -> Result<bool, NetworkError> {
+        Ok(self.session.seeding(&transfer_id)?)
+    }
+
+    pub async fn cancel(&self, transfer_id: String) -> Result<bool, NetworkError> {
+        let _slot = self.commands.try_acquire().map_err(|_| NetworkError::Busy)?;
+        Ok(self.session.cancel(transfer_id).await?)
+    }
+
+    pub async fn stop_seeding(&self, transfer_id: String) -> Result<bool, NetworkError> {
+        let _slot = self.commands.try_acquire().map_err(|_| NetworkError::Busy)?;
+        Ok(self.session.stop_seeding(transfer_id).await?)
+    }
+
     pub fn progress(&self, transfer_id: String) -> Result<Option<Progress>, NetworkError> {
         Ok(self.session.progress(&transfer_id)?.map(|p| Progress {
             completed: p.completed, total: p.total, complete: p.complete, failed: p.failed,
@@ -109,8 +133,8 @@ impl Network {
     }
 
     pub fn peer_state(&self, peer_id: String) -> Result<PeerState, NetworkError> {
-        let (connected, blocked) = self.session.peer_state(&peer_id)?;
-        Ok(PeerState { connected, blocked })
+        let (connected, blocked, relayed) = self.session.peer_state(&peer_id)?;
+        Ok(PeerState { connected, blocked, relayed })
     }
 
     pub async fn set_blocked(&self, peer_id: String, blocked: bool) -> Result<(), NetworkError> {

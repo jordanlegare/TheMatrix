@@ -122,6 +122,13 @@ impl CoreStress {
             settings.relay_nodes = 0;
             settings.transfer_clients = 1;
             settings.file_mib = 1;
+            settings.short_check = true;
+            settings.transfer_cycles = 1;
+            settings.activity_interval_secs = 1;
+            settings.restart_every_secs = 0;
+            let root = settings.root.join(format!("check-{}", uuid::Uuid::new_v4()));
+            settings.soak_csv_output = root.join("live-soak.csv");
+            settings.worker_csv_output = root.join("live-workers.csv");
         }
         Ok(Self {
             settings,
@@ -221,7 +228,7 @@ impl CoreStress {
                 }
                 let (peer, recovered, required) = recover_peer(nodes, graph, settings, checkpoint_index(settings)).await?;
                 self.summary.push(format!("peer {peer} retained identity and recovered {recovered}/{required} links"));
-                if self.check { Step::Finish } else { Step::Membership }
+                if self.check { Step::Soak } else { Step::Membership }
             }
             Step::Membership => {
                 self.summary.push(run_control_plane_scenarios(nodes, graph).await?);
@@ -268,5 +275,51 @@ impl CoreStress {
             Some(error) => Err(error.context("core shutdown failed")),
             None => Ok(()),
         }
+    }
+}
+
+/// Single outstanding SDK operation. The client must reply before the
+/// scenario continues. Only public metadata travels with the request.
+pub struct SdkRequest {
+    pub network: crate::NetworkSession,
+    pub index: u32,
+    pub action: &'static str,
+    pub peer: String,
+    pub transfer: String,
+    pub digest: String,
+    pub bytes: u64,
+    pub reply: tokio::sync::oneshot::Sender<bool>,
+}
+
+tokio::task_local! {
+    static DRIVER: fn(SdkRequest) -> bool;
+}
+
+pub async fn drive_sdk<F: std::future::Future>(send: fn(SdkRequest) -> bool, task: F) -> F::Output {
+    DRIVER.scope(send, task).await
+}
+
+impl StressNode {
+    pub(super) async fn sdk(
+        &self, action: &'static str, peer: &str, offer: Option<&FileOffer>, bytes: u64,
+    ) -> Result<bool> {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        let request = SdkRequest {
+            network: self.owner.as_ref().and_then(OfflineLifecycle::network)
+                .context("SDK worker unavailable")?,
+            index: self.index as u32,
+            action,
+            peer: peer.to_owned(),
+            transfer: offer.map(|o| o.transfer_id.clone()).unwrap_or_default(),
+            digest: offer.map(|o| o.sha256.clone()).unwrap_or_default(),
+            bytes,
+            reply,
+        };
+        if !DRIVER.try_with(|send| send(request)).unwrap_or(false) {
+            bail!("SDK dispatcher unavailable for {action} peer {}", self.index);
+        }
+        timeout(Duration::from_secs(185), response).await
+            .with_context(|| format!("SDK timeout {action} peer {}", self.index))?
+            .with_context(|| format!("SDK failed {action} peer {}", self.index))
     }
 }

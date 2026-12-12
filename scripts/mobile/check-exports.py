@@ -15,6 +15,8 @@ def verify(header, symbols):
         "method_network_snapshot", "method_network_refresh", "method_network_transfer_ids",
         "method_network_seed", "method_network_download", "method_network_progress",
         "method_network_peer_state", "method_network_set_blocked",
+        "method_network_discover", "method_network_providers", "method_network_seeding",
+        "method_network_cancel", "method_network_stop_seeding",
     )}
     if required - expected:
         raise ValueError(f"missing SDK declarations: {sorted(required - expected)}")

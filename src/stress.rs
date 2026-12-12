@@ -66,6 +66,56 @@ struct StressNode {
 }
 
 impl StressNode {
+    async fn request_file(&self, offer: &FileOffer, provider: &str, manual: bool) -> Result<()> {
+        #[cfg(feature = "stress-core")]
+        if self.owner.is_some() {
+            let action = if manual { "manual" } else { "download" };
+            self.sdk(action, provider, Some(offer), offer.total_bytes).await?;
+            return Ok(());
+        }
+        if manual {
+            self.handle.download_offer(offer.clone()).await
+        } else {
+            self.handle.download_offer_from_room_peers(
+                offer.clone(), STRESS_ROOM_ID.to_owned(), vec![provider.to_owned()],
+            ).await
+        }
+    }
+
+    async fn discover(&self, offer: &FileOffer) -> Result<()> {
+        #[cfg(feature = "stress-core")]
+        if self.owner.is_some() {
+            self.sdk("discover", "", Some(offer), 0).await?;
+            return Ok(());
+        }
+        self.handle.discover_providers(offer.clone()).await
+    }
+
+    async fn cancel(&self, offer: &FileOffer) -> Result<bool> {
+        #[cfg(feature = "stress-core")]
+        if self.owner.is_some() {
+            return self.sdk("cancel", "", Some(offer), 0).await;
+        }
+        self.handle.cancel_download(offer.transfer_id.clone()).await
+    }
+
+    async fn unseed(&self, offer: &FileOffer) -> Result<bool> {
+        #[cfg(feature = "stress-core")]
+        if self.owner.is_some() {
+            return self.sdk("stop_seeding", "", Some(offer), 0).await;
+        }
+        self.handle.stop_seeding(offer.transfer_id.clone()).await
+    }
+
+    async fn block(&self, peer: &str, blocked: bool) -> Result<()> {
+        #[cfg(feature = "stress-core")]
+        if self.owner.is_some() {
+            self.sdk(if blocked { "block" } else { "unblock" }, peer, None, 0).await?;
+            return Ok(());
+        }
+        self.handle.set_peer_blocked(peer.to_owned(), blocked).await
+    }
+
     async fn stop(&mut self) -> Result<()> {
         #[cfg(feature = "stress-core")]
         if let Some(engine) = self.owner.as_mut() {
@@ -77,6 +127,7 @@ impl StressNode {
 }
 
 struct Settings {
+    short_check: bool,
     live_nodes: usize,
     fanout: usize,
     transport: String,
@@ -168,7 +219,7 @@ impl Settings {
             bail!("THEMATRIX_STRESS_SAMPLE_SECS must be between 1 and 3600");
         }
         Ok(Self {
-            live_nodes, fanout, transport, transfer_clients, file_mib,
+            short_check: false, live_nodes, fanout, transport, transfer_clients, file_mib,
             relay_nodes, transfer_cycles, activity_interval_secs,
             max_rss_growth_mib, max_growth_consecutive_samples,
             soak_hours, sample_secs, restart_every_secs, root,
@@ -1346,6 +1397,13 @@ async fn run_repeated_transfer_cycle(
         repeated_cycle_diagnostics(nodes, &consumers, &transfer_id, &provider_id),
     ))??;
 
+    #[cfg(feature = "stress-core")]
+    if nodes[0].owner.is_some() {
+        for &index in &consumers {
+            nodes[index].sdk("inventory", &provider_id, Some(&offer), offer.total_bytes).await?;
+        }
+    }
+
     // One cycle explicitly exercises the standalone Kademlia availability-query
     // API before the room-seed download command. This distinguishes provider
     // publication/discovery failures from room-inventory failures.
@@ -1372,7 +1430,7 @@ async fn run_repeated_transfer_cycle(
             }
         }
         for index in &consumers {
-            nodes[*index].handle.discover_providers(offer.clone()).await
+            nodes[*index].discover(&offer).await
                 .with_context(|| format!("start Kademlia provider discovery on client {index}"))?;
         }
         let discovery = timeout(Duration::from_secs(60), async {
@@ -1402,7 +1460,7 @@ async fn run_repeated_transfer_cycle(
                         if state.discovery_state.starts_with("terminal")
                             && nodes[index].handle.provider_peers().get(&transfer_id)
                                 .is_some_and(|providers| !providers.is_empty()) {
-                            nodes[index].handle.discover_providers(offer.clone()).await?;
+                            nodes[index].discover(&offer).await?;
                         }
                     }
                 }
@@ -1419,16 +1477,13 @@ async fn run_repeated_transfer_cycle(
     }
 
     for index in &consumers {
-        if matches!(cycle, 1 | 2) {
-            nodes[*index].handle.download_offer(offer.clone()).await
-                .with_context(|| format!("start generic manual Kademlia download on peer {index} in cycle {cycle}"))?;
-        } else {
-            nodes[*index].handle.download_offer_from_room_peers(
-                offer.clone(),
-                STRESS_ROOM_ID.to_owned(),
-                vec![provider_id.clone()],
-            ).await.with_context(|| format!("start room-authorized direct seed download on peer {index} in cycle {cycle}"))?;
+        let manual = matches!(cycle, 1 | 2);
+        #[cfg(feature = "stress-core")]
+        if manual && nodes[*index].owner.is_some() {
+            nodes[*index].sdk("providers", &provider_id, Some(&offer), 0).await?;
         }
+        nodes[*index].request_file(&offer, &provider_id, manual).await
+            .with_context(|| format!("start download on peer {index} in cycle {cycle} (manual={manual})"))?;
     }
 
     // A live cancellation exercises the active/queued cleanup path. Manual retry
@@ -1465,7 +1520,7 @@ async fn run_repeated_transfer_cycle(
                 }
 
                 for (index, verified_bytes) in partial_in_flight_consumers(&candidates) {
-                    let cancelled = nodes[index].handle.cancel_download(transfer_id.clone()).await
+                    let cancelled = nodes[index].cancel(&offer).await
                         .context("cancel repeated-cycle transfer at partial-progress checkpoint")?;
                     if cancelled {
                         return Ok((index, verified_bytes));
@@ -1496,11 +1551,7 @@ async fn run_repeated_transfer_cycle(
                 sleep(Duration::from_millis(50)).await;
             }
         }).await.context("cancelled transfer never published its terminal status")?;
-        nodes[cancel_index].handle.download_offer_from_room_peers(
-            offer.clone(),
-            STRESS_ROOM_ID.to_owned(),
-            vec![provider_id.clone()],
-        ).await.context("manually retry cancelled transfer")?;
+        nodes[cancel_index].request_file(&offer, &provider_id, false).await.context("manually retry cancelled transfer")?;
         timeout(Duration::from_secs(30), async {
             loop {
                 match nodes[cancel_index].handle.stress_transfer_phase(&transfer_id) {
@@ -1589,7 +1640,11 @@ async fn run_repeated_transfer_cycle(
     }).await.with_context(|| format!("cycle {cycle}: automatic seed handoff did not complete"))?;
 
     for index in &consumers {
-        let stopped = nodes[*index].handle.stop_seeding(transfer_id.clone()).await
+        #[cfg(feature = "stress-core")]
+        if nodes[*index].owner.is_some() {
+            nodes[*index].sdk("receipt", "", Some(&offer), offer.total_bytes).await?;
+        }
+        let stopped = nodes[*index].unseed(&offer).await
             .with_context(|| format!("stop auto-seed on consumer {index} after cycle {cycle}"))?;
         if !stopped {
             bail!("cycle {cycle}: consumer {index} did not unregister its automatic seed");
@@ -1604,7 +1659,7 @@ async fn run_repeated_transfer_cycle(
                 .context("remove temporary repeated-cycle plaintext after seeding test")?;
         }
     }
-    if !nodes[0].handle.stop_seeding(transfer_id.clone()).await
+    if !nodes[0].unseed(&offer).await
         .context("remove repeated-cycle source provider")?
     {
         bail!("cycle {cycle}: source provider did not unregister its seed");
@@ -1636,7 +1691,7 @@ async fn run_control_plane_scenarios(
 
     // Exercise local block/unblock decisions and confirm the worker reports the
     // exact policy state before waiting for the room-authorized reconnect.
-    nodes[client_index].handle.set_peer_blocked(provider_id.clone(), true).await
+    nodes[client_index].block(&provider_id, true).await
         .context("block room peer in the production peer-directory path")?;
     if !nodes[client_index].handle.blocked_peer_ids().contains(&provider_id) {
         bail!("block-peer action returned successfully but the blocked-peer watch snapshot did not update");
@@ -1661,7 +1716,7 @@ async fn run_control_plane_scenarios(
         }
         sleep(Duration::from_millis(100)).await;
     }
-    nodes[client_index].handle.set_peer_blocked(provider_id.clone(), false).await
+    nodes[client_index].block(&provider_id, false).await
         .context("unblock room peer in the production peer-directory path")?;
     timeout(Duration::from_secs(60), async {
         loop {
@@ -2190,9 +2245,12 @@ async fn run_forced_relay_circuit(
         receiver.handle.worker_error(), provider.handle.worker_error(), nodes[upstream_relay_index].handle.worker_error(),
     );
     timeout(Duration::from_secs(120), async {
-        receiver.handle.download_offer_from_room_peers(
-            offer.clone(), STRESS_ROOM_ID.to_owned(), vec![client_peer_id.clone()],
-        ).await.context("request encrypted download from relayed provider")?;
+        #[cfg(feature = "stress-core")]
+        if receiver.owner.is_some() {
+            receiver.sdk("relay", &client_peer_id, None, 0).await?;
+            provider.sdk("relay", &receiver_peer_id, None, 0).await?;
+        }
+        receiver.request_file(&offer, &client_peer_id, false).await.context("request encrypted download from relayed provider")?;
         loop {
             for (node, remote) in [(receiver, &client_peer_id), (provider, &receiver_peer_id)] {
                 if node.handle.peer_connection_details().get(remote).is_some_and(|(relayed, _)| !relayed) {
@@ -2215,7 +2273,11 @@ async fn run_forced_relay_circuit(
         while !receiver.handle.seeded_files().iter().any(|seed| seed.transfer_id == transfer_id) {
             sleep(Duration::from_millis(100)).await;
         }
-        if !receiver.handle.stop_seeding(transfer_id.clone()).await? {
+        #[cfg(feature = "stress-core")]
+        if receiver.owner.is_some() {
+            receiver.sdk("receipt", "", Some(&offer), offer.total_bytes).await?;
+        }
+        if !receiver.unseed(&offer).await? {
             bail!("receiver could not stop automatic seed after relayed download");
         }
         tokio::fs::remove_file(installed).await?;
@@ -2224,7 +2286,7 @@ async fn run_forced_relay_circuit(
         .and_then(|result| result).with_context(diagnostics)?;
     let circuits = nodes[upstream_relay_index].handle
         .stress_relay_circuit_state(&receiver_peer_id, &client_peer_id).await?.active_circuits;
-    nodes[client_index].handle.stop_seeding(transfer_id).await?;
+    nodes[client_index].unseed(&offer).await?;
     let _ = tokio::fs::remove_file(source).await;
     let _ = tokio::fs::remove_file(snapshot).await;
     apply_signed_room_views(nodes, graph).await
@@ -2289,6 +2351,15 @@ async fn run_live_soak(
     };
     let mut next_activity = (settings.activity_interval_secs > 0)
         .then_some(Duration::from_secs(settings.activity_interval_secs));
+    // Start the first SDK cycle immediately. With the 8h/900s profile
+    // this leaves room for action 32 before the end of the soak.
+    #[cfg(feature = "stress-core")]
+    let sdk_soak = nodes[0].owner.is_some();
+    #[cfg(not(feature = "stress-core"))]
+    let sdk_soak = false;
+    if sdk_soak && next_activity.is_some() {
+        next_activity = Some(Duration::ZERO);
+    }
     let mut activity_cycles = 0usize;
     let mut sample = 0_u64;
     let mut restarts = 0_u64;
@@ -2372,10 +2443,22 @@ async fn run_live_soak(
             && started.elapsed() >= activity_at
             && activity_cycles < settings.transfer_cycles
         {
-            run_repeated_transfer_cycle(nodes, settings, reusable_source_path, activity_cycles)
+            // Short host checks exercise the repeat path without requiring
+            // an in-flight cancellation window on a tiny loopback fixture.
+            let cycle = if settings.short_check { 3 } else { activity_cycles };
+            run_repeated_transfer_cycle(nodes, settings, reusable_source_path, cycle)
                 .await.with_context(|| format!("periodic transfer/seed lifecycle action {}", activity_cycles + 1))?;
             activity_cycles += 1;
             next_activity = Some(activity_at + Duration::from_secs(settings.activity_interval_secs));
+        }
+
+        #[cfg(feature = "stress-core")]
+        if sdk_soak {
+            for node in nodes.iter() {
+                node.sdk("sample", node.handle.local_peer_id(), None, sample + 1).await?;
+            }
+            println!("[stress-core] SDK sample={} checked={} restarts={} cycles={}",
+                sample + 1, nodes.len(), restarts, activity_cycles);
         }
 
         // Count-only snapshots avoid allocating and sorting whole peer, inventory,
@@ -2584,10 +2667,21 @@ async fn run_live_soak(
             );
         }
 
+        if settings.short_check {
+            break;
+        }
         let remaining = duration.saturating_sub(started.elapsed());
         sleep(sample_interval.min(remaining)).await;
     }
 
+    if sdk_soak && settings.activity_interval_secs > 0 {
+        let expected = settings.transfer_cycles.min(
+            duration.as_secs().div_ceil(settings.activity_interval_secs) as usize
+        );
+        if activity_cycles != expected {
+            bail!("incomplete SDK soak: ran {activity_cycles}/{expected} scheduled cycles");
+        }
+    }
     let average_degree = if degree_samples == 0 {
         0.0
     } else {
@@ -2611,8 +2705,8 @@ async fn run_live_soak(
         Some(average_degree),
     )?;
     Ok(format!(
-        "{}h, {} samples, {} controlled restarts, {} periodic transfer/auto-seed/cancel cycles, minimum per-node degree {}, mean per-node degree {:.2}, {} zero-degree samples, client relay reservations {}, server reservations {}, circuits {}; CSV {}",
-        settings.soak_hours,
+        "{}, {} samples, {} controlled restarts, {} periodic transfer/auto-seed/cancel cycles, minimum per-node degree {}, mean per-node degree {:.2}, {} zero-degree samples, client relay reservations {}, server reservations {}, circuits {}; CSV {}",
+        if settings.short_check { "short check".to_owned() } else { format!("{}h", settings.soak_hours) },
         sample,
         restarts,
         activity_cycles,

@@ -39,7 +39,7 @@ pub fn stress_open(check: bool) -> Result<String, StressError> {
 fn advance(step: CoreStep) -> Result<(), StressError> {
     let mut slot = SESSION.try_lock().map_err(|_| StressError::Busy)?;
     let Session { suite, runtime } = slot.as_mut().ok_or(StressError::Closed)?;
-    runtime.block_on(suite.advance(step)).map_err(|error| {
+    runtime.block_on(thematrix::drive_sdk(enqueue, suite.advance(step))).map_err(|error| {
         eprintln!("stress-core {step:?} failed: {error:#}");
         StressError::Failed
     })
@@ -118,7 +118,7 @@ pub(super) fn take_probe(
 #[uniffi::export]
 pub fn stress_focused(case: u8) -> Result<(), StressError> {
     let runtime = Runtime::new().map_err(|_| StressError::Failed)?;
-    runtime.block_on(CoreStress::focused(case)).map_err(|error| {
+    runtime.block_on(thematrix::drive_sdk(enqueue, CoreStress::focused(case))).map_err(|error| {
         eprintln!("stress-core focused case {case}: {error:#}");
         StressError::Failed
     })
@@ -149,4 +149,85 @@ pub fn stress_network(index: u32) -> Result<std::sync::Arc<crate::network::Netwo
     let slot = SESSION.try_lock().map_err(|_| StressError::Busy)?;
     let network = slot.as_ref().ok_or(StressError::Closed)?.suite.network(index).ok_or(StressError::Failed)?;
     Ok(crate::network::Network::wrap(network))
+}
+
+// Separate from SESSION so the client can service SDK calls while the
+// scenario thread awaits a reply. No foreign code runs with this lock held.
+struct Pending {
+    token: u64,
+    network: std::sync::Arc<crate::network::Network>,
+    command: Option<Instruction>,
+    reply: tokio::sync::oneshot::Sender<bool>,
+}
+
+static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
+static READY: std::sync::Condvar = std::sync::Condvar::new();
+
+#[derive(uniffi::Record)]
+pub struct Instruction {
+    pub token: u64,
+    pub index: u32,
+    pub action: String,
+    pub peer: String,
+    pub transfer: String,
+    pub digest: String,
+    pub bytes: u64,
+}
+
+fn enqueue(request: thematrix::SdkRequest) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let Ok(mut slot) = PENDING.lock() else { return false };
+    if slot.as_ref().is_some_and(|p| !p.reply.is_closed()) {
+        return false;
+    }
+    let token = NEXT.fetch_add(1, Ordering::Relaxed);
+    *slot = Some(Pending {
+        token,
+        network: crate::network::Network::wrap(request.network),
+        command: Some(Instruction {
+            token, index: request.index, action: request.action.into(),
+            peer: request.peer, transfer: request.transfer,
+            digest: request.digest, bytes: request.bytes,
+        }),
+        reply: request.reply,
+    });
+    READY.notify_one();
+    true
+}
+
+#[uniffi::export]
+pub fn stress_next() -> Result<Option<Instruction>, StressError> {
+    let slot = PENDING.lock().map_err(|_| StressError::Busy)?;
+    let (mut slot, _) = READY.wait_timeout_while(slot, std::time::Duration::from_millis(200),
+        |p| p.is_none()).map_err(|_| StressError::Busy)?;
+    if slot.as_ref().is_some_and(|p| p.reply.is_closed()) {
+        slot.take();
+    }
+    Ok(slot.as_mut().and_then(|p| p.command.take()))
+}
+
+#[uniffi::export]
+pub fn stress_actor(token: u64) -> Result<std::sync::Arc<crate::network::Network>, StressError> {
+    let slot = PENDING.lock().map_err(|_| StressError::Busy)?;
+    slot.as_ref().filter(|p| p.token == token && p.command.is_none())
+        .map(|p| p.network.clone()).ok_or(StressError::Closed)
+}
+
+#[uniffi::export]
+pub fn stress_reply(token: u64, response: Option<bool>) -> Result<(), StressError> {
+    let mut slot = PENDING.lock().map_err(|_| StressError::Busy)?;
+    let pending = slot.take_if(|p| p.token == token && p.command.is_none()).ok_or(StressError::Closed)?;
+    drop(slot);
+    if let Some(value) = response {
+        pending.reply.send(value).map_err(|_| StressError::Closed)?;
+    }
+    Ok(())
+}
+
+#[uniffi::export]
+pub async fn stress_manual(
+    network: std::sync::Arc<crate::network::Network>, transfer: String, digest: String,
+) -> Result<(), crate::network::NetworkError> {
+    Ok(network.session.stress_manual(&transfer, &digest).await?)
 }

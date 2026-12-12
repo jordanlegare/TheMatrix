@@ -68,6 +68,13 @@ async def smoke(root):
         assert network.snapshot().peer_id == first.peer_id
         assert network.progress("absent") is None
         await network.refresh()
+        assert network.transfer_ids(0) == []
+        assert network.providers("absent") == []
+        assert not network.seeding("absent")
+        assert not await network.cancel("absent")
+        assert not await network.stop_seeding("absent")
+        with raises(thematrix_ffi.NetworkError.UnknownSeed):
+            await network.discover("absent", "invalid")
         with raises(thematrix_ffi.NetworkError.UnknownSeed):
             network.seed("absent")
         with raises(thematrix_ffi.NetworkError.UnknownSeed):

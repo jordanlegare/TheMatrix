@@ -2035,6 +2035,10 @@ impl DhtHandle {
         self.transfer_updates.subscribe()
     }
 
+    pub(crate) fn network_counts(&self) -> (usize, usize) {
+        (self.connected_peer_ids.borrow().len(), self.room_seed_inventory.borrow().len())
+    }
+
     pub(crate) fn download_progress(&self, id: &str) -> Option<transfer::TransferProgress> {
         self.transfer_updates.incoming_for(id)
     }

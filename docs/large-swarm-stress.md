@@ -33,7 +33,7 @@ THEMATRIX_STRESS_TRANSPORT=quic cargo run --locked --release --no-default-featur
   -p thematrix-ffi --features stress-core --bin stress-core -- --check
 ```
 
-The native Rust executable calls generated UniFFI C ABI functions only for engine and scenario operations. It checks call statuses, lifts records, polls asynchronous futures and releases handles. The SDK's normal Engine API handles a checkpoint on a real participant's saved identity. The runner verifies resume, status changes, suspend, shutdown and rejoining the overlay. The short check uses two loopback peers and one verified 1 MiB download. It skips the directory benchmarks, relay roles, membership churn, forced circuit and soak.
+The native Rust executable calls generated UniFFI C ABI functions only for engine and scenario operations. It checks call statuses, lifts records, polls asynchronous futures and releases handles. The SDK's normal Engine API handles a checkpoint on a real participant's saved identity. The runner verifies resume, status changes, suspend, shutdown and rejoining the overlay. The short check uses two loopback peers, an initial verified 1 MiB download and a repeat download through one iteration of the soak. It skips directory benchmarks, relay roles, membership churn, forced circuit, timed restarts, active cancellation and Kademlia cycles.
 
 The full run also invokes developer-only UniFFI operations for directory reconciliation, startup, signed membership, reservations, seeding, inventory, encrypted download, restart, churn, forced circuit, soak and reporting. These reuse the swarm scenario implementations inside Rust. Individual DHT operations remain internal. Mobile clients use the mobile lifecycle and relay workers use the server-capable lifecycle. The opt-in exports are absent from ordinary SDK builds. Physical devices, homeserver login and mobile packaging require separate validation.
 
@@ -50,7 +50,16 @@ Read the last `peer=N operation=...` line in each transport's `run.log` and the 
 | Inventory confirmed but SDK omits the ID, or receipt disagrees with verified bytes | SDK snapshot mapping and retained incoming progress |
 | Shared scenario fails before SDK comparison | Core worker diagnostics, reservation, transport and resource evidence |
 
-These signals narrow the failure. They cannot prove root cause by themselves. The signed-room fixture, provider setup, forced relay, focused cases and repeated soak actions still run inside Rust behind developer exports. The normal SDK has no synthetic trust or listener injection methods.
+### SDK coverage during the soak
+
+The scenario thread requests one SDK operation at a time. The native client obtains a generation-specific Network through UniFFI, calls the generated method and replies with the matching request token. A missing reply, dropped client, failed SDK call or invalid token fails the stage. No SDK call is made while holding the request queue lock.
+
+- Every resource sample reads every live worker through the SDK, checks identity and prints the number of successful checks. Restarted workers must provide fresh handles.
+- Each repeated transfer checks live inventory, queues a download, compares receipts with independently verified bytes, checks automatic seeding and stops the consumer and provider seeds. Cycle 1 tests partial cancellation and manual retry. Cycles 2 and 3 check Kademlia discovery and provider results through the SDK before exercising the generic manual download fixture.
+- The forced circuit checks the SDK's relayed flag on both endpoints before the receiver requests the payload. Core-side checks independently require a real circuit and verify installed plaintext.
+- The first SDK cycle starts immediately. A 900-second interval therefore schedules all 32 actions inside eight hours. Missing a scheduled cycle fails the run. The original swarm launcher keeps its timing.
+
+Synthetic room authority, listener reservations, encrypted source fixtures, generic manual Kademlia downloads, circuit forcing, worker replacement, resource counters and independent disk checks remain developer-only operations. No synthetic trust injection is exposed in the mobile SDK. A failed comparison narrows the investigation without proving root cause.
 
 ## Million-user protocol stress run
 

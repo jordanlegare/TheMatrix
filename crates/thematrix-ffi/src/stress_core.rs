@@ -333,6 +333,139 @@ fn verify_progress(plan: &api::Workload) -> Result<()> {
     Ok(())
 }
 
+// The scenario runs on a separate thread. Only the client drives SDK
+// commands, one at a time, including during the overnight soak.
+fn service(call: &api::Instruction) -> Result<bool> {
+    let actor = Network(checked("stress_actor", |s| {
+        api::uniffi_thematrix_ffi_fn_func_stress_actor(call.token, s)
+    })?);
+    let id = || input(&call.transfer);
+    let digest = || input(&call.digest);
+    match call.action.as_str() {
+        "sample" => {
+            let snapshot = actor.snapshot()?;
+            if snapshot.peer_id != call.peer {
+                return Err(format!("sample {} identity mismatch", call.bytes));
+            }
+        }
+        "inventory" => {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let mut refresh = Instant::now();
+            loop {
+                let h = actor.reference()?;
+                let result = checked("network.seed", |s| {
+                    net::uniffi_thematrix_ffi_fn_method_network_seed(h, id(), s)
+                });
+                match result {
+                    Ok(buffer) => {
+                        let seed: net::Seed = decode(buffer)?;
+                        if seed.sha256 != call.digest || seed.size != call.bytes {
+                            return Err("repeated seed metadata mismatch".into());
+                        }
+                        if seed.providers.contains(&call.peer) {
+                            break;
+                        }
+                    }
+                    Err(e) if e == "network.seed: SDK UnknownSeed" => {}
+                    Err(e) => return Err(e),
+                }
+                if Instant::now() >= deadline {
+                    return Err("SDK inventory missing expected provider after 120s".into());
+                }
+                if Instant::now() >= refresh {
+                    network_command("network.refresh", net::uniffi_thematrix_ffi_fn_method_network_refresh(actor.reference()?))?;
+                    refresh = Instant::now() + Duration::from_secs(3);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        "discover" => network_command("network.discover",
+            net::uniffi_thematrix_ffi_fn_method_network_discover(actor.reference()?, id(), digest()))?,
+        "providers" => {
+            let h = actor.reference()?;
+            let providers: Vec<String> = decode(checked("network.providers", |s| {
+                net::uniffi_thematrix_ffi_fn_method_network_providers(h, id(), s)
+            })?)?;
+            if !providers.contains(&call.peer) {
+                return Err("SDK provider list disagrees with Kademlia".into());
+            }
+        }
+        "manual" => network_command("network.manual",
+            api::uniffi_thematrix_ffi_fn_func_stress_manual(actor.reference()?, id(), digest()))?,
+        "download" => network_command("network.download",
+            net::uniffi_thematrix_ffi_fn_method_network_download(actor.reference()?, id(), digest(), input(&call.peer)))?,
+        "cancel" | "stop_seeding" => {
+            let stopping = call.action == "stop_seeding";
+            let future = if stopping {
+                let h = actor.reference()?;
+                let active = checked("network.seeding", |s| {
+                    net::uniffi_thematrix_ffi_fn_method_network_seeding(h, id(), s)
+                })?;
+                if active != 1 {
+                    return Err("SDK did not report registered seed".into());
+                }
+                net::uniffi_thematrix_ffi_fn_method_network_stop_seeding(actor.reference()?, id())
+            } else {
+                net::uniffi_thematrix_ffi_fn_method_network_cancel(actor.reference()?, id())
+            };
+            // Both methods return UniFFI boolean (i8) futures.
+            let value = unsafe {
+                complete(
+                    if stopping { "network.stop_seeding" } else { "network.cancel" },
+                    future,
+                    sdk::ffi_thematrix_ffi_rust_future_poll_i8,
+                    sdk::ffi_thematrix_ffi_rust_future_complete_i8,
+                    sdk::ffi_thematrix_ffi_rust_future_free_i8,
+                )
+            }?;
+            return match value {
+                1 => Ok(true),
+                0 if !stopping => Ok(false), // completion can race cancellation
+                _ => Err(format!("unexpected boolean result {value}")),
+            };
+        }
+        "receipt" => {
+            let p = actor.progress(&call.transfer)?.ok_or("no SDK receipt")?;
+            if !p.complete || p.failed || p.completed != call.bytes || p.total != call.bytes {
+                return Err("SDK receipt disagrees with verified payload".into());
+            }
+        }
+        "relay" => {
+            let h = actor.reference()?;
+            let state: net::PeerState = decode(checked("network.peer_state", |s| {
+                net::uniffi_thematrix_ffi_fn_method_network_peer_state(h, input(&call.peer), s)
+            })?)?;
+            if !state.connected || !state.relayed || state.blocked {
+                return Err("SDK failed to observe the verified relay circuit".into());
+            }
+        }
+        "block" | "unblock" => actor.policy(&call.peer, call.action == "block")?,
+        other => return Err(format!("unknown SDK instruction {other}")),
+    }
+    Ok(true)
+}
+
+fn drive(scenario: impl FnOnce() -> Result<()> + Send) -> Result<()> {
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(scenario);
+        while !worker.is_finished() {
+            let next: Option<api::Instruction> = decode(checked("stress_next", |s| {
+                api::uniffi_thematrix_ffi_fn_func_stress_next(s)
+            })?)?;
+            let Some(call) = next else { continue };
+            let result = if call.action == "sample" {
+                service(&call).map_err(|e| format!("peer={} sample={} {e}", call.index, call.bytes))
+            } else {
+                at(call.index, &call.action, || service(&call))
+            };
+            let reply = <Option<bool> as uniffi::Lower<UniFfiTag>>::lower(result.as_ref().ok().copied());
+            checked("stress_reply", |s| api::uniffi_thematrix_ffi_fn_func_stress_reply(call.token, reply, s))?;
+            result?;
+        }
+        worker.join().map_err(|_| "stress scenario thread panicked")?
+    })
+}
+
 fn run(check: bool) -> Result<()> {
     let version = checked("engine_api_version", |s| sdk::uniffi_thematrix_ffi_fn_func_engine_api_version(s))?;
     if version != 2 {
@@ -345,7 +478,7 @@ fn run(check: bool) -> Result<()> {
     let version: String = decode(checked("stress_open", |s| {
         api::uniffi_thematrix_ffi_fn_func_stress_open(i8::from(check), s)
     })?)?;
-    println!("[stress-core] UniFFI API 2, Rust core v{version}");
+    println!("[stress-core] UniFFI API 2, Network API 1, Rust core v{version}");
     let result = (|| {
         if let Ok(tag) = std::env::var("THEMATRIX_STRESS_CORE_TAG")
             && tag != format!("v{version}")
@@ -392,10 +525,16 @@ fn run(check: bool) -> Result<()> {
         at(1, "block", || Network::open(1)?.policy(&plan.peers[0], true))?;
         at(1, "unblock", || Network::open(1)?.policy(&plan.peers[0], false))?;
         if !check {
-            step!(uniffi_thematrix_ffi_fn_func_stress_membership);
-            step!(uniffi_thematrix_ffi_fn_func_stress_circuit);
-            step!(uniffi_thematrix_ffi_fn_func_stress_soak);
+            drive(|| {
+                step!(uniffi_thematrix_ffi_fn_func_stress_membership);
+                step!(uniffi_thematrix_ffi_fn_func_stress_circuit);
+                Ok(())
+            })?;
         }
+        drive(|| {
+            step!(uniffi_thematrix_ffi_fn_func_stress_soak);
+            Ok(())
+        })?;
         step!(uniffi_thematrix_ffi_fn_func_stress_finish);
         Ok(())
     })();
@@ -417,7 +556,7 @@ mod tests {
     use super::*;
 
     fn focused(case: u8) -> Result<()> {
-        checked("stress_focused", |s| api::uniffi_thematrix_ffi_fn_func_stress_focused(case, s))
+        drive(|| checked("stress_focused", |s| api::uniffi_thematrix_ffi_fn_func_stress_focused(case, s)))
     }
 
     #[test]
@@ -467,6 +606,13 @@ mod tests {
     #[test]
     fn restored_seed_inventory_targets_only_direct_sparse_room_neighbors() -> Result<()> {
         focused(8)
+    }
+
+    #[test]
+    fn rejects_unissued_soak_tokens() {
+        assert!(checked("actor", |s| api::uniffi_thematrix_ffi_fn_func_stress_actor(0, s)).is_err());
+        let reply = <Option<bool> as uniffi::Lower<UniFfiTag>>::lower(Some(true));
+        assert!(checked("reply", |s| api::uniffi_thematrix_ffi_fn_func_stress_reply(0, reply, s)).is_err());
     }
 
     #[test]

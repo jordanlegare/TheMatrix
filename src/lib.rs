@@ -32,7 +32,7 @@ pub use launch::run_application;
 pub use paths::StoragePaths;
 
 #[cfg(feature = "stress-core")]
-pub use stress::core::{CoreStress, Step as CoreStep, Workload};
+pub use stress::core::{CoreStress, Step as CoreStep, Workload, SdkRequest, drive_sdk};
 
 #[cfg(feature = "stress-core")]
 pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
