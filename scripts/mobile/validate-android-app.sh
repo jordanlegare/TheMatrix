@@ -18,7 +18,38 @@ fi
 (
     cd apps/android
     echo "Assembling debug APK in $PWD"
-    gradle :assembleDebug
+    mkdir -p ../../target/mobile
+    log=$(mktemp ../../target/mobile/assemble-debug.XXXXXXXX.log)
+    echo "Gradle log: $(realpath "$log")"
+    assemble_debug() {
+        gradle :assembleDebug --stacktrace --console=plain "$@" 2>&1 | tee -a "$log"
+    }
+    if ! assemble_debug; then
+        # Only retry an APK packaging failure. A compilation or configuration
+        # error needs its own fix and must not trigger another full build.
+        if ! grep -Eq "^> Task :packageDebug FAILED|Execution failed for task ':packageDebug'" "$log"; then
+            exit 1
+        fi
+        if grep -Eq 'OutOfMemoryError: (Java heap space|GC overhead limit exceeded)' "$log"; then
+            echo "Gradle ran out of Java heap while packaging the APK." >&2
+            echo "Check org.gradle.jvmargs in ${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties for an override of the project's -Xmx4g. Increase the heap if RAM permits." >&2
+            exit 1
+        fi
+        echo "APK packaging failed. Free space and shell file size limit:" >&2
+        df -h . "${TMPDIR:-/tmp}" >&2 || true
+        ulimit -f >&2
+        if grep -Eqi 'No space left on device|Disk quota exceeded|File too large|Permission denied' "$log"; then
+            echo "Resolve the filesystem error above before rebuilding." >&2
+            exit 1
+        fi
+        echo "Retrying APK assembly once without incremental state or build cache." | tee -a "$log"
+        if ! assemble_debug --rerun-tasks --no-build-cache; then
+            echo "APK packaging retry failed. Last reported cause:" >&2
+            grep 'Caused by:' "$log" | tail -1 >&2 || true
+            echo "Full Gradle log: $(realpath "$log")" >&2
+            exit 1
+        fi
+    fi
     if (( !build_only )); then
         gradle :testDebugUnitTest :connectedDebugAndroidTest
     fi
@@ -31,6 +62,12 @@ for abi in arm64-v8a x86_64; do
     for lib in libthematrix_ffi.so libjnidispatch.so; do
         grep -Fx "lib/$abi/$lib" <<< "$entries"
     done
+    # A stale incremental package can have the correct filenames but old binaries.
+    if ! unzip -p "$apk" "lib/$abi/libthematrix_ffi.so" |
+        cmp - "target/mobile/jniLibs/$abi/libthematrix_ffi.so"; then
+        echo "APK does not contain the verified $abi Rust library. Export cancelled." >&2
+        exit 1
+    fi
 done
 sha256sum "$apk"
 if (( export_apk )); then

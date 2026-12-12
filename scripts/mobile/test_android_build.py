@@ -45,7 +45,20 @@ if [[ $1 == --version ]]; then echo Gradle 8.10.2; exit 0; fi
 echo "$PWD $*" >> "$HOME/log"
 [[ $PWD == "$HOME/apps/android" && $MODE != failed ]] || exit 1
 case "$*" in
-    :assembleDebug) cp "$HOME/fixture.apk" "$APK" ;;
+    ":assembleDebug --stacktrace --console=plain")
+        if [[ $MODE == package-* ]]; then
+            echo "> Task :packageDebug FAILED" >&2
+            if [[ $MODE == package-heap ]]; then echo "Caused by: java.lang.OutOfMemoryError: Java heap space" >&2; fi
+            if [[ $MODE == package-full ]]; then echo "Caused by: No space left on device" >&2; fi
+            exit 1
+        fi
+        cp "$HOME/fixture.apk" "$APK" ;;
+    ":assembleDebug --stacktrace --console=plain --rerun-tasks --no-build-cache")
+        if [[ $MODE != package-recover ]]; then
+            echo "Caused by: persistent packaging error" >&2
+            exit 1
+        fi
+        cp "$HOME/fixture.apk" "$APK" ;;
     ":testDebugUnitTest :connectedDebugAndroidTest") exit 0 ;;
     *) exit 1 ;;
 esac
@@ -71,6 +84,9 @@ sleep 6
         self.fixture = self.root / "fixture.apk"
         with zipfile.ZipFile(self.fixture, "w") as apk:
             for abi in ("arm64-v8a", "x86_64"):
+                staged = self.root / "target/mobile/jniLibs" / abi
+                staged.mkdir(parents=True)
+                (staged / "libthematrix_ffi.so").write_bytes(b"stub")
                 for lib in ("libthematrix_ffi.so", "libjnidispatch.so"):
                     apk.writestr(f"lib/{abi}/{lib}", b"stub")
         self.output = self.root / "Downloads/TheMatrix/APK/TheMatrix-debug.apk"
@@ -82,6 +98,7 @@ sleep 6
                      AVD=avd, TMPDIR=str(self.root)),
             capture_output=True, text=True, timeout=12)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+        return result
 
     def test_native_targets_bypass_app_launcher(self):
         probe = self.root / "scripts/check-engine-dependencies.py"
@@ -96,7 +113,7 @@ sleep 6
         self.launch()
         self.assertEqual(self.apk.read_bytes(), self.output.read_bytes())
         log = (self.root / "log").read_text()
-        self.assertIn(f"{self.root}/apps/android :assembleDebug", log)
+        self.assertIn(f"{self.root}/apps/android :assembleDebug --stacktrace --console=plain", log)
         self.assertNotIn(":connectedDebugAndroidTest", log)
         self.assertLess(log.index(":assembleDebug"), log.index("install -r"))
         self.assertIn("install -r", log)
@@ -116,7 +133,7 @@ sleep 6
         self.launch("phone", ("--build-only",))
         self.assertEqual(self.fixture.read_bytes(), self.output.read_bytes())
         self.assertEqual((self.root / "log").read_text().splitlines(),
-                         [f"{self.root}/apps/android :assembleDebug"])
+                         [f"{self.root}/apps/android :assembleDebug --stacktrace --console=plain"])
 
     def test_gradle_home_resolves_path_symlink(self):
         self.launch(args=("--build-only",))
@@ -147,9 +164,56 @@ sleep 6
             capture_output=True, text=True, timeout=12)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.root / "log").read_text().splitlines(),
-                         [f"{self.root}/apps/android :assembleDebug",
+                         [f"{self.root}/apps/android :assembleDebug --stacktrace --console=plain",
                           f"{self.root}/apps/android :testDebugUnitTest :connectedDebugAndroidTest"])
         self.assertEqual(self.fixture.read_bytes(), self.output.read_bytes())
+
+    def test_package_retry_retains_diagnostics_and_exports_verified_apk(self):
+        self.launch("package-recover", ("--build-only",))
+        self.assertEqual(self.output.read_bytes(), self.fixture.read_bytes())
+        calls = (self.root / "log").read_text().splitlines()
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[1].endswith("--rerun-tasks --no-build-cache"))
+        logs = list((self.root / "target/mobile").glob("assemble-debug.*.log"))
+        self.assertEqual(len(logs), 1)
+        self.assertIn(":packageDebug FAILED", logs[0].read_text())
+
+    def test_stale_packaged_library_never_replaces_export(self):
+        self.output.parent.mkdir(parents=True)
+        self.output.write_bytes(b"previous")
+        (self.root / "target/mobile/jniLibs/x86_64/libthematrix_ffi.so").write_bytes(b"new")
+        self.launch(success=False)
+        self.assertEqual(self.output.read_bytes(), b"previous")
+        self.assertNotIn("install -r", (self.root / "log").read_text())
+
+    def test_persistent_package_error_preserves_export_and_stops(self):
+        self.output.parent.mkdir(parents=True)
+        self.output.write_bytes(b"previous")
+        self.launch("package-persistent", success=False)
+        self.assertEqual(self.output.read_bytes(), b"previous")
+        calls = (self.root / "log").read_text()
+        self.assertEqual(calls.count(":assembleDebug"), 2)
+        self.assertNotIn("install -r", calls)
+        log = next((self.root / "target/mobile").glob("assemble-debug.*.log"))
+        self.assertIn("Caused by: persistent packaging error", log.read_text())
+
+    def test_heap_exhaustion_reports_override_without_rebuilding(self):
+        properties = Path(__file__).resolve().parents[2] / "apps/android/gradle.properties"
+        self.assertIn("org.gradle.jvmargs=-Xmx4g", properties.read_text())
+        result = self.launch("package-heap", success=False)
+        self.assertIn(str(self.root / ".gradle/gradle.properties"), result.stderr)
+        self.assertIn("-Xmx4g", result.stderr)
+        self.assertEqual((self.root / "log").read_text().count(":assembleDebug"), 1)
+        self.assertFalse(self.output.exists())
+
+    def test_no_retry_for_full_disk_or_unrelated_failure(self):
+        for mode in ("package-full", "failed"):
+            with self.subTest(mode=mode):
+                self.launch(mode, success=False)
+                log = self.root / "log"
+                self.assertEqual(log.read_text().count(":assembleDebug"), 1)
+                log.unlink()
+                self.assertFalse(self.output.exists())
 
     def test_preserve_previous_build_on_failure(self):
         self.output.parent.mkdir(parents=True)

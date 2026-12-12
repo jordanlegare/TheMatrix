@@ -263,3 +263,7 @@ The maintainer reported a successful build of #175 and inconsistent keyboard dis
 Following #176, the maintainer reported a generic startup failure. The Android Matrix HTTP stack lacked the platform verifier’s JVM initialization and runtime dependency. The SDK now provides both, checks the JNI export and fails closed if initialization is missing. First-use app consent, stage-specific redacted errors and preserved retry fields replace the generic failure flow. Existing keys and encrypted sessions remain in place.
 
 30 host mobile script tests passed. Native Gradle builds, Keystore instrumentation, live HTTPS sign-in and restore remain [local acceptance gates](mobile-sdk-local.md#android-keystore-consent-and-matrix-sign-in). The reported device failure has not been reproduced here.
+
+### M5 — debug APK packaging recovery (partial)
+
+The maintainer reported `:packageDebug` failing after 117 declarations were verified. The follow-up stack trace confirmed `java.lang.OutOfMemoryError: Java heap space`. The app now skips redundant Gradle stripping of Cargo's release library, sets a 4 GiB Gradle heap limit with two workers, records stack traces and retries eligible packaging failures once without incremental state. Export compares both Rust binaries with the staged inputs. All 35 mobile script tests passed, including simulated heap exhaustion, persistent and recoverable failures and stale native payloads. [Real APK validation](mobile-sdk-local.md#diagnose-debug-apk-packaging) remains open on the Android workstation.
