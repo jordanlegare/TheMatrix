@@ -10,6 +10,8 @@ import org.thematrix.engine.Engine
 import org.thematrix.engine.LocalTransfer
 import org.thematrix.sdk.unlockAndroidIdentity
 import org.thematrix.engine.EnginePhase
+import org.thematrix.engine.MatrixAction
+import org.thematrix.engine.MatrixView
 import org.thematrix.engine.engineApiVersion
 import org.thematrix.engine.networkApiVersion
 
@@ -21,7 +23,7 @@ class MatrixApplication : Application() {
 private class NativeWorker(private val app: Application) : Worker {
     private var engine: Engine? = null
 
-    override suspend fun start(relayOnly: Boolean) = withContext(Dispatchers.IO) {
+    private suspend fun prepare(relayOnly: Boolean): Engine {
         check(engineApiVersion() == 2u && networkApiVersion() == 1u)
         val root = app.noBackupFilesDir
         val data = File(root, "data")
@@ -31,11 +33,46 @@ private class NativeWorker(private val app: Application) : Worker {
             4001u.toUShort()
         )
         engine = handle
+        // Engine construction holds the profile lease. Discard interrupted
+        // plaintext imports only inside our dedicated staging directory.
+        val staging = File(data, "outgoing")
+        if (staging.exists()) {
+            check(staging.canonicalFile == staging.absoluteFile && staging.isDirectory)
+            checkNotNull(staging.listFiles()).forEach { check(it.isFile && it.delete()) }
+        }
         handle.unlockAndroidIdentity(app, data)
         handle.configureRelayOnly(relayOnly)
+        return handle
+    }
+
+    private suspend fun resume(handle: Engine): Status.Running {
         val snapshot = handle.resume()
         check(snapshot.peerId.isNotBlank())
-        Status.Running(snapshot.peerId.takeLast(8), snapshot.relayServerEnabled)
+        return Status.Running(snapshot.peerId.takeLast(8), snapshot.relayServerEnabled)
+    }
+
+    override suspend fun start(relayOnly: Boolean) = withContext(Dispatchers.IO) {
+        resume(prepare(relayOnly))
+    }
+
+    override suspend fun connectMatrix(relayOnly: Boolean, login: MatrixAction.Connect): MatrixView = withContext(Dispatchers.IO) {
+        prepare(relayOnly).matrixCommand(login)
+    }
+
+    override suspend fun selectMatrixRoom(action: MatrixAction): Pair<Status.Running, MatrixView> = withContext(Dispatchers.IO) {
+        val handle = checkNotNull(engine)
+        val selected = handle.matrixCommand(action)
+        checkNotNull(selected.roomId)
+        val running = resume(handle)
+        running to handle.matrixCommand(MatrixAction.Snapshot)
+    }
+
+    override suspend fun matrixCommand(action: MatrixAction): MatrixView = withContext(Dispatchers.IO) {
+        checkNotNull(engine).matrixCommand(action)
+    }
+
+    override suspend fun verifiedDownload(id: String) = withContext(Dispatchers.IO) {
+        checkNotNull(engine).verifiedDownload(id)
     }
 
     override suspend fun inspect(request: Inspection): Inventory = withContext(Dispatchers.IO) {
@@ -57,9 +94,11 @@ private class NativeWorker(private val app: Application) : Worker {
                 is Inspection.Page -> {
                     if (request.refresh) network.refresh()
                     val state = network.snapshot()
+                    val entries = network.catalogue(request.offset)
                     Inventory.Page(
                         state.connections, state.inventoryEntries, request.offset,
-                        network.transferIds(request.offset), request.refresh
+                        entries.map { it.transferId }, request.refresh,
+                        entries.associate { it.transferId to "${documentName(it.filename)} · ${it.size} bytes" }
                     )
                 }
                 is Inspection.Blocks -> Inventory.Blocks(request.offset, network.blockedPeers(request.offset))
@@ -137,6 +176,14 @@ private class NativeWorker(private val app: Application) : Worker {
         return Inventory.Detail(
             page, seed.size, seed.providers.size, local, seed.sha256, routes, found.size, notice
         )
+    }
+
+    override suspend fun awaitMatrixExit() {
+        val handle = checkNotNull(engine)
+        var status = handle.status()
+        while (status.phase == EnginePhase.SUSPENDED) {
+            status = handle.waitForChange(status.revision)
+        }
     }
 
     override suspend fun awaitExit() {

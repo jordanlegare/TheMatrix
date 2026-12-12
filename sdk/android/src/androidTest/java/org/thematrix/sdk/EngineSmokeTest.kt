@@ -11,6 +11,8 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.thematrix.engine.Engine
+import org.thematrix.engine.MatrixAction
+import org.thematrix.engine.EngineException
 import org.thematrix.engine.EnginePhase
 import org.thematrix.engine.engineApiVersion
 import org.thematrix.engine.networkApiVersion
@@ -45,6 +47,10 @@ class EngineSmokeTest {
                     } finally {
                         key.fill(0)
                     }
+                    try {
+                        engine.matrixCommand(MatrixAction.Snapshot)
+                        fail("Unauthenticated Matrix snapshot accepted")
+                    } catch (_: EngineException.MatrixRejected) { }
                     engine.configureRelayOnly(true)
                     val first = engine.resume()
                     assertEquals(EnginePhase.RUNNING, engine.waitForChange(initial.revision).phase)
@@ -55,6 +61,8 @@ class EngineSmokeTest {
                         assertFalse(network.peerState(first.peerId).blocked)
                         assertTrue(network.blockedPeers(0u).isEmpty())
                         network.refresh()
+                        assertTrue(network.catalogue(0u).isEmpty())
+                        assertTrue(engine.verifiedDownload("absent") == null)
                         assertTrue(network.transferIds(0u).isEmpty())
                         assertTrue(network.providers("absent").isEmpty())
                         assertTrue(network.localTransfers("").isEmpty())

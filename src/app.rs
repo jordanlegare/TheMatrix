@@ -47,6 +47,7 @@ pub enum MemberSort {
     Name,
     Presence,
     Membership,
+    Trust,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +127,8 @@ pub enum Message {
     CreateRoom,
     RoomCreated(Result<String, String>),
     JoinRoom,
+    ChooseRoom(String),
+    DownloadFrom(String, String, String),
     RoomJoined(Result<(), String>),
     RoomSnapshotLoaded(Result<RoomSnapshot, String>),
     PollRoomUpdates,
@@ -1075,6 +1078,19 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 Err(error) => return show_alert(state, "Room creation failed", &error),
             }
         }
+        Message::ChooseRoom(id) => {
+            state.room_id = id;
+            state.set_status("Room selected. Choose Join to confirm.");
+        }
+        Message::DownloadFrom(id, digest, peer) => {
+            if let Some(handle) = state.dht.clone() {
+                return Task::perform(async move {
+                    crate::NetworkSession(handle).download(&id, &digest, peer).await
+                        .map_err(|_| "Provider unavailable. Refresh the swarm.".to_owned())
+                }, Message::DownloadRequested);
+            }
+            state.set_status("Start P2P first.".to_owned());
+        }
         Message::JoinRoom => {
             let Some(controller) = state.matrix.clone() else {
                 state.set_status("Connect to Matrix first.".to_owned());
@@ -1957,7 +1973,15 @@ fn room_picker_view(state: &App) -> Element<'_, Message> {
             )
             .width(Length::Fill)
             .style(container::rounded_box),
-            text("Pending Matrix invitations are accepted automatically. After the room is fully synced, TheMatrix opens it in the chat window.").size(13),
+            text(if crate::config::current().matrix.auto_join_invites {
+                "Automatic invitation acceptance enabled."
+            } else { "Choose an invitation and confirm with Join." }).size(13),
+            scrollable(column(state.matrix.iter().flat_map(MatrixController::known_rooms).map(|(id, invited)| {
+                let label = if invited { "Invitation" } else { "Joined" };
+                button(text(format!("{label} · {id}"))).on_press_maybe(
+                    (!state.busy).then_some(Message::ChooseRoom(id))
+                ).into()
+            })).spacing(5)).height(150),
         ]
         .spacing(16)
         .width(Length::Fill),
@@ -1995,6 +2019,7 @@ fn chat_view(state: &App) -> Element<'_, Message> {
         MemberSort::Presence => visible_members.sort_by_key(|member| {
             (member_presence_rank(member.presence), member.display_name.to_lowercase())
         }),
+        MemberSort::Trust => visible_members.sort_by_key(|member| (!member.trusted, member.user_id.clone())),
         MemberSort::Membership => visible_members.sort_by_key(|member| {
             (if member.membership == "joined" { 0 } else { 1 }, member.display_name.to_lowercase())
         }),
@@ -2150,6 +2175,8 @@ fn chat_view(state: &App) -> Element<'_, Message> {
                 .on_press(Message::MemberSortChanged(MemberSort::Name)),
             button(if state.member_sort == MemberSort::Presence { "✓ Presence" } else { "Presence" })
                 .on_press(Message::MemberSortChanged(MemberSort::Presence)),
+            button(if state.member_sort == MemberSort::Trust { "✓ Trust" } else { "Trust" })
+                .on_press(Message::MemberSortChanged(MemberSort::Trust)),
             button(if state.member_sort == MemberSort::Membership { "✓ Membership" } else { "Membership" })
                 .on_press(Message::MemberSortChanged(MemberSort::Membership)),
         ]
@@ -3494,6 +3521,13 @@ fn swarm_view(state: &App) -> Element<'_, Message> {
                             format_bytes(offer.total_bytes),
                             availability,
                         )).size(10),
+                        column(item.provider_peer_ids.iter()
+                            .filter(|peer| !active && !downloaded && !state.blocked_peer_ids.contains(*peer))
+                            .map(|peer| {
+                                button(text(format!("Download from {}", swarm_provider_label(state, peer))).size(11))
+                                    .on_press(Message::DownloadFrom(offer.transfer_id.clone(), offer.sha256.clone(), peer.clone()))
+                                    .into()
+                            })).spacing(3),
                     ]
                     .spacing(5)
                     .width(Length::Fill),
@@ -3669,6 +3703,15 @@ mod downloads_tests {
             nonce_b64: String::new(),
             capability_b64: String::new(),
         }
+    }
+
+    #[test]
+    fn choosing_a_known_room_only_prefills_the_join_field() {
+        let mut state = App::default();
+        let _task = update_action(&mut state, Message::ChooseRoom("!test:example.org".into()));
+        assert_eq!(state.room_id, "!test:example.org");
+        assert!(!state.room_transition_pending);
+        assert!(!state.busy);
     }
 
     #[test]

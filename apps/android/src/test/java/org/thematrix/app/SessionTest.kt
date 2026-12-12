@@ -6,9 +6,58 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.thematrix.engine.LocalPhase
+import org.thematrix.engine.MatrixAction
+import org.thematrix.engine.MatrixView
 
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class SessionTest {
+    @Test
+    fun pickerReturnKeepsSessionButAbandonedPickerStopsWorker() = runTest {
+        val worker = ControlledWorker()
+        worker.ready.complete(Status.Running("12345678", false))
+        worker.closed.complete(Unit)
+        val session = Session(this, worker)
+        session.start()
+        testScheduler.runCurrent()
+        session.beginPicker()
+        session.background()
+        testScheduler.advanceTimeBy(119_000)
+        session.finishPicker()
+        testScheduler.advanceTimeBy(2_000)
+        assertEquals(Status.Running("12345678", false), session.status.value)
+        session.beginPicker()
+        session.background()
+        testScheduler.advanceUntilIdle()
+        assertEquals(Status.Idle, session.status.value)
+        assertEquals(1, worker.stops)
+    }
+
+    @Test
+    fun providerMetadataCannotEscapeStagingOrHideTheExtension() {
+        for (name in listOf(null, "", ".", "..", "a/b", "a\\b", "a:b", "a\nb",
+            "a\u202Etxt", "é".repeat(121))) {
+            assertEquals("shared-file.bin", documentName(name))
+        }
+        assertEquals("résumé.pdf", documentName(" résumé.pdf "))
+    }
+
+    @Test
+    fun documentCopyHandlesBoundariesWithoutWritingBeyondLimit() = runTest {
+        for (size in listOf(0, 1, 65536, 65537, 1572864)) {
+            val data = ByteArray(size) { it.toByte() }
+            val out = java.io.ByteArrayOutputStream()
+            assertEquals(size.toLong(), copyDocument(data.inputStream(), out, size.toLong()))
+            org.junit.Assert.assertArrayEquals(data, out.toByteArray())
+        }
+        val out = java.io.ByteArrayOutputStream()
+        try {
+            copyDocument(ByteArray(65537).inputStream(), out, 65536)
+            org.junit.Assert.fail("Oversize input accepted")
+        } catch (_: IllegalArgumentException) {
+            assertEquals(65536, out.size())
+        }
+    }
+
     @Test
     fun workerDeathClearsRunningStatus() = runTest {
         val worker = ControlledWorker()
@@ -23,7 +72,102 @@ class SessionTest {
         assertEquals(1, worker.stops)
     }
 
+    @Test
+    fun onlineRequiresExplicitRoomAndNeverStartsOffline() = runTest {
+        val worker = ControlledWorker()
+        worker.closed.complete(Unit)
+        val session = Session(this, worker)
+        session.startOnline(false, MatrixAction.Connect("https://matrix.example.org", "alice", "test", false))
+        testScheduler.advanceUntilIdle()
+        assertEquals(Status.RoomPicker, session.status.value)
+        assertEquals(0, worker.starts)
+        assertEquals(emptyList<MatrixAction>(), worker.selected)
+        session.selectRoom(MatrixAction.CreateRoom)
+        session.selectRoom(MatrixAction.JoinRoom("!other:example.org"))
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf(MatrixAction.CreateRoom), worker.selected)
+        assertEquals(Status.Running("12345678", false), session.status.value)
+        assertEquals("!room:example.org", session.matrixView.value?.roomId)
+        session.stop()
+        testScheduler.advanceUntilIdle()
+        assertEquals(Status.Idle, session.status.value)
+        assertEquals(null, session.matrixView.value)
+    }
+
+    @Test
+    fun explicitDetachKeepsWorkerAndRejectsSubsequentChat() = runTest {
+        val worker = ControlledWorker()
+        worker.closed.complete(Unit)
+        val session = Session(this, worker)
+        session.startOnline(false, MatrixAction.Connect("https://matrix.example.org", "", "", true))
+        testScheduler.advanceUntilIdle()
+        session.selectRoom(MatrixAction.CreateRoom)
+        testScheduler.advanceUntilIdle()
+        session.matrixCommand(MatrixAction.GoOffline)
+        testScheduler.advanceUntilIdle()
+        assertEquals(null, session.matrixView.value)
+        assertEquals(Status.Running("12345678", false), session.status.value)
+        assertEquals(0, worker.stops)
+        session.matrixCommand(MatrixAction.Send("must not send"))
+        testScheduler.advanceUntilIdle()
+        session.matrixCommand(MatrixAction.RelayOnly(true))
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf(MatrixAction.GoOffline, MatrixAction.RelayOnly(true)), worker.commands)
+        session.stop()
+        testScheduler.advanceUntilIdle()
+        assertEquals(1, worker.stops)
+    }
+
+    @Test
+    fun stopInRoomPickerDoesNotStartNetwork() = runTest {
+        val worker = ControlledWorker()
+        worker.closed.complete(Unit)
+        val session = Session(this, worker)
+        session.startOnline(false, MatrixAction.Connect("https://matrix.example.org", "", "", true))
+        testScheduler.advanceUntilIdle()
+        session.stop()
+        testScheduler.advanceUntilIdle()
+        assertEquals(Status.Idle, session.status.value)
+        assertEquals(0, worker.starts)
+        assertEquals(emptyList<MatrixAction>(), worker.selected)
+    }
+
+    @Test
+    fun failedMatrixAuthenticationNeverStartsOffline() = runTest {
+        val worker = ControlledWorker()
+        worker.rejectLogin = true
+        worker.closed.complete(Unit)
+        val session = Session(this, worker)
+        session.startOnline(false, MatrixAction.Connect("https://matrix.example.org", "alice", "test", false))
+        testScheduler.advanceUntilIdle()
+        assertEquals(Status.Failed, session.status.value)
+        assertEquals(0, worker.starts)
+        assertEquals(1, worker.stops)
+        assertEquals(null, session.matrixView.value)
+    }
+
     private class ControlledWorker : Worker {
+        val selected = mutableListOf<MatrixAction>()
+        val commands = mutableListOf<MatrixAction>()
+        override suspend fun matrixCommand(action: MatrixAction): MatrixView {
+            commands += action
+            return connected.copy(userId = "", notice = "Offline")
+        }
+
+        var rejectLogin = false
+        private val connected = MatrixView("@alice:example.org", null, emptyList(), 0uL,
+            emptyList(), 0uL, emptyList(), false, false, "", null)
+
+        override suspend fun connectMatrix(relayOnly: Boolean, login: MatrixAction.Connect): MatrixView {
+            check(!rejectLogin)
+            return connected
+        }
+
+        override suspend fun selectMatrixRoom(action: MatrixAction): Pair<Status.Running, MatrixView> {
+            selected += action
+            return Status.Running("12345678", false) to connected.copy(roomId = "!room:example.org", snapshotAvailable = true)
+        }
+
         val requests = mutableListOf<Inspection>()
         var response: suspend () -> Inventory = { Inventory.Unavailable }
         override suspend fun inspect(request: Inspection): Inventory {

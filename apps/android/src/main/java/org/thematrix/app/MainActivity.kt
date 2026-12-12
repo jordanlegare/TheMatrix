@@ -16,6 +16,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
+import org.thematrix.engine.MatrixAction
+import org.thematrix.engine.MatrixView
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
@@ -31,8 +36,13 @@ class MainActivity : ComponentActivity() {
     private val session get() = (application as MatrixApplication).session
 
     override fun onStop() {
-        session.stop()
+        session.background()
         super.onStop()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        session.finishPicker()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -51,6 +61,13 @@ class MainActivity : ComponentActivity() {
 private fun Dashboard(session: Session) {
     val status by session.status.collectAsState()
     val inventory by session.inventory.collectAsState()
+    val matrix by session.matrixView.collectAsState()
+    val matrixBusy by session.matrixBusy.collectAsState()
+    val matrixError by session.matrixError.collectAsState()
+    val offlineNotice by session.offlineNotice.collectAsState()
+    var confirmOffline by remember { mutableStateOf(false) }
+    var roomTab by remember { mutableStateOf("Chat") }
+    LaunchedEffect(matrix?.roomId) { roomTab = "Chat" }
     var relayOnly by rememberSaveable { mutableStateOf(false) }
     val running = status is Status.Running
     val context = LocalContext.current
@@ -79,12 +96,14 @@ private fun Dashboard(session: Session) {
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         Text("TheMatrix", Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineLarge)
-        Text("OFFLINE P2P", color = matrixColors.primary, fontFamily = FontFamily.Monospace)
+        Text(if (running && matrix?.roomId != null) "MATRIX · E2EE ROOM" else if (matrix != null) "MATRIX · CONNECTED" else if (running) "OFFLINE P2P" else "MATRIX / P2P",
+            color = matrixColors.primary, fontFamily = FontFamily.Monospace)
         Card(colors = CardDefaults.cardColors(containerColor = matrixColors.surfaceVariant)) {
             Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 val label = when (val state = status) {
                     Status.Idle -> "Stopped"
-                    Status.Starting -> "Starting…"
+                    Status.Starting -> "Connecting or starting…"
+                    Status.RoomPicker -> "Matrix connected"
                     is Status.Running -> "Peer · ${state.peerSuffix}"
                     Status.Stopping -> "Stopping…"
                     Status.Failed -> "Could not start. Check device unlock, storage and SDK installation. Keep app data for recovery."
@@ -93,7 +112,7 @@ private fun Dashboard(session: Session) {
                 Text(label, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                     style = MaterialTheme.typography.titleLarge)
                 if (status == Status.Idle || status == Status.Failed) {
-                    Text("Connect with trusted peers already on this device. Leaving the app stops networking.")
+                    Text("Sign in to your Matrix homeserver, then create or join an encrypted room. Offline P2P is optional for previously trusted peers.")
                     Text("Starting protects this device’s peer keys with Android Keystore. Older builds cannot open the upgraded profile.")
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("Relay only", Modifier.weight(1f))
@@ -101,7 +120,10 @@ private fun Dashboard(session: Session) {
                     }
                     Text(if (relayOnly) "Room peers require a relay route. Relay servers still connect directly."
                         else "Try direct routes first, then available relays.")
-                    Button({ session.start(relayOnly) }, Modifier.fillMaxWidth()) { Text("Start offline P2P") }
+                    MatrixLogin(session, relayOnly)
+                    HorizontalDivider()
+                    Text("Cached room only; no Matrix synchronization or new membership authorization.")
+                    OutlinedButton({ session.start(relayOnly) }, Modifier.fillMaxWidth()) { Text("Start offline P2P") }
                 }
                 (status as? Status.Running)?.let { state ->
                     Text(if (relayOnly) "Relay only" else "Direct first")
@@ -110,13 +132,188 @@ private fun Dashboard(session: Session) {
                         Text(if (it.metered && it.label != "Offline") "${it.label} · Metered" else it.label)
                     }
                 }
-                if (running || status == Status.Starting) {
-                    OutlinedButton(session::stop, Modifier.fillMaxWidth()) { Text("Stop networking") }
+                matrixError?.let { Text(it, color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
+                if (running || status == Status.Starting || status == Status.RoomPicker) {
+                    OutlinedButton(session::stop, Modifier.fillMaxWidth()) {
+                        Text(if (matrix != null) "Disconnect (keep room membership)" else "Stop networking")
+                    }
                 }
             }
         }
-        if (running) InventoryPanel(session, inventory, link?.metered != false)
+        val online = matrix
+        if (status == Status.RoomPicker && online != null) {
+            MatrixRoomPicker(session, online, matrixBusy)
+        }
+        if (running && online != null) {
+            Text("Room · ${online.roomId.orEmpty()}", fontFamily = FontFamily.Monospace)
+            Text("Signed in as ${online.userId}")
+            TextButton({ confirmOffline = true }, enabled = !matrixBusy) { Text("Keep P2P and disconnect Matrix") }
+            if (confirmOffline) AlertDialog(
+                onDismissRequest = { confirmOffline = false },
+                title = { Text("Switch to cached room access?") },
+                text = { Text("Transfers and seeds stay active. Membership changes and new messages will not sync until you reconnect.") },
+                confirmButton = { Button({
+                    confirmOffline = false
+                    session.matrixCommand(MatrixAction.GoOffline)
+                }, enabled = !matrixBusy) { Text("Keep P2P") } },
+                dismissButton = { TextButton({ confirmOffline = false }) { Text("Cancel") } }
+            )
+            if (online.notice.isNotEmpty()) Text(online.notice, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("Chat", "Members", "Swarm").forEach { tab ->
+                    FilterChip(selected = roomTab == tab, onClick = { roomTab = tab }, label = { Text(tab) })
+                }
+            }
+            when (roomTab) {
+                "Chat" -> MatrixChat(session, online, matrixBusy)
+                "Members" -> MatrixMembers(session, online, matrixBusy)
+                "Swarm" -> {
+                    RoutingPanel(session, matrixBusy, relayOnly) { relayOnly = it }
+                    InventoryPanel(session, inventory, link?.metered != false)
+                }
+            }
+        } else if (running) {
+            if (offlineNotice.isNotEmpty()) Text(offlineNotice)
+            RoutingPanel(session, matrixBusy, relayOnly) { relayOnly = it }
+            InventoryPanel(session, inventory, link?.metered != false)
+        }
     }
+}
+
+@Composable
+private fun MatrixLogin(session: Session, relayOnly: Boolean) {
+    var homeserver by rememberSaveable { mutableStateOf("https://matrix.org") }
+    var username by remember { mutableStateOf("") }
+    // Never save the password in Bundle, preferences, or diagnostics.
+    var password by remember { mutableStateOf("") }
+    OutlinedTextField(homeserver, { homeserver = it }, Modifier.fillMaxWidth(),
+        label = { Text("Homeserver HTTPS URL") }, singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
+    OutlinedTextField(username, { username = it }, Modifier.fillMaxWidth(),
+        label = { Text("Matrix username") }, singleLine = true)
+    OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth(),
+        label = { Text("Password") }, singleLine = true,
+        visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+    Button(onClick = {
+        val login = MatrixAction.Connect(homeserver.trim(), username.trim(), password, false)
+        password = ""
+        session.startOnline(relayOnly, login)
+    }, enabled = homeserver.startsWith("https://") && username.isNotBlank() && password.isNotEmpty(),
+        modifier = Modifier.fillMaxWidth()) { Text("Connect to Matrix") }
+    OutlinedButton(onClick = {
+        password = ""
+        session.startOnline(relayOnly, MatrixAction.Connect(homeserver.trim(), "", "", true))
+    }, enabled = homeserver.startsWith("https://"), modifier = Modifier.fillMaxWidth()) {
+        Text("Restore saved Matrix session")
+    }
+    Text("Use an existing Matrix account. A saved session is bound to its homeserver and protected profile.")
+}
+
+@Composable
+private fun MatrixRoomPicker(session: Session, view: MatrixView, busy: Boolean) {
+    var roomId by remember { mutableStateOf("") }
+    Text("Signed in as ${view.userId}", style = MaterialTheme.typography.titleMedium)
+    Text("Create or join an end-to-end encrypted room before starting peer discovery.")
+    Button({ session.selectRoom(MatrixAction.CreateRoom) }, Modifier.fillMaxWidth(), enabled = !busy) {
+        Text("Create private encrypted room")
+    }
+    OutlinedTextField(roomId, { roomId = it }, Modifier.fillMaxWidth(),
+        label = { Text("Matrix room ID or alias (!room:server / #name:server)") }, singleLine = true)
+    Button({ session.selectRoom(MatrixAction.JoinRoom(roomId.trim())) },
+        enabled = !busy && (roomId.trim().startsWith("!") || roomId.trim().startsWith("#"))) { Text("Join encrypted room") }
+    OutlinedButton({ session.matrixCommand(MatrixAction.Snapshot) }, enabled = !busy) { Text("Refresh rooms and invitations") }
+    if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+    if (view.rooms.isEmpty()) Text("No known rooms yet. Refresh after Matrix synchronization.")
+    var page by remember(view.rooms) { mutableIntStateOf(0) }
+    PageNavigation(page, view.rooms.size) { page = it }
+    view.rooms.drop(page * 40).take(40).forEach { room ->
+        OutlinedButton({ session.selectRoom(MatrixAction.JoinRoom(room.roomId)) },
+            enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+            Text("${if (room.invited) "Accept invitation" else "Open room"} · ${room.roomId}")
+        }
+    }
+    if (view.roomsTotal > view.rooms.size.toULong()) Text("Showing first ${view.rooms.size} of ${view.roomsTotal} rooms. Enter a room ID to open another.")
+}
+
+@Composable
+private fun MatrixChat(session: Session, view: MatrixView, busy: Boolean) {
+    var draft by remember(view.roomId) { mutableStateOf("") }
+    ShareDocument(session, view, busy)
+    Text("Encrypted conversation", style = MaterialTheme.typography.titleLarge)
+    OutlinedButton({ session.matrixCommand(MatrixAction.Snapshot) }, enabled = !busy) { Text("Refresh messages") }
+    if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+    if (!view.snapshotAvailable) Text("Current history not confirmed. Refresh before retrying.")
+    if (view.timeline.isEmpty() && view.snapshotAvailable) Text("No recent decrypted messages.")
+    view.timeline.forEach { entry ->
+        Card(colors = CardDefaults.cardColors(containerColor = matrixColors.surfaceVariant)) {
+            Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                Text(entry.sender, color = matrixColors.secondary, style = MaterialTheme.typography.labelMedium)
+                Text(if (entry.file) "File shared: ${entry.body}" else entry.body)
+            }
+        }
+    }
+    OutlinedTextField(draft, { draft = it }, Modifier.fillMaxWidth(), label = { Text("Encrypted message") }, maxLines = 5)
+    Button(onClick = {
+        val submitted = draft
+        session.matrixCommand(MatrixAction.Send(submitted)) { if (draft == submitted) draft = "" }
+    }, enabled = !busy && draft.isNotBlank() && draft.toByteArray(Charsets.UTF_8).size <= 16 * 1024) {
+        Text("Send encrypted message")
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MatrixMembers(session: Session, view: MatrixView, busy: Boolean) {
+    var userId by remember(view.roomId) { mutableStateOf("") }
+    var search by remember(view.roomId) { mutableStateOf("") }
+    var sort by remember(view.roomId) { mutableStateOf("Name") }
+    var invite by remember(view.roomId) { mutableStateOf<String?>(null) }
+    RosterDocuments(session, view, busy)
+    Text("Room members · ${view.membersTotal}", style = MaterialTheme.typography.titleLarge)
+    OutlinedButton({ session.matrixCommand(MatrixAction.Snapshot) }, enabled = !busy) { Text("Refresh members") }
+    if (!view.snapshotAvailable) Text("Membership snapshot not confirmed.")
+    OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth(), label = { Text("Search members") }, singleLine = true)
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        listOf("Name", "Presence", "Trust", "Status").forEach { choice ->
+            FilterChip(selected = sort == choice, onClick = { sort = choice }, label = { Text(choice) })
+        }
+    }
+    val filtered = view.members.filter { it.userId.contains(search, true) || it.displayName.contains(search, true) }
+    val sorted = when (sort) {
+        "Presence" -> filtered.sortedBy { it.presence }
+        "Status" -> filtered.sortedBy { it.membership }
+        "Trust" -> filtered.sortedByDescending { it.trusted }
+        else -> filtered.sortedBy { it.displayName.lowercase() }
+    }
+    var page by remember(search, sort, sorted.size) { mutableIntStateOf(0) }
+    PageNavigation(page, sorted.size) { page = it }
+    sorted.drop(page * 40).take(40).forEach { member ->
+        TextButton({ userId = member.userId }) { Text("${member.displayName} · ${member.userId}") }
+        Text("${member.membership} · ${member.presence} · ${if (member.trusted) "Locally authorized" else "Not locally authorized"}",
+            color = matrixColors.secondary, style = MaterialTheme.typography.bodySmall)
+    }
+    if (view.membersTotal > view.members.size.toULong()) Text("Showing first ${view.members.size} members. Core authorization uses the full membership, not this display.")
+    OutlinedTextField(userId, { userId = it }, Modifier.fillMaxWidth(), label = { Text("Matrix user ID (@user:server)") }, singleLine = true)
+    Button({ invite = userId.trim() },
+        enabled = !busy && userId.trim().startsWith("@")) { Text("Authorize and invite") }
+    OutlinedButton({ session.matrixCommand(MatrixAction.Authorize(userId.trim())) },
+        enabled = !busy && userId.trim().startsWith("@")) { Text("Authorize sender locally") }
+    invite?.let { target ->
+        AlertDialog(onDismissRequest = { invite = null }, title = { Text("Invite to this encrypted room?") },
+            text = { Text(target) },
+            confirmButton = { Button({ invite = null; session.matrixCommand(MatrixAction.Invite(target)) }, enabled = !busy) { Text("Confirm invite") } },
+            dismissButton = { TextButton({ invite = null }) { Text("Cancel") } })
+    }
+    Text("Pending invitations do not authorize P2P connections. Room membership and signed peer announcements are checked by Rust.")
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("Auto-download", Modifier.weight(1f))
+        Switch(view.autoDownload, { session.matrixCommand(MatrixAction.AutoDownload(it)) }, enabled = !busy,
+            modifier = Modifier.semantics { contentDescription = "Auto-download" })
+    }
+    Text("Enable only if this room's transfers are appropriate for your network and storage.")
+    if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
 }
 
 @Composable
@@ -147,6 +344,7 @@ private fun InventoryPanel(session: Session, state: Inventory, metered: Boolean)
             Button({ session.inspect(Inspection.Local()) }, Modifier.fillMaxWidth()) { Text("Local transfers") }
             TextButton({ session.inspect(Inspection.Blocks()) }) { Text("Blocked peers") }
             Text("Connections: ${state.connections} · Inventory entries: ${state.entries}", color = matrixColors.secondary)
+            DiagnosticExport(session, state)
             if (state.requestedRefresh) Text("Refresh requested. Reload to see later replies.")
             OutlinedButton(onClick = { session.inspect(Inspection.Page(refresh = true)) }) {
                 Text("Request peer refresh")
@@ -156,9 +354,14 @@ private fun InventoryPanel(session: Session, state: Inventory, metered: Boolean)
                 TextButton(onClick = { session.inspect(Inspection.Page(state.previous)) }) { Text("Previous page") }
             }
             if (state.ids.isEmpty()) Text("No transfers on this page. A fresh profile has no trusted rooms.")
+            var search by remember(state.offset) { mutableStateOf("") }
+            if (state.ids.isNotEmpty()) OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth(),
+                label = { Text("Search this page by filename or ID") }, singleLine = true)
             state.ids.forEachIndexed { index, id ->
+                val label = state.labels[id].orEmpty()
+                if (!label.contains(search, true) && !id.contains(search, true)) return@forEachIndexed
                 OutlinedCard(onClick = { session.inspect(Inspection.Detail(id, state.offset)) }) {
-                    Text("Transfer ${state.offset.toULong() + index.toULong() + 1uL} · ${suffix(id)}",
+                    Text("$label\nTransfer ${state.offset.toULong() + index.toULong() + 1uL} · ${suffix(id)}",
                         Modifier.fillMaxWidth().padding(16.dp), fontFamily = FontFamily.Monospace)
                 }
             }
@@ -206,6 +409,7 @@ private fun LocalTransfers(state: Inventory.Local, session: Session) {
                 item.fraction?.let { value ->
                     LinearProgressIndicator(progress = { value }, modifier = Modifier.fillMaxWidth())
                 }
+                if (item.phase == org.thematrix.engine.LocalPhase.COMPLETE) SaveDownload(session, item)
                 if (item.canDownload) {
                     OutlinedButton({
                         session.inspect(Inspection.Detail(item.id, 0u, state.page))

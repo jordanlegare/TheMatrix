@@ -5,6 +5,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import org.thematrix.engine.MatrixAction
+import org.thematrix.engine.MatrixView
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -14,6 +17,7 @@ import kotlinx.coroutines.launch
 sealed interface Status {
     data object Idle : Status
     data object Starting : Status
+    data object RoomPicker : Status
     data class Running(val peerSuffix: String, val servingRelay: Boolean) : Status
     data object Stopping : Status
     data object Failed : Status
@@ -22,7 +26,12 @@ sealed interface Status {
 
 interface Worker {
     suspend fun start(relayOnly: Boolean): Status.Running
+    suspend fun verifiedDownload(id: String): String? = null
     suspend fun inspect(request: Inspection): Inventory
+    suspend fun connectMatrix(relayOnly: Boolean, login: MatrixAction.Connect): MatrixView = error("Matrix unavailable")
+    suspend fun selectMatrixRoom(action: MatrixAction): Pair<Status.Running, MatrixView> = error("Matrix unavailable")
+    suspend fun matrixCommand(action: MatrixAction): MatrixView = error("Matrix unavailable")
+    suspend fun awaitMatrixExit(): Unit = kotlinx.coroutines.awaitCancellation()
     suspend fun awaitExit()
     suspend fun shutdown()
 }
@@ -37,6 +46,106 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
     val inventory = view.asStateFlow()
     private var runningScope: CoroutineScope? = null
     private var read: Job? = null
+    private var matrixRead: Job? = null
+    private var roomChoice: CompletableDeferred<MatrixAction>? = null
+    private val matrix = MutableStateFlow<MatrixView?>(null)
+    val matrixView = matrix.asStateFlow()
+    private val working = MutableStateFlow(false)
+    val matrixBusy = working.asStateFlow()
+    private val networkNotice = MutableStateFlow("")
+    val offlineNotice = networkNotice.asStateFlow()
+    private val failure = MutableStateFlow<String?>(null)
+    val matrixError = failure.asStateFlow()
+
+    private var pickerTimeout: Job? = null
+    private var picking = false
+
+    fun beginPicker() { picking = true }
+
+    fun finishPicker() {
+        picking = false
+        pickerTimeout?.cancel()
+        pickerTimeout = null
+    }
+
+    fun background() {
+        if (!picking) return stop()
+        pickerTimeout?.cancel()
+        pickerTimeout = scope.launch {
+            kotlinx.coroutines.delay(120_000)
+            stop()
+        }
+    }
+
+    fun selectRoom(action: MatrixAction) {
+        if (current.value != Status.RoomPicker || working.value) return
+        if (action !is MatrixAction.CreateRoom && action !is MatrixAction.JoinRoom) return
+        roomChoice?.complete(action)
+    }
+
+    fun matrixCommand(action: MatrixAction, onSuccess: () -> Unit = {}) {
+        submit(action, onSuccess) { worker.matrixCommand(action) }
+    }
+
+    fun share(document: SelectedDocument, context: android.content.Context) {
+        if (document.room != matrix.value?.roomId || current.value !is Status.Running) return
+        submit(null, { inspect(Inspection.Local()) }) {
+            document.publish(context.applicationContext, worker)
+        }
+    }
+
+    private fun submit(action: MatrixAction?, onSuccess: () -> Unit, execute: suspend () -> MatrixView) {
+        val owner = runningScope ?: return
+        if (working.value || matrixRead?.isCompleted == false) return
+        if (matrix.value == null && action !is MatrixAction.Bootstrap && action !is MatrixAction.RelayOnly) return
+        if (current.value == Status.RoomPicker && action != MatrixAction.Snapshot) return
+        if (current.value !is Status.Running && current.value != Status.RoomPicker) return
+        if (action is MatrixAction.Connect || action is MatrixAction.CreateRoom || action is MatrixAction.JoinRoom) return
+        working.value = true
+        failure.value = null
+        matrixRead = owner.launch {
+            try {
+                val next = execute()
+                if (current.value is Status.Running || current.value == Status.RoomPicker) {
+                    val previous = matrix.value
+                    if (action == MatrixAction.GoOffline || previous == null) {
+                        matrix.value = null
+                        networkNotice.value = next.notice
+                        onSuccess()
+                        return@launch
+                    }
+                    matrix.value = if (!next.snapshotAvailable && next.roomId != null && previous.roomId == next.roomId) {
+                        next.copy(members = previous.members, membersTotal = previous.membersTotal, timeline = previous.timeline)
+                    } else next
+                    onSuccess()
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                if (action == MatrixAction.GoOffline) {
+                    failure.value = "Matrix shutdown unconfirmed. Stopping the network."
+                    stop()
+                    return@launch
+                }
+                failure.value = if (action == null)
+                    "Share not confirmed. Check storage, room membership and recipients’ signed peer keys. Refresh before retrying."
+                else "Matrix action not confirmed. Refresh before retrying."
+            } catch (_: LinkageError) {
+                failure.value = "Matrix SDK incompatible. Rebuild the bindings and native libraries."
+            } finally {
+                working.value = false
+            }
+        }
+    }
+
+    suspend fun verifiedDownload(item: LocalItem): String? {
+        val owner = runningScope ?: return null
+        val local = inventory.value as? Inventory.Local ?: return null
+        if (current.value !is Status.Running || item !in local.visible ||
+            item.phase != org.thematrix.engine.LocalPhase.COMPLETE) return null
+        val name = worker.verifiedDownload(item.id)
+        return name.takeIf { owner === runningScope && current.value is Status.Running }
+    }
 
     fun filterTransfers(filter: TransferFilter) {
         val local = view.value as? Inventory.Local ?: return
@@ -79,17 +188,57 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
         }
     }
 
-    fun start(relayOnly: Boolean = false) {
+    fun start(relayOnly: Boolean = false) = begin(relayOnly, null)
+
+    fun startOnline(relayOnly: Boolean, login: MatrixAction.Connect) = begin(relayOnly, login)
+
+    private fun begin(relayOnly: Boolean, login: MatrixAction.Connect?) {
         if (current.value != Status.Idle && current.value != Status.Failed) return
         val signal = CompletableDeferred<Unit>()
         stopSignal = signal
         current.value = Status.Starting
+        networkNotice.value = ""
+        matrix.value = null
+        failure.value = null
+        val online = login != null
+        var credentials = login
         scope.launch {
             var result: Status = Status.Idle
             try {
-                val snapshot = worker.start(relayOnly)
-                if (!signal.isCompleted) current.value = snapshot
-                if (!signal.isCompleted) coroutineScope {
+                val snapshot = if (!online) worker.start(relayOnly) else coroutineScope {
+                    val connected = try {
+                        worker.connectMatrix(relayOnly, checkNotNull(credentials))
+                    } finally {
+                        credentials = null
+                    }
+                    if (signal.isCompleted) return@coroutineScope null
+                    matrix.value = connected
+                    val choice = CompletableDeferred<MatrixAction>()
+                    roomChoice = choice
+                    runningScope = this
+                    current.value = Status.RoomPicker
+                    val exit = async { worker.awaitMatrixExit() }
+                    val selected = try {
+                        select<MatrixAction?> {
+                            signal.onAwait { null }
+                            choice.onAwait { it }
+                            exit.onAwait { error("Matrix synchronization stopped") }
+                        }
+                    } finally {
+                        exit.cancel()
+                        runningScope = null
+                        roomChoice = null
+                        matrixRead?.cancelAndJoin()
+                        matrixRead = null
+                    }
+                    if (selected == null || signal.isCompleted) return@coroutineScope null
+                    current.value = Status.Starting
+                    val (running, room) = worker.selectMatrixRoom(selected)
+                    if (!signal.isCompleted) matrix.value = room
+                    running
+                }
+                if (!signal.isCompleted && snapshot != null) current.value = snapshot
+                if (!signal.isCompleted && snapshot != null) coroutineScope {
                     runningScope = this
                     inspect(Inspection.Page())
                     val exit = async { worker.awaitExit() }
@@ -102,6 +251,8 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
                         runningScope = null
                         read?.cancel()
                         read = null
+                        matrixRead?.cancel()
+                        matrixRead = null
                         exit.cancel()
                     }
                 }
@@ -109,10 +260,17 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
                 throw error
             } catch (_: Exception) {
                 result = Status.Failed
+                if (online) failure.value = "Matrix sign-in or room startup failed. Check the homeserver, credentials, membership and saved profile. Restore a saved session explicitly."
             } catch (_: LinkageError) {
                 result = Status.Failed
+                if (online) failure.value = "Matrix SDK incompatible. Rebuild the bindings and native libraries."
             } finally {
+                credentials = null
+                finishPicker()
                 current.value = Status.Stopping
+                roomChoice = null
+                matrix.value = null
+                working.value = false
                 view.value = Inventory.Loading
                 try {
                     worker.shutdown()
@@ -130,6 +288,7 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
     }
 
     fun stop() {
+        finishPicker()
         val signal = stopSignal ?: return
         current.value = Status.Stopping
         signal.complete(Unit)

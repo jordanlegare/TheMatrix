@@ -174,6 +174,7 @@ pub struct MatrixController {
     client: Client,
     sync_shutdown: watch::Sender<bool>,
     sync_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    sync_finished: watch::Receiver<bool>,
     room_keys_shutdown: watch::Sender<bool>,
     room_keys_stopped: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
     room_id: Arc<RwLock<Option<OwnedRoomId>>>,
@@ -211,6 +212,12 @@ async fn read_saved_session(path: &Path) -> Result<Option<MatrixSession>> {
     }
 }
 
+struct MobileConnect<'a> {
+    keys: &'a crate::mobile_matrix::MatrixSecrets,
+    identities: &'a crate::mobile_identity::Identities,
+    restore: bool,
+}
+
 impl MatrixController {
     pub async fn connect(
         homeserver: &str,
@@ -218,23 +225,57 @@ impl MatrixController {
         password: &str,
         paths: crate::StoragePaths,
     ) -> Result<Self> {
+        Self::connect_impl(homeserver, username, password, paths, None).await
+    }
+
+    pub(crate) async fn connect_mobile(
+        homeserver: &str, username: &str, password: &str, paths: crate::StoragePaths,
+        keys: &crate::mobile_matrix::MatrixSecrets,
+        identities: &crate::mobile_identity::Identities, restore: bool,
+    ) -> Result<Self> {
+        Self::connect_impl(homeserver, username, password, paths,
+            Some(MobileConnect { keys, identities, restore })).await
+    }
+
+    async fn connect_impl(
+        homeserver: &str, username: &str, password: &str, paths: crate::StoragePaths,
+        mobile: Option<MobileConnect<'_>>,
+    ) -> Result<Self> {
         let crate::StoragePaths { data_dir, downloads_dir } = paths;
-        let homeserver = url::Url::parse(homeserver).context("invalid Matrix homeserver URL")?;
+        let homeserver = if mobile.is_some() {
+            crate::mobile_matrix::mobile_homeserver(homeserver)?
+        } else {
+            url::Url::parse(homeserver).context("invalid Matrix homeserver URL")?
+        };
         tokio::fs::create_dir_all(&data_dir).await?;
         set_private_directory_permissions(&data_dir)?;
-        let store_path = data_dir.join("matrix-store");
-        let client = Client::builder()
-            .homeserver_url(homeserver)
-            .sqlite_store(&store_path, None)
+        let saved_mobile = if let Some(mobile) = &mobile {
+            let saved = mobile.keys.read(&data_dir, homeserver.as_str())?;
+            anyhow::ensure!(mobile.restore == saved.is_some(),
+                "explicitly restore an existing protected session or sign in to a fresh profile");
+            anyhow::ensure!(mobile.restore || (!username.trim().is_empty() && !password.is_empty()),
+                "Matrix credentials required");
+            saved
+        } else { None };
+        let store_path = data_dir.join(if mobile.is_some() { "matrix-mobile-store" } else { "matrix-store" });
+        let passphrase = mobile.as_ref().map(|m| m.keys.store_passphrase.as_str());
+        let mut builder = Client::builder()
+            .homeserver_url(homeserver.clone())
+            .sqlite_store(&store_path, passphrase)
             // Inviting a user must not require this device to share historical
             // room keys. New room messages remain end-to-end encrypted.
-            .with_enable_share_history_on_invite(false)
-            .build()
+            .with_enable_share_history_on_invite(false);
+        if mobile.is_some() {
+            builder = builder.request_config(matrix_sdk::config::RequestConfig::default()
+                .timeout(std::time::Duration::from_secs(30)).retry_limit(2));
+        }
+        let client = builder.build()
             .await
             .context("could not create Matrix client")?;
 
         let session_path = data_dir.join("matrix-session.json");
-        if let Some(session) = read_saved_session(&session_path).await? {
+        let saved_session = if mobile.is_some() { saved_mobile } else { read_saved_session(&session_path).await? };
+        if let Some(session) = saved_session {
             client
                 .matrix_auth()
                 .restore_session(session, RoomLoadSettings::default())
@@ -244,7 +285,7 @@ impl MatrixController {
             client
                 .matrix_auth()
                 .login_username(username, password)
-                .initial_device_display_name("TheMatrix desktop")
+                .initial_device_display_name(if mobile.is_some() { "TheMatrix mobile" } else { "TheMatrix desktop" })
                 .send()
                 .await
                 .context("Matrix login failed")?;
@@ -252,11 +293,26 @@ impl MatrixController {
                 .matrix_auth()
                 .session()
                 .context("Matrix SDK did not return a session after login")?;
-            let serialized = serde_json::to_vec_pretty(&session)?;
-            tokio::task::spawn_blocking(move || {
-                crate::atomic_file::create_private(&session_path, &serialized)
-            }).await.context("join Matrix session persistence")?
-                .context("install new Matrix session without replacing existing credentials")?;
+            if let Some(mobile) = &mobile {
+                mobile.keys.save(&data_dir, homeserver.to_string(), session).await?;
+            } else {
+                let serialized = serde_json::to_vec_pretty(&session)?;
+                tokio::task::spawn_blocking(move || {
+                    crate::atomic_file::create_private(&session_path, &serialized)
+                }).await.context("join Matrix session persistence")?
+                    .context("install new Matrix session without replacing existing credentials")?;
+            }
+        }
+
+        // Restoring a MatrixSession is a local SDK operation, not proof that
+        // its token is still valid. Check the account and perform initial sync
+        // before mobile exposes rooms or authorizes a network worker.
+        if mobile.is_some() {
+            let who = client.whoami().await.context("validate Matrix access token")?;
+            anyhow::ensure!(client.user_id().is_some_and(|id| id.as_str() == who.user_id.as_str()),
+                "Matrix session account mismatch");
+            client.sync_once(SyncSettings::default().timeout(std::time::Duration::ZERO))
+                .await.context("initial mobile Matrix synchronization")?;
         }
 
         let authorized_path = data_dir.join("authorized-users.json");
@@ -285,8 +341,11 @@ impl MatrixController {
             .await
             .map(|value| value.trim().eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        let pqc_identity = Arc::new(PqcIdentity::load_or_create(&data_dir).await?);
-        let local_peer_id = crate::dht::local_peer_id(&data_dir).await?;
+        let (pqc_identity, local_peer_id) = if let Some(mobile) = &mobile {
+            (mobile.identities.1.clone(), mobile.identities.0.public().to_peer_id().to_string())
+        } else {
+            (Arc::new(PqcIdentity::load_or_create(&data_dir).await?), crate::dht::local_peer_id(&data_dir).await?)
+        };
         let packet_receiver = PacketReceiver::new(
             downloads_dir.clone(),
             auto_download_enabled,
@@ -429,7 +488,8 @@ impl MatrixController {
         // first sync as well as invitations that arrive while the app is running.
         let invite_active_room = room_id.clone();
         let invite_updates = room_updates.clone();
-        let auto_join_invites = crate::config::current().matrix.auto_join_invites;
+        // Mobile room selection is explicit; never race user selection with auto-join.
+        let auto_join_invites = mobile.is_none() && crate::config::current().matrix.auto_join_invites;
         let joining_invites = Arc::new(RwLock::new(HashSet::<String>::new()));
         let invite_joining_invites = joining_invites.clone();
         client.add_event_handler(
@@ -530,6 +590,7 @@ impl MatrixController {
         // mid-response can interrupt crypto-store writes while the room is being left.
         let (sync_shutdown, sync_shutdown_rx) = watch::channel(false);
         let sync_client = client.clone();
+        let (sync_finished_tx, sync_finished) = watch::channel(false);
         let sync_task = tokio::spawn(async move {
             let result = sync_client
                 .sync_with_callback(SyncSettings::default(), move |_| {
@@ -547,6 +608,7 @@ impl MatrixController {
                 Ok(()) => info!("Matrix sync loop stopped cleanly"),
                 Err(sync_error) => error!(error = %sync_error, "Matrix sync loop stopped"),
             }
+            sync_finished_tx.send_replace(true);
         });
         let sync_task = Arc::new(Mutex::new(Some(sync_task)));
 
@@ -555,6 +617,7 @@ impl MatrixController {
             client,
             sync_shutdown,
             sync_task,
+            sync_finished,
             room_keys_shutdown,
             room_keys_stopped,
             room_id,
@@ -648,6 +711,27 @@ impl MatrixController {
         Ok(controller)
     }
 
+    pub(crate) fn known_rooms(&self) -> Vec<(String, bool)> {
+        self.client.joined_rooms().into_iter().map(|r| (r.room_id().to_string(), false))
+            .chain(self.client.invited_rooms().into_iter().map(|r| (r.room_id().to_string(), true)))
+            .collect()
+    }
+
+    pub(crate) async fn sync_stopped(&self) {
+        let mut finished = self.sync_finished.clone();
+        let _ = finished.wait_for(|value| *value).await;
+    }
+
+    pub(crate) async fn authorize_selected_room(&self) -> Result<()> {
+        let id = self.current_room_id()?;
+        let room = self.client.get_room(&id).context("selected room is unavailable")?;
+        anyhow::ensure!(room.state() == matrix_sdk::RoomState::Joined,
+            "current Matrix membership is not joined");
+        anyhow::ensure!(room.latest_encryption_state().await?.is_encrypted(),
+            "room encryption is not confirmed");
+        self.ensure_all_members_authorized(&id).await
+    }
+
     pub fn user_id(&self) -> String {
         self.client
             .user_id()
@@ -704,17 +788,15 @@ impl MatrixController {
     }
 
     pub async fn join_encrypted_room(&self, room_id: &str) -> Result<()> {
-        let parsed = RoomId::parse(room_id).context("invalid Matrix room ID")?;
-        let room = self
-            .client
-            .join_room_by_id(&parsed)
-            .await
+        let parsed = matrix_sdk::ruma::RoomOrAliasId::parse(room_id.trim())
+            .context("invalid Matrix room ID or alias")?;
+        let room = self.client.join_room_by_id_or_alias(&parsed, &[]).await
             .context("could not join the Matrix room")?;
         room.enable_encryption()
             .await
             .context("could not enable end-to-end encryption for this room")?;
         *self.room_id.write().map_err(|_| anyhow::anyhow!("room state lock poisoned"))? =
-            Some(parsed);
+            Some(room.room_id().to_owned());
         Ok(())
     }
 

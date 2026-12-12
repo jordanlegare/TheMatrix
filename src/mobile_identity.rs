@@ -49,6 +49,10 @@ impl IdentityKey {
         Ok(Self(key))
     }
 
+    pub(crate) fn matrix_secrets(&self) -> Result<crate::mobile_matrix::MatrixSecrets> {
+        crate::mobile_matrix::MatrixSecrets::derive(&self.0.0)
+    }
+
     pub(crate) fn open(self, root: &Path) -> Result<Identities> {
         let vault = root.join(SEALED);
         let paths = [root.join(PEER_FILE), root.join(pqc::IDENTITY_FILE)];

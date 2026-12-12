@@ -2649,6 +2649,7 @@ pub async fn start_offline_with_downloads_dir(
 }
 
 pub(crate) async fn start_mobile(
+    matrix: Option<MatrixController>,
     protected: Option<crate::mobile_identity::Identities>,
     relay_only: bool,
     listen_port: u16,
@@ -2657,7 +2658,7 @@ pub(crate) async fn start_mobile(
     downloads_dir: PathBuf,
 ) -> Result<DhtHandle> {
     start_worker(
-        listen_port, None, data_dir, downloads_dir, false, false,
+        listen_port, matrix, data_dir, downloads_dir, false, false,
         WorkerNetwork::Mobile { loopback_only: reservation.is_some(), relay_only }, reservation, protected,
     ).await
 }
@@ -4883,7 +4884,11 @@ async fn run_node(
         _ => None,
     };
     let mobile = mobile_policy.is_some();
-    let relay_only = || mobile_policy.unwrap_or_else(crate::config::relay_only_mode_enabled);
+    let live_mobile_policy = mobile_policy.map(std::sync::atomic::AtomicBool::new);
+    let relay_only = || live_mobile_policy.as_ref().map_or_else(
+        crate::config::relay_only_mode_enabled,
+        |value| value.load(std::sync::atomic::Ordering::Relaxed),
+    );
     let skip_external_network_setup = network != WorkerNetwork::Production;
     let candidate_address = if skip_external_network_setup {
         None
@@ -7521,7 +7526,7 @@ async fn run_node(
                                 completed_bytes: offer.total_bytes,
                                 total_bytes: offer.total_bytes,
                                 provider_count: None,
-                                sha256: None,
+                                sha256: Some(offer.sha256.clone()),
                             });
                             continue;
                         }
@@ -8913,7 +8918,11 @@ async fn run_node(
                             Err(error) => warn!(%error, address, "ignored invalid cached bootstrap address"),
                         }
                     }
-                                        Command::SetRelayOnlyMode { enabled, completed } => {
+                    Command::SetRelayOnlyMode { enabled, completed } => {
+                        if let Some(value) = &live_mobile_policy {
+                            value.store(enabled, std::sync::atomic::Ordering::Relaxed);
+                            swarm.behaviour_mut().route_policy.mobile_relay_only = Some(enabled);
+                        }
                         if enabled {
                             // Remove direct peer routes from Kademlia and the worker's
                             // active dial cache. Keep direct addresses for upstream
@@ -9233,7 +9242,7 @@ async fn run_node(
                         if let Some(controller) = controller.as_ref() {
                             controller.clear_dht_announcement_targets();
                         }
-                        relay_server_enabled |= crate::config::current().relay.offline_server_enabled;
+                        relay_server_enabled |= !mobile && crate::config::current().relay.offline_server_enabled;
                         relay_server_enabled_state.store(relay_server_enabled, Ordering::Release);
                         info!(
                             relay_server_enabled,

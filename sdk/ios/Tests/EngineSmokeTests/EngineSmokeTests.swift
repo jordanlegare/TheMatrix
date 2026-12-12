@@ -18,6 +18,10 @@ final class EngineSmokeTests: XCTestCase {
             // Disposable simulator fixture only. Production iOS needs Keychain.
             let key = Data((0..<32).map { _ in UInt8.random(in: .min ... .max) })
             try await engine.unlockIdentity(profileKey: key)
+            do {
+                _ = try await engine.matrixCommand(action: .snapshot)
+                XCTFail("Unauthenticated Matrix snapshot accepted")
+            } catch EngineError.MatrixRejected {}
             try await engine.configureRelayOnly(enabled: true)
             let first = try await engine.resume()
             let running = try await engine.waitForChange(revision: initial.revision)
@@ -29,6 +33,9 @@ final class EngineSmokeTests: XCTestCase {
             XCTAssertFalse(try network.peerState(peerId: first.peerId).blocked)
             XCTAssertTrue(try network.blockedPeers(offset: 0).isEmpty)
             try await network.refresh()
+            XCTAssertTrue(try network.catalogue(offset: 0).isEmpty)
+            let missingFile = try await engine.verifiedDownload(transferId: "absent")
+            XCTAssertNil(missingFile)
             XCTAssertTrue(try network.transferIds(offset: 0).isEmpty)
             XCTAssertTrue(try network.providers(transferId: "absent").isEmpty)
             XCTAssertTrue(try network.localTransfers(after: "").isEmpty)

@@ -39,6 +39,13 @@ pub struct NetworkSnapshot {
 }
 
 #[derive(uniffi::Record)]
+pub struct CatalogueEntry {
+    pub transfer_id: String,
+    pub filename: String,
+    pub size: u64,
+}
+
+#[derive(uniffi::Record)]
 pub struct Seed {
     pub sha256: String,
     pub size: u64,
@@ -127,6 +134,12 @@ impl Network {
     pub async fn refresh(&self) -> Result<(), NetworkError> {
         let _slot = self.commands.try_acquire().map_err(|_| NetworkError::Busy)?;
         Ok(self.session.refresh().await?)
+    }
+
+    pub fn catalogue(&self, offset: u32) -> Result<Vec<CatalogueEntry>, NetworkError> {
+        Ok(self.session.catalogue(offset)?.into_iter().map(|(transfer_id, filename, size)| {
+            CatalogueEntry { transfer_id, filename, size }
+        }).collect())
     }
 
     pub fn transfer_ids(&self, offset: u32) -> Result<Vec<String>, NetworkError> {

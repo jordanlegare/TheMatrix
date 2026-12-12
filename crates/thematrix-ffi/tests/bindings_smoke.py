@@ -67,6 +67,19 @@ async def smoke(root):
     try:
         with raises(EngineError.NotRunning):
             await engine.network()
+        with raises(EngineError.MatrixRejected):
+            await engine.matrix_command(thematrix_ffi.MatrixAction.SNAPSHOT())
+        with raises(EngineError.MatrixRejected):
+            await engine.matrix_command(thematrix_ffi.MatrixAction.CREATE_ROOM())
+        for action in (
+            thematrix_ffi.MatrixAction.SHARE("!room:example.org", "../secret", 1),
+            thematrix_ffi.MatrixAction.INVITE_ROSTER("@alice:example.org"),
+            thematrix_ffi.MatrixAction.EXPORT_ROSTER(),
+            thematrix_ffi.MatrixAction.BOOTSTRAP("invalid"),
+            thematrix_ffi.MatrixAction.RELAY_ONLY(True),
+        ):
+            with raises(EngineError.MatrixRejected):
+                await engine.matrix_command(action)
         await engine.configure_relay_only(True)
         first = await engine.resume()
         with raises(EngineError.Busy):
@@ -87,6 +100,15 @@ async def smoke(root):
         await network.refresh()
         assert network.transfer_ids(0) == []
         assert network.providers("absent") == []
+        with raises(EngineError.MatrixRejected):
+            await engine.matrix_command(thematrix_ffi.MatrixAction.GO_OFFLINE())
+        for enabled in (True, False):
+            offline = await engine.matrix_command(thematrix_ffi.MatrixAction.RELAY_ONLY(enabled))
+            assert offline.room_id is None and not offline.user_id
+            assert network.snapshot().peer_id == first.peer_id
+            assert not network.snapshot().relay_server
+        assert not network.catalogue(0)
+        assert await engine.verified_download("absent") is None
         assert not network.seeding("absent")
         assert not await network.cancel("absent")
         assert not await network.stop_seeding("absent")
@@ -146,6 +168,27 @@ async def smoke(root):
         assert (await replacement.resume()).peer_id == first.peer_id
     finally:
         await replacement.shutdown()
+
+    rejected_data = root / "rejected-online"
+    rejected = Engine(str(rejected_data), str(root / "rejected-downloads"), port)
+    try:
+        with raises(EngineError.MatrixRejected):
+            await rejected.matrix_command(thematrix_ffi.MatrixAction.CONNECT(
+                "https://matrix.example.invalid", "test", "not-a-real-password", False))
+        await rejected.unlock_identity(profile_key)
+        with raises(EngineError.MatrixRejected):
+            await rejected.matrix_command(thematrix_ffi.MatrixAction.CONNECT(
+                "http://matrix.example.invalid", "test", "not-a-real-password", False))
+        with raises(EngineError.MatrixRejected):
+            await rejected.matrix_command(thematrix_ffi.MatrixAction.CONNECT(
+                "https://matrix.example.invalid", "", "", True))
+        assert not (rejected_data / "mobile-matrix-session-v1.bin").exists()
+        with raises(EngineError.StartFailed):
+            await rejected.resume()
+        with raises(EngineError.NotRunning):
+            await rejected.network()
+    finally:
+        await rejected.shutdown()
 
 
 if __name__ == "__main__":
