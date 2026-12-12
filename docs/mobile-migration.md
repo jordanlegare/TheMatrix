@@ -240,3 +240,6 @@ The launcher now prepares the generated SDK and assembles the app from `apps/and
 
 ### M5 Android JVM target alignment — partial
 The maintainer reported `:engine:compileDebugKotlin` failing because Java targeted 1.8 and Kotlin targeted 17. The app, SDK and standalone AAR consumer now explicitly use Java/Kotlin JVM 17 and the JDK 17 toolchain, with Gradle target validation retained. The [local compile regression](mobile-sdk-local.md#java-and-kotlin-jvm-target) and full native validation remain to be executed on the developer workstation. No Android APK, emulator or physical-device acceptance is claimed; M5 remains open.
+
+### M5 Android generated binding annotation dependency — partial
+The maintainer's local build reached `:engine:compileDebugKotlin` after the JVM target fix. The reported run completed native SDK preparation and verified 111 generated declarations against the x86_64 export list, but Kotlin could not resolve `RequiresApi`. The SDK now declares AndroidX Annotation 1.9.1 as an API dependency and the standalone file-based AAR consumer declares it explicitly. The [local compile regression](mobile-sdk-local.md#java-and-kotlin-jvm-target) exercises the generated binding compilation; full validation additionally exercises the standalone AAR. Rebuild locally to verify this correction. Native APK and device acceptance remain open.
