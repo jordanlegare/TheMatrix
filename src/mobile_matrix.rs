@@ -31,7 +31,7 @@ impl MatrixSecrets {
         let mut store = Zeroizing::new([0u8; 32]);
         hkdf.expand(b"SQLite store passphrase", &mut *store)
             .map_err(|_| anyhow::anyhow!("Matrix store key derivation failed"))?;
-        Ok(Self { key, store_passphrase: Zeroizing::new(hex::encode(&*store)) })
+        Ok(Self { key, store_passphrase: Zeroizing::new(hex::encode(store.as_slice())) })
     }
 
     fn seal(&self, plain: &[u8]) -> Result<Vec<u8>> {
@@ -196,7 +196,7 @@ mod tests {
         let token = b"example secret session";
         let mut sealed = keys.seal(token)?;
         assert!(!sealed.windows(token.len()).any(|w| w == token));
-        assert_eq!(&*keys.unseal(&sealed)?, token);
+        assert_eq!(keys.unseal(&sealed)?.as_slice(), token);
         assert!(other.unseal(&sealed).is_err());
         assert_ne!(&*keys.store_passphrase, &*other.store_passphrase);
         assert_eq!(&*keys.store_passphrase, &*MatrixSecrets::derive(&[7; 32])?.store_passphrase);
