@@ -234,3 +234,18 @@ Run `bash scripts/mobile/build-android.sh --build-only` to assemble and export w
 The app packages Cargo's already stripped Rust libraries unchanged. The Android project sets a 4 GiB maximum Gradle heap and limits Gradle to two workers. If packaging reports `OutOfMemoryError: Java heap space`, check `$GRADLE_USER_HOME/gradle.properties` (normally `~/.gradle/gradle.properties`) for an `org.gradle.jvmargs` override. To test with the existing native outputs and sufficient available RAM, run `gradle -p apps/android -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8" :assembleDebug --max-workers=1 --stacktrace --console=plain` from the repository root.
 
 For other eligible packaging failures, the launcher prints disk and file size limits and retries assembly once with `--rerun-tasks --no-build-cache`. It stops immediately for detected Java heap, disk space, quota, file size or permission errors. Correct those conditions before retrying. Both packaged Rust libraries must match the verified SDK inputs before export. The launcher leaves existing exported APKs and device profiles alone on failure.
+
+### Android first profile retry
+
+Older builds attempted to publish the encrypted profile with a hard link, which [Android app policy prohibits](https://android.googlesource.com/platform/system/sepolicy/+/refs/heads/main/private/app_neverallows.te). This can fail before any homeserver request. Update in place with the same signing key and retry. Do not uninstall, clear storage, delete the alias or wipe the emulator.
+
+The SDK moves the synced temporary file within the same private directory under the engine lease and a process lock. If only the Keystore alias exists it reuses that key. It refuses to recreate a missing envelope alongside a sealed Rust identity, replace an existing envelope, or regenerate a missing key for an existing envelope.
+
+On a disposable emulator with native libraries built, run the following from the repository root.
+
+```sh
+gradle -p apps/android :engine:connectedDebugAndroidTest \
+  -Pandroid.testInstrumentationRunnerArguments.class=org.thematrix.sdk.IdentityStorageTest,org.thematrix.sdk.EngineSmokeTest
+```
+
+Check first use, retry after alias creation, restart, tampering, missing files and key loss. For manual verification, open the updated app, choose **Start offline P2P**, then restart and verify the peer suffix is stable. Stop offline mode before Matrix sign-in.
