@@ -30,6 +30,44 @@ class EngineSmokeTest {
     }
 
     @Test
+    fun realKeystoreAndAndroidTlsSurviveReopening() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val profile = "smoke-${UUID.randomUUID()}"
+        val data = File(context.noBackupFilesDir, profile)
+        val downloads = File(context.noBackupFilesDir, "$profile-downloads")
+        val envelope = File(data, "android-profile-v1.bin")
+        val alias = "org.thematrix.identity.v1.$profile"
+        try {
+            var original = byteArrayOf()
+            repeat(2) { index ->
+                Engine(data.absolutePath, downloads.absolutePath, 4001u.toUShort()).use { handle ->
+                    try {
+                        handle.unlockAndroidIdentity(context, data)
+                        if (index == 0) original = envelope.readBytes()
+                        assertEquals(60, original.size)
+                        assertArrayEquals(original, envelope.readBytes())
+                        AndroidTls.initialize(context)
+                        try {
+                            handle.matrixCommand(MatrixAction.Connect("https://example.invalid", "", "", true))
+                            fail("Unexpected session on a new profile")
+                        } catch (_: EngineException.MatrixNoSession) { }
+                    } finally {
+                        handle.shutdown()
+                    }
+                }
+            }
+        } finally {
+            java.security.KeyStore.getInstance("AndroidKeyStore").apply {
+                load(null)
+                deleteEntry(alias)
+            }
+            data.deleteRecursively()
+            downloads.deleteRecursively()
+        }
+        Unit
+    }
+
+    @Test
     fun restartsWithTheSameIdentity() = runBlocking {
         assertEquals(2u, engineApiVersion())
         assertEquals(1u, networkApiVersion())

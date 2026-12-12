@@ -133,6 +133,15 @@ class SessionTest {
     }
 
     @Test
+    fun startupErrorsDoNotExposeRawMessages() {
+        val error = IllegalStateException("private password and /data/user/token")
+        assertEquals("Matrix sign-in failed. Check the HTTPS address or restore an existing session.",
+            startupGuidance(error, online = true, choosingRoom = false))
+        assertEquals("Unlock the device.",
+            startupGuidance(StartupFailure("Unlock the device."), online = true, choosingRoom = false))
+    }
+
+    @Test
     fun failedMatrixAuthenticationNeverStartsOffline() = runTest {
         val worker = ControlledWorker()
         worker.rejectLogin = true

@@ -31,6 +31,8 @@ kotlin {
 
 
 dependencies {
+    // Match rustls-platform-verifier-android in Cargo.lock.
+    implementation("org.rustls:rustls-platform-verifier:0.2.0")
     implementation(files(providers.gradleProperty("engineAar").get()))
     // A file-based AAR does not propagate its Gradle dependencies.
     implementation("androidx.annotation:annotation:1.9.1")

@@ -249,10 +249,15 @@ impl MatrixController {
         };
         tokio::fs::create_dir_all(&data_dir).await?;
         set_private_directory_permissions(&data_dir)?;
+        use crate::MobileLoginFailure as LoginFailure;
         let saved_mobile = if let Some(mobile) = &mobile {
-            let saved = mobile.keys.read(&data_dir, homeserver.as_str())?;
-            anyhow::ensure!(mobile.restore == saved.is_some(),
-                "explicitly restore an existing protected session or sign in to a fresh profile");
+            let saved = mobile.keys.read(&data_dir, homeserver.as_str()).context(LoginFailure::Session)?;
+            if !mobile.restore && saved.is_some() {
+                anyhow::bail!(LoginFailure::RestoreRequired);
+            }
+            if mobile.restore && saved.is_none() {
+                anyhow::bail!(LoginFailure::NoSession);
+            }
             anyhow::ensure!(mobile.restore || (!username.trim().is_empty() && !password.is_empty()),
                 "Matrix credentials required");
             saved
@@ -269,9 +274,12 @@ impl MatrixController {
             builder = builder.request_config(matrix_sdk::config::RequestConfig::default()
                 .timeout(std::time::Duration::from_secs(30)).retry_limit(2));
         }
-        let client = builder.build()
-            .await
-            .context("could not create Matrix client")?;
+        let built = builder.build().await;
+        let client = if mobile.is_some() {
+            built.context(LoginFailure::Client)?
+        } else {
+            built.context("could not create Matrix client")?
+        };
 
         let session_path = data_dir.join("matrix-session.json");
         let saved_session = if mobile.is_some() { saved_mobile } else { read_saved_session(&session_path).await? };
@@ -282,19 +290,31 @@ impl MatrixController {
                 .await
                 .context("could not restore the saved Matrix session")?;
         } else {
-            client
+            let login = client
                 .matrix_auth()
                 .login_username(username, password)
                 .initial_device_display_name(if mobile.is_some() { "TheMatrix mobile" } else { "TheMatrix desktop" })
                 .send()
-                .await
-                .context("Matrix login failed")?;
+                .await;
+            if let Err(error) = login {
+                if mobile.is_some() {
+                    let stage = if error.as_ruma_api_error().is_some() {
+                        LoginFailure::Server
+                    } else if matches!(error, matrix_sdk::Error::Http(_)) {
+                        LoginFailure::Transport
+                    } else {
+                        LoginFailure::Client
+                    };
+                    return Err(anyhow::Error::new(error).context(stage));
+                }
+                return Err(anyhow::Error::new(error).context("Matrix login failed"));
+            }
             let session: MatrixSession = client
                 .matrix_auth()
                 .session()
                 .context("Matrix SDK did not return a session after login")?;
             if let Some(mobile) = &mobile {
-                mobile.keys.save(&data_dir, homeserver.to_string(), session).await?;
+                mobile.keys.save(&data_dir, homeserver.to_string(), session).await.context(LoginFailure::Session)?;
             } else {
                 let serialized = serde_json::to_vec_pretty(&session)?;
                 tokio::task::spawn_blocking(move || {
@@ -308,11 +328,11 @@ impl MatrixController {
         // its token is still valid. Check the account and perform initial sync
         // before mobile exposes rooms or authorizes a network worker.
         if mobile.is_some() {
-            let who = client.whoami().await.context("validate Matrix access token")?;
+            let who = client.whoami().await.context(LoginFailure::Sync)?;
             anyhow::ensure!(client.user_id().is_some_and(|id| id.as_str() == who.user_id.as_str()),
                 "Matrix session account mismatch");
             client.sync_once(SyncSettings::default().timeout(std::time::Duration::ZERO))
-                .await.context("initial mobile Matrix synchronization")?;
+                .await.context(LoginFailure::Sync)?;
         }
 
         let authorized_path = data_dir.join("authorized-users.json");

@@ -1,5 +1,7 @@
 //! Versioned offline lifecycle bindings. Each handle owns one runtime.
 
+#[cfg(target_os = "android")]
+mod android_tls;
 mod storage;
 pub mod network;
 pub mod matrix;
@@ -42,6 +44,20 @@ pub enum EngineError {
     NotRunning,
     #[error("Matrix action failed; check credentials, encrypted room membership, connectivity or profile recovery")]
     MatrixRejected,
+    #[error("protected Matrix session could not be read or saved")]
+    MatrixSessionUnavailable,
+    #[error("restore the saved session explicitly")]
+    MatrixRestoreRequired,
+    #[error("no saved Matrix session")]
+    MatrixNoSession,
+    #[error("could not initialize the Matrix client or encrypted store")]
+    MatrixClientFailed,
+    #[error("homeserver rejected the login request")]
+    MatrixLoginRejected,
+    #[error("Matrix HTTPS connection failed")]
+    MatrixTransportFailed,
+    #[error("Matrix token validation or initial sync failed")]
+    MatrixSyncFailed,
 }
 
 #[derive(uniffi::Record)]
@@ -177,6 +193,10 @@ impl Engine {
 
     /// Matrix sign-in, room selection, chat and authorization use the owned runtime.
     pub async fn matrix_command(&self, action: MatrixAction) -> Result<MatrixView, EngineError> {
+        #[cfg(target_os = "android")]
+        if matches!(action, MatrixAction::Connect { .. }) && !android_tls::ready() {
+            return Err(EngineError::RuntimeUnavailable);
+        }
         let action = action.into();
         self.request(|reply| Command::Matrix(action, reply)).await
     }
@@ -291,7 +311,19 @@ async fn serve(
             Some(Command::Matrix(action, reply)) => {
                 if !reply.is_closed() {
                     let result = lifecycle.matrix_action(action).await.map(MatrixView::from)
-                        .map_err(|_| EngineError::MatrixRejected);
+                        .map_err(|error| {
+                            use thematrix::MobileLoginFailure as Failure;
+                            match error.downcast_ref::<Failure>() {
+                                Some(Failure::Session) => EngineError::MatrixSessionUnavailable,
+                                Some(Failure::RestoreRequired) => EngineError::MatrixRestoreRequired,
+                                Some(Failure::NoSession) => EngineError::MatrixNoSession,
+                                Some(Failure::Client) => EngineError::MatrixClientFailed,
+                                Some(Failure::Server) => EngineError::MatrixLoginRejected,
+                                Some(Failure::Transport) => EngineError::MatrixTransportFailed,
+                                Some(Failure::Sync) => EngineError::MatrixSyncFailed,
+                                None => EngineError::MatrixRejected,
+                            }
+                        });
                     let _ = reply.send(result);
                 }
             }

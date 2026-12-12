@@ -68,6 +68,10 @@ private fun Dashboard(session: Session) {
     var confirmOffline by remember { mutableStateOf(false) }
     var roomTab by remember { mutableStateOf("Chat") }
     LaunchedEffect(matrix?.roomId) { roomTab = "Chat" }
+    // Keep the endpoint and username across a failed startup. The password
+    // remains confined to the login form and is cleared when submitted.
+    val serverField = rememberSaveable { mutableStateOf("https://matrix.org") }
+    val usernameField = remember { mutableStateOf("") }
     var relayOnly by rememberSaveable { mutableStateOf(false) }
     val running = status is Status.Running
     val context = LocalContext.current
@@ -88,6 +92,9 @@ private fun Dashboard(session: Session) {
         }
     }
     val scroll = rememberScrollState()
+    LaunchedEffect(status) {
+        if (status == Status.Failed || status == Status.RoomPicker) scroll.scrollTo(0)
+    }
     LaunchedEffect(inventory is Inventory.Detail, (inventory as? Inventory.Page)?.offset, (inventory as? Inventory.Local)?.page) {
         scroll.scrollTo(0)
     }
@@ -106,11 +113,16 @@ private fun Dashboard(session: Session) {
                     Status.RoomPicker -> "Matrix connected"
                     is Status.Running -> "Peer · ${state.peerSuffix}"
                     Status.Stopping -> "Stopping…"
-                    Status.Failed -> "Could not start. Check device unlock, storage and SDK installation. Keep app data for recovery."
+                    Status.Failed -> "Connection stopped"
                     Status.ShutdownFailed -> "Shutdown unconfirmed. Restart the app process."
                 }
                 Text(label, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                     style = MaterialTheme.typography.titleLarge)
+                if (status == Status.Failed) {
+                    Text(matrixError ?: "The network worker stopped. Check connectivity and retry.",
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                }
                 if (status == Status.Idle || status == Status.Failed) {
                     Text("Sign in to your Matrix homeserver, then create or join an encrypted room. Offline P2P is optional for previously trusted peers.")
                     Text("Starting protects this device’s peer keys with Android Keystore. Older builds cannot open the upgraded profile.")
@@ -120,7 +132,7 @@ private fun Dashboard(session: Session) {
                     }
                     Text(if (relayOnly) "Room peers require a relay route. Relay servers still connect directly."
                         else "Try direct routes first, then available relays.")
-                    MatrixLogin(session, relayOnly)
+                    MatrixLogin(session, relayOnly, serverField, usernameField)
                     HorizontalDivider()
                     Text("Cached room only; no Matrix synchronization or new membership authorization.")
                     OutlinedButton({ session.start(relayOnly) }, Modifier.fillMaxWidth()) { Text("Start offline P2P") }
@@ -132,7 +144,7 @@ private fun Dashboard(session: Session) {
                         Text(if (it.metered && it.label != "Offline") "${it.label} · Metered" else it.label)
                     }
                 }
-                matrixError?.let { Text(it, color = MaterialTheme.colorScheme.error,
+                if (status != Status.Failed) matrixError?.let { Text(it, color = MaterialTheme.colorScheme.error,
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
                 if (running || status == Status.Starting || status == Status.RoomPicker) {
                     OutlinedButton(session::stop, Modifier.fillMaxWidth()) {
@@ -182,19 +194,55 @@ private fun Dashboard(session: Session) {
 }
 
 @Composable
-private fun MatrixLogin(session: Session, relayOnly: Boolean) {
-    var homeserver by rememberSaveable { mutableStateOf("https://matrix.org") }
-    var username by remember { mutableStateOf("") }
+private fun MatrixLogin(
+    session: Session, relayOnly: Boolean,
+    serverField: MutableState<String>, usernameField: MutableState<String>
+) {
+    var homeserver by serverField
+    var username by usernameField
     // Never save the password in Bundle, preferences, or diagnostics.
     var password by remember { mutableStateOf("") }
     val usernameFocus = remember { FocusRequester() }
     val passwordFocus = remember { FocusRequester() }
     val canConnect = homeserver.trim().startsWith("https://") && username.isNotBlank() && password.isNotEmpty()
-    fun connect() {
-        if (!canConnect) return
-        val login = MatrixAction.Connect(homeserver.trim(), username.trim(), password, false)
+    val context = LocalContext.current
+    val consent = remember(context) {
+        context.getSharedPreferences("matrix-onboarding", android.content.Context.MODE_PRIVATE)
+    }
+    // Only the requested operation is held while the user reviews consent.
+    // Never put credentials or a pending login request in saved state.
+    var pendingRestore by remember { mutableStateOf<Boolean?>(null) }
+    fun begin(restore: Boolean) {
+        if (!homeserver.trim().startsWith("https://") || (!restore && !canConnect)) return
+        val login = if (restore) MatrixAction.Connect(homeserver.trim(), "", "", true)
+            else MatrixAction.Connect(homeserver.trim(), username.trim(), password, false)
         password = ""
         session.startOnline(relayOnly, login)
+    }
+    fun requestAccess(restore: Boolean) {
+        if (pendingRestore != null) return
+        if (consent.getBoolean("keystore-consent-v1", false)) begin(restore)
+        else pendingRestore = restore
+    }
+    fun connect() {
+        if (canConnect) requestAccess(false)
+    }
+    pendingRestore?.let { restore ->
+        AlertDialog(
+            onDismissRequest = { pendingRestore = null },
+            title = { Text("Use Android Keystore?") },
+            text = { Text("Allow TheMatrix to use this device’s Keystore to protect your peer identity and saved Matrix session. Your Matrix password is not saved. You can cancel before connecting.") },
+            confirmButton = {
+                Button({
+                    if (pendingRestore != null) {
+                        pendingRestore = null
+                        consent.edit().putBoolean("keystore-consent-v1", true).apply()
+                        begin(restore)
+                    }
+                }) { Text(if (restore) "Allow and restore" else "Allow and connect") }
+            },
+            dismissButton = { TextButton({ pendingRestore = null }) { Text("Cancel") } }
+        )
     }
     MatrixInput("Homeserver HTTPS URL", homeserver, { homeserver = it },
         type = KeyboardType.Uri, action = ImeAction.Next, next = usernameFocus)
@@ -205,10 +253,8 @@ private fun MatrixLogin(session: Session, relayOnly: Boolean) {
     Button(onClick = ::connect, enabled = canConnect, modifier = Modifier.fillMaxWidth()) {
         Text("Connect to Matrix")
     }
-    OutlinedButton(onClick = {
-        password = ""
-        session.startOnline(relayOnly, MatrixAction.Connect(homeserver.trim(), "", "", true))
-    }, enabled = homeserver.startsWith("https://"), modifier = Modifier.fillMaxWidth()) {
+    OutlinedButton(onClick = { requestAccess(true) },
+        enabled = homeserver.trim().startsWith("https://"), modifier = Modifier.fillMaxWidth()) {
         Text("Restore saved Matrix session")
     }
     Text("Use an existing Matrix account. A saved session is bound to its homeserver and protected profile.")

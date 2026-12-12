@@ -1,2 +1,4 @@
 -keep class org.thematrix.engine.** { *; }
 -keep class com.sun.jna.** { *; }
+-keep class org.thematrix.sdk.AndroidTls { *; }
+-keep,includedescriptorclasses class org.rustls.platformverifier.** { *; }

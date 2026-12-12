@@ -7,6 +7,9 @@ import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import org.thematrix.engine.Engine
+import org.thematrix.engine.EngineException
+import org.thematrix.sdk.AndroidTls
+import kotlinx.coroutines.CancellationException
 import org.thematrix.engine.LocalTransfer
 import org.thematrix.sdk.unlockAndroidIdentity
 import org.thematrix.engine.EnginePhase
@@ -24,7 +27,12 @@ private class NativeWorker(private val app: Application) : Worker {
     private var engine: Engine? = null
 
     private suspend fun prepare(relayOnly: Boolean): Engine {
-        check(engineApiVersion() == 2u && networkApiVersion() == 1u)
+        if (app.getSystemService(android.os.UserManager::class.java)?.isUserUnlocked != true) {
+            throw StartupFailure("Unlock this Android user profile and try again.")
+        }
+        if (engineApiVersion() != 2u || networkApiVersion() != 1u) {
+            throw StartupFailure("The SDK and native library versions differ. Rebuild the app.")
+        }
         val root = app.noBackupFilesDir
         val data = File(root, "data")
         val handle = Engine(
@@ -40,7 +48,19 @@ private class NativeWorker(private val app: Application) : Worker {
             check(staging.canonicalFile == staging.absoluteFile && staging.isDirectory)
             checkNotNull(staging.listFiles()).forEach { check(it.isFile && it.delete()) }
         }
-        handle.unlockAndroidIdentity(app, data)
+        try {
+            handle.unlockAndroidIdentity(app, data)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: android.security.keystore.UserNotAuthenticatedException) {
+            throw StartupFailure("Unlock your device and retry. Android Keystore requires authentication.")
+        } catch (_: android.security.keystore.KeyPermanentlyInvalidatedException) {
+            throw StartupFailure("Android invalidated the profile key. Keep app data for recovery.")
+        } catch (_: EngineException.StorageUnavailable) {
+            throw StartupFailure("The protected peer identity could not be opened. Check free space and keep app data for recovery.")
+        } catch (_: Exception) {
+            throw StartupFailure("Android Keystore could not open the profile. Unlock the device, check free space and retry. Keep app data for recovery.")
+        }
         handle.configureRelayOnly(relayOnly)
         return handle
     }
@@ -56,7 +76,15 @@ private class NativeWorker(private val app: Application) : Worker {
     }
 
     override suspend fun connectMatrix(relayOnly: Boolean, login: MatrixAction.Connect): MatrixView = withContext(Dispatchers.IO) {
-        prepare(relayOnly).matrixCommand(login)
+        val handle = prepare(relayOnly)
+        try {
+            AndroidTls.initialize(app)
+        } catch (_: Exception) {
+            throw StartupFailure("Android certificate verification could not start. Rebuild the APK with the matching SDK.")
+        } catch (_: LinkageError) {
+            throw StartupFailure("Android TLS support is missing. Rebuild both native libraries and the APK together.")
+        }
+        handle.matrixCommand(login)
     }
 
     override suspend fun selectMatrixRoom(action: MatrixAction): Pair<Status.Running, MatrixView> = withContext(Dispatchers.IO) {

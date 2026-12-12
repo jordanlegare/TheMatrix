@@ -11,6 +11,25 @@ const DOMAIN: &[u8] = b"TheMatrix/mobile-matrix-session/v1";
 const MAX_SESSION: usize = 64 * 1024;
 const PAGE: usize = 256;
 
+/// Redacted failure categories for native clients. Never forward server bodies,
+/// access tokens or local paths across the binding.
+#[derive(Debug, Clone, Copy)]
+pub enum MobileLoginFailure {
+    Session,
+    RestoreRequired,
+    NoSession,
+    Client,
+    Server,
+    Transport,
+    Sync,
+}
+
+impl std::fmt::Display for MobileLoginFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Matrix login failed at {self:?}")
+    }
+}
+
 pub(crate) struct MatrixSecrets {
     key: TransferKey,
     pub(crate) store_passphrase: Zeroizing<String>,
