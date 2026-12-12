@@ -211,6 +211,12 @@ async fn read_saved_session(path: &Path) -> Result<Option<MatrixSession>> {
     }
 }
 
+struct MobileConnect<'a> {
+    keys: &'a crate::mobile_matrix::MatrixSecrets,
+    identities: &'a crate::mobile_identity::Identities,
+    restore: bool,
+}
+
 impl MatrixController {
     pub async fn connect(
         homeserver: &str,
@@ -218,23 +224,57 @@ impl MatrixController {
         password: &str,
         paths: crate::StoragePaths,
     ) -> Result<Self> {
+        Self::connect_impl(homeserver, username, password, paths, None).await
+    }
+
+    pub(crate) async fn connect_mobile(
+        homeserver: &str, username: &str, password: &str, paths: crate::StoragePaths,
+        keys: &crate::mobile_matrix::MatrixSecrets,
+        identities: &crate::mobile_identity::Identities, restore: bool,
+    ) -> Result<Self> {
+        Self::connect_impl(homeserver, username, password, paths,
+            Some(MobileConnect { keys, identities, restore })).await
+    }
+
+    async fn connect_impl(
+        homeserver: &str, username: &str, password: &str, paths: crate::StoragePaths,
+        mobile: Option<MobileConnect<'_>>,
+    ) -> Result<Self> {
         let crate::StoragePaths { data_dir, downloads_dir } = paths;
-        let homeserver = url::Url::parse(homeserver).context("invalid Matrix homeserver URL")?;
+        let homeserver = if mobile.is_some() {
+            crate::mobile_matrix::mobile_homeserver(homeserver)?
+        } else {
+            url::Url::parse(homeserver).context("invalid Matrix homeserver URL")?
+        };
         tokio::fs::create_dir_all(&data_dir).await?;
         set_private_directory_permissions(&data_dir)?;
-        let store_path = data_dir.join("matrix-store");
-        let client = Client::builder()
-            .homeserver_url(homeserver)
-            .sqlite_store(&store_path, None)
+        let saved_mobile = if let Some(mobile) = &mobile {
+            let saved = mobile.keys.read(&data_dir, homeserver.as_str())?;
+            anyhow::ensure!(mobile.restore == saved.is_some(),
+                "explicitly restore an existing protected session or sign in to a fresh profile");
+            anyhow::ensure!(mobile.restore || (!username.trim().is_empty() && !password.is_empty()),
+                "Matrix credentials required");
+            saved
+        } else { None };
+        let store_path = data_dir.join(if mobile.is_some() { "matrix-mobile-store" } else { "matrix-store" });
+        let passphrase = mobile.as_ref().map(|m| m.keys.store_passphrase.as_str());
+        let mut builder = Client::builder()
+            .homeserver_url(homeserver.clone())
+            .sqlite_store(&store_path, passphrase)
             // Inviting a user must not require this device to share historical
             // room keys. New room messages remain end-to-end encrypted.
-            .with_enable_share_history_on_invite(false)
-            .build()
+            .with_enable_share_history_on_invite(false);
+        if mobile.is_some() {
+            builder = builder.request_config(matrix_sdk::config::RequestConfig::default()
+                .timeout(std::time::Duration::from_secs(30)).retry_limit(2));
+        }
+        let client = builder.build()
             .await
             .context("could not create Matrix client")?;
 
         let session_path = data_dir.join("matrix-session.json");
-        if let Some(session) = read_saved_session(&session_path).await? {
+        let saved_session = if mobile.is_some() { saved_mobile } else { read_saved_session(&session_path).await? };
+        if let Some(session) = saved_session {
             client
                 .matrix_auth()
                 .restore_session(session, RoomLoadSettings::default())
@@ -244,7 +284,7 @@ impl MatrixController {
             client
                 .matrix_auth()
                 .login_username(username, password)
-                .initial_device_display_name("TheMatrix desktop")
+                .initial_device_display_name(if mobile.is_some() { "TheMatrix mobile" } else { "TheMatrix desktop" })
                 .send()
                 .await
                 .context("Matrix login failed")?;
@@ -252,11 +292,15 @@ impl MatrixController {
                 .matrix_auth()
                 .session()
                 .context("Matrix SDK did not return a session after login")?;
-            let serialized = serde_json::to_vec_pretty(&session)?;
-            tokio::task::spawn_blocking(move || {
-                crate::atomic_file::create_private(&session_path, &serialized)
-            }).await.context("join Matrix session persistence")?
-                .context("install new Matrix session without replacing existing credentials")?;
+            if let Some(mobile) = &mobile {
+                mobile.keys.save(&data_dir, homeserver.to_string(), session).await?;
+            } else {
+                let serialized = serde_json::to_vec_pretty(&session)?;
+                tokio::task::spawn_blocking(move || {
+                    crate::atomic_file::create_private(&session_path, &serialized)
+                }).await.context("join Matrix session persistence")?
+                    .context("install new Matrix session without replacing existing credentials")?;
+            }
         }
 
         let authorized_path = data_dir.join("authorized-users.json");
@@ -285,8 +329,11 @@ impl MatrixController {
             .await
             .map(|value| value.trim().eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        let pqc_identity = Arc::new(PqcIdentity::load_or_create(&data_dir).await?);
-        let local_peer_id = crate::dht::local_peer_id(&data_dir).await?;
+        let (pqc_identity, local_peer_id) = if let Some(mobile) = &mobile {
+            (mobile.identities.1.clone(), mobile.identities.0.public().to_peer_id().to_string())
+        } else {
+            (Arc::new(PqcIdentity::load_or_create(&data_dir).await?), crate::dht::local_peer_id(&data_dir).await?)
+        };
         let packet_receiver = PacketReceiver::new(
             downloads_dir.clone(),
             auto_download_enabled,
@@ -429,7 +476,8 @@ impl MatrixController {
         // first sync as well as invitations that arrive while the app is running.
         let invite_active_room = room_id.clone();
         let invite_updates = room_updates.clone();
-        let auto_join_invites = crate::config::current().matrix.auto_join_invites;
+        // Mobile room selection is explicit; never race user selection with auto-join.
+        let auto_join_invites = mobile.is_none() && crate::config::current().matrix.auto_join_invites;
         let joining_invites = Arc::new(RwLock::new(HashSet::<String>::new()));
         let invite_joining_invites = joining_invites.clone();
         client.add_event_handler(
@@ -646,6 +694,16 @@ impl MatrixController {
         }
 
         Ok(controller)
+    }
+
+    pub(crate) fn known_rooms(&self) -> Vec<(String, bool)> {
+        self.client.joined_rooms().into_iter().map(|r| (r.room_id().to_string(), false))
+            .chain(self.client.invited_rooms().into_iter().map(|r| (r.room_id().to_string(), true)))
+            .collect()
+    }
+
+    pub(crate) async fn authorize_selected_room(&self) -> Result<()> {
+        self.ensure_all_members_authorized(&self.current_room_id()?).await
     }
 
     pub fn user_id(&self) -> String {
