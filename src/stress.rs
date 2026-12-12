@@ -2835,6 +2835,21 @@ pub async fn run() -> Result<()> {
 mod focused {
     use super::*;
 
+    // A successful scenario must also have a clean worker shutdown. Attempt
+    // all peers even after a failure so the next transport starts cleanly.
+    async fn stop_all(nodes: &mut [StressNode]) -> Result<()> {
+        let mut failures = Vec::new();
+        for node in nodes {
+            if let Err(error) = node.stop().await {
+                failures.push(format!("peer {}: {error:#}", node.index));
+            }
+        }
+        if !failures.is_empty() {
+            bail!("stress worker shutdown failed: {}", failures.join(", "));
+        }
+        Ok(())
+    }
+
     pub(super) async fn occupied_port_reports_worker_bind_failure_before_room_setup() -> Result<()> {
         let root = std::env::temp_dir().join(format!("thematrix-bind-{}", uuid::Uuid::new_v4()));
         let (port, occupied) = dht::reserve_stress_listener_port()?;
@@ -2939,9 +2954,9 @@ mod focused {
             }
             Ok(())
         }.await;
-        for node in &mut nodes { let _ = node.stop().await; }
+        let shutdown = stop_all(&mut nodes).await;
         let _ = tokio::fs::remove_dir_all(&root).await;
-        result
+        result.and(shutdown)
     }
 
     pub(super) async fn forced_relay_recovery_with_inventory_tcp_and_quic(harness: Harness) -> Result<()> {
@@ -2970,9 +2985,9 @@ mod focused {
                 run_forced_relay_circuit(&mut nodes, &graph, &settings).await?;
                 Ok(())
             }.await;
-            for node in &mut nodes { let _ = node.stop().await; }
+            let shutdown = stop_all(&mut nodes).await;
             let _ = tokio::fs::remove_dir_all(&root).await;
-            result.with_context(|| format!("forced relay recovery over {transport}"))?;
+            result.and(shutdown).with_context(|| format!("forced relay recovery over {transport}"))?;
         }
         Ok(())
     }
@@ -3043,9 +3058,9 @@ mod focused {
             run_repeated_transfer_cycle(&mut nodes, &settings, &source, 2).await?;
             Ok(())
         }.await;
-        for node in &mut nodes { let _ = node.stop().await; }
+        let shutdown = stop_all(&mut nodes).await;
         let _ = tokio::fs::remove_dir_all(&root).await;
-        result
+        result.and(shutdown)
     }
 
     pub(super) fn simulated_rooms_cover_partial_final_room_and_cross_room_edges() -> Result<()> {

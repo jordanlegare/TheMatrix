@@ -1100,7 +1100,11 @@ fn intentional_dial_rejection(error: &libp2p::swarm::DialError) -> bool {
 #[derive(NetworkBehaviour)]
 #[behaviour(to_swarm = "BehaviourEvent")]
 struct Behaviour {
+    // The derive invokes connection hooks in declaration order. Run both
+    // gates before any protocol records the connection or assigns requests.
+    // A later denial produces no ConnectionClosed event for those handlers.
     route_policy: RelayRoutePolicy,
+    peer_admission: Toggle<libp2p::allow_block_list::Behaviour<libp2p::allow_block_list::AllowedPeers>>,
     // Derived behaviours are polled in declaration order. Dispatch the bounded
     // file window before discovery traffic can consume another poll.
     file_transfer: request_response::Behaviour<FileTransferCodec>,
@@ -1115,7 +1119,6 @@ struct Behaviour {
     identify: identify::Behaviour,
     relay_client: relay::client::Behaviour,
     relay_server: relay::Behaviour,
-    peer_admission: Toggle<libp2p::allow_block_list::Behaviour<libp2p::allow_block_list::AllowedPeers>>,
 }
 
 #[derive(Debug)]
@@ -4512,6 +4515,89 @@ fn relay_server_config(
     config
 }
 
+fn worker_behaviour(
+    key: &Keypair,
+    relay_client: relay::client::Behaviour,
+    relay_config: relay::Config,
+    initial_allowed_peers: &[libp2p::PeerId],
+    initial_direct_control_peers: HashSet<libp2p::PeerId>,
+) -> Behaviour {
+    let peer_id = key.public().to_peer_id();
+    Behaviour {
+        route_policy: RelayRoutePolicy { direct_control_peers: initial_direct_control_peers, ..Default::default() },
+        kademlia: kademlia_behaviour(peer_id),
+        ping: ping::Behaviour::new(ping::Config::new().with_interval(P2P_PING_INTERVAL).with_timeout(P2P_PING_TIMEOUT)),
+        recipient_progress: request_response::json::Behaviour::<RecipientProgressRequest, RecipientProgressResponse>::new(
+            [(
+                StreamProtocol::new(RECIPIENT_PROGRESS_PROTOCOL),
+                request_response::ProtocolSupport::Full,
+            )],
+            request_response::Config::default(),
+        ),
+        seed_inventory: request_response::Behaviour::with_codec(
+            InventoryCodec::default(),
+            [(
+                StreamProtocol::new(SEED_INVENTORY_PROTOCOL),
+                request_response::ProtocolSupport::Full,
+            )],
+            request_response::Config::default()
+                .with_request_timeout(SEED_INVENTORY_REQUEST_TIMEOUT)
+                .with_max_concurrent_streams(SEED_INVENTORY_MAX_CONCURRENT_STREAMS),
+        ),
+        inventory_push: request_response::json::Behaviour::new(
+            [(StreamProtocol::new(INVENTORY_PUSH_PROTOCOL), request_response::ProtocolSupport::Full)],
+            request_response::Config::default().with_request_timeout(INVENTORY_PUSH_DEADLINE)
+                .with_max_concurrent_streams(INVENTORY_PUSH_MAX_SESSIONS),
+        ),
+        relay_directory: request_response::Behaviour::with_codec(
+            HttpCodec,
+            [(
+                StreamProtocol::new(relay_directory::PROTOCOL),
+                request_response::ProtocolSupport::Full,
+            )],
+            request_response::Config::default()
+                .with_request_timeout(Duration::from_secs(20))
+                .with_max_concurrent_streams(8),
+        ),
+        file_transfer: request_response::Behaviour::with_codec(
+            FileTransferCodec::default(),
+            [
+                (
+                    StreamProtocol::new(FILE_TRANSFER_PROTOCOL_V4),
+                    request_response::ProtocolSupport::Full,
+                ),
+                (
+                    StreamProtocol::new(FILE_TRANSFER_PROTOCOL_V3),
+                    request_response::ProtocolSupport::Full,
+                ),
+                (
+                    StreamProtocol::new(FILE_TRANSFER_PROTOCOL_V2),
+                    request_response::ProtocolSupport::Full,
+                ),
+            ],
+            request_response::Config::default()
+                // The worker enforces inactivity. Keep a separate absolute limit
+                // for streams that only trickle bytes indefinitely.
+                .with_request_timeout(Duration::from_secs(5 * 60)),
+        ),
+        autonat: autonat::Behaviour::new(peer_id, autonat::Config::default()),
+        dcutr: dcutr::Behaviour::new(peer_id),
+        identify: identify::Behaviour::new(
+            identify::Config::new(IDENTIFY_PROTOCOL.to_owned(), key.public())
+                .with_agent_version(format!("TheMatrix/{}", env!("CARGO_PKG_VERSION"))),
+        ),
+        relay_client,
+        relay_server: relay::Behaviour::new(peer_id, relay_config),
+        peer_admission: {
+            let mut admission = libp2p::allow_block_list::Behaviour::<libp2p::allow_block_list::AllowedPeers>::default();
+            for peer in initial_allowed_peers {
+                admission.allow_peer(*peer);
+            }
+            Toggle::from(Some(admission))
+        },
+    }
+}
+
 // The worker owns several independent channels and state domains; keeping
 // the listener-only startup toggle explicit avoids mixing it into production config.
 #[allow(clippy::too_many_arguments)]
@@ -4685,7 +4771,6 @@ async fn run_node(
         .with_quic()
         .with_relay_client(noise::Config::new, yamux::Config::default)?
         .with_behaviour(|key, relay_client| {
-            let peer_id = key.public().to_peer_id();
             // Pre-arm the bounded relay server when offline mode is enabled.
             // This allows a live Matrix -> offline transition without rebuilding
             // the Swarm or dropping its established peer and relay connections.
@@ -4696,79 +4781,7 @@ async fn run_node(
                 relay_server_enabled_state.clone(),
             );
 
-            Behaviour {
-                route_policy: RelayRoutePolicy { direct_control_peers: initial_direct_control_peers.clone(), ..Default::default() },
-                kademlia: kademlia_behaviour(peer_id),
-                ping: ping::Behaviour::new(ping::Config::new().with_interval(P2P_PING_INTERVAL).with_timeout(P2P_PING_TIMEOUT)),
-                recipient_progress: request_response::json::Behaviour::<RecipientProgressRequest, RecipientProgressResponse>::new(
-                    [(
-                        StreamProtocol::new(RECIPIENT_PROGRESS_PROTOCOL),
-                        request_response::ProtocolSupport::Full,
-                    )],
-                    request_response::Config::default(),
-                ),
-                seed_inventory: request_response::Behaviour::with_codec(
-                    InventoryCodec::default(),
-                    [(
-                        StreamProtocol::new(SEED_INVENTORY_PROTOCOL),
-                        request_response::ProtocolSupport::Full,
-                    )],
-                    request_response::Config::default()
-                        .with_request_timeout(SEED_INVENTORY_REQUEST_TIMEOUT)
-                        .with_max_concurrent_streams(SEED_INVENTORY_MAX_CONCURRENT_STREAMS),
-                ),
-                inventory_push: request_response::json::Behaviour::new(
-                    [(StreamProtocol::new(INVENTORY_PUSH_PROTOCOL), request_response::ProtocolSupport::Full)],
-                    request_response::Config::default().with_request_timeout(INVENTORY_PUSH_DEADLINE)
-                        .with_max_concurrent_streams(INVENTORY_PUSH_MAX_SESSIONS),
-                ),
-                relay_directory: request_response::Behaviour::with_codec(
-                    HttpCodec,
-                    [(
-                        StreamProtocol::new(relay_directory::PROTOCOL),
-                        request_response::ProtocolSupport::Full,
-                    )],
-                    request_response::Config::default()
-                        .with_request_timeout(Duration::from_secs(20))
-                        .with_max_concurrent_streams(8),
-                ),
-                file_transfer: request_response::Behaviour::with_codec(
-                    FileTransferCodec::default(),
-                    [
-                        (
-                            StreamProtocol::new(FILE_TRANSFER_PROTOCOL_V4),
-                            request_response::ProtocolSupport::Full,
-                        ),
-                        (
-                            StreamProtocol::new(FILE_TRANSFER_PROTOCOL_V3),
-                            request_response::ProtocolSupport::Full,
-                        ),
-                        (
-                            StreamProtocol::new(FILE_TRANSFER_PROTOCOL_V2),
-                            request_response::ProtocolSupport::Full,
-                        ),
-                    ],
-                    request_response::Config::default()
-                        // The worker enforces inactivity. Keep a separate absolute limit
-                        // for streams that only trickle bytes indefinitely.
-                        .with_request_timeout(Duration::from_secs(5 * 60)),
-                ),
-                autonat: autonat::Behaviour::new(peer_id, autonat::Config::default()),
-                dcutr: dcutr::Behaviour::new(peer_id),
-                identify: identify::Behaviour::new(
-                    identify::Config::new(IDENTIFY_PROTOCOL.to_owned(), key.public())
-                        .with_agent_version(format!("TheMatrix/{}", env!("CARGO_PKG_VERSION"))),
-                ),
-                relay_client,
-                relay_server: relay::Behaviour::new(peer_id, relay_config),
-                peer_admission: {
-                    let mut admission = libp2p::allow_block_list::Behaviour::<libp2p::allow_block_list::AllowedPeers>::default();
-                    for peer in &initial_allowed_peers {
-                        admission.allow_peer(*peer);
-                    }
-                    Toggle::from(Some(admission))
-                },
-            }
+            worker_behaviour(key, relay_client, relay_config, &initial_allowed_peers, initial_direct_control_peers)
         })?
         .with_swarm_config(|config| {
             config
@@ -16254,6 +16267,29 @@ mod tests {
             if batch < 15 { assert_eq!(assigned, verified); }
             else { assert!(assigned == verified || assigned == other); }
         }
+    }
+
+    #[tokio::test]
+    async fn denied_connections_never_enter_request_response_pools() {
+        let key = Keypair::generate_ed25519();
+        let (_transport, relay_client) = relay::client::new(key.public().to_peer_id());
+        let mut behaviour = worker_behaviour(
+            &key, relay_client, relay::Config::default(), &[], HashSet::new(),
+        );
+        let peer = libp2p::PeerId::random();
+        let addr = "/ip4/127.0.0.1/tcp/4001".parse().unwrap();
+        assert!(behaviour.handle_established_inbound_connection(
+            ConnectionId::new_unchecked(1), peer, &addr, &addr,
+        ).is_err());
+        assert!(behaviour.handle_established_outbound_connection(
+            ConnectionId::new_unchecked(2), peer, &addr,
+            libp2p::core::Endpoint::Dialer, libp2p::core::transport::PortUse::New,
+        ).is_err());
+        assert!(!behaviour.file_transfer.is_connected(&peer));
+        assert!(!behaviour.seed_inventory.is_connected(&peer));
+        assert!(!behaviour.inventory_push.is_connected(&peer));
+        assert!(!behaviour.recipient_progress.is_connected(&peer));
+        assert!(!behaviour.relay_directory.is_connected(&peer));
     }
 
     // Exercise the actual protobuf decoder over TCP. A local provider for
