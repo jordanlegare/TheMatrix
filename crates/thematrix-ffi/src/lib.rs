@@ -1,6 +1,8 @@
 //! Versioned offline lifecycle bindings. Each handle owns one runtime.
 
 mod storage;
+pub mod network;
+use network::Network;
 
 use std::sync::Arc;
 
@@ -34,6 +36,8 @@ pub enum EngineError {
     ShutdownFailed,
     #[error("application storage is unavailable")]
     StorageUnavailable,
+    #[error("resume the engine first")]
+    NotRunning,
 }
 
 #[derive(uniffi::Record)]
@@ -74,6 +78,7 @@ fn publish(status: &watch::Sender<EngineStatus>, phase: EnginePhase) {
 type Reply<T> = oneshot::Sender<Result<T, EngineError>>;
 
 enum Command {
+    Network(Reply<Arc<Network>>),
     Resume(Reply<EngineSnapshot>),
     Suspend(Reply<()>),
 }
@@ -150,6 +155,10 @@ impl Engine {
             status,
             observers: Semaphore::new(8),
         }))
+    }
+
+    pub async fn network(&self) -> Result<Arc<Network>, EngineError> {
+        self.request(Command::Network).await
     }
 
     pub async fn resume(&self) -> Result<EngineSnapshot, EngineError> {
@@ -233,6 +242,9 @@ async fn serve(
             command = receiver.recv() => command,
         };
         match command {
+            Some(Command::Network(reply)) => {
+                let _ = reply.send(lifecycle.network().map(Network::wrap).ok_or(EngineError::NotRunning));
+            }
             Some(Command::Resume(reply)) => {
                 if reply.is_closed() {
                     continue;

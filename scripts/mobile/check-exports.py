@@ -11,6 +11,10 @@ def verify(header, symbols):
         "func_engine_api_version", "constructor_engine_new", "free_engine",
         "method_engine_resume", "method_engine_suspend", "method_engine_shutdown",
         "method_engine_status", "method_engine_wait_for_change",
+        "func_network_api_version", "method_engine_network", "free_network",
+        "method_network_snapshot", "method_network_refresh", "method_network_transfer_ids",
+        "method_network_seed", "method_network_download", "method_network_progress",
+        "method_network_peer_state", "method_network_set_blocked",
     )}
     if required - expected:
         raise ValueError(f"missing SDK declarations: {sorted(required - expected)}")

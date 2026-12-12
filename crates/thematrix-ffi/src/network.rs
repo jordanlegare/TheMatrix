@@ -1,0 +1,120 @@
+//! Additive network interface v1. Methods operate on one worker generation.
+use std::sync::Arc;
+use thematrix::{NetworkFailure, NetworkSession};
+use tokio::sync::Semaphore;
+
+#[uniffi::export]
+pub fn network_api_version() -> u32 {
+    1
+}
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum NetworkError {
+    #[error("worker stopped, obtain a fresh network after resume")]
+    Stopped,
+    #[error("seed, digest or provider no longer matches the inventory")]
+    UnknownSeed,
+    #[error("worker rejected the request")]
+    Rejected,
+    #[error("too many concurrent network commands")]
+    Busy,
+}
+
+impl From<NetworkFailure> for NetworkError {
+    fn from(error: NetworkFailure) -> Self {
+        match error {
+            NetworkFailure::Stopped => Self::Stopped,
+            NetworkFailure::UnknownSeed => Self::UnknownSeed,
+            NetworkFailure::Rejected => Self::Rejected,
+        }
+    }
+}
+
+#[derive(uniffi::Record)]
+pub struct NetworkSnapshot {
+    pub peer_id: String,
+    pub relay_server: bool,
+    pub connections: u64,
+    pub inventory_entries: u64,
+}
+
+#[derive(uniffi::Record)]
+pub struct Seed {
+    pub sha256: String,
+    pub size: u64,
+    pub providers: Vec<String>,
+}
+
+#[derive(uniffi::Record)]
+pub struct Progress {
+    pub completed: u64,
+    pub total: u64,
+    pub complete: bool,
+    pub failed: bool,
+}
+
+#[derive(uniffi::Record)]
+pub struct PeerState {
+    pub connected: bool,
+    pub blocked: bool,
+}
+
+#[derive(uniffi::Object)]
+pub struct Network {
+    session: NetworkSession,
+    commands: Semaphore,
+}
+
+impl Network {
+    pub(crate) fn wrap(session: NetworkSession) -> Arc<Self> {
+        Arc::new(Self { session, commands: Semaphore::new(8) })
+    }
+}
+
+#[uniffi::export]
+impl Network {
+    pub fn snapshot(&self) -> Result<NetworkSnapshot, NetworkError> {
+        let state = self.session.state()?;
+        Ok(NetworkSnapshot {
+            peer_id: state.peer_id,
+            relay_server: state.relay_server,
+            connections: state.connections,
+            inventory_entries: state.inventory_entries,
+        })
+    }
+
+    pub async fn refresh(&self) -> Result<(), NetworkError> {
+        let _slot = self.commands.try_acquire().map_err(|_| NetworkError::Busy)?;
+        Ok(self.session.refresh().await?)
+    }
+
+    pub fn transfer_ids(&self, offset: u32) -> Result<Vec<String>, NetworkError> {
+        Ok(self.session.transfer_ids(offset)?)
+    }
+
+    pub fn seed(&self, transfer_id: String) -> Result<Seed, NetworkError> {
+        let info = self.session.seed(&transfer_id)?;
+        Ok(Seed { sha256: info.sha256, size: info.size, providers: info.providers })
+    }
+
+    pub async fn download(&self, transfer_id: String, digest: String, provider: String) -> Result<(), NetworkError> {
+        let _slot = self.commands.try_acquire().map_err(|_| NetworkError::Busy)?;
+        Ok(self.session.download(&transfer_id, &digest, provider).await?)
+    }
+
+    pub fn progress(&self, transfer_id: String) -> Result<Option<Progress>, NetworkError> {
+        Ok(self.session.progress(&transfer_id)?.map(|p| Progress {
+            completed: p.completed, total: p.total, complete: p.complete, failed: p.failed,
+        }))
+    }
+
+    pub fn peer_state(&self, peer_id: String) -> Result<PeerState, NetworkError> {
+        let (connected, blocked) = self.session.peer_state(&peer_id)?;
+        Ok(PeerState { connected, blocked })
+    }
+
+    pub async fn set_blocked(&self, peer_id: String, blocked: bool) -> Result<(), NetworkError> {
+        let _slot = self.commands.try_acquire().map_err(|_| NetworkError::Busy)?;
+        Ok(self.session.set_blocked(peer_id, blocked).await?)
+    }
+}

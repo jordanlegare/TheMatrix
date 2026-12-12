@@ -191,6 +191,13 @@ impl OfflineLifecycle {
         Ok(())
     }
 
+    pub fn network(&self) -> Option<crate::NetworkSession> {
+        match &self.state {
+            LifecycleState::Running(engine) => Some(crate::NetworkSession(engine.handle.clone())),
+            _ => None,
+        }
+    }
+
     /// Only the in-crate scenario driver may use the engine's existing worker.
     #[cfg(feature = "stress-core")]
     pub(crate) fn stress_handle(&self) -> Result<dht::DhtHandle> {

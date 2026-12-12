@@ -32,7 +32,10 @@ pub use launch::run_application;
 pub use paths::StoragePaths;
 
 #[cfg(feature = "stress-core")]
-pub use stress::core::{CoreStress, Step as CoreStep};
+pub use stress::core::{CoreStress, Step as CoreStep, Workload};
 
 #[cfg(feature = "stress-core")]
 pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+mod network;
+pub use network::{DownloadState, NetworkFailure, NetworkSession, NetworkState, SeedInfo};

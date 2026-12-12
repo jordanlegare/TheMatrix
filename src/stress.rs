@@ -1064,11 +1064,7 @@ async fn confirm_inventory(nodes: &[StressNode], settings: &Settings, fixture: &
 
 async fn verify_downloads(nodes: &[StressNode], settings: &Settings, fixture: &mut Fixture) -> Result<f64> {
     let offer = &fixture.offer;
-    let transfer_id = offer.transfer_id.clone();
-    let filename = offer.filename.clone();
     let provider_id = fixture.provider.clone();
-    let payload = std::mem::take(&mut fixture.payload);
-    let size = payload.len();
     let consumers = (1..=settings.transfer_clients).collect::<Vec<_>>();
     let download_started = Instant::now();
     for index in &consumers {
@@ -1077,6 +1073,19 @@ async fn verify_downloads(nodes: &[StressNode], settings: &Settings, fixture: &m
         ).await.with_context(|| format!("queue encrypted test download on live peer {index}"))?;
     }
 
+    verify_queued_downloads(nodes, settings, fixture, download_started).await
+}
+
+async fn verify_queued_downloads(
+    nodes: &[StressNode], settings: &Settings, fixture: &mut Fixture, download_started: Instant,
+) -> Result<f64> {
+    let offer = &fixture.offer;
+    let transfer_id = offer.transfer_id.clone();
+    let filename = offer.filename.clone();
+    let provider_id = fixture.provider.clone();
+    let payload = std::mem::take(&mut fixture.payload);
+    let size = payload.len();
+    let consumers = (1..=settings.transfer_clients).collect::<Vec<_>>();
     let mut finished = HashSet::new();
     let mut failed = HashSet::new();
     let completion = timeout(Duration::from_secs(240), async {

@@ -366,8 +366,14 @@ impl TransferUpdateHub {
         self.latest.lock().map(|latest| latest.len()).unwrap_or_default()
     }
 
+    pub(crate) fn incoming_for(&self, id: &str) -> Option<TransferProgress> {
+        self.latest.lock().ok()?.iter()
+            .find(|(_, row)| row.transfer_id == id && row.direction == TransferDirection::Incoming)
+            .map(|(_, row)| row.clone())
+    }
+
     /// Return the latest retained status for one transfer without cloning the
-    /// complete bounded snapshot. Used by the stress harness.
+    /// complete bounded snapshot.
     #[cfg(feature = "swarm-stress")]
     pub fn latest_for(&self, transfer_id: &str) -> Option<TransferProgress> {
         self.latest.lock().ok().and_then(|latest| {

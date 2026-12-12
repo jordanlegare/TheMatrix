@@ -63,6 +63,7 @@ pub struct CoreStress {
     nodes: Vec<StressNode>,
     graph: Vec<HashSet<usize>>,
     fixture: Option<Fixture>,
+    download_started: Option<Instant>,
     summary: Vec<String>,
     probe: Option<(StoragePaths, u16, OfflineLifecycle)>,
 }
@@ -72,7 +73,32 @@ fn checkpoint_index(settings: &Settings) -> usize {
     (settings.live_nodes / 2).max(settings.relay_nodes)
 }
 
+pub struct Workload {
+    pub peers: Vec<String>,
+    pub relays: u32,
+    pub consumers: u32,
+    pub transfer_id: String,
+    pub digest: String,
+    pub bytes: u64,
+}
+
 impl CoreStress {
+    pub fn network(&self, index: u32) -> Option<crate::NetworkSession> {
+        self.nodes.get(index as usize)?.owner.as_ref()?.network()
+    }
+
+    pub fn workload(&self) -> Option<Workload> {
+        let offer = &self.fixture.as_ref()?.offer;
+        Some(Workload {
+            peers: self.nodes.iter().map(|n| n.handle.local_peer_id().to_owned()).collect(),
+            relays: self.settings.relay_nodes as u32,
+            consumers: self.settings.transfer_clients as u32,
+            transfer_id: offer.transfer_id.clone(),
+            digest: offer.sha256.clone(),
+            bytes: offer.total_bytes,
+        })
+    }
+
     pub async fn focused(case: u8) -> Result<()> {
         match case {
             0 => super::focused::occupied_port_reports_worker_bind_failure_before_room_setup().await,
@@ -105,6 +131,7 @@ impl CoreStress {
             nodes: Vec::new(),
             graph: Vec::new(),
             fixture: None,
+            download_started: None,
             summary: Vec::new(),
             probe: None,
         })
@@ -176,10 +203,14 @@ impl CoreStress {
             }
             Step::Inventory => {
                 confirm_inventory(nodes, settings, self.fixture.as_ref().context("missing seed")?).await?;
+                self.download_started = Some(Instant::now());
                 Step::Download
             }
             Step::Download => {
-                let rate = verify_downloads(nodes, settings, self.fixture.as_mut().context("missing seed")?).await?;
+                let rate = verify_queued_downloads(
+                    nodes, settings, self.fixture.as_mut().context("missing seed")?,
+                    self.download_started.take().context("missing download timer")?,
+                ).await?;
                 self.summary.push(format!("{} verified transfers at {rate:.2} MiB/s", settings.transfer_clients));
                 Step::Checkpoint
             }

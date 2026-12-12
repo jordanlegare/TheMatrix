@@ -7,7 +7,7 @@ use std::{
 };
 
 use thematrix_ffi::{self as sdk, EnginePhase, EngineSnapshot, EngineStatus, UniFfiTag};
-use sdk::stress_api as api;
+use sdk::{network as net, stress_api as api};
 use uniffi::{Handle, Lift, RustBuffer, RustCallStatus, RustCallStatusCode, RustFuturePoll};
 
 type Result<T> = std::result::Result<T, String>;
@@ -16,9 +16,17 @@ fn checked<T>(name: &str, call: impl FnOnce(&mut RustCallStatus) -> T) -> Result
     let mut status = RustCallStatus::default();
     let output = call(&mut status);
     if status.code != RustCallStatusCode::Success {
-        let bytes = ManuallyDrop::into_inner(status.error_buf).destroy_into_vec();
+        let buffer = ManuallyDrop::into_inner(status.error_buf);
+        if status.code == RustCallStatusCode::Error && name.starts_with("network.") {
+            let error: net::NetworkError = decode(buffer)?;
+            return Err(format!("{name}: SDK {error:?}"));
+        }
+        let bytes = buffer.destroy_into_vec();
         let variant = bytes.get(..4).and_then(|v| v.try_into().ok()).map(i32::from_be_bytes);
-        return Err(format!("{name}: {:?}, error variant {variant:?}", status.code));
+        if status.code == RustCallStatusCode::Error && let Some(id) = variant {
+            return Err(format!("{name}: SDK error variant={id}"));
+        }
+        return Err(format!("{name}: UniFFI status={:?} invalid or unexpected response", status.code));
     }
     Ok(output)
 }
@@ -43,6 +51,7 @@ extern "C" fn wake(token: u64, state: RustFuturePoll) {
 // Safety: call sites pair each generated method with its exact UniFFI
 // return family (RustBuffer or void). Each future is freed exactly once.
 unsafe fn complete<T>(
+    name: &str,
     handle: Handle,
     poll: unsafe extern "C" fn(Handle, uniffi::RustFutureContinuationCallback, u64),
     finish: unsafe extern "C" fn(Handle, &mut RustCallStatus) -> T,
@@ -51,13 +60,17 @@ unsafe fn complete<T>(
     let deadline = Instant::now() + Duration::from_secs(180);
     let result = (|| loop {
         let (tx, rx) = mpsc::sync_channel(1);
-        let token = handle.as_raw();
+        static TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let token = TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         *WAKE.lock().map_err(|_| "callback lock poisoned")? = Some((token, tx));
         unsafe { poll(handle.clone(), wake, token) };
         let remaining = deadline.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(remaining).map_err(|_| "SDK future timed out")? {
+        if remaining.is_zero() {
+            return Err(format!("{name}: UniFFI future timed out"));
+        }
+        match rx.recv_timeout(remaining).map_err(|_| format!("{name}: UniFFI future timed out"))? {
             RustFuturePoll::Ready => {
-                return checked("SDK completion", |status| unsafe { finish(handle.clone(), status) });
+                return checked(name, |status| unsafe { finish(handle.clone(), status) });
             }
             RustFuturePoll::Wake => continue,
         }
@@ -81,9 +94,10 @@ impl Engine {
         decode(checked("status", |s| sdk::uniffi_thematrix_ffi_fn_method_engine_status(handle, s))?)
     }
 
-    fn record<T: Lift<UniFfiTag, FfiType = RustBuffer>>(&self, future: Handle) -> Result<T> {
+    fn record<T: Lift<UniFfiTag, FfiType = RustBuffer>>(&self, name: &str, future: Handle) -> Result<T> {
         decode(unsafe {
             complete(
+                name,
                 future,
                 sdk::ffi_thematrix_ffi_rust_future_poll_rust_buffer,
                 sdk::ffi_thematrix_ffi_rust_future_complete_rust_buffer,
@@ -92,9 +106,10 @@ impl Engine {
         }?)
     }
 
-    fn command(&self, call: extern "C" fn(Handle) -> Handle) -> Result<()> {
+    fn command(&self, name: &str, call: extern "C" fn(Handle) -> Handle) -> Result<()> {
         unsafe {
             complete(
+                name,
                 call(self.reference()?),
                 sdk::ffi_thematrix_ffi_rust_future_poll_void,
                 sdk::ffi_thematrix_ffi_rust_future_complete_void,
@@ -130,10 +145,10 @@ fn checkpoint() -> Result<()> {
         if initial.phase != EnginePhase::Suspended {
             return Err("expected suspended SDK engine".to_owned());
         }
-        let snapshot: EngineSnapshot = engine.record(
+        let snapshot: EngineSnapshot = engine.record("resume",
             sdk::uniffi_thematrix_ffi_fn_method_engine_resume(engine.reference()?),
         )?;
-        let running: EngineStatus = engine.record(
+        let running: EngineStatus = engine.record("wait_for_change",
             sdk::uniffi_thematrix_ffi_fn_method_engine_wait_for_change(engine.reference()?, initial.revision),
         )?;
         if snapshot.peer_id != point.peer_id || snapshot.relay_server_enabled
@@ -141,23 +156,191 @@ fn checkpoint() -> Result<()> {
         {
             return Err("SDK identity, role or lifecycle mismatch".to_owned());
         }
-        engine.command(sdk::uniffi_thematrix_ffi_fn_method_engine_suspend)?;
+        engine.command("suspend", sdk::uniffi_thematrix_ffi_fn_method_engine_suspend)?;
         if engine.status()?.phase != EnginePhase::Suspended {
             return Err("SDK did not suspend".to_owned());
         }
         Ok(())
     })();
-    engine.command(sdk::uniffi_thematrix_ffi_fn_method_engine_shutdown)?;
+    engine.command("shutdown", sdk::uniffi_thematrix_ffi_fn_method_engine_shutdown)?;
     if engine.status()?.phase != EnginePhase::Closed {
         return Err("SDK did not close".to_owned());
     }
     result
 }
 
+fn input(value: &str) -> RustBuffer {
+    RustBuffer::from_vec(value.as_bytes().to_vec())
+}
+
+fn network_command(name: &str, future: Handle) -> Result<()> {
+    // All Network commands return Result<(), NetworkError>.
+    unsafe {
+        complete(
+            name,
+            future,
+            sdk::ffi_thematrix_ffi_rust_future_poll_void,
+            sdk::ffi_thematrix_ffi_rust_future_complete_void,
+            sdk::ffi_thematrix_ffi_rust_future_free_void,
+        )
+    }
+}
+
+struct Network(Handle);
+
+impl Network {
+    fn open(index: u32) -> Result<Self> {
+        checked("stress_network", |s| api::uniffi_thematrix_ffi_fn_func_stress_network(index, s)).map(Self)
+    }
+
+    fn reference(&self) -> Result<Handle> {
+        checked("network_clone", |s| unsafe {
+            net::uniffi_thematrix_ffi_fn_clone_network(self.0.clone(), s)
+        })
+    }
+
+    fn snapshot(&self) -> Result<net::NetworkSnapshot> {
+        let h = self.reference()?;
+        decode(checked("network.snapshot", |s| net::uniffi_thematrix_ffi_fn_method_network_snapshot(h, s))?)
+    }
+
+    fn download(&self, plan: &api::Workload, digest: &str) -> Result<()> {
+        network_command("network.download", net::uniffi_thematrix_ffi_fn_method_network_download(
+            self.reference()?, input(&plan.transfer_id), input(digest), input(&plan.peers[0]),
+        ))
+    }
+
+    fn progress(&self, id: &str) -> Result<Option<net::Progress>> {
+        let h = self.reference()?;
+        decode(checked("network.progress", |s| net::uniffi_thematrix_ffi_fn_method_network_progress(h, input(id), s))?)
+    }
+
+    fn policy(&self, provider: &str, blocked: bool) -> Result<()> {
+        network_command("network.set_blocked", net::uniffi_thematrix_ffi_fn_method_network_set_blocked(
+            self.reference()?, input(provider), i8::from(blocked),
+        ))?;
+        let deadline = Instant::now() + Duration::from_secs(if blocked { 30 } else { 60 });
+        loop {
+            let h = self.reference()?;
+            let state: net::PeerState = decode(checked("network.peer_state", |s| {
+                net::uniffi_thematrix_ffi_fn_method_network_peer_state(h, input(provider), s)
+            })?)?;
+            if state.blocked == blocked && state.connected != blocked {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("peer_state expected blocked={blocked}, got blocked={} connected={}",
+                    state.blocked, state.connected));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+impl Drop for Network {
+    fn drop(&mut self) {
+        if let Err(error) = checked("network_free", |s| unsafe {
+            net::uniffi_thematrix_ffi_fn_free_network(self.0.clone(), s)
+        }) {
+            eprintln!("{error}");
+        }
+    }
+}
+
+fn at<T>(index: u32, operation: &str, call: impl FnOnce() -> Result<T>) -> Result<T> {
+    let started = Instant::now();
+    let value = call().map_err(|e| format!("peer={index} operation={operation} {e}"))?;
+    println!("[stress-core] peer={index} operation={operation} PASS elapsed_ms={}", started.elapsed().as_millis());
+    Ok(value)
+}
+
+fn prepare() -> Result<api::Workload> {
+    let plan: api::Workload = decode(checked("workload", |s| api::uniffi_thematrix_ffi_fn_func_stress_workload(s))?)?;
+    if plan.consumers == 0 || plan.consumers as usize >= plan.peers.len() || plan.bytes == 0 {
+        return Err("invalid workload returned by UniFFI".into());
+    }
+    for (idx, id) in plan.peers.iter().enumerate() {
+        let index = idx as u32;
+        at(index, "snapshot", || {
+            let state = Network::open(index)?.snapshot()?;
+            if state.peer_id != *id || state.relay_server != (index < plan.relays) || state.connections == 0 {
+                return Err("SDK identity, role or connected count disagrees with live overlay".into());
+            }
+            Ok(())
+        })?;
+    }
+    for index in 1..=plan.consumers {
+        at(index, "refresh", || {
+            let network = Network::open(index)?;
+            network_command("network.refresh", net::uniffi_thematrix_ffi_fn_method_network_refresh(network.reference()?))
+        })?;
+    }
+    Ok(plan)
+}
+
+fn queue(plan: &api::Workload) -> Result<()> {
+    for index in 1..=plan.consumers {
+        let network = at(index, "network", || Network::open(index))?;
+        at(index, "transfer_ids", || {
+            let count = network.snapshot()?.inventory_entries;
+            for offset in (0..count).step_by(64) {
+                let h = network.reference()?;
+                let ids: Vec<String> = decode(checked("network.transfer_ids", |s| {
+                    net::uniffi_thematrix_ffi_fn_method_network_transfer_ids(h, offset as u32, s)
+                })?)?;
+                if ids.len() > 64 {
+                    return Err("oversized inventory page".into());
+                }
+                if ids.contains(&plan.transfer_id) {
+                    return Ok(());
+                }
+            }
+            Err("SDK omitted a confirmed inventory entry".into())
+        })?;
+        at(index, "seed", || {
+            let h = network.reference()?;
+            let seed: net::Seed = decode(checked("network.seed", |s| {
+                net::uniffi_thematrix_ffi_fn_method_network_seed(h, input(&plan.transfer_id), s)
+            })?)?;
+            if seed.sha256 != plan.digest || seed.size != plan.bytes || !seed.providers.contains(&plan.peers[0]) {
+                return Err("SDK inventory disagrees with source fixture".into());
+            }
+            Ok(())
+        })?;
+        at(index, "reject_digest", || {
+            match network.download(plan, "invalid") {
+                Err(e) if e == "network.download: SDK UnknownSeed" => Ok(()),
+                Err(e) => Err(e),
+                Ok(()) => Err("accepted mismatched digest".into()),
+            }
+        })?;
+        at(index, "download", || network.download(plan, &plan.digest))?;
+    }
+    Ok(())
+}
+
+fn verify_progress(plan: &api::Workload) -> Result<()> {
+    for index in 1..=plan.consumers {
+        at(index, "progress", || {
+            let p = Network::open(index)?.progress(&plan.transfer_id)?.ok_or("missing SDK receipt")?;
+            if !p.complete || p.failed || p.completed != plan.bytes || p.total != plan.bytes {
+                return Err(format!("verified file disagrees with SDK receipt {}/{} complete={} failed={}",
+                    p.completed, p.total, p.complete, p.failed));
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 fn run(check: bool) -> Result<()> {
     let version = checked("engine_api_version", |s| sdk::uniffi_thematrix_ffi_fn_func_engine_api_version(s))?;
     if version != 2 {
         return Err(format!("expected SDK v2, loaded v{version}"));
+    }
+    let network_version = checked("network_api_version", |s| net::uniffi_thematrix_ffi_fn_func_network_api_version(s))?;
+    if network_version != 1 {
+        return Err(format!("expected network API v1, loaded v{network_version}"));
     }
     let version: String = decode(checked("stress_open", |s| {
         api::uniffi_thematrix_ffi_fn_func_stress_open(i8::from(check), s)
@@ -183,11 +366,31 @@ fn run(check: bool) -> Result<()> {
         step!(uniffi_thematrix_ffi_fn_func_stress_signed_room);
         step!(uniffi_thematrix_ffi_fn_func_stress_reservations);
         step!(uniffi_thematrix_ffi_fn_func_stress_seed);
+        let plan = prepare()?;
         step!(uniffi_thematrix_ffi_fn_func_stress_inventory);
+        queue(&plan)?;
         step!(uniffi_thematrix_ffi_fn_func_stress_download);
+        verify_progress(&plan)?;
+        let checkpoint_index = (plan.peers.len() as u32 / 2).max(plan.relays);
+        let old = Network::open(checkpoint_index)?;
         println!("[stress-core] SDK checkpoint, resume, status, suspend and shutdown");
-        checkpoint()?;
+        at(checkpoint_index, "engine_checkpoint", checkpoint)?;
+        at(checkpoint_index, "reject_stale_handle", || match old.snapshot() {
+            Err(e) if e == "network.snapshot: SDK Stopped" => Ok(()),
+            Err(e) => Err(e),
+            Ok(_) => Err("suspended worker still available".into()),
+        })?;
+        drop(old);
         step!(uniffi_thematrix_ffi_fn_func_stress_restart);
+        at(checkpoint_index, "rejoin", || {
+            let state = Network::open(checkpoint_index)?.snapshot()?;
+            if state.peer_id != plan.peers[checkpoint_index as usize] || state.connections == 0 {
+                return Err("SDK failed to observe peer recovery".into());
+            }
+            Ok(())
+        })?;
+        at(1, "block", || Network::open(1)?.policy(&plan.peers[0], true))?;
+        at(1, "unblock", || Network::open(1)?.policy(&plan.peers[0], false))?;
         if !check {
             step!(uniffi_thematrix_ffi_fn_func_stress_membership);
             step!(uniffi_thematrix_ffi_fn_func_stress_circuit);
@@ -275,7 +478,7 @@ mod tests {
         let version: String = decode(checked("open", |s| {
             api::uniffi_thematrix_ffi_fn_func_stress_open(1, s)
         })?)?;
-        let wrong = checked("download", |s| api::uniffi_thematrix_ffi_fn_func_stress_download(s));
+        let wrong = checked("network.download", |s| api::uniffi_thematrix_ffi_fn_func_stress_download(s));
         checked("close", |s| api::uniffi_thematrix_ffi_fn_func_stress_close(s))?;
         assert!(!version.is_empty());
         assert!(wrong.is_err());

@@ -123,3 +123,30 @@ pub fn stress_focused(case: u8) -> Result<(), StressError> {
         StressError::Failed
     })
 }
+
+#[derive(uniffi::Record)]
+pub struct Workload {
+    pub peers: Vec<String>,
+    pub relays: u32,
+    pub consumers: u32,
+    pub transfer_id: String,
+    pub digest: String,
+    pub bytes: u64,
+}
+
+#[uniffi::export]
+pub fn stress_workload() -> Result<Workload, StressError> {
+    let slot = SESSION.try_lock().map_err(|_| StressError::Busy)?;
+    let plan = slot.as_ref().ok_or(StressError::Closed)?.suite.workload().ok_or(StressError::Failed)?;
+    Ok(Workload {
+        peers: plan.peers, relays: plan.relays, consumers: plan.consumers,
+        transfer_id: plan.transfer_id, digest: plan.digest, bytes: plan.bytes,
+    })
+}
+
+#[uniffi::export]
+pub fn stress_network(index: u32) -> Result<std::sync::Arc<crate::network::Network>, StressError> {
+    let slot = SESSION.try_lock().map_err(|_| StressError::Busy)?;
+    let network = slot.as_ref().ok_or(StressError::Closed)?.suite.network(index).ok_or(StressError::Failed)?;
+    Ok(crate::network::Network::wrap(network))
+}

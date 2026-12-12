@@ -35,7 +35,22 @@ THEMATRIX_STRESS_TRANSPORT=quic cargo run --locked --release --no-default-featur
 
 The native Rust executable calls generated UniFFI C ABI functions only for engine and scenario operations. It checks call statuses, lifts records, polls asynchronous futures and releases handles. The SDK's normal Engine API handles a checkpoint on a real participant's saved identity. The runner verifies resume, status changes, suspend, shutdown and rejoining the overlay. The short check uses two loopback peers and one verified 1 MiB download. It skips the directory benchmarks, relay roles, membership churn, forced circuit and soak.
 
-The full run invokes separate developer-only UniFFI operations for directory reconciliation, startup, signed membership, reservations, seeding, inventory, encrypted download, restart, churn, forced circuit, soak and reporting. These reuse the swarm scenario implementations inside Rust. Individual DHT operations remain internal. Mobile clients use the mobile lifecycle and relay workers use the server-capable lifecycle. The opt-in exports are absent from ordinary SDK builds. This host exercise does not establish that mobile API v2 exposes independent file or relay commands, or that physical devices passed the workload.
+The full run also invokes developer-only UniFFI operations for directory reconciliation, startup, signed membership, reservations, seeding, inventory, encrypted download, restart, churn, forced circuit, soak and reporting. These reuse the swarm scenario implementations inside Rust. Individual DHT operations remain internal. Mobile clients use the mobile lifecycle and relay workers use the server-capable lifecycle. The opt-in exports are absent from ordinary SDK builds. Physical devices, homeserver login and mobile packaging require separate validation.
+
+### Locating SDK failures
+
+Both modes use production Network API v1 alongside Engine API v2. The runner retrieves the same Network object type as an app calling `await engine.network()`. For each worker it compares identity, relay role and connection state with the fixture. Each consumer refreshes inventory, reads transfer IDs and seed metadata, rejects an incorrect digest, then queues its download using the production SDK. The core independently verifies installed bytes. The client compares the SDK receipt with the fixture size, checks that the previous worker handle fails after suspension, observes the replacement and tests actual block/disconnect and unblock/reconnect.
+
+Read the last `peer=N operation=...` line in each transport's `run.log` and the errors that follow. Each successful operation includes elapsed milliseconds. A failing operation exits nonzero.
+
+| Observation | Where to investigate first |
+| --- | --- |
+| UniFFI status, invalid return, version mismatch or future timeout | Generated ABI, record decoding, wake/complete handling and worker responsiveness |
+| SDK UnknownSeed, Rejected, Busy or Stopped | Inventory freshness, provider authorization, command capacity or handle generation |
+| Inventory confirmed but SDK omits the ID, or receipt disagrees with verified bytes | SDK snapshot mapping and retained incoming progress |
+| Shared scenario fails before SDK comparison | Core worker diagnostics, reservation, transport and resource evidence |
+
+These signals narrow the failure. They cannot prove root cause by themselves. The signed-room fixture, provider setup, forced relay, focused cases and repeated soak actions still run inside Rust behind developer exports. The normal SDK has no synthetic trust or listener injection methods.
 
 ## Million-user protocol stress run
 

@@ -2035,6 +2035,10 @@ impl DhtHandle {
         self.transfer_updates.subscribe()
     }
 
+    pub(crate) fn download_progress(&self, id: &str) -> Option<transfer::TransferProgress> {
+        self.transfer_updates.incoming_for(id)
+    }
+
     pub fn transfer_status_snapshot(&self) -> Vec<(std::time::Instant, transfer::TransferProgress)> {
         self.transfer_updates.snapshot()
     }
