@@ -149,6 +149,8 @@ pub struct OfflineLifecycle {
     mobile: bool,
     mobile_relay_only: bool,
     identities: Option<crate::mobile_identity::Identities>,
+    matrix_keys: Option<crate::mobile_matrix::MatrixSecrets>,
+    matrix: Option<crate::matrix::MatrixController>,
     requires_unlock: bool,
     #[cfg(feature = "stress-core")]
     stress_listener: Option<dht::StressListenerReservation>,
@@ -165,6 +167,8 @@ impl OfflineLifecycle {
         Self {
             options, state: LifecycleState::Suspended, mobile: false, mobile_relay_only: false,
             identities: None,
+            matrix_keys: None,
+            matrix: None,
             requires_unlock: false,
             #[cfg(feature = "stress-core")]
             stress_listener: None,
@@ -180,6 +184,8 @@ impl OfflineLifecycle {
             mobile: true,
             mobile_relay_only: false,
             identities: None,
+            matrix_keys: None,
+            matrix: None,
             requires_unlock: false,
             #[cfg(feature = "stress-core")]
             stress_listener: None,
@@ -201,14 +207,75 @@ impl OfflineLifecycle {
 
     /// Only called with exclusive ownership of both SDK profile locks.
     pub async fn unlock_identity(&mut self, key: crate::IdentityKey) -> Result<()> {
-        anyhow::ensure!(self.mobile && matches!(self.state, LifecycleState::Suspended),
-            "identity protection requires a suspended mobile engine");
+        anyhow::ensure!(self.mobile && matches!(self.state, LifecycleState::Suspended) && self.matrix.is_none(),
+            "identity protection requires a suspended, disconnected mobile engine");
         let root = self.options.data_dir.clone();
         self.requires_unlock = true;
         self.identities = None;
-        let pair = tokio::task::spawn_blocking(move || key.open(&root)).await??;
+        self.matrix_keys = None;
+        let (pair, matrix_keys) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let matrix_keys = key.matrix_secrets()?;
+            Ok((key.open(&root)?, matrix_keys))
+        }).await??;
         self.identities = Some(pair);
+        self.matrix_keys = Some(matrix_keys);
         Ok(())
+    }
+
+    /// Matrix commands share the engine runtime, profile lease and production controller.
+    pub async fn matrix_action(&mut self, action: crate::MobileMatrixAction) -> Result<crate::MobileMatrixView> {
+        use crate::MobileMatrixAction as A;
+        use crate::mobile_matrix::{self, invite_notice};
+        if let A::Connect { homeserver, username, password, restore } = action {
+            anyhow::ensure!(self.mobile && matches!(self.state, LifecycleState::Suspended)
+                && self.matrix.is_none(), "disconnect the existing engine before Matrix login");
+            let keys = self.matrix_keys.as_ref().context("unlock the protected mobile profile first")?;
+            let identities = self.identities.as_ref().context("unlock the protected mobile profile first")?;
+            let paths = StoragePaths { data_dir: self.options.data_dir.clone(),
+                downloads_dir: self.options.downloads_dir.clone().context("missing mobile downloads directory")? };
+            let controller = crate::matrix::MatrixController::connect_mobile(
+                &homeserver, &username, &password, paths, keys, identities, restore).await?;
+            let view = mobile_matrix::view(&controller, "Matrix session ready; choose an encrypted room.".into(), false).await;
+            self.matrix = Some(controller);
+            return Ok(view);
+        }
+        let matrix = self.matrix.as_ref().context("connect to Matrix first")?;
+        let mut notice = String::new();
+        match action {
+            A::Connect { .. } => unreachable!("handled above"),
+            A::CreateRoom | A::JoinRoom(_) => {
+                anyhow::ensure!(matches!(self.state, LifecycleState::Suspended) && matrix.active_room_id().is_none(),
+                    "stop and restore the Matrix session to select another room");
+                match action {
+                    A::CreateRoom => { matrix.create_encrypted_room().await?; }
+                    A::JoinRoom(id) => { matrix.join_encrypted_room(id.trim()).await?; }
+                    _ => unreachable!(),
+                }
+                notice = "Encrypted room selected.".into();
+            }
+            A::Snapshot => {},
+            A::Send(body) => {
+                anyhow::ensure!(matches!(self.state, LifecycleState::Running(_)), "start the authorized room first");
+                anyhow::ensure!(body.len() <= 16 * 1024, "chat message too large");
+                matrix.send_chat_message(&body).await?;
+                notice = "Message sent.".into();
+            }
+            A::Authorize(user) => {
+                anyhow::ensure!(matches!(self.state, LifecycleState::Running(_)), "start the authorized room first");
+                matrix.authorize_user(user.trim()).await?;
+                notice = "Local sender authorization saved; room membership still required for P2P.".into();
+            }
+            A::Invite(user) => {
+                anyhow::ensure!(matches!(self.state, LifecycleState::Running(_)), "start the authorized room first");
+                notice = invite_notice(matrix.authorize_and_invite(user.trim()).await?);
+            }
+            A::AutoDownload(enabled) => {
+                anyhow::ensure!(matches!(self.state, LifecycleState::Running(_)), "start the authorized room first");
+                matrix.set_auto_download(enabled).await?;
+                notice = "Auto-download preference updated.".into();
+            }
+        }
+        Ok(mobile_matrix::view(matrix, notice, matches!(self.state, LifecycleState::Running(_))).await)
     }
 
     /// Select routing before any listener or dial is started. A live policy
@@ -275,9 +342,19 @@ impl OfflineLifecycle {
             }
             let downloads = options.downloads_dir.context("missing mobile downloads directory")
                 .map_err(OfflineError::Start)?;
-            let handle = dht::start_mobile(self.identities.clone(), self.mobile_relay_only, options.listen_port, reservation, options.data_dir, downloads)
+            if let Some(matrix) = &self.matrix {
+                matrix.authorize_selected_room().await.map_err(OfflineError::Start)?;
+            }
+            let handle = dht::start_mobile(self.matrix.clone(), self.identities.clone(), self.mobile_relay_only, options.listen_port, reservation, options.data_dir, downloads)
                 .await.map_err(OfflineError::Start)?;
-            return OfflineEngine::from_worker(handle).await;
+            let engine = OfflineEngine::from_worker(handle).await?;
+            if let Some(matrix) = &self.matrix
+                && let Err(error) = matrix.ensure_dht_room_snapshot(&engine.handle).await
+            {
+                let _ = engine.shutdown().await;
+                return Err(OfflineError::Start(error));
+            }
+            return Ok(engine);
         }
         #[cfg(feature = "stress-core")]
         if let Some(reservation) = reservation {
@@ -299,7 +376,11 @@ impl OfflineLifecycle {
                 self.state = LifecycleState::Suspending(engine.begin_shutdown());
             }
         }
-        self.finish_suspension().await
+        let worker = self.finish_suspension().await;
+        let matrix = if let Some(matrix) = self.matrix.take() {
+            matrix.pause_for_offline().await.map_err(OfflineError::Shutdown)
+        } else { Ok(()) };
+        worker.and(matrix)
     }
 
     async fn finish_suspension(&mut self) -> Result<(), OfflineError> {
