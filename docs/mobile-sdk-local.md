@@ -1,0 +1,67 @@
+# Local mobile SDK installation and validation (M3)
+
+Mobile SDKs are built and validated on developer-owned machines, not GitHub Actions. GitHub runs the existing host Rust regression suite and host UniFFI binding test only. The local SDKs are not standalone installable phone applications; M5/M6 add the native app interfaces.
+
+Run from the repository root at the commit being validated. Install the tools below yourself; do not run the build as root or place credentials in the repository. Keep logs and generated artifacts local unless explicitly sharing evidence.
+
+## Android — Linux x86_64
+
+Install Rust (repository minimum 1.96), a JDK 17, the normal native build prerequisites (C/C++ compiler, make, Perl, pkg-config), unzip, Android Studio or Android command-line tools, and Gradle 8.10.2. Enable hardware virtualization/KVM for the emulator. Obtain tools from the [Android developer site](https://developer.android.com/studio) and [Gradle distribution site](https://gradle.org/releases/).
+
+Set the actual local SDK directory; the example is the Android Studio default on Linux:
+
+```bash
+export ANDROID_HOME="$HOME/Android/Sdk"
+export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+sdkmanager --licenses
+sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0" \
+  "ndk;28.2.13676358" "emulator" "system-images;android-35;google_apis;x86_64"
+avdmanager create avd -n thematrix-m3 -k "system-images;android-35;google_apis;x86_64"
+emulator -avd thematrix-m3
+```
+
+After the emulator boots, use another terminal with the same environment. Select the intended emulator with `ANDROID_SERIAL` if more than one device is connected.
+
+```bash
+adb devices
+adb shell getprop sys.boot_completed
+bash scripts/mobile/validate-local.sh android
+```
+
+The command generates Swift/Kotlin source from the local Rust library, builds both Android ABIs at API 26, verifies ELF architecture and contract symbols, checks the AAR contents and Kotlin Engine class, and runs the real offline lifecycle instrumentation tests on the emulator. The tested AAR is copied to a fresh `target/mobile/validated-android.*` directory after successful instrumentation. Gradle's intermediate AAR is not acceptance evidence by itself.
+
+Import the resulting AAR in a local Android project; local file dependencies do not convey transitive metadata, so include JNA 5.17.0 (Android AAR) and kotlinx-coroutines-android 1.10.1. The SDK uses AGP 8.8.2 and compileSdk 35.
+
+## iOS — Apple-silicon Mac only
+
+Apple's Xcode and iOS Simulator are required; an ordinary Linux or Windows computer cannot complete this gate. Use a developer-owned Apple-silicon Mac. Install Rust and Xcode 16.4 with the iOS 18 simulator runtime, finish Xcode first-launch setup and accept its license. Use the installed Xcode path (adjust if different). See [Xcode downloads](https://developer.apple.com/download/all/).
+
+```bash
+export DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer
+xcodebuild -version
+xcrun simctl list devices available
+export IOS_SIMULATOR_UDID="REPLACE_WITH_LOCAL_IPHONE_SIMULATOR_UDID"
+bash scripts/mobile/validate-local.sh ios
+```
+
+The command generates bindings from the local macOS library, builds device and simulator arm64 Rust libraries with the iOS 15 deployment target, verifies architecture and symbols, creates the XCFramework and runs the Swift XCTest lifecycle suite. It archives the Swift package in a fresh `target/mobile/validated-ios.*` directory only after successful tests. Add the generated package in Xcode using a local Swift package dependency (extract the archive first). No signing or distribution is performed.
+
+## Evidence and repeatability
+
+The validation command regenerates only the SDK build outputs under `target/mobile` (bindings, JNI libraries, iOS package and headers); it does not touch user engine data. Do not run two validations concurrently in the same checkout. Native test reports, architecture checks and command output remain local; preserve the exact Git commit, host OS/architecture, Rust and platform tool versions, commands, pass/fail output and artifact path/checksum in the migration tracker or PR. Do not mark M3 complete until both local native smoke tests pass. Physical-device interoperability and full transfer tests are later gates.
+
+## Android foreground app (M5, partial)
+
+Use the Linux prerequisites and an isolated x86-64 emulator above. The app uses the SDK project directly. The local command regenerates bindings and native libraries, runs the SDK checks, then builds and exercises the debug app. It checks for both Rust and JNA in both ABI directories and prints the APK checksum. Use a disposable emulator because connected instrumentation installs and removes test packages.
+
+```bash
+bash scripts/mobile/validate-android-app.sh
+# After validation, install the debug build on the selected test device.
+gradle -p apps/android :installDebug
+```
+
+Launch **TheMatrix**. Networking starts only after **Start offline P2P**. The app uses the Rust offline engine with port 4001, relay serving disabled and private data and download directories inside Android's no-backup area. A fresh install has no Matrix room or cached contacts. The displayed peer suffix identifies the local worker for comparison. It does not establish listener readiness, connectivity or successful peer exchange. The app does not request credentials or export files. Sandbox storage alone does not provide Keystore wrapping.
+
+**Stop networking** and Activity `onStop` both request shutdown. The process-level session waits for Rust shutdown before releasing the binding and permitting another start. Rotation or leaving the app can therefore require another tap. An unconfirmed shutdown blocks restart until process replacement. Android may kill the process without a final callback. No foreground service, wake lock or background transfer is requested.
+
+For manual verification, compare the peer suffix after rotation, backgrounding and a process restart. Check that the app never starts automatically. Use TalkBack and large text to check the controls, live status and scroll order. Record device model, Android version, ABI, commit, APK checksum and outcomes. Exclude private paths and full peer IDs. The debug build uses the SDK's API 35 baseline. Review [Play target requirements](https://developer.android.com/google/play/requirements/target-sdk) before distribution. See also [Activity lifecycle](https://developer.android.com/guide/components/activities/activity-lifecycle) and [Compose setup](https://developer.android.com/develop/ui/compose/setup).

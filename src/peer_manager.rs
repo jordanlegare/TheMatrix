@@ -1,4 +1,6 @@
-use std::{collections::{HashMap,HashSet},path::{Path,PathBuf},time::{Duration,SystemTime,UNIX_EPOCH}};
+#[cfg(test)]
+use std::time::Duration;
+use std::{collections::{HashMap,HashSet},path::{Path,PathBuf},time::{SystemTime,UNIX_EPOCH}};
 use anyhow::{Context,Result};
 use serde::{Deserialize,Serialize};
 use tokio::fs;
@@ -77,6 +79,7 @@ impl PeerDirectory {
  }
  /// Persist the selected room scope independently from the peer's lease.
  /// Only room announcements verified against Matrix are bound to this scope.
+ #[cfg(test)]
  pub fn set_room_authorization(
   &mut self,id:&str,room_id:&str,matrix_user_id:&str,issued_at:u64,expires_at:u64,capabilities:&[String],
  )->bool{
@@ -137,6 +140,7 @@ impl PeerDirectory {
     && record.matrix_user_id.as_ref().is_some_and(|user|!user.trim().is_empty())
   })
  }
+ #[cfg(test)]
  pub fn room_authorized_peer_ids(&self,room_id:Option<&str>,now:u64)->HashSet<String>{
   let Some(room_id)=room_id else{return HashSet::new();};
   self.records.values().filter(|record|self.is_room_authorized(&record.peer_id,room_id,now))
@@ -242,12 +246,14 @@ impl PeerDirectory {
  pub fn mark_failed(&mut self,id:&str){if let Some(r)=self.records.get_mut(id){r.connection_failed(unix_time());}}
  /// Return retry addresses for at most `peer_limit` peers so a large room
   /// cannot monopolize the DHT event loop with one unbounded reconnect burst.
+  #[cfg(test)]
   pub fn retry_candidates(&self,now:u64,peer_limit:usize)->Vec<String>{
    self.retry_candidates_excluding(now,peer_limit,&HashSet::new())
   }
   /// Select only peers that are not already connected or being dialed. Applying
   /// exclusions before the batch limit prevents connected peers from starving
   /// later entries in a large room directory.
+  #[cfg(test)]
   pub fn retry_candidates_excluding(
    &self,now:u64,peer_limit:usize,excluded:&HashSet<String>,
   )->Vec<String>{
@@ -315,6 +321,7 @@ fn valid_peer_address(address:&str,id:&str)->bool{
  address.len()<=MAX_ADDRESS_LEN&&peer_id_from_address(address).as_deref()==Some(id)
 }
 pub fn unix_time()->u64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()}
+#[cfg(test)]
 pub fn retry_delay(failures:u32)->Duration{let e=failures.saturating_sub(1).min(8);Duration::from_secs(5_u64.saturating_mul(1_u64<<e).min(MAX_BACKOFF))}
 #[cfg(test)]mod tests{use super::*;#[test]fn retry_backoff_is_bounded(){assert_eq!(retry_delay(1),Duration::from_secs(5));assert_eq!(retry_delay(2),Duration::from_secs(10));assert_eq!(retry_delay(99),Duration::from_secs(MAX_BACKOFF));}
 #[test]fn rejects_malformed_addresses(){let mut d=PeerDirectory{path:PathBuf::from("unused"),records:HashMap::new(),active_room_id:None};assert!(!d.remember("not-an-address",60));assert!(!d.remember("/ip4/127.0.0.1/tcp/4001",60));}

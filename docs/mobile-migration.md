@@ -57,3 +57,88 @@ The path regressions run in the binary unit suite. To isolate them, run `cargo t
 ## Maintainer roadmap decision
 
 M0–M4 are administratively completed per the maintainer's explicit direction; M5 (Native Android) is the next roadmap milestone. This status does not certify unverified implementation or acceptance evidence. The stacked migration PRs [#149](https://github.com/jordanlegare/TheMatrix/pull/149) through [#153](https://github.com/jordanlegare/TheMatrix/pull/153) were merged into intermediate feature branches, not collectively into main. Integrate the implementation stack before relying on its APIs. The M1 online orchestration and M2 platform/lifecycle gaps, local Android/iOS native validation (M3), and physical-device transfer/handoff and resource verification (M4) remain outstanding wherever evidence is absent. Preserve all production safety and release gates. Mobile SDK compilation and native tests remain developer-local, not GitHub Actions. No new test result is asserted by this documentation change.
+
+## M1 — shared Rust engine (in progress)
+
+The package now exposes a Rust library and retains the existing CLI binary. The first public workflow is the cached offline service. Iced, TUI and headless startup select the same production port, data directory and offline relay policy. The process-test worker uses that startup path with an explicit downloads directory. The stress feature retains its loopback worker configuration and runs against the same library modules. Both frontends use one session shutdown routine. It stops torrent intake, gives the P2P worker time to withdraw and then attempts Matrix cleanup even after a timeout. Matrix sessions, online transfer orchestration and UI state still have frontend-specific ownership.
+
+`OfflineEngine::start` requires a live Tokio runtime and a data directory owned by the caller. Supply a dedicated directory per active identity. Startup returns after identity and cached-room initialization; listener binding happens asynchronously. The snapshot reports local identity, cached room and relay configuration. The bootstrap-address subscription retains one latest value. Dropping the engine requests shutdown; await `shutdown()` before reusing its data root, port or destroying the runtime. Start and shutdown errors preserve their underlying causes. Global desktop configuration and runtime injection are still transitional.
+
+| Gate | Coverage on this branch |
+| --- | --- |
+| Headless build | `cargo check --locked --no-default-features --lib`; CI inspects the normal dependency tree for Iced, rfd, Ratatui and crossterm. |
+| Start/stop and persistence | `cargo test --locked --features process-test --test offline_engine` exercises a rejected startup and two real worker lifetimes with one identity and port, observing subscription closure after owner drop and after explicit shutdown. |
+| Existing tests after the target move | CI selects `--lib --bins` for unit tests and `--lib stress::tests` for focused stress tests. Developer stress scripts and release atomic-file tests also select the library. Docker process/NAT tests still launch the binary. |
+
+
+[PR #149](https://github.com/jordanlegare/TheMatrix/pull/149) implementation `99c118d` passed headless and frontend checks, offline lifecycle tests, focused swarm tests and all 11 Docker/process integration cases in [Rust CI](https://github.com/jordanlegare/TheMatrix/actions/runs/48873037446). Clippy flagged a leftover Iced import; the follow-up removes it.
+
+Next M1 work: extract Matrix attach/detach and transfer command ownership from both frontends, then verify bounded subscriptions and cancellation across those transitions. Mobile role profiles, FFI and device acceptance remain later gates.
+
+## M2 — platform storage and offline lifecycle (in progress)
+
+The library now accepts explicit private-state and verified-download roots through `StoragePaths`. Matrix session startup receives the resolved paths from its caller. Desktop and terminal callers keep their existing OS directories. The offline engine accepts the same path pair through `OfflineOptions::with_paths`.
+
+Only an absent saved Matrix session permits fresh login. Malformed credentials and read failures surface as restore errors. First login writes the existing JSON format to a private temporary file, syncs its contents, publishes it without replacing an existing session and syncs the parent directory on Unix. A competing install leaves the winner intact. Existing credentials stay in their original location.
+
+`OfflineLifecycle` serializes foreground resume and suspend using exclusive access. Repeated signals reuse the current worker or remain suspended. Cancellation during shutdown retains the outstanding join so a following resume waits for cleanup. Startup restores the existing durable network identity and provider state through the production worker. This API requires the host to keep the runtime alive through shutdown.
+
+Regression locations: `session_restore_tests`, `atomic_file::create_tests`, and the public `offline_engine` integration suite. Remaining M2 gates include platform-backed secret wrapping, role and network/power policy, storage exhaustion and physical process-kill recovery. M1 review and its remaining Matrix/transfer ownership work are tracked independently.
+
+## M3 — build dependencies (in progress)
+
+Both existing frontends select torrent intake. The no-default-features engine, process worker and stress build omit librqbit and its torrent stack. Cargo.lock remains shared so desktop and TUI resolve their existing pinned packages. Run `python3 scripts/check-engine-dependencies.py` from the repository root to check the Linux normal/build dependency graph across headless, desktop-only and TUI-only feature sets. CI also compiles those production modules through its existing feature builds.
+
+| Dependency | Cross-build consideration |
+| --- | --- |
+| matrix-sdk, Matrix crypto, SQLite | E2EE and the bundled SQLite C build remain required. Verify storage, linking and session restore per target. |
+| libp2p, request-response patch, igd-next | Keep TCP/QUIC, Noise, Yamux, relay and Kademlia. Audit UPnP capability and interface discovery on devices independently of the wire protocol. |
+| Tokio | The offline host supplies a runtime. CLI signal handling remains a platform integration point for target builds. |
+| Vendored OpenSSL | Native code needs a working cross compiler and target linker. A host dependency graph provides no target-link evidence. |
+| librqbit, rfd, Iced and Ratatui | Frontend builds retain intake. The headless engine excludes these packages. |
+
+The dependency audit is independent of the outstanding M1/M2 lifecycle gates. Next M3 acceptance work is to prove the UniFFI toolchain and perform target builds, packaging and native emulator/simulator binding calls. No SDK artifact or device validation is recorded here.
+
+### M3 binding proof
+
+The private workspace member `thematrix-ffi` depends on the headless engine. The original package remains the default workspace member. UniFFI 0.33.0 generates Swift and Kotlin interfaces from the same contract as the host smoke binding. Version 1 exposes an opaque offline Engine, async resume/suspend/shutdown, a local status snapshot and typed errors. The host provides absolute private-state and download paths and a port. Relay serving is disabled for this entry point.
+
+Each live handle owns one runtime with two async worker threads and up to four blocking threads. A queue of eight serializes commands and reports Busy when full. After acceptance a command runs to completion if its caller cancels the wait. A later suspend or resume reconciles state. Shutdown rejects subsequent requests and acknowledges after shutdown and runtime disposal. Dropping the last native reference also initiates cleanup. Await shutdown before disposing the handle or reusing the port and storage. The API carries local peer identity and configured relay status; raw credentials, key material and file buffers remain inside Rust.
+
+[Host binding workflow](../.github/workflows/ffi.yml) builds the native library, generates Swift/Kotlin/Python source, and exercises the generated Python interface through a real offline restart and typed error paths. Host evidence is recorded separately from Android emulator and iOS simulator calls. Cross-linking, SDK packaging and device interoperability remain open.
+
+Local Linux x86-64 evidence: Rust 1.100.1 built a UniFFI 0.33.0 scaffolding probe. `cargo check -p thematrix-ffi --lib` then passed against the actual headless engine. The headless build reported 58 warnings, including transfer and UI-facing functions unused in this feature set.
+
+### M3 target builds and SDK smoke tests — local developer acceptance
+
+Per maintainer direction, Android and iOS cross-compilation, SDK packaging, native emulator/simulator tests and mobile artifact creation are local-only. GitHub Actions retains the host Rust and UniFFI regression tests; mobile toolchains and mobile artifacts are not installed, compiled or uploaded by CI. This policy also applies to future mobile milestones. See [local mobile SDK installation and validation](mobile-sdk-local.md) for prerequisites and commands.
+
+| Gate | Current evidence / next action |
+| --- | --- |
+| Host Rust and UniFFI bindings | Existing CI evidence below; verify new host-only PR checks. |
+| Android arm64/x86-64, NDK 28.2.13676358/API 26, Gradle 8.10.2 | Run `bash scripts/mobile/validate-local.sh android` on a Linux x86-64 developer machine with Android SDK 35 and an emulator. Local results pending. |
+| Android AAR architecture, API symbols and instrumentation | Mandatory in the local script; artifact copied to a validated output directory only after tests pass. Local results pending. |
+| iOS arm64 device and simulator, Xcode 16.4 | Run `bash scripts/mobile/validate-local.sh ios` on an Apple-silicon Mac with a selected iOS simulator. Local results pending. |
+| iOS XCFramework architecture, API symbols and XCTest | Mandatory in the local script; archive created only after tests pass. Local results pending. |
+
+The Android and iOS tests exercise the generated API against the actual offline engine, including suspension, persisted peer identity restoration and shutdown. No tests or architecture checks are waived. M3 remains in progress until both local native smoke tests have evidence; a green host CI run is not mobile acceptance. Physical-device handoff and mixed-peer transfer evidence belong to M4; native applications and distribution remain later milestones.
+
+#### PR #153 CI evidence and corrections
+
+[Engine bindings run 48875727534](https://github.com/jordanlegare/TheMatrix/actions/runs/48875727534) on `068f6cf`: host bindings and both iOS Rust target builds passed. Both Android target jobs failed before Cargo with `sdkmanager: command not found` (exit 127); Android smoke was skipped. iOS packaging failed with `lipo: unknown architecture specification flag` because the archive path followed the architecture list; simulator tests were skipped. Rust CI passed separately in [run 48875727538](https://github.com/jordanlegare/TheMatrix/actions/runs/48875727538).
+
+Follow-ups `f173a6b` and `bb99926` attempted Android SDK provisioning and corrected iOS archive verification. [Subsequent Engine bindings run](https://github.com/jordanlegare/TheMatrix/actions/runs/48881136149) remained red; [Rust CI](https://github.com/jordanlegare/TheMatrix/actions/runs/48881136162) passed. The maintainer subsequently moved all native mobile validation to local machines, not a waiver of native acceptance. Record the exact local commit, tool versions, commands, outputs and artifact checksums before closing M3.
+
+## M5 — native Android (partial)
+
+[PR #155](https://github.com/jordanlegare/TheMatrix/pull/155) follows the maintainer sequencing decision in [#154](https://github.com/jordanlegare/TheMatrix/pull/154). It builds on [#153](https://github.com/jordanlegare/TheMatrix/pull/153) at `ae8288a`. Main at `57a3df4` contains M0 only. Integrate the SDK stack before relying on this app on main. Earlier evidence gaps remain open, including local M3 and physical M4 validation.
+
+[Implementation 40b6835](https://github.com/jordanlegare/TheMatrix/commit/40b68353fc35ecbfa1ef16c772910d02273ad595) adds a Compose launcher, explicit offline start/stop, private application paths, local diagnostics, serialized cleanup, session regressions and an emulator test against the Rust worker. UniFFI Kotlin output retains its package directories. No changes to Rust protocols, authorization, encryption, transfers or relay policy in this increment.
+
+| Evidence | Result |
+| --- | --- |
+| Linux x86-64, `git diff --check` and `bash -n` for each mobile script | Passed. Temporary shell fixtures accepted nested Kotlin and dual-ABI archive entries, rejected a wrong package and missing x86-64 JNA. Source manifests parsed with backup disabled and INTERNET as the sole declared permission. |
+| GitHub host checks | [Rust CI](https://github.com/jordanlegare/TheMatrix/actions/runs/48914662801) and [bindings](https://github.com/jordanlegare/TheMatrix/actions/runs/48914662806) started on the implementation commit. Consult the PR checks for the latest head. Neither job builds Android. |
+| Linux, `bash scripts/mobile/validate-android-app.sh` | Stopped at `ANDROID_HOME: Set ANDROID_HOME to the local Android SDK`. No Gradle, adb or Rust tools available here. Kotlin tests, SDK, APK, emulator and physical-device gates unverified. |
+
+Next run the [local Android procedure](mobile-sdk-local.md#android-foreground-app-m5-partial) and record results, including accessibility and process restart. Extend the shared API for secure login and device verification, rooms, messaging and transfers. Keystore wrapping, URI import/export, notifications, permitted transfer lifecycle, relay settings and end-to-end exchange with desktop and relay peers remain open.

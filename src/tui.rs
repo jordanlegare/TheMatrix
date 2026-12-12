@@ -23,7 +23,7 @@ use ratatui::{
 use tokio::sync::{broadcast, watch};
 
 use crate::{
-    paths::app_data_dir,
+    StoragePaths,
     dht::{DhtHandle, PeerHealthStatus, RemoteRecipientProgress, RoomSeededFile},
     matrix::{
         InviteStatus, MatrixController, MemberPresence, RoomFileOffer, RoomMemberInfo,
@@ -874,7 +874,7 @@ impl TuiApp {
             &self.homeserver,
             &self.username,
             &self.password,
-            app_data_dir(),
+            StoragePaths::desktop(),
         ).await.context("connect to Matrix")?;
         self.password.clear();
         self.auto_download = controller.auto_download_enabled();
@@ -891,7 +891,6 @@ impl TuiApp {
     }
 
     async fn start_offline_p2p(&mut self) -> Result<()> {
-        let offline_relay_enabled = crate::config::current().relay.offline_server_enabled;
         if let Some(handle) = self.dht.clone() {
             if self.dht_offline {
                 self.set_status("Offline P2P is already active; cached peers, relay routes, and seeds remain available.");
@@ -928,11 +927,9 @@ impl TuiApp {
         }
 
         self.set_status("Starting cached offline P2P networking…");
-        let handle = crate::dht::start_offline(
-            crate::dht::configured_listen_port(),
-            app_data_dir(),
-            offline_relay_enabled,
-        ).await.context("start offline P2P worker")?;
+        let options = crate::OfflineOptions::desktop();
+        let offline_relay_enabled = options.relay_server_enabled;
+        let handle = options.start_worker().await.context("start offline P2P worker")?;
         self.install_dht(handle);
         self.dht_offline = true;
         if !self.room_id.is_empty() {
@@ -1570,28 +1567,13 @@ impl TuiApp {
 
     async fn shutdown(&mut self) -> Result<()> {
         self.set_status("Shutting down torrent intake, P2P, and Matrix room sync…");
-        let mut failures = Vec::new();
-        if let Some(manager) = self.torrent_manager.take()
-            && tokio::time::timeout(Duration::from_secs(5), manager.shutdown())
-                .await
-                .is_err()
-        {
-            failures.push("BitTorrent session shutdown timed out".to_owned());
-        }
-        if let Some(dht) = self.dht.take() {
-            match tokio::time::timeout(Duration::from_secs(8), dht.shutdown()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => failures.push(format!("P2P shutdown: {error:#}")),
-                Err(_) => failures.push("P2P worker shutdown timed out".to_owned()),
-            }
-        }
-        if let Some(matrix) = self.matrix.take()
-            && let Err(error) = matrix.leave_room_with_notice().await
-        {
-            failures.push(format!("Matrix room cleanup: {error:#}"));
-        }
+        let result = crate::engine::shutdown_session(
+            self.matrix.take(),
+            self.dht.take(),
+            self.torrent_manager.take(),
+        ).await;
         self.should_quit = true;
-        if failures.is_empty() { Ok(()) } else { bail!("{}", failures.join("\n")) }
+        result.map_err(anyhow::Error::msg)
     }
 }
 

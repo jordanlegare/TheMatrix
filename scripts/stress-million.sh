@@ -15,7 +15,7 @@ cargo build "${flags[@]}" 2>&1 | tee "$out/build.log"
 # The first build creates or refreshes Cargo.lock. Pin all later stages to it.
 flags+=(--locked)
 status=0
-if cargo test "${flags[@]}" --bin thematrix stress::tests:: -- --include-ignored --test-threads=1 \
+if cargo test "${flags[@]}" --lib stress::tests:: -- --include-ignored --test-threads=1 \
     2>&1 | tee "$out/focused-tests.log"; then
     echo "focused PASS" | tee -a "$out/results.txt"
 else

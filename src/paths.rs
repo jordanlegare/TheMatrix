@@ -1,5 +1,20 @@
 use std::path::PathBuf;
 
+/// Application-owned state and the destination for verified downloads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoragePaths {
+    pub data_dir: PathBuf,
+    pub downloads_dir: PathBuf,
+}
+
+impl StoragePaths {
+    pub(crate) fn desktop() -> Self {
+        let data_dir = app_data_dir();
+        let downloads_dir = crate::download_store::default_downloads_dir(&data_dir);
+        Self { data_dir, downloads_dir }
+    }
+}
+
 /// Existing on-disk root shared by desktop, terminal and offline operation.
 pub(crate) fn app_data_dir() -> PathBuf {
     resolve_app_data_dir(dirs::data_local_dir())
