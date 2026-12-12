@@ -32,6 +32,8 @@ kotlin {
 
 dependencies {
     implementation(files(providers.gradleProperty("engineAar").get()))
+    // A file-based AAR does not propagate its Gradle dependencies.
+    implementation("androidx.annotation:annotation:1.9.1")
     implementation("net.java.dev.jna:jna:5.17.0@aar")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.1")
     androidTestImplementation("androidx.test:runner:1.6.2")

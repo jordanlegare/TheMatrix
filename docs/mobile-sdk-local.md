@@ -82,9 +82,9 @@ adb shell getprop sys.boot_completed
 bash scripts/mobile/validate-local.sh android
 ```
 
-The command generates Swift/Kotlin source from the local Rust library, builds both Android ABIs at API 26, verifies ELF architecture and contract symbols, checks the AAR contents and Kotlin Engine class, and runs instrumentation twice on the emulator. The standalone consumer in `sdk/android/consumer` repeats the real worker tests against the release AAR with explicit JNA and coroutine dependencies. It has no generated source or SDK project dependency. The tested AAR is copied to a fresh `target/mobile/validated-android.*` directory after successful instrumentation. Gradle's intermediate AAR is not acceptance evidence by itself.
+The command generates Swift/Kotlin source from the local Rust library, builds both Android ABIs at API 26, verifies ELF architecture and contract symbols, checks the AAR contents and Kotlin Engine class, and runs instrumentation twice on the emulator. The standalone consumer in `sdk/android/consumer` repeats the real worker tests against the release AAR with explicit AndroidX Annotation, JNA and coroutine dependencies. It has no generated source or SDK project dependency. The tested AAR is copied to a fresh `target/mobile/validated-android.*` directory after successful instrumentation. Gradle's intermediate AAR is not acceptance evidence by itself.
 
-Import the resulting AAR in a local Android project; local file dependencies do not convey transitive metadata, so include JNA 5.17.0 (Android AAR) and kotlinx-coroutines-android 1.10.1. The SDK uses AGP 8.8.2 and compileSdk 35.
+Import the resulting AAR in a local Android project; local file dependencies do not convey transitive metadata, so include `androidx.annotation:annotation:1.9.1`, JNA 5.17.0 (Android AAR) and kotlinx-coroutines-android 1.10.1. Android-mode UniFFI generates `androidx.annotation.RequiresApi` references; keep the annotation dependency on the SDK compile classpath rather than editing the generated Kotlin source. The app inherits the SDK's annotation dependency through its `:engine` project dependency. The SDK uses AGP 8.8.2 and compileSdk 35.
 
 ## iOS — Apple-silicon Mac only
 
