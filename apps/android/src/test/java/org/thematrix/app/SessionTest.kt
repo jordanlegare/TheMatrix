@@ -30,13 +30,15 @@ class SessionTest {
             return response()
         }
 
+        val routing = mutableListOf<Boolean>()
         var starts = 0
         var stops = 0
         val ready = CompletableDeferred<Status.Running>()
         val exited = CompletableDeferred<Unit>()
         val closed = CompletableDeferred<Unit>()
 
-        override suspend fun start(): Status.Running {
+        override suspend fun start(relayOnly: Boolean): Status.Running {
+            routing += relayOnly
             starts++
             return ready.await()
         }
@@ -162,5 +164,63 @@ class SessionTest {
         assertEquals("Incomplete · 8 of 8 bytes", progressLabel(8uL, 8uL, false, false))
         assertEquals("Complete · 8 of 8 bytes", progressLabel(8uL, 8uL, true, false))
         assertEquals("Failed, cancelled or unavailable · 8 of 8 bytes", progressLabel(8uL, 8uL, false, true))
+    }
+
+    @Test
+    fun relayModeIsFixedForEachRun() = runTest {
+        val worker = ControlledWorker()
+        worker.ready.complete(Status.Running("12345678", false))
+        worker.closed.complete(Unit)
+        val session = Session(this, worker)
+        session.start(true)
+        session.start(false)
+        testScheduler.advanceUntilIdle()
+        session.stop()
+        testScheduler.advanceUntilIdle()
+        session.start()
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf(true, false), worker.routing)
+        session.stop()
+        testScheduler.advanceUntilIdle()
+    }
+
+    @Test
+    fun staleDigestAndWithdrawnProviderRejectDownload() {
+        val action = Inspection.Action(Inspection.Detail("id", 0u), "digest", Operation.DOWNLOAD, "peer")
+        action.validate("digest", listOf("peer"))
+        org.junit.Assert.assertTrue(runCatching { action.validate("new", listOf("peer")) }.isFailure)
+        org.junit.Assert.assertTrue(runCatching { action.validate("digest", listOf("other")) }.isFailure)
+    }
+
+    @Test
+    fun duplicateAndStaleActionsNeverReachWorker() = runTest {
+        val worker = ControlledWorker()
+        worker.ready.complete(Status.Running("12345678", false))
+        worker.closed.complete(Unit)
+        val selected = Inspection.Detail("id", 0u)
+        worker.response = {
+            Inventory.Detail(selected, 100uL, 1, false, "Incomplete", "digest",
+                listOf(Provider("peer", "Direct", false)), 1, false, false)
+        }
+        val session = Session(this, worker)
+        session.start()
+        testScheduler.advanceUntilIdle()
+        val action = Inspection.Action(selected, "digest", Operation.CANCEL)
+        session.inspect(action.copy(digest = "old"))
+        session.inspect(Inspection.SetBlocked("other", true))
+        session.inspect(action)
+        session.inspect(action)
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf(Inspection.Page(), action), worker.requests)
+        worker.response = { Inventory.Blocks(0u, listOf("peer")) }
+        session.inspect(Inspection.SetBlocked("peer", true))
+        testScheduler.advanceUntilIdle()
+        session.inspect(Inspection.SetBlocked("other", false))
+        session.inspect(Inspection.SetBlocked("peer", false))
+        testScheduler.advanceUntilIdle()
+        assertEquals(Inspection.SetBlocked("peer", false), worker.requests.last())
+        assertEquals(4, worker.requests.size)
+        session.stop()
+        testScheduler.advanceUntilIdle()
     }
 }

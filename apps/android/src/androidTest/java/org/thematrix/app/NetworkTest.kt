@@ -25,13 +25,21 @@ class NetworkTest {
             return app.session.status.value as Status.Running
         }
         ui.onNodeWithText("Stopped").assertExists()
+        ui.onNodeWithContentDescription("Relay only").assertIsOff().performScrollTo().performClick()
         val first = start()
+        ui.onNodeWithText("Relay only").assertExists()
+        ui.onNodeWithText("Blocked peers").performScrollTo().performClick()
+        ui.waitUntil(10_000) { app.session.inventory.value is Inventory.Blocks }
+        ui.onNodeWithText("Back to inventory").performScrollTo().performClick()
+        ui.waitUntil(10_000) { app.session.inventory.value is Inventory.Page }
         scenario.moveToState(Lifecycle.State.CREATED)
         ui.waitUntil(90_000) { app.session.status.value == Status.Idle }
         scenario.moveToState(Lifecycle.State.RESUMED)
         ui.onNodeWithText("Swarm and transfers").assertDoesNotExist()
         ui.onNodeWithText("Stopped").assertExists()
+        ui.onNodeWithContentDescription("Relay only").assertIsOn().performScrollTo().performClick()
         assertEquals(first, start())
+        ui.onNodeWithText("Direct first").assertExists()
         ui.onNodeWithText("Stop networking").performScrollTo().performClick()
         ui.waitUntil(90_000) { app.session.status.value == Status.Idle }
         ui.onNodeWithText("Stopped").assertExists()

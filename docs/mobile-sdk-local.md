@@ -87,4 +87,14 @@ After starting, **Swarm and transfers** reads a Network v1 snapshot and up to 64
 
 On a trusted test profile, select a transfer to check its size, advertised provider count, local seeding and retained incoming progress. **Update status** rereads that selection. Only Rust's completion flag confirms success. No status can mean the worker has no retained row. Labels use shortened IDs and can collide. Pages are live, so changes can shift rows or leave an empty last page. Return to the previous page or refresh. A missing or ambiguous selection should show an unavailable message without revealing internal errors.
 
-Test with TalkBack at large font size. Check the empty screen, page navigation with more than 64 offers, selection after withdrawal, and backgrounding during refresh. After restart verify that the old detail view is gone. No continuous polling, download initiation or background work is added. The app closes each Network handle after use. A request already accepted by Rust may finish after the UI stops waiting.
+Test with TalkBack at large font size. Check the empty screen, page navigation with more than 64 offers, selection after withdrawal, and backgrounding during refresh. After restart verify that the old detail view is gone. Updates are foreground-only. Transfer commands require explicit user action. The app closes each Network handle after use. A request already accepted by Rust may finish after the UI stops waiting.
+
+### Android routing, transfers and local blocks
+
+Choose **Relay only** before starting to restrict room peer routes to circuits. Direct control connections to upstream relays remain possible. The default is direct-first. Stop before switching. The selection is saved with the Activity, so check it on each cold launch. A relay route still needs a valid reservation. This switch never enables relay serving.
+
+Android observes the [default network](https://developer.android.com/develop/connectivity/network-ops/reading-network-state) while running. After an unmetered handoff settles for two seconds on the inventory page, the app requests a refresh. A busy worker can skip that request. Metered links show a warning before downloading. This does not limit the engine's existing traffic or guarantee uninterrupted handoff.
+
+With a trusted profile, open a transfer. **Find providers** requests discovery. Only providers in the current offer can be selected. The app shows routes for up to eight advertised providers. Confirm a download after comparing size, digest prefix and peer. Use **Update status** to read progress. Test cancellation and retry, then compare the completed file against its source. **Stop seeding** retains the local copy. Files stay in app-private storage. If the offer disappears, actions that require a current seed become unavailable.
+
+Test **Block peer**, confirm the disconnection, and open **Blocked peers** to unblock even if the offer disappeared. Verify on restart. Local unblocking grants no room membership. Exercise mobile data and Wi-Fi transitions, check that no download starts automatically, and record actual relay routes and identity continuity. Use only authorized test peers.

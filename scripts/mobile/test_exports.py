@@ -14,7 +14,7 @@ NAMES = ["uniffi_thematrix_ffi_fn_" + suffix for suffix in (
     "func_network_api_version", "method_engine_network", "free_network",
     "method_network_snapshot", "method_network_refresh", "method_network_transfer_ids",
     "method_network_seed", "method_network_download", "method_network_progress",
-    "method_network_peer_state", "method_network_set_blocked",
+    "method_network_peer_state", "method_network_set_blocked", "method_network_blocked_peers",
     "method_network_discover", "method_network_providers", "method_network_seeding",
     "method_network_cancel", "method_network_stop_seeding",
 )] + ["ffi_thematrix_ffi_rustbuffer_free", "uniffi_thematrix_ffi_checksum_method_engine_resume"]

@@ -72,6 +72,7 @@ async def smoke(root):
             await engine.configure_relay_only(False)
         network = await engine.network()
         assert network.snapshot().peer_id == first.peer_id
+        assert network.blocked_peers(0) == []
         own = network.peer_state(first.peer_id)
         assert not own.blocked and not own.connected and not own.relayed
         assert network.progress("absent") is None

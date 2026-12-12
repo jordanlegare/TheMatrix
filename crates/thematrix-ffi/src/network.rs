@@ -137,6 +137,10 @@ impl Network {
         Ok(PeerState { connected, blocked, relayed })
     }
 
+    pub fn blocked_peers(&self, offset: u32) -> Result<Vec<String>, NetworkError> {
+        Ok(self.session.blocked_peers(offset)?)
+    }
+
     pub async fn set_blocked(&self, peer_id: String, blocked: bool) -> Result<(), NetworkError> {
         let _slot = self.commands.try_acquire().map_err(|_| NetworkError::Busy)?;
         Ok(self.session.set_blocked(peer_id, blocked).await?)

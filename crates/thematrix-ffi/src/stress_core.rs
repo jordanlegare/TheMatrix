@@ -259,6 +259,14 @@ impl Network {
                 net::uniffi_thematrix_ffi_fn_method_network_peer_state(h, input(provider), s)
             })?)?;
             if state.blocked == blocked && state.connected != blocked {
+                // The isolated probe profile only blocks this one provider.
+                let h = self.reference()?;
+                let peers: Vec<String> = decode(checked("network.blocked_peers", |s| {
+                    net::uniffi_thematrix_ffi_fn_method_network_blocked_peers(h, 0, s)
+                })?)?;
+                if peers.iter().any(|id| id == provider) != blocked {
+                    return Err("block list and peer state disagree".into());
+                }
                 return Ok(());
             }
             if Instant::now() >= deadline {

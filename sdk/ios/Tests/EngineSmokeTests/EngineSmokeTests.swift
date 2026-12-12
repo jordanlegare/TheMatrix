@@ -24,6 +24,7 @@ final class EngineSmokeTests: XCTestCase {
             let network = try await engine.network()
             XCTAssertEqual(try network.snapshot().peerId, first.peerId)
             XCTAssertFalse(try network.peerState(peerId: first.peerId).blocked)
+            XCTAssertTrue(try network.blockedPeers(offset: 0).isEmpty)
             try await network.refresh()
             XCTAssertTrue(try network.transferIds(offset: 0).isEmpty)
             XCTAssertTrue(try network.providers(transferId: "absent").isEmpty)
