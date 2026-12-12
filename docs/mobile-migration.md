@@ -198,3 +198,16 @@ The [22-call SDK contract](sdk.md#production-call-coverage) now includes Android
 | Background | Foreground shutdown retained. Notifications, permitted scheduled work and background transfer lifecycle remain open. |
 
 Linux checks passed for `git diff --check` and `python3 scripts/mobile/test_exports.py` (five tests). `bash scripts/mobile/validate-android-app.sh` stopped at missing ANDROID_HOME. `bash scripts/mobile/validate-local.sh ios` requires an Apple-silicon Mac with Xcode. Run the [local procedure](mobile-sdk-local.md#android-routing-transfers-and-local-blocks), record Kotlin unit and Compose results, APK checksum, accessibility, emulator and physical-device desktop/relay exchange. No native acceptance claimed.
+
+### M5 Android identity protection — partial
+
+[PR #165](https://github.com/jordanlegare/TheMatrix/pull/165) follows merged #164. The [initial engine change](https://github.com/jordanlegare/TheMatrix/commit/a5e1016d1b52fad32321dee0fe387ea5940915bf) adds authenticated storage for the existing libp2p and hybrid identities. The Android adapter wraps the profile key in Keystore before networking. The first successful upgrade is one-way. Read the [migration and recovery instructions](mobile-sdk-local.md#android-identity-migration) before testing. Matrix session storage, login, verification, rooms, chat, file import/export, notifications and background execution remain open.
+
+| Platform | Evidence and next action |
+| --- | --- |
+| Linux host | [Initial bindings run](https://github.com/jordanlegare/TheMatrix/actions/runs/48981846681) invoked all 25 production calls and passed 15 stress-core tests. The short checkpoint then rejected a malformed empty vector in the native runner. The follow-up uses UniFFI Lower for the negative test. [Head checks](https://github.com/jordanlegare/TheMatrix/pull/165/checks) cover migration, identity continuity, tamper rejection, host bindings, TCP/QUIC and desktop regression suites. |
+| Local Linux | `git diff --check`, `bash -n` on each mobile script and `python3 scripts/mobile/test_exports.py` (five tests) passed. No local Cargo or Gradle. |
+| Android | `bash scripts/mobile/validate-android-app.sh` stopped at missing ANDROID_HOME. Run the Keystore migration, key-loss, tamper and restart tests against the SDK and standalone AAR. Record the APK hash, accessibility, process-death recovery and physical desktop/relay exchange with pre-upgrade encrypted content. |
+| iOS | `bash scripts/mobile/validate-local.sh ios` requires Apple silicon and Xcode. The disposable Swift test key exercises the new binding only. Production Keychain work remains M6. |
+
+No native acceptance or full secure-storage parity is claimed.

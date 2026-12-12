@@ -5,6 +5,7 @@ from contextlib import ExitStack
 import re
 from unittest.mock import patch
 from pathlib import Path
+import secrets
 import socket
 import subprocess
 import sys
@@ -70,6 +71,9 @@ async def smoke(root):
         first = await engine.resume()
         with raises(EngineError.Busy):
             await engine.configure_relay_only(False)
+        profile_key = secrets.token_bytes(32)
+        with raises(EngineError.Busy):
+            await engine.unlock_identity(profile_key)
         network = await engine.network()
         assert network.snapshot().peer_id == first.peer_id
         assert network.blocked_peers(0) == []
@@ -112,6 +116,10 @@ async def smoke(root):
         assert (await change).revision > running.revision
         await engine.suspend()
         assert engine.status().phase == EnginePhase.SUSPENDED
+        with raises(EngineError.InvalidOptions):
+            await engine.unlock_identity(b"")
+        await engine.unlock_identity(profile_key)
+        assert (data / "mobile-identity-v1.bin").is_file()
         await engine.configure_relay_only(False)
         assert (await engine.resume()).peer_id == first.peer_id
     finally:
@@ -122,6 +130,11 @@ async def smoke(root):
     await engine.shutdown()
     replacement = Engine(str(data), str(downloads), port)
     try:
+        with raises(EngineError.StartFailed):
+            await replacement.resume()
+        with raises(EngineError.StorageUnavailable):
+            await replacement.unlock_identity(secrets.token_bytes(32))
+        await replacement.unlock_identity(profile_key)
         assert (await replacement.resume()).peer_id == first.peer_id
     finally:
         await replacement.shutdown()

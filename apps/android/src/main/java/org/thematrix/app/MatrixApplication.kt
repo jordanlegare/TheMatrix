@@ -7,6 +7,7 @@ import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import org.thematrix.engine.Engine
+import org.thematrix.sdk.unlockAndroidIdentity
 import org.thematrix.engine.EnginePhase
 import org.thematrix.engine.engineApiVersion
 import org.thematrix.engine.networkApiVersion
@@ -22,12 +23,14 @@ private class NativeWorker(private val app: Application) : Worker {
     override suspend fun start(relayOnly: Boolean) = withContext(Dispatchers.IO) {
         check(engineApiVersion() == 2u && networkApiVersion() == 1u)
         val root = app.noBackupFilesDir
+        val data = File(root, "data")
         val handle = Engine(
-            File(root, "data").absolutePath,
+            data.absolutePath,
             File(root, "downloads").absolutePath,
             4001u.toUShort()
         )
         engine = handle
+        handle.unlockAndroidIdentity(app, data)
         handle.configureRelayOnly(relayOnly)
         val snapshot = handle.resume()
         check(snapshot.peerId.isNotBlank())

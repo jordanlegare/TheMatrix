@@ -22,6 +22,10 @@ fn checked<T>(name: &str, call: impl FnOnce(&mut RustCallStatus) -> T) -> Result
             let error: net::NetworkError = decode(buffer)?;
             return Err(format!("{name}: SDK {error:?}"));
         }
+        if status.code == RustCallStatusCode::Error && name == "unlock_identity" {
+            let error: sdk::EngineError = decode(buffer)?;
+            return Err(format!("{name}: SDK {error:?}"));
+        }
         let bytes = buffer.destroy_into_vec();
         let variant = bytes.get(..4).and_then(|v| v.try_into().ok()).map(i32::from_be_bytes);
         if status.code == RustCallStatusCode::Error && let Some(id) = variant {
@@ -165,6 +169,16 @@ fn checkpoint() -> Result<()> {
         let initial = engine.status()?;
         if initial.phase != EnginePhase::Suspended {
             return Err("expected suspended SDK engine".to_owned());
+        }
+        // The shared stress profile must remain readable by the unprotected
+        // fixture on rejoin. Exercise invalid provisioning without migrating it.
+        let invalid = sdk::uniffi_thematrix_ffi_fn_method_engine_unlock_identity(
+            engine.reference()?, <Vec<u8> as uniffi::Lower<UniFfiTag>>::lower(Vec::new()),
+        );
+        match engine.finish_command("unlock_identity", invalid) {
+            Err(error) if error == "unlock_identity: SDK InvalidOptions" => {}
+            Err(error) => return Err(error),
+            Ok(()) => return Err("accepted empty identity key".into()),
         }
         engine.finish_command("configure_relay_only",
             sdk::uniffi_thematrix_ffi_fn_method_engine_configure_relay_only(engine.reference()?, 0))?;

@@ -11,16 +11,22 @@ Run construction and filesystem work off the UI thread. Supply two absolute, non
 ### Kotlin
 
 ```kotlin
+import android.content.Context
+import java.io.File
+import org.thematrix.sdk.unlockAndroidIdentity
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import org.thematrix.engine.Engine
 import org.thematrix.engine.engineApiVersion
 import org.thematrix.engine.networkApiVersion
 
-suspend fun connectionCount(data: String, downloads: String, port: UShort): ULong {
+suspend fun connectionCount(context: Context, port: UShort): ULong {
+    val data = File(context.noBackupFilesDir, "data")
+    val downloads = File(context.noBackupFilesDir, "downloads")
     check(engineApiVersion() == 2u && networkApiVersion() == 1u)
-    return Engine(data, downloads, port).use { engine ->
+    return Engine(data.absolutePath, downloads.absolutePath, port).use { engine ->
         try {
+            engine.unlockAndroidIdentity(context, data)
             engine.resume()
             engine.network().use { network -> network.snapshot().connections }
         } finally {
@@ -30,7 +36,15 @@ suspend fun connectionCount(data: String, downloads: String, port: UShort): ULon
 }
 ```
 
+### Android identity protection
+
+The Android AAR includes `org.thematrix.sdk.unlockAndroidIdentity`. Use it before first resume on **every new Engine**, with exactly the data directory passed to the constructor. Use a permanent direct child of `noBackupFilesDir` named with 1–80 ASCII letters, digits, underscores or hyphens. Keep each profile name unique. Never use a file picker path. The Compose app uses `data`.
+
+**The first successful unlock upgrades existing Android identity storage in place. Older builds cannot open that profile.** Read the [migration and recovery procedure](mobile-sdk-local.md#android-identity-migration) before deployment. After any unlock error, shut down the handle. Do not retry with an unprotected engine or clear the profile.
+
 ### Swift
+
+This example uses an unprotected test profile. A production Keychain adapter remains outstanding.
 
 ```swift
 import TheMatrixEngine
@@ -60,6 +74,7 @@ func connectionCount(data: String, downloads: String, port: UInt16) async throws
 
 | Method | When to use it |
 | --- | --- |
+| `unlockIdentity(profileKey)` | Platform storage adapter only. While suspended, open or migrate the identity pair with a dedicated random 32-byte profile key. The Android extension handles this internally. Invalid length gives InvalidOptions, running gives Busy and storage or authentication failure gives StorageUnavailable. Never send keys to Compose, logs or saved UI state. |
 | `configureRelayOnly(enabled)` | Select mobile routing while suspended, before resume. Defaults to direct-first. A running worker returns Busy. The choice survives suspension on this engine. Reapply it when constructing a new engine. Direct upstream relay control remains permitted. |
 | `resume()` | Await startup. The snapshot includes `peerId` and `relayServerEnabled`. Mobile workers can use relays and remain Kademlia clients. Startup does not establish external reachability. |
 | `network()` | Await a Network handle after resume. Calling it before startup succeeds raises `NotRunning`. |
@@ -118,6 +133,6 @@ See the [Android smoke test](../sdk/android/src/androidTest/java/org/thematrix/s
 
 ### Production call coverage
 
-The current SDK has 24 public calls across two version queries, the Engine constructor, seven Engine methods and fourteen Network methods. The host smoke test intercepts calls to the generated Python binding's real native library and checks invocation against the generated C header. It records symbol names only. New calls require a contract update in `scripts/mobile/check-exports.py`, native smoke call sites in both languages, a host invocation and a reference in `stress_core.rs`. Run `python3 scripts/mobile/test_exports.py` for the source and symbol tests. Only the local Android and iOS validation commands compile and exercise the mobile clients.
+The current SDK has 25 public calls across two version queries, the Engine constructor, eight Engine methods and fourteen Network methods. The host smoke test intercepts calls to the generated Python binding's real native library and checks invocation against the generated C header. It records symbol names only. New calls require a contract update in `scripts/mobile/check-exports.py`, native smoke call sites in both languages, a host invocation and a reference in `stress_core.rs`. Run `python3 scripts/mobile/test_exports.py` for the source and symbol tests. Only the local Android and iOS validation commands compile and exercise the mobile clients.
 
 The empty-profile tests check typed rejection of unknown transfers and self-blocks. The stress runner additionally checks an Engine-owned Network before and after suspension, and uses its developer-only fixtures for real authorized transfers. Calling every entry point does not exercise every outcome. Matrix login, device verification, room administration, chat, and outbound file import still lack production SDK operations. Keep synthetic membership and workload controls out of mobile builds.

@@ -15,6 +15,9 @@ final class EngineSmokeTests: XCTestCase {
         do {
             let initial = engine.status()
             XCTAssertEqual(initial.phase, .suspended)
+            // Disposable simulator fixture only. Production iOS needs Keychain.
+            let key = Data((0..<32).map { _ in UInt8.random(in: .min ... .max) })
+            try await engine.unlockIdentity(profileKey: key)
             try await engine.configureRelayOnly(enabled: true)
             let first = try await engine.resume()
             let running = try await engine.waitForChange(revision: initial.revision)

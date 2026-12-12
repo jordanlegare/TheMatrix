@@ -148,6 +148,8 @@ pub struct OfflineLifecycle {
     state: LifecycleState,
     mobile: bool,
     mobile_relay_only: bool,
+    identities: Option<crate::mobile_identity::Identities>,
+    requires_unlock: bool,
     #[cfg(feature = "stress-core")]
     stress_listener: Option<dht::StressListenerReservation>,
 }
@@ -162,6 +164,8 @@ impl OfflineLifecycle {
     pub fn new(options: OfflineOptions) -> Self {
         Self {
             options, state: LifecycleState::Suspended, mobile: false, mobile_relay_only: false,
+            identities: None,
+            requires_unlock: false,
             #[cfg(feature = "stress-core")]
             stress_listener: None,
         }
@@ -175,6 +179,8 @@ impl OfflineLifecycle {
             state: LifecycleState::Suspended,
             mobile: true,
             mobile_relay_only: false,
+            identities: None,
+            requires_unlock: false,
             #[cfg(feature = "stress-core")]
             stress_listener: None,
         }
@@ -190,6 +196,18 @@ impl OfflineLifecycle {
         anyhow::ensure!(matches!(self.state, LifecycleState::Suspended), "worker still active");
         self.options.listen_port = port;
         self.stress_listener = Some(reservation);
+        Ok(())
+    }
+
+    /// Only called with exclusive ownership of both SDK profile locks.
+    pub async fn unlock_identity(&mut self, key: crate::IdentityKey) -> Result<()> {
+        anyhow::ensure!(self.mobile && matches!(self.state, LifecycleState::Suspended),
+            "identity protection requires a suspended mobile engine");
+        let root = self.options.data_dir.clone();
+        self.requires_unlock = true;
+        self.identities = None;
+        let pair = tokio::task::spawn_blocking(move || key.open(&root)).await??;
+        self.identities = Some(pair);
         Ok(())
     }
 
@@ -252,9 +270,12 @@ impl OfflineLifecycle {
     ) -> Result<OfflineEngine, OfflineError> {
         let options = self.options.clone();
         if self.mobile {
+            if self.requires_unlock && self.identities.is_none() {
+                return Err(OfflineError::Start(anyhow::anyhow!("identity unlock required")));
+            }
             let downloads = options.downloads_dir.context("missing mobile downloads directory")
                 .map_err(OfflineError::Start)?;
-            let handle = dht::start_mobile(self.mobile_relay_only, options.listen_port, reservation, options.data_dir, downloads)
+            let handle = dht::start_mobile(self.identities.clone(), self.mobile_relay_only, options.listen_port, reservation, options.data_dir, downloads)
                 .await.map_err(OfflineError::Start)?;
             return OfflineEngine::from_worker(handle).await;
         }
