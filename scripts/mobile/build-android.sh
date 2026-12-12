@@ -4,6 +4,30 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
 fail() { echo "$*" >&2; exit 1; }
 
+# Match the installer audit's search order and pinned Gradle version. Unlike
+# the audit subprocess, this runs in the shell that launches all build stages.
+detect_gradle() {
+    local path_gradle candidate executable home
+    path_gradle=$(command -v gradle || true)
+    for candidate in "${GRADLE_HOME:+$GRADLE_HOME/bin/gradle}" "$path_gradle" \
+        "$HOME/.local/opt/gradle-8.10.2/bin/gradle" \
+        "$HOME/.sdkman/candidates/gradle/8.10.2/bin/gradle" \
+        /opt/gradle-8.10.2/bin/gradle; do
+        [[ -n $candidate && -x $candidate ]] || continue
+        executable=$(readlink -f -- "$candidate") || continue
+        home=$(dirname -- "$(dirname -- "$executable")")
+        [[ -x $home/bin/gradle ]] || continue
+        "$home/bin/gradle" --version 2>/dev/null | grep -Fx 'Gradle 8.10.2' >/dev/null || continue
+        export GRADLE_HOME="$home"
+        export PATH="$GRADLE_HOME/bin:$PATH"
+        hash -r
+        printf 'Using Gradle: %s\n' "$GRADLE_HOME/bin/gradle"
+        printf 'GRADLE_HOME=%s\n' "$GRADLE_HOME"
+        return 0
+    done
+    fail 'Gradle 8.10.2 not found. Source the saved Android environment or set GRADLE_HOME to its installation directory.'
+}
+
 # The validator calls this script once per ABI. Only the top-level invocation
 # should assemble the APK and optionally start an emulator and install it.
 build_app() {
@@ -47,10 +71,8 @@ build_app() {
     : "${ANDROID_HOME:?Load your Android environment or rerun scripts/prerequisite-install.sh and save it.}"
     export ANDROID_SDK_ROOT="$ANDROID_HOME"
     if [[ -n ${JAVA_HOME:-} ]]; then export PATH="$JAVA_HOME/bin:$PATH"; fi
-    if [[ -n ${GRADLE_HOME:-} ]]; then export PATH="$GRADLE_HOME/bin:$PATH"; fi
     export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
-    command -v gradle >/dev/null ||
-        fail 'Gradle is not on PATH. Source the saved Android environment or set GRADLE_HOME.'
+    detect_gradle
     echo '[2/3] Building Rust SDK and assembling the Android debug APK'
     bash scripts/mobile/validate-android-app.sh --build-only --export-apk
     if (( build_only )); then
