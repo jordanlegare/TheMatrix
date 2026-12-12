@@ -23,6 +23,13 @@ class SessionTest {
     }
 
     private class ControlledWorker : Worker {
+        val requests = mutableListOf<Inspection>()
+        var response: suspend () -> Inventory = { Inventory.Unavailable }
+        override suspend fun inspect(request: Inspection): Inventory {
+            requests += request
+            return response()
+        }
+
         var starts = 0
         var stops = 0
         val ready = CompletableDeferred<Status.Running>()
@@ -93,5 +100,67 @@ class SessionTest {
         session.start()
         assertEquals(Status.ShutdownFailed, session.status.value)
         assertEquals(1, worker.starts)
+    }
+
+    @Test
+    fun stopCancelsSinglePendingReadBeforeShutdown() = runTest {
+        val worker = ControlledWorker()
+        worker.ready.complete(Status.Running("12345678", false))
+        worker.closed.complete(Unit)
+        var stopsAtCancellation: Int? = null
+        worker.response = {
+            try {
+                kotlinx.coroutines.awaitCancellation()
+            } finally {
+                stopsAtCancellation = worker.stops
+            }
+        }
+        val session = Session(this, worker)
+        session.start()
+        testScheduler.advanceUntilIdle()
+        session.inspect(Inspection.Page(refresh = true))
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf(Inspection.Page()), worker.requests)
+        session.stop()
+        testScheduler.advanceUntilIdle()
+        assertEquals(0, stopsAtCancellation)
+        assertEquals(1, worker.stops)
+        assertEquals(Status.Idle, session.status.value)
+    }
+
+    @Test
+    fun staleSelectionIsRedactedAndReloadRecovers() = runTest {
+        val worker = ControlledWorker()
+        worker.ready.complete(Status.Running("12345678", false))
+        worker.closed.complete(Unit)
+        val page = Inventory.Page(2uL, 65uL, 0u, List(64) { "transfer-$it" }, false)
+        worker.response = { page }
+        val session = Session(this, worker)
+        session.start()
+        testScheduler.advanceUntilIdle()
+        assertEquals(page, session.inventory.value)
+        assertEquals(64u, page.next)
+        assertEquals(0u, page.previous)
+        val last = page.copy(offset = 64u, ids = listOf("last"))
+        assertEquals(null, last.next)
+        assertEquals(0u, last.previous)
+        worker.response = { error("private transfer details") }
+        session.inspect(Inspection.Detail(page.ids.first(), 0u))
+        testScheduler.advanceUntilIdle()
+        assertEquals(Inventory.Unavailable, session.inventory.value)
+        worker.response = { last }
+        session.inspect(Inspection.Page(64u))
+        testScheduler.advanceUntilIdle()
+        assertEquals(last, session.inventory.value)
+        session.stop()
+        testScheduler.advanceUntilIdle()
+        assertEquals(Inventory.Loading, session.inventory.value)
+    }
+
+    @Test
+    fun byteCountAloneCannotConfirmCompletion() {
+        assertEquals("Incomplete · 8 of 8 bytes", progressLabel(8uL, 8uL, false, false))
+        assertEquals("Complete · 8 of 8 bytes", progressLabel(8uL, 8uL, true, false))
+        assertEquals("Failed, cancelled or unavailable · 8 of 8 bytes", progressLabel(8uL, 8uL, false, true))
     }
 }

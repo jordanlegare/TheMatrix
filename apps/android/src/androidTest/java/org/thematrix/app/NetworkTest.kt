@@ -18,6 +18,10 @@ class NetworkTest {
             ui.onNodeWithText("Start offline P2P").performScrollTo().performClick()
             ui.waitUntil(90_000) { app.session.status.value is Status.Running }
             ui.onNodeWithText("Relay server disabled").assertExists()
+            ui.waitUntil(10_000) { app.session.inventory.value is Inventory.Page }
+            ui.onNodeWithText("Connections:", substring = true).assertExists()
+            ui.onNodeWithText("Reload inventory").performScrollTo().performClick()
+            ui.waitUntil(10_000) { app.session.inventory.value is Inventory.Page }
             return app.session.status.value as Status.Running
         }
         ui.onNodeWithText("Stopped").assertExists()
@@ -25,6 +29,7 @@ class NetworkTest {
         scenario.moveToState(Lifecycle.State.CREATED)
         ui.waitUntil(90_000) { app.session.status.value == Status.Idle }
         scenario.moveToState(Lifecycle.State.RESUMED)
+        ui.onNodeWithText("Swarm and transfers").assertDoesNotExist()
         ui.onNodeWithText("Stopped").assertExists()
         assertEquals(first, start())
         ui.onNodeWithText("Stop networking").performScrollTo().performClick()
