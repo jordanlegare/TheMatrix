@@ -24,7 +24,7 @@ The [SDK guide and API reference](docs/sdk.md) shows how to embed TheMatrix’s 
 
 On Linux x86_64, run `bash scripts/prerequisite-install.sh --check` to inspect your Android toolchain, then `bash scripts/prerequisite-install.sh` for [guided setup](docs/mobile-sdk-local.md#guided-setup).
 
-Build the [Android AAR or iOS Swift package](docs/mobile-sdk-local.md) locally. The Android app now [upgrades device identity storage](docs/mobile-sdk-local.md#android-identity-migration) on startup. Older builds cannot reopen upgraded profiles. Android integrators should use `unlockAndroidIdentity` before `resume()`. After `resume()`, call `network()` to get a handle for the running worker. A fresh profile has no trusted room peers. Matrix sign-in and room setup are outside the offline SDK.
+Build the [Android AAR or iOS Swift package](docs/mobile-sdk-local.md) locally. The Android app now [upgrades device identity storage](docs/mobile-sdk-local.md#android-identity-migration) on startup. Older builds cannot reopen upgraded profiles. Android integrators should use `unlockAndroidIdentity` before `resume()`. After `resume()`, call `network()` to get a handle for the running worker. A fresh profile has no trusted room peers. The Android foreground app also exposes Matrix sign-in, protected session restore, encrypted room selection, chat, invitations and authorization through the shared Rust core; offline start remains explicit. See the [local online workflow](docs/mobile-sdk-local.md#matrix-online-workflow).
 
 ## What's new in v1.1.2
 
