@@ -7,18 +7,21 @@ fail() { echo "$*" >&2; exit 1; }
 # The validator calls this script once per ABI. Only the top-level invocation
 # should start an emulator, run validation and install the resulting app.
 build_app() {
-    local avd=thematrix-m3 update=0 envfile serial devices state log deadline pid=''
+    local avd=thematrix-m3 update=0 build_only=0 envfile serial devices state log deadline pid=''
     while (($#)); do
         case "$1" in
             --update) update=1 ;;
+            --build-only) build_only=1 ;;
             --avd)
                 [[ ${2:-} =~ ^[A-Za-z0-9_.-]+$ ]] || fail 'Supply an AVD name after --avd.'
                 avd=$2
                 shift ;;
             -h|--help)
-                echo 'Usage: bash scripts/mobile/build-android.sh [--update] [--avd NAME]'
-                echo 'Build, test, export and launch a debug APK on a disposable x86_64 emulator.'
+                echo 'Usage: bash scripts/mobile/build-android.sh [--update] [--avd NAME] [--build-only]'
+                echo 'Build, export and launch a debug APK on a disposable x86_64 emulator.'
                 echo 'Use --update to fast-forward a clean main checkout before building.'
+                echo 'Use --build-only to export the APK without starting or contacting an emulator.'
+                echo 'For full SDK and app tests, run scripts/mobile/validate-android-app.sh separately.'
                 return ;;
             *) fail "Unknown argument: $1. See --help." ;;
         esac
@@ -29,14 +32,32 @@ build_app() {
         [[ $(git branch --show-current) == main && -z $(git status --porcelain) ]] ||
             fail 'Use --update only on a clean main branch.'
         git pull --ff-only origin main
+        if (( build_only )); then
+            exec bash scripts/mobile/build-android.sh --avd "$avd" --build-only
+        fi
         exec bash scripts/mobile/build-android.sh --avd "$avd"
     fi
     envfile="${XDG_CONFIG_HOME:-$HOME/.config}/thematrix/android-env.sh"
     if [[ -f $envfile ]]; then source "$envfile"; fi
-    bash scripts/prerequisite-install.sh --check
+    echo '[1/3] Checking Android build prerequisites'
+    bash scripts/prerequisite-install.sh --check-build ||
+        fail 'Android prerequisite check failed; no APK build was started.'
+    # The audit runs in a child process: its discovered exports do not persist.
+    export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
     : "${ANDROID_HOME:?Load your Android environment or rerun scripts/prerequisite-install.sh and save it.}"
-    export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
-    echo "Using disposable emulator $avd. Connected tests install and remove apps."
+    export ANDROID_SDK_ROOT="$ANDROID_HOME"
+    if [[ -n ${JAVA_HOME:-} ]]; then export PATH="$JAVA_HOME/bin:$PATH"; fi
+    if [[ -n ${GRADLE_HOME:-} ]]; then export PATH="$GRADLE_HOME/bin:$PATH"; fi
+    export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+    command -v gradle >/dev/null ||
+        fail 'Gradle is not on PATH. Source the saved Android environment or set GRADLE_HOME.'
+    echo '[2/3] Building Rust SDK and assembling the Android debug APK'
+    bash scripts/mobile/validate-android-app.sh --build-only --export-apk
+    if (( build_only )); then
+        echo 'APK build and export complete; emulator installation skipped.'
+        return
+    fi
+    echo "[3/3] Installing the exported APK on disposable emulator $avd"
     deadline=$((SECONDS + 300))
     while :; do
         devices=$(adb devices | awk 'NR > 1 && NF {print $1, $2}')
@@ -60,9 +81,9 @@ build_app() {
         (( SECONDS < deadline )) || fail "Timed out waiting for $avd to boot."
         sleep 2
     done
-    bash scripts/mobile/validate-android-app.sh --export-apk
     emulator_ready "$serial" "$avd" || fail 'APK exported. Emulator unavailable for install.'
-    adb -s "$serial" install -r "$HOME/Downloads/TheMatrix/APK/TheMatrix-debug.apk"
+    adb -s "$serial" install -r "$HOME/Downloads/TheMatrix/APK/TheMatrix-debug.apk" ||
+        fail 'APK exported successfully, but emulator installation failed.'
     adb -s "$serial" shell am start -W -n org.thematrix.app/.MainActivity
 }
 
