@@ -89,7 +89,7 @@ private fun Dashboard(session: Session) {
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         Text("TheMatrix", Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineLarge)
-        Text(if (matrix != null) "MATRIX · E2EE ROOM" else if (running) "OFFLINE P2P" else "MATRIX / P2P",
+        Text(if (running && matrix?.roomId != null) "MATRIX · E2EE ROOM" else if (matrix != null) "MATRIX · CONNECTED" else if (running) "OFFLINE P2P" else "MATRIX / P2P",
             color = matrixColors.primary, fontFamily = FontFamily.Monospace)
         Card(colors = CardDefaults.cardColors(containerColor = matrixColors.surfaceVariant)) {
             Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -195,9 +195,9 @@ private fun MatrixRoomPicker(session: Session, view: MatrixView, busy: Boolean) 
         Text("Create private encrypted room")
     }
     OutlinedTextField(roomId, { roomId = it }, Modifier.fillMaxWidth(),
-        label = { Text("Matrix room ID (!room:server)") }, singleLine = true)
+        label = { Text("Matrix room ID or alias (!room:server / #name:server)") }, singleLine = true)
     Button({ session.selectRoom(MatrixAction.JoinRoom(roomId.trim())) },
-        enabled = !busy && roomId.trim().startsWith("!")) { Text("Join encrypted room") }
+        enabled = !busy && (roomId.trim().startsWith("!") || roomId.trim().startsWith("#"))) { Text("Join encrypted room") }
     OutlinedButton({ session.matrixCommand(MatrixAction.Snapshot) }, enabled = !busy) { Text("Refresh rooms and invitations") }
     if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
     if (view.rooms.isEmpty()) Text("No known rooms yet. Refresh after Matrix synchronization.")
@@ -238,20 +238,41 @@ private fun MatrixChat(session: Session, view: MatrixView, busy: Boolean) {
 @Composable
 private fun MatrixMembers(session: Session, view: MatrixView, busy: Boolean) {
     var userId by remember(view.roomId) { mutableStateOf("") }
+    var search by remember(view.roomId) { mutableStateOf("") }
+    var sort by remember(view.roomId) { mutableStateOf("Name") }
+    var invite by remember(view.roomId) { mutableStateOf<String?>(null) }
     Text("Room members · ${view.membersTotal}", style = MaterialTheme.typography.titleLarge)
     OutlinedButton({ session.matrixCommand(MatrixAction.Snapshot) }, enabled = !busy) { Text("Refresh members") }
     if (!view.snapshotAvailable) Text("Membership snapshot not confirmed.")
-    view.members.take(40).forEach { member ->
-        Text("${member.displayName} · ${member.userId}")
+    OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth(), label = { Text("Search members") }, singleLine = true)
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        listOf("Name", "Presence", "Trust").forEach { choice ->
+            FilterChip(selected = sort == choice, onClick = { sort = choice }, label = { Text(choice) })
+        }
+    }
+    val filtered = view.members.filter { it.userId.contains(search, true) || it.displayName.contains(search, true) }
+    val sorted = when (sort) {
+        "Presence" -> filtered.sortedBy { it.presence }
+        "Trust" -> filtered.sortedByDescending { it.trusted }
+        else -> filtered.sortedBy { it.displayName.lowercase() }
+    }
+    sorted.take(40).forEach { member ->
+        TextButton({ userId = member.userId }) { Text("${member.displayName} · ${member.userId}") }
         Text("${member.membership} · ${member.presence} · ${if (member.trusted) "Locally authorized" else "Not locally authorized"}",
             color = matrixColors.secondary, style = MaterialTheme.typography.bodySmall)
     }
     if (view.membersTotal > 40uL) Text("Showing first 40 members. Core authorization uses the full membership, not this display.")
     OutlinedTextField(userId, { userId = it }, Modifier.fillMaxWidth(), label = { Text("Matrix user ID (@user:server)") }, singleLine = true)
-    Button({ session.matrixCommand(MatrixAction.Invite(userId.trim())) },
+    Button({ invite = userId.trim() },
         enabled = !busy && userId.trim().startsWith("@")) { Text("Authorize and invite") }
     OutlinedButton({ session.matrixCommand(MatrixAction.Authorize(userId.trim())) },
         enabled = !busy && userId.trim().startsWith("@")) { Text("Authorize sender locally") }
+    invite?.let { target ->
+        AlertDialog(onDismissRequest = { invite = null }, title = { Text("Invite to this encrypted room?") },
+            text = { Text(target) },
+            confirmButton = { Button({ invite = null; session.matrixCommand(MatrixAction.Invite(target)) }, enabled = !busy) { Text("Confirm invite") } },
+            dismissButton = { TextButton({ invite = null }) { Text("Cancel") } })
+    }
     Text("Pending invitations do not authorize P2P connections. Room membership and signed peer announcements are checked by Rust.")
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text("Auto-download", Modifier.weight(1f))
