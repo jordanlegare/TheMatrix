@@ -16,6 +16,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Check local mobile validation script syntax (no mobile build)
+        run: |
+          for script in scripts/mobile/*.sh; do bash -n "$script"; done
       - name: Build the shared engine and generate foreign interfaces
         run: |
           cargo build --locked -p thematrix-ffi --lib
