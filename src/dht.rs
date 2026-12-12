@@ -1100,7 +1100,11 @@ fn intentional_dial_rejection(error: &libp2p::swarm::DialError) -> bool {
 #[derive(NetworkBehaviour)]
 #[behaviour(to_swarm = "BehaviourEvent")]
 struct Behaviour {
+    // The derive invokes connection hooks in declaration order. Run both
+    // gates before any protocol records the connection or assigns requests.
+    // A later denial produces no ConnectionClosed event for those handlers.
     route_policy: RelayRoutePolicy,
+    peer_admission: Toggle<libp2p::allow_block_list::Behaviour<libp2p::allow_block_list::AllowedPeers>>,
     // Derived behaviours are polled in declaration order. Dispatch the bounded
     // file window before discovery traffic can consume another poll.
     file_transfer: request_response::Behaviour<FileTransferCodec>,
@@ -1115,7 +1119,6 @@ struct Behaviour {
     identify: identify::Behaviour,
     relay_client: relay::client::Behaviour,
     relay_server: relay::Behaviour,
-    peer_admission: Toggle<libp2p::allow_block_list::Behaviour<libp2p::allow_block_list::AllowedPeers>>,
 }
 
 #[derive(Debug)]
@@ -1376,6 +1379,8 @@ pub struct StressPeerDialAddressState {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StressRelayReservationState {
     pub address_known: bool,
+    pub dial_pending: bool,
+    pub retry_in_secs: u64,
     pub request_pending: bool,
     pub accepted: bool,
     pub accepted_age_ms: Option<u128>,
@@ -1668,6 +1673,41 @@ fn relay_can_accept_reservation(
 struct RelayReservationRetry {
     consecutive_failures: u8,
     retry_at: u64,
+}
+
+// The relay transport opens its own DisconnectedAndNotDialing dial if
+// it has no direct connection. Racing a signed-room dial closes that
+// listener before a reservation was ever requested from the relay.
+fn relay_dial_ready(policy: &RelayRoutePolicy, peer: &libp2p::PeerId, connected: bool) -> bool {
+    connected || !policy.pending_for(peer)
+}
+
+fn request_relay_listener(
+    swarm: &mut libp2p::Swarm<Behaviour>,
+    peer: libp2p::PeerId,
+    address: &Multiaddr,
+    loads: &HashMap<libp2p::PeerId, discovery::RelayLoad>,
+    backoff: &HashMap<libp2p::PeerId, RelayReservationRetry>,
+    reservations: &mut HashSet<libp2p::PeerId>,
+    listeners: &mut HashMap<libp2p::core::transport::ListenerId, libp2p::PeerId>,
+) {
+    let now = unix_time();
+    if reservations.contains(&peer)
+        || reservations.len() >= relay_client_reservation_limit()
+        || !relay_can_accept_reservation(&peer, loads, now)
+        || !relay_reservation_retry_allowed(&peer, backoff, now)
+        || !relay_dial_ready(&swarm.behaviour().route_policy, &peer, swarm.is_connected(&peer))
+    {
+        return;
+    }
+    match swarm.listen_on(address.clone().with(Protocol::P2pCircuit)) {
+        Ok(listener) => {
+            reservations.insert(peer);
+            listeners.insert(listener, peer);
+            info!(%peer, "requesting an upstream Circuit Relay v2 reservation");
+        }
+        Err(error) => warn!(%peer, %error, "could not request a relay reservation"),
+    }
 }
 
 fn relay_reservation_retry_allowed(
@@ -4115,20 +4155,7 @@ impl BootstrapRouting<'_> {
                     peer_id,
                 );
             }
-            if !self.relay_reservations.contains(&peer_id)
-                && self.relay_reservations.len() < relay_client_reservation_limit()
-                && relay_can_accept_reservation(&peer_id, self.relay_load_by_peer, unix_time())
-                && relay_reservation_retry_allowed(&peer_id, self.relay_reservation_backoff, unix_time())
-            {
-                match self.swarm.listen_on(relay_address.with(Protocol::P2pCircuit)) {
-                    Ok(listener_id) => {
-                        self.relay_reservations.insert(peer_id);
-                        self.relay_reservation_listeners.insert(listener_id, peer_id);
-                        info!(%peer_id, "requesting a Circuit Relay v2 reservation");
-                    }
-                    Err(error) => warn!(%error, %peer_id, "could not request a relay reservation"),
-                }
-            }
+
         }
 
         let is_room_peer = self.peer_directory.is_room_trusted(&peer_id.to_string());
@@ -4160,7 +4187,20 @@ impl BootstrapRouting<'_> {
                 }
             }
         }
+        if !is_relayed && relay_server_candidate {
+            self.reserve_after_dial(peer_id);
+        }
         Ok(true)
+    }
+
+    fn reserve_after_dial(&mut self, peer: libp2p::PeerId) {
+        if let Some(address) = self.relay_addresses.get(&peer) {
+            request_relay_listener(
+                self.swarm, peer, address, self.relay_load_by_peer,
+                self.relay_reservation_backoff, self.relay_reservations,
+                self.relay_reservation_listeners,
+            );
+        }
     }
 
     fn replace_room_announcement(
@@ -4290,20 +4330,7 @@ impl BootstrapRouting<'_> {
                     peer_id,
                 );
             }
-            if !self.relay_reservations.contains(&peer_id)
-                && self.relay_reservations.len() < relay_client_reservation_limit()
-                && relay_can_accept_reservation(&peer_id, self.relay_load_by_peer, unix_time())
-                && relay_reservation_retry_allowed(&peer_id, self.relay_reservation_backoff, unix_time())
-            {
-                match self.swarm.listen_on(relay_address.with(Protocol::P2pCircuit)) {
-                    Ok(listener_id) => {
-                        self.relay_reservations.insert(peer_id);
-                        self.relay_reservation_listeners.insert(listener_id, peer_id);
-                        info!(%peer_id, "requesting a Circuit Relay v2 reservation");
-                    }
-                    Err(error) => warn!(%error, %peer_id, "could not request a relay reservation"),
-                }
-            }
+
         } else {
             self.relay_addresses.remove(&peer_id);
             self.relay_load_by_peer.remove(&peer_id);
@@ -4372,6 +4399,7 @@ impl BootstrapRouting<'_> {
                 }
             }
         }
+        self.reserve_after_dial(peer_id);
         Ok(Some(peer_id))
     }
 
@@ -4510,6 +4538,89 @@ fn relay_server_config(
         circuit_gate.load(Ordering::Acquire)
     }));
     config
+}
+
+fn worker_behaviour(
+    key: &Keypair,
+    relay_client: relay::client::Behaviour,
+    relay_config: relay::Config,
+    initial_allowed_peers: &[libp2p::PeerId],
+    initial_direct_control_peers: HashSet<libp2p::PeerId>,
+) -> Behaviour {
+    let peer_id = key.public().to_peer_id();
+    Behaviour {
+        route_policy: RelayRoutePolicy { direct_control_peers: initial_direct_control_peers, ..Default::default() },
+        kademlia: kademlia_behaviour(peer_id),
+        ping: ping::Behaviour::new(ping::Config::new().with_interval(P2P_PING_INTERVAL).with_timeout(P2P_PING_TIMEOUT)),
+        recipient_progress: request_response::json::Behaviour::<RecipientProgressRequest, RecipientProgressResponse>::new(
+            [(
+                StreamProtocol::new(RECIPIENT_PROGRESS_PROTOCOL),
+                request_response::ProtocolSupport::Full,
+            )],
+            request_response::Config::default(),
+        ),
+        seed_inventory: request_response::Behaviour::with_codec(
+            InventoryCodec::default(),
+            [(
+                StreamProtocol::new(SEED_INVENTORY_PROTOCOL),
+                request_response::ProtocolSupport::Full,
+            )],
+            request_response::Config::default()
+                .with_request_timeout(SEED_INVENTORY_REQUEST_TIMEOUT)
+                .with_max_concurrent_streams(SEED_INVENTORY_MAX_CONCURRENT_STREAMS),
+        ),
+        inventory_push: request_response::json::Behaviour::new(
+            [(StreamProtocol::new(INVENTORY_PUSH_PROTOCOL), request_response::ProtocolSupport::Full)],
+            request_response::Config::default().with_request_timeout(INVENTORY_PUSH_DEADLINE)
+                .with_max_concurrent_streams(INVENTORY_PUSH_MAX_SESSIONS),
+        ),
+        relay_directory: request_response::Behaviour::with_codec(
+            HttpCodec,
+            [(
+                StreamProtocol::new(relay_directory::PROTOCOL),
+                request_response::ProtocolSupport::Full,
+            )],
+            request_response::Config::default()
+                .with_request_timeout(Duration::from_secs(20))
+                .with_max_concurrent_streams(8),
+        ),
+        file_transfer: request_response::Behaviour::with_codec(
+            FileTransferCodec::default(),
+            [
+                (
+                    StreamProtocol::new(FILE_TRANSFER_PROTOCOL_V4),
+                    request_response::ProtocolSupport::Full,
+                ),
+                (
+                    StreamProtocol::new(FILE_TRANSFER_PROTOCOL_V3),
+                    request_response::ProtocolSupport::Full,
+                ),
+                (
+                    StreamProtocol::new(FILE_TRANSFER_PROTOCOL_V2),
+                    request_response::ProtocolSupport::Full,
+                ),
+            ],
+            request_response::Config::default()
+                // The worker enforces inactivity. Keep a separate absolute limit
+                // for streams that only trickle bytes indefinitely.
+                .with_request_timeout(Duration::from_secs(5 * 60)),
+        ),
+        autonat: autonat::Behaviour::new(peer_id, autonat::Config::default()),
+        dcutr: dcutr::Behaviour::new(peer_id),
+        identify: identify::Behaviour::new(
+            identify::Config::new(IDENTIFY_PROTOCOL.to_owned(), key.public())
+                .with_agent_version(format!("TheMatrix/{}", env!("CARGO_PKG_VERSION"))),
+        ),
+        relay_client,
+        relay_server: relay::Behaviour::new(peer_id, relay_config),
+        peer_admission: {
+            let mut admission = libp2p::allow_block_list::Behaviour::<libp2p::allow_block_list::AllowedPeers>::default();
+            for peer in initial_allowed_peers {
+                admission.allow_peer(*peer);
+            }
+            Toggle::from(Some(admission))
+        },
+    }
 }
 
 // The worker owns several independent channels and state domains; keeping
@@ -4685,7 +4796,6 @@ async fn run_node(
         .with_quic()
         .with_relay_client(noise::Config::new, yamux::Config::default)?
         .with_behaviour(|key, relay_client| {
-            let peer_id = key.public().to_peer_id();
             // Pre-arm the bounded relay server when offline mode is enabled.
             // This allows a live Matrix -> offline transition without rebuilding
             // the Swarm or dropping its established peer and relay connections.
@@ -4696,79 +4806,7 @@ async fn run_node(
                 relay_server_enabled_state.clone(),
             );
 
-            Behaviour {
-                route_policy: RelayRoutePolicy { direct_control_peers: initial_direct_control_peers.clone(), ..Default::default() },
-                kademlia: kademlia_behaviour(peer_id),
-                ping: ping::Behaviour::new(ping::Config::new().with_interval(P2P_PING_INTERVAL).with_timeout(P2P_PING_TIMEOUT)),
-                recipient_progress: request_response::json::Behaviour::<RecipientProgressRequest, RecipientProgressResponse>::new(
-                    [(
-                        StreamProtocol::new(RECIPIENT_PROGRESS_PROTOCOL),
-                        request_response::ProtocolSupport::Full,
-                    )],
-                    request_response::Config::default(),
-                ),
-                seed_inventory: request_response::Behaviour::with_codec(
-                    InventoryCodec::default(),
-                    [(
-                        StreamProtocol::new(SEED_INVENTORY_PROTOCOL),
-                        request_response::ProtocolSupport::Full,
-                    )],
-                    request_response::Config::default()
-                        .with_request_timeout(SEED_INVENTORY_REQUEST_TIMEOUT)
-                        .with_max_concurrent_streams(SEED_INVENTORY_MAX_CONCURRENT_STREAMS),
-                ),
-                inventory_push: request_response::json::Behaviour::new(
-                    [(StreamProtocol::new(INVENTORY_PUSH_PROTOCOL), request_response::ProtocolSupport::Full)],
-                    request_response::Config::default().with_request_timeout(INVENTORY_PUSH_DEADLINE)
-                        .with_max_concurrent_streams(INVENTORY_PUSH_MAX_SESSIONS),
-                ),
-                relay_directory: request_response::Behaviour::with_codec(
-                    HttpCodec,
-                    [(
-                        StreamProtocol::new(relay_directory::PROTOCOL),
-                        request_response::ProtocolSupport::Full,
-                    )],
-                    request_response::Config::default()
-                        .with_request_timeout(Duration::from_secs(20))
-                        .with_max_concurrent_streams(8),
-                ),
-                file_transfer: request_response::Behaviour::with_codec(
-                    FileTransferCodec::default(),
-                    [
-                        (
-                            StreamProtocol::new(FILE_TRANSFER_PROTOCOL_V4),
-                            request_response::ProtocolSupport::Full,
-                        ),
-                        (
-                            StreamProtocol::new(FILE_TRANSFER_PROTOCOL_V3),
-                            request_response::ProtocolSupport::Full,
-                        ),
-                        (
-                            StreamProtocol::new(FILE_TRANSFER_PROTOCOL_V2),
-                            request_response::ProtocolSupport::Full,
-                        ),
-                    ],
-                    request_response::Config::default()
-                        // The worker enforces inactivity. Keep a separate absolute limit
-                        // for streams that only trickle bytes indefinitely.
-                        .with_request_timeout(Duration::from_secs(5 * 60)),
-                ),
-                autonat: autonat::Behaviour::new(peer_id, autonat::Config::default()),
-                dcutr: dcutr::Behaviour::new(peer_id),
-                identify: identify::Behaviour::new(
-                    identify::Config::new(IDENTIFY_PROTOCOL.to_owned(), key.public())
-                        .with_agent_version(format!("TheMatrix/{}", env!("CARGO_PKG_VERSION"))),
-                ),
-                relay_client,
-                relay_server: relay::Behaviour::new(peer_id, relay_config),
-                peer_admission: {
-                    let mut admission = libp2p::allow_block_list::Behaviour::<libp2p::allow_block_list::AllowedPeers>::default();
-                    for peer in &initial_allowed_peers {
-                        admission.allow_peer(*peer);
-                    }
-                    Toggle::from(Some(admission))
-                },
-            }
+            worker_behaviour(key, relay_client, relay_config, &initial_allowed_peers, initial_direct_control_peers)
         })?
         .with_swarm_config(|config| {
             config
@@ -5455,6 +5493,7 @@ async fn run_node(
                     .iter()
                     .filter(|(peer_id, _)| {
                         !relay_reservations.contains(*peer_id)
+                            && relay_dial_ready(&swarm.behaviour().route_policy, peer_id, swarm.is_connected(peer_id))
                             && relay_can_accept_reservation(
                                 peer_id, &relay_load_by_peer, unix_time(),
                             )
@@ -5473,16 +5512,11 @@ async fn run_node(
                 ));
                 retry_peers.truncate(relay_slots);
                 for (peer_id, relay_address) in retry_peers {
-                    match swarm.listen_on(relay_address.with(Protocol::P2pCircuit)) {
-                        Ok(listener_id) => {
-                            relay_reservations.insert(peer_id);
-                            relay_reservation_listeners.insert(listener_id, peer_id);
-                            info!(%peer_id, "requesting an upstream Circuit Relay v2 reservation");
-                        }
-                        Err(error) => {
-                            tracing::debug!(%peer_id, %error, "relay reservation retry could not be started");
-                        }
-                    }
+                    request_relay_listener(
+                        &mut swarm, peer_id, &relay_address, &relay_load_by_peer,
+                        &relay_reservation_backoff, &mut relay_reservations,
+                        &mut relay_reservation_listeners,
+                    );
                 }
             }
             _ = kademlia_refresh_timer.tick() => {
@@ -7296,6 +7330,9 @@ async fn run_node(
                     Command::StressRelayReservationState { relay_peer_id, completed } => {
                         let _ = completed.send(StressRelayReservationState {
                             address_known: relay_addresses.contains_key(&relay_peer_id),
+                            dial_pending: swarm.behaviour().route_policy.pending_for(&relay_peer_id),
+                            retry_in_secs: relay_reservation_backoff.get(&relay_peer_id)
+                                .map_or(0, |b| b.retry_at.saturating_sub(unix_time())),
                             request_pending: relay_reservations.contains(&relay_peer_id),
                             accepted: accepted_relay_reservations.contains(&relay_peer_id),
                             accepted_age_ms: accepted_relay_reservation_at.get(&relay_peer_id)
@@ -9372,6 +9409,17 @@ async fn run_node(
                             let _ = swarm.disconnect_peer_id(peer_id);
                             continue;
                         }
+                        // The direct handler now exists and the active overlay
+                        // has authorized this peer. Resume any deferred reservation.
+                        if !endpoint.is_relayed()
+                            && let Some(address) = relay_addresses.get(&peer_id)
+                        {
+                            request_relay_listener(
+                                &mut swarm, peer_id, address, &relay_load_by_peer,
+                                &relay_reservation_backoff, &mut relay_reservations,
+                                &mut relay_reservation_listeners,
+                            );
+                        }
                         let policy = &mut swarm.behaviour_mut().route_policy;
                         policy.required.remove(&peer_id);
                         policy.last_priority_attempt.remove(&peer_id);
@@ -9924,20 +9972,11 @@ async fn run_node(
                                                 peer_id,
                                             );
                                         }
-                                        if !relay_reservations.contains(&peer_id)
-                                            && relay_reservations.len() < relay_client_reservation_limit()
-                                            && relay_can_accept_reservation(&peer_id, &relay_load_by_peer, unix_time())
-                                            && relay_reservation_retry_allowed(&peer_id, &relay_reservation_backoff, unix_time())
-                                        {
-                                            match swarm.listen_on(relay_address.with(Protocol::P2pCircuit)) {
-                                                Ok(listener_id) => {
-                                                    relay_reservations.insert(peer_id);
-                                                    relay_reservation_listeners.insert(listener_id, peer_id);
-                                                    info!(%peer_id, "Identify confirmed Circuit Relay v2 HOP support; requesting an upstream reservation");
-                                                }
-                                                Err(error) => warn!(%error, %peer_id, "could not request the identified upstream relay reservation"),
-                                            }
-                                        }
+                                        request_relay_listener(
+                                            &mut swarm, peer_id, &relay_address, &relay_load_by_peer,
+                                            &relay_reservation_backoff, &mut relay_reservations,
+                                            &mut relay_reservation_listeners,
+                                        );
                                     }
                                 } else if relay_addresses.remove(&peer_id).is_some() {
                                     relay_load_by_peer.remove(&peer_id);
@@ -14652,6 +14691,22 @@ mod tests {
     }
 
     #[test]
+    fn upstream_reservation_waits_for_the_existing_room_dial() {
+        let mut policy = RelayRoutePolicy::default();
+        let relay = libp2p::PeerId::random();
+        let other = libp2p::PeerId::random();
+        let connection = ConnectionId::new_unchecked(7);
+        assert!(relay_dial_ready(&policy, &relay, false));
+        policy.pending.insert(connection, relay);
+        assert!(!relay_dial_ready(&policy, &relay, false));
+        assert!(relay_dial_ready(&policy, &other, false));
+        // An inbound connection can win before the outbound dial finishes.
+        assert!(relay_dial_ready(&policy, &relay, true));
+        policy.pending.remove(&connection);
+        assert!(relay_dial_ready(&policy, &relay, false));
+    }
+
+    #[test]
     fn rejected_relay_reservations_use_exponential_peer_specific_backoff() {
         let relay_a = libp2p::PeerId::random();
         let relay_b = libp2p::PeerId::random();
@@ -16254,6 +16309,29 @@ mod tests {
             if batch < 15 { assert_eq!(assigned, verified); }
             else { assert!(assigned == verified || assigned == other); }
         }
+    }
+
+    #[tokio::test]
+    async fn denied_connections_never_enter_request_response_pools() {
+        let key = Keypair::generate_ed25519();
+        let (_transport, relay_client) = relay::client::new(key.public().to_peer_id());
+        let mut behaviour = worker_behaviour(
+            &key, relay_client, relay::Config::default(), &[], HashSet::new(),
+        );
+        let peer = libp2p::PeerId::random();
+        let addr = "/ip4/127.0.0.1/tcp/4001".parse().unwrap();
+        assert!(behaviour.handle_established_inbound_connection(
+            ConnectionId::new_unchecked(1), peer, &addr, &addr,
+        ).is_err());
+        assert!(behaviour.handle_established_outbound_connection(
+            ConnectionId::new_unchecked(2), peer, &addr,
+            libp2p::core::Endpoint::Dialer, libp2p::core::transport::PortUse::New,
+        ).is_err());
+        assert!(!behaviour.file_transfer.is_connected(&peer));
+        assert!(!behaviour.seed_inventory.is_connected(&peer));
+        assert!(!behaviour.inventory_push.is_connected(&peer));
+        assert!(!behaviour.recipient_progress.is_connected(&peer));
+        assert!(!behaviour.relay_directory.is_connected(&peer));
     }
 
     // Exercise the actual protobuf decoder over TCP. A local provider for

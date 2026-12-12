@@ -501,3 +501,9 @@ cargo test --locked --no-default-features -p thematrix-ffi --features stress-cor
 ```
 
 For full validation run `bash scripts/stress-core.sh` on a dedicated host. Check all eight consumers for the original provider during action 2 and the unique digest during action 3 on TCP and QUIC.
+
+### Focused tests failing before discovery
+
+Both the forced circuit and repeated Kademlia tests first require an upstream relay reservation. A timeout before the first inventory operation can occur during this shared setup. Look for the client index and each adjacent relay's connection, address, pending dial, reservation and retry state. A pending listener does not prove acceptance.
+
+The worker lets a pending signed-room dial establish the control connection before asking the relay transport for a listener. This avoids a competing dial that libp2p can reject locally. Genuine reservation failures retain per-relay backoff. The acceptance deadline remains 60 seconds.

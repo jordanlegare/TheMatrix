@@ -739,7 +739,7 @@ async fn wait_for_relay_reservations(
             .then_some(index)
     }).context("relay-server roles exist but no ordinary client is adjacent to a relay server")?;
 
-    timeout(Duration::from_secs(60), async {
+    let result = timeout(Duration::from_secs(60), async {
         loop {
             let client_reservations = nodes[relay_client_index]
                 .handle.stress_resource_counts().private_worker_state.accepted_client_relay_reservations;
@@ -756,12 +756,28 @@ async fn wait_for_relay_reservations(
             }
             sleep(Duration::from_millis(250)).await;
         }
-    }).await.context("ordinary client did not obtain an upstream Circuit Relay v2 reservation from a configured relay server")?
-        .map(|(client_reservations, server_reservations)| {
-            format!(
-                "client node {relay_client_index} has {client_reservations} accepted upstream reservation(s); relay servers report {server_reservations} accepted reservation(s)"
-            )
-        })
+    }).await;
+    match result {
+        Ok(result) => {
+            let (client, servers) = result?;
+            Ok(format!("client node {relay_client_index} has {client} accepted upstream reservation(s); relay servers report {servers} accepted reservation(s)"))
+        }
+        Err(error) => {
+            let client = &nodes[relay_client_index];
+            let mut diagnostics = Vec::new();
+            for &index in &graph[relay_client_index] {
+                if !nodes[index].relay_server { continue; }
+                let id = nodes[index].handle.local_peer_id();
+                let state = timeout(Duration::from_secs(2),
+                    client.handle.stress_relay_reservation_state(id.to_owned())).await;
+                diagnostics.push(format!("relay={index} connected={} state={state:?}",
+                    client.handle.connected_peer_ids().contains(id)));
+            }
+            Err(error).with_context(|| format!(
+                "client {relay_client_index} did not obtain an upstream Circuit Relay v2 reservation: {diagnostics:?}"
+            ))
+        }
+    }
 }
 
 
@@ -2835,6 +2851,21 @@ pub async fn run() -> Result<()> {
 mod focused {
     use super::*;
 
+    // A successful scenario must also have a clean worker shutdown. Attempt
+    // all peers even after a failure so the next transport starts cleanly.
+    async fn stop_all(nodes: &mut [StressNode]) -> Result<()> {
+        let mut failures = Vec::new();
+        for node in nodes {
+            if let Err(error) = node.stop().await {
+                failures.push(format!("peer {}: {error:#}", node.index));
+            }
+        }
+        if !failures.is_empty() {
+            bail!("stress worker shutdown failed: {}", failures.join(", "));
+        }
+        Ok(())
+    }
+
     pub(super) async fn occupied_port_reports_worker_bind_failure_before_room_setup() -> Result<()> {
         let root = std::env::temp_dir().join(format!("thematrix-bind-{}", uuid::Uuid::new_v4()));
         let (port, occupied) = dht::reserve_stress_listener_port()?;
@@ -2939,9 +2970,9 @@ mod focused {
             }
             Ok(())
         }.await;
-        for node in &mut nodes { let _ = node.stop().await; }
+        let shutdown = stop_all(&mut nodes).await;
         let _ = tokio::fs::remove_dir_all(&root).await;
-        result
+        result.and(shutdown)
     }
 
     pub(super) async fn forced_relay_recovery_with_inventory_tcp_and_quic(harness: Harness) -> Result<()> {
@@ -2970,9 +3001,9 @@ mod focused {
                 run_forced_relay_circuit(&mut nodes, &graph, &settings).await?;
                 Ok(())
             }.await;
-            for node in &mut nodes { let _ = node.stop().await; }
+            let shutdown = stop_all(&mut nodes).await;
             let _ = tokio::fs::remove_dir_all(&root).await;
-            result.with_context(|| format!("forced relay recovery over {transport}"))?;
+            result.and(shutdown).with_context(|| format!("forced relay recovery over {transport}"))?;
         }
         Ok(())
     }
@@ -3043,9 +3074,9 @@ mod focused {
             run_repeated_transfer_cycle(&mut nodes, &settings, &source, 2).await?;
             Ok(())
         }.await;
-        for node in &mut nodes { let _ = node.stop().await; }
+        let shutdown = stop_all(&mut nodes).await;
         let _ = tokio::fs::remove_dir_all(&root).await;
-        result
+        result.and(shutdown)
     }
 
     pub(super) fn simulated_rooms_cover_partial_final_room_and_cross_room_edges() -> Result<()> {
