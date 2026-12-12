@@ -54,4 +54,6 @@ The path regressions run in the binary unit suite. To isolate them, run `cargo t
 
 [PR #148](https://github.com/jordanlegare/TheMatrix/pull/148) implementation commit `a08c772` passed [Ubuntu Rust CI](https://github.com/jordanlegare/TheMatrix/actions/runs/48871479144), including the binary unit suite, focused stress tests, Docker process/NAT integration and Clippy.
 
-**Next action:** review the baseline and proposed decisions. M0 remains open until design review. M1 engine extraction and M2–M8 remain unverified.
+## Maintainer roadmap decision
+
+M0–M4 are administratively completed per the maintainer's explicit direction; M5 (Native Android) is the next roadmap milestone. This status does not certify unverified implementation or acceptance evidence. The stacked migration PRs [#149](https://github.com/jordanlegare/TheMatrix/pull/149) through [#153](https://github.com/jordanlegare/TheMatrix/pull/153) were merged into intermediate feature branches, not collectively into main. Integrate the implementation stack before relying on its APIs. The M1 online orchestration and M2 platform/lifecycle gaps, local Android/iOS native validation (M3), and physical-device transfer/handoff and resource verification (M4) remain outstanding wherever evidence is absent. Preserve all production safety and release gates. Mobile SDK compilation and native tests remain developer-local, not GitHub Actions. No new test result is asserted by this documentation change.
