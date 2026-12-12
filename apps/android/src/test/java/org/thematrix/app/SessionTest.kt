@@ -6,6 +6,8 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.thematrix.engine.LocalPhase
+import org.thematrix.engine.MatrixAction
+import org.thematrix.engine.MatrixView
 
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class SessionTest {
@@ -23,7 +25,72 @@ class SessionTest {
         assertEquals(1, worker.stops)
     }
 
+    @Test
+    fun onlineRequiresExplicitRoomAndNeverStartsOffline() = runTest {
+        val worker = ControlledWorker()
+        worker.closed.complete(Unit)
+        val session = Session(this, worker)
+        session.startOnline(false, MatrixAction.Connect("https://matrix.example.org", "alice", "test", false))
+        testScheduler.advanceUntilIdle()
+        assertEquals(Status.RoomPicker, session.status.value)
+        assertEquals(0, worker.starts)
+        assertEquals(emptyList<MatrixAction>(), worker.selected)
+        session.selectRoom(MatrixAction.CreateRoom)
+        session.selectRoom(MatrixAction.JoinRoom("!other:example.org"))
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf(MatrixAction.CreateRoom), worker.selected)
+        assertEquals(Status.Running("12345678", false), session.status.value)
+        assertEquals("!room:example.org", session.matrixView.value?.roomId)
+        session.stop()
+        testScheduler.advanceUntilIdle()
+        assertEquals(Status.Idle, session.status.value)
+        assertEquals(null, session.matrixView.value)
+    }
+
+    @Test
+    fun stopInRoomPickerDoesNotStartNetwork() = runTest {
+        val worker = ControlledWorker()
+        worker.closed.complete(Unit)
+        val session = Session(this, worker)
+        session.startOnline(false, MatrixAction.Connect("https://matrix.example.org", "", "", true))
+        testScheduler.advanceUntilIdle()
+        session.stop()
+        testScheduler.advanceUntilIdle()
+        assertEquals(Status.Idle, session.status.value)
+        assertEquals(0, worker.starts)
+        assertEquals(emptyList<MatrixAction>(), worker.selected)
+    }
+
+    @Test
+    fun failedMatrixAuthenticationNeverStartsOffline() = runTest {
+        val worker = ControlledWorker()
+        worker.rejectLogin = true
+        worker.closed.complete(Unit)
+        val session = Session(this, worker)
+        session.startOnline(false, MatrixAction.Connect("https://matrix.example.org", "alice", "test", false))
+        testScheduler.advanceUntilIdle()
+        assertEquals(Status.Failed, session.status.value)
+        assertEquals(0, worker.starts)
+        assertEquals(1, worker.stops)
+        assertEquals(null, session.matrixView.value)
+    }
+
     private class ControlledWorker : Worker {
+        val selected = mutableListOf<MatrixAction>()
+        var rejectLogin = false
+        private val connected = MatrixView("@alice:example.org", null, emptyList(), 0uL,
+            emptyList(), 0uL, emptyList(), false, false, "")
+
+        override suspend fun connectMatrix(relayOnly: Boolean, login: MatrixAction.Connect): MatrixView {
+            check(!rejectLogin)
+            return connected
+        }
+
+        override suspend fun selectMatrixRoom(action: MatrixAction): Pair<Status.Running, MatrixView> {
+            selected += action
+            return Status.Running("12345678", false) to connected.copy(roomId = "!room:example.org", snapshotAvailable = true)
+        }
+
         val requests = mutableListOf<Inspection>()
         var response: suspend () -> Inventory = { Inventory.Unavailable }
         override suspend fun inspect(request: Inspection): Inventory {
