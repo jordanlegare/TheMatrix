@@ -16,8 +16,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import org.thematrix.engine.MatrixAction
 import org.thematrix.engine.MatrixView
@@ -92,7 +92,7 @@ private fun Dashboard(session: Session) {
         scroll.scrollTo(0)
     }
     Column(
-        Modifier.safeDrawingPadding().verticalScroll(scroll).padding(20.dp),
+        Modifier.safeDrawingPadding().imePadding().verticalScroll(scroll).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         Text("TheMatrix", Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineLarge)
@@ -187,21 +187,24 @@ private fun MatrixLogin(session: Session, relayOnly: Boolean) {
     var username by remember { mutableStateOf("") }
     // Never save the password in Bundle, preferences, or diagnostics.
     var password by remember { mutableStateOf("") }
-    OutlinedTextField(homeserver, { homeserver = it }, Modifier.fillMaxWidth(),
-        label = { Text("Homeserver HTTPS URL") }, singleLine = true,
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
-    OutlinedTextField(username, { username = it }, Modifier.fillMaxWidth(),
-        label = { Text("Matrix username") }, singleLine = true)
-    OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth(),
-        label = { Text("Password") }, singleLine = true,
-        visualTransformation = PasswordVisualTransformation(),
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
-    Button(onClick = {
+    val usernameFocus = remember { FocusRequester() }
+    val passwordFocus = remember { FocusRequester() }
+    val canConnect = homeserver.trim().startsWith("https://") && username.isNotBlank() && password.isNotEmpty()
+    fun connect() {
+        if (!canConnect) return
         val login = MatrixAction.Connect(homeserver.trim(), username.trim(), password, false)
         password = ""
         session.startOnline(relayOnly, login)
-    }, enabled = homeserver.startsWith("https://") && username.isNotBlank() && password.isNotEmpty(),
-        modifier = Modifier.fillMaxWidth()) { Text("Connect to Matrix") }
+    }
+    MatrixInput("Homeserver HTTPS URL", homeserver, { homeserver = it },
+        type = KeyboardType.Uri, action = ImeAction.Next, next = usernameFocus)
+    MatrixInput("Matrix username", username, { username = it },
+        type = KeyboardType.Email, action = ImeAction.Next, requester = usernameFocus, next = passwordFocus)
+    MatrixInput("Password", password, { password = it },
+        type = KeyboardType.Password, action = ImeAction.Go, requester = passwordFocus, submit = ::connect)
+    Button(onClick = ::connect, enabled = canConnect, modifier = Modifier.fillMaxWidth()) {
+        Text("Connect to Matrix")
+    }
     OutlinedButton(onClick = {
         password = ""
         session.startOnline(relayOnly, MatrixAction.Connect(homeserver.trim(), "", "", true))
@@ -219,10 +222,13 @@ private fun MatrixRoomPicker(session: Session, view: MatrixView, busy: Boolean) 
     Button({ session.selectRoom(MatrixAction.CreateRoom) }, Modifier.fillMaxWidth(), enabled = !busy) {
         Text("Create private encrypted room")
     }
-    OutlinedTextField(roomId, { roomId = it }, Modifier.fillMaxWidth(),
-        label = { Text("Matrix room ID or alias (!room:server / #name:server)") }, singleLine = true)
-    Button({ session.selectRoom(MatrixAction.JoinRoom(roomId.trim())) },
-        enabled = !busy && (roomId.trim().startsWith("!") || roomId.trim().startsWith("#"))) { Text("Join encrypted room") }
+    val canJoin = !busy && (roomId.trim().startsWith("!") || roomId.trim().startsWith("#"))
+    fun join() {
+        if (canJoin) session.selectRoom(MatrixAction.JoinRoom(roomId.trim()))
+    }
+    MatrixInput("Matrix room ID or alias (!room:server / #name:server)", roomId, { roomId = it },
+        action = ImeAction.Go, submit = ::join)
+    Button(::join, enabled = canJoin) { Text("Join encrypted room") }
     OutlinedButton({ session.matrixCommand(MatrixAction.Snapshot) }, enabled = !busy) { Text("Refresh rooms and invitations") }
     if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
     if (view.rooms.isEmpty()) Text("No known rooms yet. Refresh after Matrix synchronization.")
@@ -254,11 +260,15 @@ private fun MatrixChat(session: Session, view: MatrixView, busy: Boolean) {
             }
         }
     }
-    OutlinedTextField(draft, { draft = it }, Modifier.fillMaxWidth(), label = { Text("Encrypted message") }, maxLines = 5)
-    Button(onClick = {
+    val canSend = !busy && draft.isNotBlank() && draft.toByteArray(Charsets.UTF_8).size <= 16 * 1024
+    fun send() {
+        if (!canSend) return
         val submitted = draft
         session.matrixCommand(MatrixAction.Send(submitted)) { if (draft == submitted) draft = "" }
-    }, enabled = !busy && draft.isNotBlank() && draft.toByteArray(Charsets.UTF_8).size <= 16 * 1024) {
+    }
+    MatrixInput("Encrypted message", draft, { draft = it },
+        action = ImeAction.Send, lines = 5, submit = ::send)
+    Button(onClick = ::send, enabled = canSend) {
         Text("Send encrypted message")
     }
 }
@@ -274,7 +284,7 @@ private fun MatrixMembers(session: Session, view: MatrixView, busy: Boolean) {
     Text("Room members · ${view.membersTotal}", style = MaterialTheme.typography.titleLarge)
     OutlinedButton({ session.matrixCommand(MatrixAction.Snapshot) }, enabled = !busy) { Text("Refresh members") }
     if (!view.snapshotAvailable) Text("Membership snapshot not confirmed.")
-    OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth(), label = { Text("Search members") }, singleLine = true)
+    MatrixInput("Search members", search, { search = it }, action = ImeAction.Search)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         listOf("Name", "Presence", "Trust", "Status").forEach { choice ->
             FilterChip(selected = sort == choice, onClick = { sort = choice }, label = { Text(choice) })
@@ -295,7 +305,7 @@ private fun MatrixMembers(session: Session, view: MatrixView, busy: Boolean) {
             color = matrixColors.secondary, style = MaterialTheme.typography.bodySmall)
     }
     if (view.membersTotal > view.members.size.toULong()) Text("Showing first ${view.members.size} members. Core authorization uses the full membership, not this display.")
-    OutlinedTextField(userId, { userId = it }, Modifier.fillMaxWidth(), label = { Text("Matrix user ID (@user:server)") }, singleLine = true)
+    MatrixInput("Matrix user ID (@user:server)", userId, { userId = it }, type = KeyboardType.Email)
     Button({ invite = userId.trim() },
         enabled = !busy && userId.trim().startsWith("@")) { Text("Authorize and invite") }
     OutlinedButton({ session.matrixCommand(MatrixAction.Authorize(userId.trim())) },
@@ -355,8 +365,8 @@ private fun InventoryPanel(session: Session, state: Inventory, metered: Boolean)
             }
             if (state.ids.isEmpty()) Text("No transfers on this page. A fresh profile has no trusted rooms.")
             var search by remember(state.offset) { mutableStateOf("") }
-            if (state.ids.isNotEmpty()) OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth(),
-                label = { Text("Search this page by filename or ID") }, singleLine = true)
+            if (state.ids.isNotEmpty()) MatrixInput("Search this page by filename or ID", search,
+                { search = it }, action = ImeAction.Search)
             state.ids.forEachIndexed { index, id ->
                 val label = state.labels[id].orEmpty()
                 if (!label.contains(search, true) && !id.contains(search, true)) return@forEachIndexed

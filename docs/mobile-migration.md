@@ -253,3 +253,7 @@ The maintainer reports the previous APK starts on the emulator. This increment a
 PR #175 adds Android document selection, confirmation, private streaming import, encrypted P2P offers, verified copy export, named inventory pages, roster exchange, live routing, bootstrap entry, redacted diagnostic export and explicit Matrix-to-offline swarm handoff. Iced and TUI now offer known rooms, aliases, trust sorting and provider choice. TUI exposes relay-only policy separately from relay serving. No protocol version bump. Android startup removes orphaned imports after acquiring the profile lease.
 
 Local host checks passed 30 mobile script tests. Added Rust confinement and desktop regressions, Android picker and stream tests, generated Python binding checks and both native SDK smoke call sites. [Mixed-client acceptance](mobile-sdk-local.md#cross-client-file-and-room-checks) and native builds remain open. Keep M5 partial pending these gates and the remaining differences listed there. No account registration or cross-signing claim.
+
+### M5 — Android keyboard and action handling (partial)
+
+The maintainer reported a successful build of #175 and inconsistent keyboard display on Matrix username. All nine Compose editors now use shared keyboard handling, focus navigation and IME actions. Added login navigation, invalid submission and system keyboard visibility regressions. The [keyboard checks](mobile-sdk-local.md#android-keyboard-checks) still require a local Android build and device run. No change to Rust, UniFFI or transfer protocols.
