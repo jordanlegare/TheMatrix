@@ -71,6 +71,15 @@ async def smoke(root):
             await engine.matrix_command(thematrix_ffi.MatrixAction.SNAPSHOT())
         with raises(EngineError.MatrixRejected):
             await engine.matrix_command(thematrix_ffi.MatrixAction.CREATE_ROOM())
+        for action in (
+            thematrix_ffi.MatrixAction.SHARE("!room:example.org", "../secret", 1),
+            thematrix_ffi.MatrixAction.INVITE_ROSTER("@alice:example.org"),
+            thematrix_ffi.MatrixAction.EXPORT_ROSTER(),
+            thematrix_ffi.MatrixAction.BOOTSTRAP("invalid"),
+            thematrix_ffi.MatrixAction.RELAY_ONLY(True),
+        ):
+            with raises(EngineError.MatrixRejected):
+                await engine.matrix_command(action)
         await engine.configure_relay_only(True)
         first = await engine.resume()
         with raises(EngineError.Busy):

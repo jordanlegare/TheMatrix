@@ -732,16 +732,6 @@ impl MatrixController {
         self.ensure_all_members_authorized(&id).await
     }
 
-    pub(crate) async fn join_mobile_room(&self, id: &str) -> Result<()> {
-        let parsed = matrix_sdk::ruma::RoomOrAliasId::parse(id).context("invalid Matrix room ID or alias")?;
-        let room = self.client.join_room_by_id_or_alias(&parsed, &[]).await
-            .context("could not join the Matrix room")?;
-        room.enable_encryption().await.context("could not enable end-to-end encryption")?;
-        *self.room_id.write().map_err(|_| anyhow::anyhow!("room state lock poisoned"))? =
-            Some(room.room_id().to_owned());
-        Ok(())
-    }
-
     pub fn user_id(&self) -> String {
         self.client
             .user_id()
@@ -798,17 +788,15 @@ impl MatrixController {
     }
 
     pub async fn join_encrypted_room(&self, room_id: &str) -> Result<()> {
-        let parsed = RoomId::parse(room_id).context("invalid Matrix room ID")?;
-        let room = self
-            .client
-            .join_room_by_id(&parsed)
-            .await
+        let parsed = matrix_sdk::ruma::RoomOrAliasId::parse(room_id.trim())
+            .context("invalid Matrix room ID or alias")?;
+        let room = self.client.join_room_by_id_or_alias(&parsed, &[]).await
             .context("could not join the Matrix room")?;
         room.enable_encryption()
             .await
             .context("could not enable end-to-end encryption for this room")?;
         *self.room_id.write().map_err(|_| anyhow::anyhow!("room state lock poisoned"))? =
-            Some(parsed);
+            Some(room.room_id().to_owned());
         Ok(())
     }
 

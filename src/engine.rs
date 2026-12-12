@@ -247,6 +247,7 @@ impl OfflineLifecycle {
         }
         let matrix = self.matrix.as_ref().context("connect to Matrix first")?;
         let mut notice = String::new();
+        let mut roster = None;
         match action {
             A::Connect { .. } => anyhow::bail!("Matrix connection action already handled"),
             A::CreateRoom | A::JoinRoom(_) => {
@@ -254,12 +255,66 @@ impl OfflineLifecycle {
                     "stop and restore the Matrix session to select another room");
                 match action {
                     A::CreateRoom => { matrix.create_encrypted_room().await?; }
-                    A::JoinRoom(id) => { matrix.join_mobile_room(id.trim()).await?; }
+                    A::JoinRoom(id) => { matrix.join_encrypted_room(id.trim()).await?; }
                     _ => anyhow::bail!("invalid room action"),
                 }
                 notice = "Encrypted room selected.".into();
             }
             A::Snapshot => {},
+            A::Share { room_id, filename, size } => {
+                let LifecycleState::Running(engine) = &self.state else {
+                    anyhow::bail!("start the authorized room first");
+                };
+                anyhow::ensure!(matrix.active_room_id().as_deref() == Some(room_id.as_str()),
+                    "room changed since document selection");
+                let path = mobile_matrix::staged_file(&self.options.data_dir, &filename, size)?;
+                matrix.authorize_selected_room().await?;
+                matrix.ensure_dht_room_snapshot(&engine.handle).await?;
+                let digest = matrix.share_file_p2p(&path, &engine.handle).await?;
+                notice = format!("Encrypted offer published · SHA-256 {digest}");
+            }
+            A::ExportRoster => {
+                anyhow::ensure!(matches!(self.state, LifecycleState::Running(_)), "no active room");
+                matrix.authorize_selected_room().await?;
+                let (room, users) = matrix.export_room_participants().await?;
+                let body = format!("# TheMatrix room participants v1\n# Source room: {room}\n{}\n", users.join("\n"));
+                anyhow::ensure!(body.len() <= 256 * 1024, "roster exceeds export limit");
+                roster = Some(body);
+                notice = "Participant list ready.".into();
+            }
+            A::InviteRoster { contents } => {
+                let LifecycleState::Running(engine) = &self.state else {
+                    anyhow::bail!("no active room");
+                };
+                anyhow::ensure!(contents.len() <= 256 * 1024, "roster too large");
+                let mut users = crate::matrix::parse_room_participant_list(&contents)?;
+                let own = matrix.user_id();
+                users.retain(|user| user != &own);
+                anyhow::ensure!(!users.is_empty() && users.len() <= 64, "invite 1–64 accounts per batch");
+                matrix.authorize_selected_room().await?;
+                let result = matrix.invite_users(&users).await?;
+                notice = format!("Invited {} · pending {} · joined {} · failed {}",
+                    result.invited, result.already_invited, result.already_joined, result.failed.len());
+                if engine.handle.announce_peer().await.is_err() {
+                    notice.push_str(" Peer announcement refresh not confirmed.");
+                }
+            }
+            A::Bootstrap { address } => {
+                let LifecycleState::Running(engine) = &self.state else {
+                    anyhow::bail!("no running network");
+                };
+                anyhow::ensure!(address.len() <= 2048, "address too long");
+                engine.handle.add_bootstrap_address(address.trim().to_owned()).await?;
+                notice = "Bootstrap address queued.".into();
+            }
+            A::RelayOnly { enabled } => {
+                let LifecycleState::Running(engine) = &self.state else {
+                    anyhow::bail!("no running network");
+                };
+                engine.handle.set_relay_only_mode(enabled).await?;
+                self.mobile_relay_only = enabled;
+                notice = "Routing preference applied.".into();
+            }
             A::Send(body) => {
                 anyhow::ensure!(matches!(self.state, LifecycleState::Running(_)), "start the authorized room first");
                 anyhow::ensure!(body.len() <= 16 * 1024, "chat message too large");
@@ -286,7 +341,9 @@ impl OfflineLifecycle {
                 notice = "Auto-download preference updated.".into();
             }
         }
-        Ok(mobile_matrix::view(matrix, notice, matches!(self.state, LifecycleState::Running(_))).await)
+        let mut view = mobile_matrix::view(matrix, notice, matches!(self.state, LifecycleState::Running(_))).await;
+        view.roster = roster;
+        Ok(view)
     }
 
     /// Select routing before any listener or dial is started. A live policy

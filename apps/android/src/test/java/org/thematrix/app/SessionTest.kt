@@ -79,7 +79,7 @@ class SessionTest {
         val selected = mutableListOf<MatrixAction>()
         var rejectLogin = false
         private val connected = MatrixView("@alice:example.org", null, emptyList(), 0uL,
-            emptyList(), 0uL, emptyList(), false, false, "")
+            emptyList(), 0uL, emptyList(), false, false, "", null)
 
         override suspend fun connectMatrix(relayOnly: Boolean, login: MatrixAction.Connect): MatrixView {
             check(!rejectLogin)

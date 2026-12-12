@@ -4884,7 +4884,11 @@ async fn run_node(
         _ => None,
     };
     let mobile = mobile_policy.is_some();
-    let relay_only = || mobile_policy.unwrap_or_else(crate::config::relay_only_mode_enabled);
+    let live_mobile_policy = mobile_policy.map(std::sync::atomic::AtomicBool::new);
+    let relay_only = || live_mobile_policy.as_ref().map_or_else(
+        crate::config::relay_only_mode_enabled,
+        |value| value.load(std::sync::atomic::Ordering::Relaxed),
+    );
     let skip_external_network_setup = network != WorkerNetwork::Production;
     let candidate_address = if skip_external_network_setup {
         None
@@ -8914,7 +8918,11 @@ async fn run_node(
                             Err(error) => warn!(%error, address, "ignored invalid cached bootstrap address"),
                         }
                     }
-                                        Command::SetRelayOnlyMode { enabled, completed } => {
+                    Command::SetRelayOnlyMode { enabled, completed } => {
+                        if let Some(value) = &live_mobile_policy {
+                            value.store(enabled, std::sync::atomic::Ordering::Relaxed);
+                            swarm.behaviour_mut().route_policy.mobile_relay_only = Some(enabled);
+                        }
                         if enabled {
                             // Remove direct peer routes from Kademlia and the worker's
                             // active dial cache. Keep direct addresses for upstream

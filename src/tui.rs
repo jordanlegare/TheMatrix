@@ -76,7 +76,7 @@ impl Tab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MemberSort { Name, Presence, Membership }
+enum MemberSort { Name, Presence, Membership, Trust }
 
 #[derive(Debug, Clone)]
 enum Action {
@@ -88,6 +88,8 @@ enum Action {
     CreateRoom,
     EditRoomId,
     JoinRoom,
+    ChooseRoom(String),
+    DownloadFrom(String, String, String),
     EditUserId,
     AuthorizeUser,
     InviteUser,
@@ -118,6 +120,7 @@ enum Action {
     ExportDiagnostics,
     ToggleAutoDownload,
     ToggleRelayMode,
+    ToggleRelayOnly,
     Quit,
 }
 
@@ -422,6 +425,7 @@ impl TuiApp {
                 };
                 (rank, member.display_name.to_lowercase())
             }),
+            MemberSort::Trust => members.sort_by_key(|member| (!member.trusted, member.user_id.clone())),
             MemberSort::Membership => members.sort_by_key(|member| {
                 (if member.membership == "joined" { 0 } else { 1 }, member.display_name.to_lowercase())
             }),
@@ -431,8 +435,13 @@ impl TuiApp {
 
     fn menu_items(&self) -> Vec<MenuItem> {
         let item = |label: String, action| MenuItem { label, action };
+        let routing = || item(
+            format!("Relay only: {}", if crate::config::relay_only_mode_enabled() { "ON" } else { "OFF" }),
+            Action::ToggleRelayOnly,
+        );
         if self.screen == Screen::Login {
             return vec![
+                routing(),
                 item("Edit Matrix homeserver".into(), Action::EditHomeserver),
                 item("Edit username".into(), Action::EditUsername),
                 item("Edit password".into(), Action::EditPassword),
@@ -443,14 +452,22 @@ impl TuiApp {
             ];
         }
         if self.screen == Screen::RoomPicker {
-            return vec![
+            let mut choices = vec![
                 item("Create encrypted room".into(), Action::CreateRoom),
                 item("Edit room ID / alias".into(), Action::EditRoomId),
                 item("Join encrypted room".into(), Action::JoinRoom),
                 item("Start offline P2P".into(), Action::StartOfflineP2p),
                 item(format!("Relay server for Matrix-connected sessions: {}", if self.relay_mode { "ON" } else { "OFF" }), Action::ToggleRelayMode),
                 item("Quit".into(), Action::Quit),
+                routing(),
             ];
+            if let Some(matrix) = &self.matrix {
+                for (id, invited) in matrix.known_rooms() {
+                    let label = if invited { "Review invitation" } else { "Select room" };
+                    choices.push(item(format!("{label} · {id}"), Action::ChooseRoom(id)));
+                }
+            }
+            return choices;
         }
 
         let mut items = match self.tab {
@@ -491,6 +508,7 @@ impl TuiApp {
                 item("Download selected live seed via P2P".into(), Action::DownloadSeed),
             ],
             Tab::Network => vec![
+                routing(),
                 item("Edit bootstrap multiaddress".into(), Action::EditBootstrapAddress),
                 item("Add bootstrap peer".into(), Action::AddBootstrapAddress),
                 item("Block / unblock selected peer".into(), Action::TogglePeerBlock),
@@ -564,6 +582,15 @@ impl TuiApp {
                         ),
                         Action::SelectSeed(seeded.offer.transfer_id.clone()),
                     ));
+                    if seeded.offer.transfer_id == self.selected_seed {
+                        for peer in &seeded.provider_peer_ids {
+                            if !self.blocked_peers.contains(peer) {
+                                items.push(item(format!("Download from {peer}"), Action::DownloadFrom(
+                                    seeded.offer.transfer_id.clone(), seeded.offer.sha256.clone(), peer.clone(),
+                                )));
+                            }
+                        }
+                    }
                 }
                 for transfer in self.transfer_queue.iter().rev() {
                     items.push(item(
@@ -766,6 +793,16 @@ impl TuiApp {
             Action::StartOfflineP2p => self.start_offline_p2p().await?,
             Action::CreateRoom => self.create_room().await?,
             Action::EditRoomId => self.begin_input(InputPurpose::RoomId, self.room_id.clone()),
+            Action::ChooseRoom(id) => {
+                self.room_id = id;
+                self.set_status("Room selected. Choose Join encrypted room to confirm.");
+            }
+            Action::DownloadFrom(id, digest, peer) => {
+                let handle = self.dht.clone().context("start P2P first")?;
+                crate::NetworkSession(handle).download(&id, &digest, peer).await
+                    .map_err(|_| anyhow::anyhow!("provider unavailable, refresh the swarm"))?;
+                self.set_status("Download queued with selected provider.");
+            }
             Action::JoinRoom => self.join_room().await?,
             Action::EditUserId => self.begin_input(InputPurpose::UserId, self.user_id.clone()),
             Action::AuthorizeUser => self.authorize_user().await?,
@@ -774,7 +811,8 @@ impl TuiApp {
                 self.member_sort = match self.member_sort {
                     MemberSort::Name => MemberSort::Presence,
                     MemberSort::Presence => MemberSort::Membership,
-                    MemberSort::Membership => MemberSort::Name,
+                    MemberSort::Membership => MemberSort::Trust,
+                    MemberSort::Trust => MemberSort::Name,
                 };
                 self.set_status(format!("Room members sorted by {:?}.", self.member_sort));
             }
@@ -847,6 +885,14 @@ impl TuiApp {
             Action::TogglePeerBlock => self.toggle_selected_peer_block().await?,
             Action::ExportDiagnostics => self.begin_input(InputPurpose::DiagnosticsPath, "thematrix-diagnostics.txt"),
             Action::ToggleAutoDownload => self.toggle_auto_download().await?,
+            Action::ToggleRelayOnly => {
+                let enabled = !crate::config::relay_only_mode_enabled();
+                crate::config::set_relay_only_mode(enabled)?;
+                if let Some(handle) = &self.dht {
+                    handle.set_relay_only_mode(enabled).await.context("routing saved but worker update failed")?;
+                }
+                self.set_status(if enabled { "Relay only enabled." } else { "Direct first enabled." });
+            }
             Action::ToggleRelayMode => {
                 self.relay_mode = !self.relay_mode;
                 self.set_status(format!(

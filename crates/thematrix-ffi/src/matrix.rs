@@ -11,6 +11,11 @@ pub enum MatrixAction {
     Authorize { user_id: String },
     Invite { user_id: String },
     AutoDownload { enabled: bool },
+    Share { room_id: String, filename: String, size: u64 },
+    ExportRoster,
+    InviteRoster { contents: String },
+    Bootstrap { address: String },
+    RelayOnly { enabled: bool },
 }
 
 impl From<MatrixAction> for MobileMatrixAction {
@@ -20,6 +25,11 @@ impl From<MatrixAction> for MobileMatrixAction {
                 Self::connect(homeserver, username, password, restore),
             MatrixAction::CreateRoom => Self::CreateRoom,
             MatrixAction::JoinRoom { room_id } => Self::JoinRoom(room_id),
+            MatrixAction::Share { room_id, filename, size } => Self::Share { room_id, filename, size },
+            MatrixAction::ExportRoster => Self::ExportRoster,
+            MatrixAction::InviteRoster { contents } => Self::InviteRoster { contents },
+            MatrixAction::Bootstrap { address } => Self::Bootstrap { address },
+            MatrixAction::RelayOnly { enabled } => Self::RelayOnly { enabled },
             MatrixAction::Snapshot => Self::Snapshot,
             MatrixAction::Send { body } => Self::Send(body),
             MatrixAction::Authorize { user_id } => Self::Authorize(user_id),
@@ -64,6 +74,7 @@ pub struct MatrixView {
     pub snapshot_available: bool,
     pub auto_download: bool,
     pub notice: String,
+    pub roster: Option<String>,
 }
 
 impl From<MobileMatrixView> for MatrixView {
@@ -81,7 +92,7 @@ impl From<MobileMatrixView> for MatrixView {
                 event_id: m.event_id, sender: m.sender, body: m.body, file: m.file,
             }).collect(),
             snapshot_available: view.snapshot_available,
-            auto_download: view.auto_download, notice: view.notice,
+            auto_download: view.auto_download, notice: view.notice, roster: view.roster,
         }
     }
 }

@@ -84,6 +84,25 @@ pub(crate) fn mobile_homeserver(value: &str) -> Result<url::Url> {
     Ok(url)
 }
 
+// Only a single regular file in the private staging directory may be shared.
+// The UI supplies a display name, never an arbitrary path into the profile.
+pub(crate) fn staged_file(root: &Path, name: &str, size: u64) -> Result<std::path::PathBuf> {
+    ensure!(!name.is_empty() && name.len() <= 240 && name.trim() == name
+        && !matches!(name, "." | "..") && !name.contains(['/', '\\', ':'])
+        && !name.chars().any(char::is_control), "invalid document name");
+    let dir = root.join("outgoing");
+    ensure!(dir.symlink_metadata()?.is_dir(), "invalid staging directory");
+    let file = dir.join(name);
+    let meta = file.symlink_metadata()?;
+    ensure!(meta.is_file() && meta.len() == size, "document missing or changed");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(meta.nlink() == 1, "linked document");
+    }
+    Ok(file)
+}
+
 pub enum MobileMatrixAction {
     Connect { homeserver: String, username: String, password: Zeroizing<String>, restore: bool },
     CreateRoom,
@@ -93,6 +112,11 @@ pub enum MobileMatrixAction {
     Authorize(String),
     Invite(String),
     AutoDownload(bool),
+    Share { room_id: String, filename: String, size: u64 },
+    ExportRoster,
+    InviteRoster { contents: String },
+    Bootstrap { address: String },
+    RelayOnly { enabled: bool },
 }
 
 impl MobileMatrixAction {
@@ -129,6 +153,7 @@ pub struct MobileMatrixView {
     pub snapshot_available: bool,
     pub auto_download: bool,
     pub notice: String,
+    pub roster: Option<String>,
 }
 
 fn bounded_text(text: &str) -> String { text.chars().take(4096).collect() }
@@ -143,7 +168,7 @@ pub(crate) async fn view(controller: &MatrixController, mut notice: String, load
         rooms: rooms.into_iter().take(PAGE).map(|(room_id, invited)| MobileMatrixRoom { room_id, invited }).collect(),
         rooms_total,
         members: Vec::new(), members_total: 0, timeline: Vec::new(), snapshot_available: false,
-        auto_download: controller.auto_download_enabled(), notice: String::new(),
+        auto_download: controller.auto_download_enabled(), notice: String::new(), roster: None,
     };
     if load_room && view.room_id.is_some() {
         match controller.room_snapshot().await {
@@ -188,6 +213,28 @@ pub(crate) fn invite_notice(status: InviteStatus) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outgoing_is_confined_to_one_regular_file() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("outgoing");
+        fs::create_dir(&dir)?;
+        let path = dir.join("résumé.pdf");
+        fs::write(&path, b"abc")?;
+        assert_eq!(staged_file(root.path(), "résumé.pdf", 3)?, path);
+        assert!(staged_file(root.path(), "résumé.pdf", 2).is_err());
+        for name in ["", "..", "../secret", "/etc/passwd", "a\\b", "a:b", "a\nb"] {
+            assert!(staged_file(root.path(), name, 3).is_err());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&path, dir.join("link"))?;
+            assert!(staged_file(root.path(), "link", 3).is_err());
+            fs::hard_link(&path, dir.join("alias"))?;
+            assert!(staged_file(root.path(), "alias", 3).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn session_envelope_rejects_wrong_key_and_tampering() -> Result<()> {
