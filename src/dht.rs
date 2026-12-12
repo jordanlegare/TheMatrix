@@ -370,6 +370,19 @@ struct FileRequest {
     chunk_count: u32,
 }
 
+// A single developer-only cancellation fixture may retain later requests
+// for one exact transfer and consumer. The first authenticated batch is
+// served normally; all unrelated traffic continues through the normal path.
+#[cfg(feature = "swarm-stress")]
+fn stress_holds_file_request(
+    target: Option<&(String, libp2p::PeerId)>,
+    transfer_id: &str,
+    peer: libp2p::PeerId,
+    first_chunk: u32,
+) -> bool {
+    first_chunk != 0 && target.is_some_and(|(id, consumer)| id == transfer_id && *consumer == peer)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct FileResponse {
     sha256: String,
@@ -1928,6 +1941,16 @@ enum Command {
         completed: oneshot::Sender<()>,
     },
     #[cfg(feature = "swarm-stress")]
+    StressHoldCancellationRequests {
+        target: Option<(String, libp2p::PeerId)>,
+        completed: oneshot::Sender<()>,
+    },
+    #[cfg(feature = "swarm-stress")]
+    StressCancellationCheckpoint {
+        transfer_id: String,
+        completed: oneshot::Sender<Option<(u64, usize)>>,
+    },
+    #[cfg(feature = "swarm-stress")]
     StressProviderLifecycleState {
         digest: String,
         protocol_version: u8,
@@ -2216,6 +2239,29 @@ impl DhtHandle {
             transfer_id: offer.transfer_id.clone(), completed,
         }).await.context("DHT worker unavailable while inspecting Kademlia lifecycle")?;
         result.await.context("DHT worker stopped before returning Kademlia lifecycle")
+    }
+
+    /// Hold later inbound batches for exactly one test transfer and consumer.
+    /// Clearing the target drops held response channels after cancellation.
+    #[cfg(feature = "swarm-stress")]
+    pub(crate) async fn stress_hold_cancellation_requests(
+        &self, target: Option<(String, libp2p::PeerId)>,
+    ) -> Result<()> {
+        let (completed, result) = oneshot::channel();
+        self.commands.send(Command::StressHoldCancellationRequests { target, completed }).await
+            .context("cancellation fixture worker unavailable")?;
+        result.await.context("cancellation fixture worker stopped")
+    }
+
+    /// Read verified bytes and pending requests for this exact active download
+    /// atomically on its worker, not from a periodically sampled resource count.
+    #[cfg(feature = "swarm-stress")]
+    pub(crate) async fn stress_cancellation_checkpoint(&self, transfer_id: &str) -> Result<Option<(u64, usize)>> {
+        let (completed, result) = oneshot::channel();
+        self.commands.send(Command::StressCancellationCheckpoint {
+            transfer_id: transfer_id.to_owned(), completed,
+        }).await.context("cancellation checkpoint worker unavailable")?;
+        result.await.context("cancellation checkpoint worker stopped")
     }
 
     /// Stress-only fault injection: hold future pulls before outbound negotiation.
@@ -5091,6 +5137,10 @@ async fn run_node(
     };
     let mut pending_requests: HashMap<request_response::OutboundRequestId, PendingFileRequest> =
         HashMap::new();
+    #[cfg(feature = "swarm-stress")]
+    let mut stress_cancellation_target: Option<(String, libp2p::PeerId)> = None;
+    #[cfg(feature = "swarm-stress")]
+    let mut stress_held_file_responses = Vec::<request_response::ResponseChannel<FileResponse>>::new();
     // A peer is eligible to report progress only after this node has served it
     // an authenticated chunk request for the corresponding transfer.
     let mut authorized_recipients = HashMap::<String, HashSet<libp2p::PeerId>>::new();
@@ -7192,6 +7242,20 @@ async fn run_node(
                             last_file_failure: retry_context.last_failures.lock().expect("file failure history lock")
                                 .iter().rev().find(|(id, _)| id == &transfer_id).map(|(_, reason)| reason.clone()),
                         });
+                    }
+                    #[cfg(feature = "swarm-stress")]
+                    Command::StressHoldCancellationRequests { target, completed } => {
+                        stress_held_file_responses.clear();
+                        stress_cancellation_target = target;
+                        let _ = completed.send(());
+                    }
+                    #[cfg(feature = "swarm-stress")]
+                    Command::StressCancellationCheckpoint { transfer_id, completed } => {
+                        let checkpoint = downloads.get(&transfer_id).map(|state| (
+                            completed_plaintext_bytes(&state.offer, &state.received_chunks),
+                            pending_requests.values().filter(|request| request.transfer_id == transfer_id).count(),
+                        ));
+                        let _ = completed.send(checkpoint);
                     }
                     #[cfg(feature = "swarm-stress")]
                     Command::StressSuppressInventoryPull { peer_id, completed } => {
@@ -11580,6 +11644,18 @@ async fn run_node(
                                         &active_room_peer_ids,
                                         &peer_directory,
                                     ));
+                                #[cfg(feature = "swarm-stress")]
+                                if requester_is_authorized && stress_holds_file_request(
+                                    stress_cancellation_target.as_ref(), &request.transfer_id, peer, request.first_chunk,
+                                ) {
+                                    // Keep genuine requests outstanding without blocking the
+                                    // swarm event loop or buffering encrypted payloads. This
+                                    // is bounded by the normal worker request budget.
+                                    if stress_held_file_responses.len() < MAX_WORKER_IN_FLIGHT_REQUESTS {
+                                        stress_held_file_responses.push(channel);
+                                    }
+                                    continue;
+                                }
                                 let response = if requester_is_authorized {
                                     serve_file_request(&provided_files, peer, request).await
                                 } else {
@@ -14755,6 +14831,19 @@ mod tests {
             identified_relay_address(None, None, Some(tcp), relay, false),
             Some(existing),
         );
+    }
+
+    #[cfg(feature = "swarm-stress")]
+    #[test]
+    fn cancellation_fixture_holds_only_later_batches_for_exact_target() {
+        let consumer = libp2p::PeerId::random();
+        let other = libp2p::PeerId::random();
+        let target = ("cycle".to_owned(), consumer);
+        assert!(!stress_holds_file_request(Some(&target), "cycle", consumer, 0));
+        assert!(stress_holds_file_request(Some(&target), "cycle", consumer, MAX_BATCH_CHUNKS));
+        assert!(!stress_holds_file_request(Some(&target), "other", consumer, MAX_BATCH_CHUNKS));
+        assert!(!stress_holds_file_request(Some(&target), "cycle", other, MAX_BATCH_CHUNKS));
+        assert!(!stress_holds_file_request(None, "cycle", consumer, MAX_BATCH_CHUNKS));
     }
 
     #[test]
