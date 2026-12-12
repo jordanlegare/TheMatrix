@@ -8751,6 +8751,8 @@ dependencies = [
 name = "thematrix-ffi"
 version = "0.1.0"
 dependencies = [
+ "jni",
+ "rustls-platform-verifier",
  "thematrix",
  "thiserror 2.0.21",
  "tokio",

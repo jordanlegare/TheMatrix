@@ -179,10 +179,16 @@ async def smoke(root):
         with raises(EngineError.MatrixRejected):
             await rejected.matrix_command(thematrix_ffi.MatrixAction.CONNECT(
                 "http://matrix.example.invalid", "test", "not-a-real-password", False))
-        with raises(EngineError.MatrixRejected):
+        with raises(EngineError.MatrixNoSession):
             await rejected.matrix_command(thematrix_ffi.MatrixAction.CONNECT(
                 "https://matrix.example.invalid", "", "", True))
-        assert not (rejected_data / "mobile-matrix-session-v1.bin").exists()
+        session_path = rejected_data / "mobile-matrix-session-v1.bin"
+        assert not session_path.exists()
+        session_path.write_bytes(b"damaged protected session")
+        with raises(EngineError.MatrixSessionUnavailable):
+            await rejected.matrix_command(thematrix_ffi.MatrixAction.CONNECT(
+                "https://matrix.example.invalid", "", "", True))
+        assert session_path.read_bytes() == b"damaged protected session"
         with raises(EngineError.StartFailed):
             await rejected.resume()
         with raises(EngineError.NotRunning):

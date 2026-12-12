@@ -257,3 +257,9 @@ Local host checks passed 30 mobile script tests. Added Rust confinement and desk
 ### M5 — Android keyboard and action handling (partial)
 
 The maintainer reported a successful build of #175 and inconsistent keyboard display on Matrix username. All nine Compose editors now use shared keyboard handling, focus navigation and IME actions. Added login navigation, invalid submission and system keyboard visibility regressions. The [keyboard checks](mobile-sdk-local.md#android-keyboard-checks) still require a local Android build and device run. No change to Rust, UniFFI or transfer protocols.
+
+### M5 — Android Matrix startup and Keystore consent (partial)
+
+Following #176, the maintainer reported a generic startup failure. The Android Matrix HTTP stack lacked the platform verifier’s JVM initialization and runtime dependency. The SDK now provides both, checks the JNI export and fails closed if initialization is missing. First-use app consent, stage-specific redacted errors and preserved retry fields replace the generic failure flow. Existing keys and encrypted sessions remain in place.
+
+30 host mobile script tests passed. Native Gradle builds, Keystore instrumentation, live HTTPS sign-in and restore remain [local acceptance gates](mobile-sdk-local.md#android-keystore-consent-and-matrix-sign-in). The reported device failure has not been reproduced here.

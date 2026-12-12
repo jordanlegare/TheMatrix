@@ -31,6 +31,8 @@ kotlin {
 }
 
 dependencies {
+    // Match rustls-platform-verifier-android in Cargo.lock.
+    implementation("org.rustls:rustls-platform-verifier:0.2.0")
     // Android-mode UniFFI bindings import androidx.annotation.RequiresApi.
     api("androidx.annotation:annotation:1.9.1")
     api("net.java.dev.jna:jna:5.17.0@aar")

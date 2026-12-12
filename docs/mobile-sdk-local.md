@@ -216,3 +216,13 @@ Run `bash scripts/mobile/validate-android-app.sh` on the disposable API 35 emula
 - In the room picker, Go submits an eligible ID or alias. In Chat, Send submits a nonblank message within the byte limit. Check that a failed send retains the draft.
 - Search dismisses the keyboard while keeping the live member or file filter. Done on a Matrix user ID leaves invitation and authorization to the explicit controls.
 - Go on a bootstrap address invokes Add bootstrap peer only when enabled. Verify the same behavior in online and offline mode.
+
+### Android Keystore consent and Matrix sign-in
+
+First Connect or Restore asks for app consent to protect this installation's identity and Matrix session. Cancelling starts no login and saves no consent. The existing wrapping key does not require biometric authentication. The prompt is an app explanation and choice, separate from Android device unlock. Explicit offline startup still uses the local protected identity. Never clear data or uninstall to troubleshoot a login failure.
+
+The Android SDK initializes the platform certificate verifier before Matrix login. The first build needs access to the pinned upstream Maven archive on raw.githubusercontent.com. The verifier supplies a network security configuration for certificate revocation lists. Matrix URLs still require HTTPS and certificate verification. Rebuild the Rust libraries, Kotlin bindings and APK together.
+
+1. Run `bash scripts/mobile/validate-android-app.sh` on the disposable emulator. The SDK and archive tests each open a temporary Keystore profile twice, initialize TLS and check missing-session rejection without sending credentials. The app test checks cancellation of both consent paths.
+2. Run `bash scripts/mobile/build-android.sh` and install over the existing build with the same signing key. Try an existing password-enabled Matrix account on the correct HTTPS homeserver. Cancel and retry, approve, then confirm that encrypted room selection appears.
+3. Disconnect and choose **Restore saved Matrix session** on the original server. Use Restore also if sign-in succeeded but initial synchronization failed. A saved session is never overwritten by a new password attempt. Check the reported failure stage for a wrong server, rejected credentials or network outage. Do not include credentials or private identifiers in reports.

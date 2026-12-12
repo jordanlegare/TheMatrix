@@ -6,6 +6,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import org.thematrix.engine.EngineException
 import org.thematrix.engine.MatrixAction
 import org.thematrix.engine.MatrixView
 import kotlinx.coroutines.coroutineScope
@@ -13,6 +14,29 @@ import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+
+// Only fixed, user-facing messages cross this boundary. Never display a raw
+// native exception, provider response, file path or submitted credentials.
+internal class StartupFailure(val guidance: String) : Exception()
+
+internal fun startupGuidance(error: Exception, online: Boolean, choosingRoom: Boolean): String = when (error) {
+    is StartupFailure -> error.guidance
+    is EngineException.MatrixRestoreRequired -> "A protected session already exists. Choose Restore saved Matrix session."
+    is EngineException.MatrixNoSession -> "No saved Matrix session. Enter your username and password and choose Connect to Matrix."
+    is EngineException.MatrixSessionUnavailable -> "Check the original homeserver URL and available storage. Keep the protected profile for recovery."
+    is EngineException.MatrixClientFailed -> "Matrix client setup failed. Check the homeserver URL and device storage."
+    is EngineException.MatrixLoginRejected -> "The homeserver rejected sign-in. Check the account, password and password-login support."
+    is EngineException.MatrixTransportFailed -> "Could not reach the homeserver securely. Check the HTTPS address, connection, certificate and device clock."
+    is EngineException.MatrixSyncFailed -> "The session was saved but could not be verified or synced. Check connectivity and choose Restore saved Matrix session."
+    is EngineException.StorageUnavailable -> "Private app storage is unavailable. Check free space and keep app data for recovery."
+    is EngineException.Busy -> "The profile is busy. Wait for the previous connection to close and retry."
+    is EngineException.StartFailed -> "The P2P worker could not start. Check the network and local port 4001."
+    else -> when {
+        choosingRoom -> "Could not open the encrypted room. Restore your session and check the room ID and membership."
+        online -> "Matrix sign-in failed. Check the HTTPS address or restore an existing session."
+        else -> "Offline P2P failed to start. Check storage and network availability."
+    }
+}
 
 sealed interface Status {
     data object Idle : Status
@@ -258,12 +282,12 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
                 }
             } catch (error: CancellationException) {
                 throw error
-            } catch (_: Exception) {
+            } catch (error: Exception) {
                 result = Status.Failed
-                if (online) failure.value = "Matrix sign-in or room startup failed. Check the homeserver, credentials, membership and saved profile. Restore a saved session explicitly."
+                failure.value = startupGuidance(error, online, matrix.value != null)
             } catch (_: LinkageError) {
                 result = Status.Failed
-                if (online) failure.value = "Matrix SDK incompatible. Rebuild the bindings and native libraries."
+                failure.value = "Matrix SDK incompatible. Rebuild the bindings and native libraries."
             } finally {
                 credentials = null
                 finishPicker()
