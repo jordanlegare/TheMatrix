@@ -1198,6 +1198,7 @@ impl From<std::convert::Infallible> for BehaviourEvent {
 
 #[derive(Clone)]
 pub struct DhtHandle {
+    startup: watch::Receiver<bool>,
     commands: mpsc::Sender<Command>,
     local_peer_id: String,
     relay_server_enabled: Arc<AtomicBool>,
@@ -1920,6 +1921,23 @@ enum Command {
 }
 
 impl DhtHandle {
+    /// Both mandatory IPv4 transports must bind before the service reports startup.
+    pub(crate) async fn wait_for_startup(&self) -> Result<()> {
+        let mut startup = self.startup.clone();
+        if startup.wait_for(|ready| *ready).await.is_err() {
+            let mut errors = self.errors.clone();
+            let cause = errors.wait_for(Option::is_some).await.ok()
+                .and_then(|value| value.clone())
+                .unwrap_or_else(|| "worker exited before startup".to_owned());
+            bail!("{cause}");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn worker_stopped(&self) -> bool {
+        self.commands.is_closed()
+    }
+
     pub fn subscribe_errors(&self) -> watch::Receiver<Option<String>> {
         self.errors.clone()
     }
@@ -2478,9 +2496,20 @@ pub async fn start_offline_with_downloads_dir(
     ).await
 }
 
+pub(crate) async fn start_mobile(
+    listen_port: u16,
+    data_dir: PathBuf,
+    downloads_dir: PathBuf,
+) -> Result<DhtHandle> {
+    start_worker(
+        listen_port, None, data_dir, downloads_dir, false, false, WorkerNetwork::Mobile, None,
+    ).await
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WorkerNetwork {
     Production,
+    Mobile,
     #[cfg(feature = "swarm-stress")]
     LocalStress,
     #[cfg(test)]
@@ -2512,6 +2541,7 @@ async fn start_worker(
 
     let (tx, rx) = mpsc::channel::<Command>(64);
     let relay_server_enabled_state = Arc::new(AtomicBool::new(relay_server_enabled));
+    let (startup_tx, startup) = watch::channel(false);
     let (errors_tx, errors_rx) = watch::channel::<Option<String>>(None);
     let (bootstrap_tx, bootstrap_rx) = watch::channel::<Option<String>>(None);
     let (network_tx, network_rx) = watch::channel(false);
@@ -2579,6 +2609,7 @@ async fn start_worker(
             port_reservation,
             rx,
             WorkerChannels {
+                startup_tx,
                 relay_server_enabled: worker_relay_server_enabled_state,
                 pqc_identity: worker_pqc_identity,
                 command_sender: worker_command_sender,
@@ -2632,6 +2663,7 @@ async fn start_worker(
     });
 
     Ok(DhtHandle {
+        startup,
         commands: tx,
         local_peer_id,
         relay_server_enabled: relay_server_enabled_state,
@@ -3841,6 +3873,7 @@ async fn discover_upnp_port_mappings(
 }
 
 struct WorkerChannels {
+    startup_tx: watch::Sender<bool>,
     relay_server_enabled: Arc<AtomicBool>,
     pqc_identity: Arc<PqcIdentity>,
     command_sender: mpsc::Sender<Command>,
@@ -4469,6 +4502,7 @@ async fn run_node(
     channels: WorkerChannels,
 ) -> Result<()> {
     let WorkerChannels {
+        startup_tx,
         command_sender,
         bootstrap_address_tx,
         network_available_tx,
@@ -4593,6 +4627,9 @@ async fn run_node(
     // A discovered public address is only a candidate until AutoNAT verifies it.
     // Unit integration tests bypass this external lookup and inject a local
     // public-NAT assumption so they can exercise the real provider path offline.
+    // Mobile participates in the production swarm without router port mappings,
+    // external IP lookup or promotion to a routing/relay server.
+    let mobile = network == WorkerNetwork::Mobile;
     let skip_external_network_setup = network != WorkerNetwork::Production;
     let candidate_address = if skip_external_network_setup {
         None
@@ -4628,7 +4665,7 @@ async fn run_node(
             // This allows a live Matrix -> offline transition without rebuilding
             // the Swarm or dropping its established peer and relay connections.
             let relay_capacity_enabled = relay_server_enabled
-                || crate::config::current().relay.offline_server_enabled;
+                || (!mobile && crate::config::current().relay.offline_server_enabled);
             let relay_config = relay_server_config(
                 relay_capacity_enabled,
                 relay_server_enabled_state.clone(),
@@ -4725,7 +4762,7 @@ async fn run_node(
         #[cfg(not(test))]
         { false }
     };
-    let loopback_only = network != WorkerNetwork::Production;
+    let loopback_only = !matches!(network, WorkerNetwork::Production | WorkerNetwork::Mobile);
     let listen_ip = if loopback_only { "127.0.0.1" } else { "0.0.0.0" };
     let listen_addresses = [
         format!("/ip4/{listen_ip}/tcp/{listen_port}"),
@@ -4846,7 +4883,7 @@ async fn run_node(
         promote_to_server(&mut swarm);
     }
     #[cfg(feature = "process-test")]
-    if std::env::var("THEMATRIX_PROCESS_TEST_FORCE_KADEMLIA_SERVER")
+    if !mobile && std::env::var("THEMATRIX_PROCESS_TEST_FORCE_KADEMLIA_SERVER")
         .is_ok_and(|value| value == "1")
     {
         // Localhost process fixtures cannot pass public AutoNAT. Exercise the
@@ -5149,6 +5186,9 @@ async fn run_node(
     // Cached addresses are re-added with a fresh local routing TTL above,
     // while their original signed room lease remains unchanged in the cache.
 
+    // Startup covers successful listener registration and local initialization.
+    // External reachability still requires separate AutoNAT or relay evidence.
+    startup_tx.send_replace(true);
     let mut shutdown_ack = None;
     loop {
         let next_inventory_probe_disconnect =
@@ -6211,7 +6251,7 @@ async fn run_node(
                     last_upnp_renewal = tokio::time::Instant::now();
                 }
             }
-            _ = &mut fallback_timer, if !connected_to_bootstrap && !fallback_attempted && !server_mode => {
+            _ = &mut fallback_timer, if !mobile && !connected_to_bootstrap && !fallback_attempted && !server_mode => {
                 promote_to_server(&mut swarm);
                 server_mode = true;
                 publish_pending_providers(&mut swarm, &mut pending_providers, &mut pending_provider_queries, &mut provider_publications, provider_topology_generation);
@@ -9380,7 +9420,7 @@ async fn run_node(
                         }
                         if bootstrap_ids.contains(&peer_id) {
                             connected_to_bootstrap = true;
-                            if !server_mode {
+                            if !mobile && !server_mode {
                                 promote_to_server(&mut swarm);
                                 server_mode = true;
                             }
@@ -9912,7 +9952,7 @@ async fn run_node(
                             autonat::NatStatus::Public(address) => {
                                 nat_is_public = true;
                                 swarm.add_external_address(address.clone());
-                                if !server_mode {
+                                if !mobile && !server_mode {
                                     promote_to_server(&mut swarm);
                                     server_mode = true;
                                 }
@@ -10062,7 +10102,7 @@ async fn run_node(
                                 warn!(%error, %relay_peer_id, "could not publish accepted distributed relay routes");
                             }
 
-                            if !server_mode {
+                            if !mobile && !server_mode {
                                 promote_to_server(&mut swarm);
                                 server_mode = true;
                             }

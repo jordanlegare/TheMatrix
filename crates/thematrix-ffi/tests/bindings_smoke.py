@@ -1,0 +1,108 @@
+"""Exercise generated bindings against the real Rust worker on the build host."""
+
+import asyncio
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import thematrix_ffi
+import tempfile
+from unittest import TestCase
+
+from thematrix_ffi import Engine, EngineError, EnginePhase, engine_api_version
+
+
+async def smoke(root):
+    assert engine_api_version() == 2
+    raises = TestCase().assertRaises
+    data, downloads = root / "state", root / "downloads"
+    for state, dest, port in [
+        ("relative", downloads, 4001), (data, "relative", 4001),
+        (data, downloads, 0), (data, data, 4001),
+        (data, data / "child", 4001), (data, root / ".." / "escape", 4001),
+    ]:
+        with raises(EngineError.InvalidOptions):
+            Engine(str(state), str(dest), port)
+    assert not data.exists()
+    invalid = root / "file"
+    invalid.touch()
+    with raises(EngineError.StorageUnavailable):
+        Engine(str(invalid), str(downloads), 4001)
+
+    alias = root / "alias"
+    alias.symlink_to(root, target_is_directory=True)
+    with raises(EngineError.InvalidOptions):
+        Engine(str(alias), str(downloads), 4001)
+
+    handles = [Engine(str(root / f"state-{i}"), str(root / f"files-{i}"), 4001)
+               for i in range(4)]
+    try:
+        with raises(EngineError.Busy):
+            Engine(str(data), str(downloads), 4001)
+    finally:
+        await asyncio.gather(*(handle.shutdown() for handle in handles))
+
+    with socket.socket() as listener:
+        listener.bind(("0.0.0.0", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        engine = Engine(str(data), str(downloads), port)
+        initial = engine.status()
+        assert initial.phase == EnginePhase.SUSPENDED
+        with raises(EngineError.Busy):
+            Engine(str(data), str(root / "other"), port)
+        with raises(EngineError.Busy):
+            Engine(str(root / "other"), str(downloads), port)
+        with raises(EngineError.StartFailed):
+            await engine.resume()
+        assert engine.status().phase == EnginePhase.FAILED
+
+    try:
+        first = await engine.resume()
+        assert first.peer_id and not first.relay_server_enabled
+        running = await engine.wait_for_change(initial.revision)
+        assert running.phase == EnginePhase.RUNNING
+        assert (await engine.resume()).peer_id == first.peer_id
+        assert engine.status().revision == running.revision
+        # Saturate bounded observers. Cancellation must release the permits.
+        waits = [asyncio.create_task(engine.wait_for_change(running.revision))
+                 for _ in range(9)]
+        done, pending = await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+        assert len(done) == 1 and len(pending) == 8
+        with raises(EngineError.Busy):
+            await done.pop()
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        change = asyncio.create_task(engine.wait_for_change(running.revision))
+        await engine.suspend()
+        assert (await change).revision > running.revision
+        await engine.suspend()
+        assert engine.status().phase == EnginePhase.SUSPENDED
+        assert (await engine.resume()).peer_id == first.peer_id
+    finally:
+        await asyncio.gather(engine.shutdown(), engine.shutdown())
+    assert engine.status().phase == EnginePhase.CLOSED
+    with raises(EngineError.Closed):
+        await engine.resume()
+    await engine.shutdown()
+    replacement = Engine(str(data), str(downloads), port)
+    try:
+        assert (await replacement.resume()).peer_id == first.peer_id
+    finally:
+        await replacement.shutdown()
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as root:
+        if sys.platform.startswith("linux"):
+            bindings = Path(thematrix_ffi.__file__).resolve().parent
+            symbols = Path(root) / "exports.txt"
+            with symbols.open("wb") as output:
+                subprocess.run(["nm", "-D", "--defined-only", "--extern-only",
+                                bindings / "libthematrix_ffi.so"], stdout=output, check=True)
+            scripts = Path(__file__).resolve().parents[3] / "scripts" / "mobile"
+            subprocess.run([sys.executable, scripts / "test_exports.py"], check=True)
+            subprocess.run([sys.executable, scripts / "check-exports.py",
+                            bindings / "TheMatrixEngineFFI.h", symbols], check=True)
+        asyncio.run(asyncio.wait_for(smoke(Path(root)), timeout=90))

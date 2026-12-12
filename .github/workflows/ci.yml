@@ -21,6 +21,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check formatting of atomic storage and wire framing
         run: rustfmt --edition 2024 --check src/atomic_file.rs src/matrix_fragments.rs
+      - name: Check headless engine and its normal dependency tree
+        run: |
+          cargo check --locked --no-default-features --lib
+          python3 scripts/check-engine-dependencies.py
       - name: Compile desktop and integration targets
         run: cargo check --locked --all-targets --features process-test
       - name: Compile terminal-only frontend (without Iced)
@@ -30,9 +34,11 @@ jobs:
       - name: Compile opt-in local stress runner (no load test)
         run: cargo check --locked --no-default-features --features swarm-stress --all-targets
       - name: Focused swarm regression tests
-        run: cargo test --locked --no-default-features --features swarm-stress --bin thematrix stress::tests
+        run: cargo test --locked --no-default-features --features swarm-stress --lib stress::tests
       - name: Unit tests
-        run: cargo test --locked --features process-test --bins
+        run: cargo test --locked --features process-test --lib --bins
+      - name: Exercise the public offline engine
+        run: cargo test --locked --features process-test --test offline_engine
       - name: Build process and NAT integration images
         run: |
           test_binary="$(cargo test --locked --features process-test --test p2p_process --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .target.name == "p2p_process" and .executable != null) | .executable' | tail -n 1)"

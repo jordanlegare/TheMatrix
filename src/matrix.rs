@@ -201,13 +201,24 @@ impl fmt::Debug for MatrixController {
     }
 }
 
+async fn read_saved_session(path: &Path) -> Result<Option<MatrixSession>> {
+    match tokio::fs::read(path).await {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .context("saved Matrix session is invalid; preserve it for recovery")
+            .map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("could not read saved Matrix session"),
+    }
+}
+
 impl MatrixController {
     pub async fn connect(
         homeserver: &str,
         username: &str,
         password: &str,
-        data_dir: PathBuf,
+        paths: crate::StoragePaths,
     ) -> Result<Self> {
+        let crate::StoragePaths { data_dir, downloads_dir } = paths;
         let homeserver = url::Url::parse(homeserver).context("invalid Matrix homeserver URL")?;
         tokio::fs::create_dir_all(&data_dir).await?;
         set_private_directory_permissions(&data_dir)?;
@@ -223,10 +234,7 @@ impl MatrixController {
             .context("could not create Matrix client")?;
 
         let session_path = data_dir.join("matrix-session.json");
-        if tokio::fs::try_exists(&session_path).await.unwrap_or(false) {
-            let bytes = tokio::fs::read(&session_path).await?;
-            let session: MatrixSession = serde_json::from_slice(&bytes)
-                .context("saved Matrix session is invalid; remove matrix-session.json to log in again")?;
+        if let Some(session) = read_saved_session(&session_path).await? {
             client
                 .matrix_auth()
                 .restore_session(session, RoomLoadSettings::default())
@@ -245,8 +253,10 @@ impl MatrixController {
                 .session()
                 .context("Matrix SDK did not return a session after login")?;
             let serialized = serde_json::to_vec_pretty(&session)?;
-            tokio::fs::write(&session_path, serialized).await?;
-            set_private_file_permissions(&session_path)?;
+            tokio::task::spawn_blocking(move || {
+                crate::atomic_file::create_private(&session_path, &serialized)
+            }).await.context("join Matrix session persistence")?
+                .context("install new Matrix session without replacing existing credentials")?;
         }
 
         let authorized_path = data_dir.join("authorized-users.json");
@@ -270,7 +280,6 @@ impl MatrixController {
         let (room_updates, _) = broadcast::channel(256);
         let transfer_updates = transfer::TransferUpdateHub::new(256);
 
-        let downloads_dir = crate::download_store::default_downloads_dir(&data_dir);
         let auto_download_path = data_dir.join("auto-download.json");
         let auto_download_enabled = tokio::fs::read_to_string(&auto_download_path)
             .await
@@ -2766,5 +2775,22 @@ mod tests {
             tracker.read().expect("tracker lock").peer_ids_by_user["@alice:example.org"],
             HashSet::from(["peer-b".to_owned()])
         );
+    }
+}
+
+#[cfg(test)]
+mod session_restore_tests {
+    use super::read_saved_session;
+
+    #[tokio::test]
+    async fn only_absent_session_allows_fresh_login() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("matrix-session.json");
+        assert!(read_saved_session(&path).await?.is_none());
+        tokio::fs::write(&path, b"{").await?;
+        assert!(read_saved_session(&path).await.is_err());
+        assert_eq!(tokio::fs::read(&path).await?, b"{");
+        assert!(read_saved_session(root.path()).await.is_err());
+        Ok(())
     }
 }

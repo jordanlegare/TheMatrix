@@ -84,8 +84,14 @@ jobs:
       - name: Install Linux desktop build dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes \
+          # Desktop dependencies come from Ubuntu. Do not depend on the
+          # availability of unrelated vendor feeds on the hosted image.
+          sources=/etc/apt/sources.list.d/ubuntu.sources
+          if [[ ! -s "$sources" ]]; then sources=/etc/apt/sources.list; fi
+          test -s "$sources"
+          ubuntu=(-o "Dir::Etc::sourcelist=$sources" -o "Dir::Etc::sourceparts=-")
+          sudo apt-get "${ubuntu[@]}" update
+          sudo apt-get "${ubuntu[@]}" install --yes \
             pkg-config \
             libasound2-dev \
             libdbus-1-dev \
@@ -100,7 +106,7 @@ jobs:
             libxkbcommon-x11-dev
       - name: Test replacement failure on Windows
         if: runner.os == 'Windows'
-        run: cargo test --locked --release --bin thematrix atomic_file::tests
+        run: cargo test --locked --release --lib atomic_file::tests
       - name: Build desktop and terminal application
         run: cargo build --release --locked
       - name: Package Linux archive

@@ -317,6 +317,7 @@ A single room with more than 16,384 eligible relay records receives HTTP 507 fro
 
 - [Terminal interface guide](docs/terminal-ui.md) — navigation, keyboard controls, and terminal workflows.
 - [Matrix peer discovery](docs/matrix-peer-discovery.md) — how encrypted room announcements establish the current room's peer directory.
+- [Local Android and iOS SDK builds](docs/mobile-sdk-local.md) — offline engine v2, lifecycle, packaging and native smoke tests. See the [migration tracker](docs/mobile-migration.md) for outstanding acceptance gates.
 - [Network resilience guide](docs/network-resilience.md) — reconnection, trust, relay behavior, and transfer recovery.
 - [License](LICENSE) — The Unlicense.
 
@@ -328,7 +329,7 @@ The repository's normal CI checks formatting, desktop and terminal compilation, 
 cargo fmt --all
 cargo check --all-targets --features process-test
 cargo check --no-default-features --features tui --all-targets
-cargo test --features process-test --bins
+cargo test --features process-test --lib --bins
 cargo clippy --all-targets --features process-test -- -D warnings
 ```
 
