@@ -85,9 +85,24 @@ Only an absent saved Matrix session permits fresh login. Malformed credentials a
 
 Regression locations: `session_restore_tests`, `atomic_file::create_tests`, and the public `offline_engine` integration suite. Remaining M2 gates include platform-backed secret wrapping, role and network/power policy, storage exhaustion and physical process-kill recovery. M1 review and its remaining Matrix/transfer ownership work are tracked independently.
 
-## M3 — build dependencies (in progress)
+## M3 — Rust core and SDK audit
 
-Both existing frontends select torrent intake. The no-default-features engine, process worker and stress build omit librqbit and its torrent stack. Cargo.lock remains shared so desktop and TUI resolve their existing pinned packages. Run `python3 scripts/check-engine-dependencies.py` from the repository root to check the Linux normal/build dependency graph across headless, desktop-only and TUI-only feature sets. CI also compiles those production modules through its existing feature builds.
+[PR #156](https://github.com/jordanlegare/TheMatrix/pull/156) targets main at `27b1be7`. The [integration commit](https://github.com/jordanlegare/TheMatrix/commit/bb25915eb97bbb2a904c72411025b5b2eed2dbb5) carries #149–#153 and #155 and preserves the #154 roadmap. [Core revision f68effc](https://github.com/jordanlegare/TheMatrix/commit/f68effc9a0d359f63eb944cdbd9ae3cb8506fd54) introduces the [v2 contract](mobile-sdk-local.md#sdk-lifecycle-contract-v2). This supersedes the historical v1 notes below. No application version, wire, manifest or credential format change.
+
+| Audit finding | Implementation and check |
+| --- | --- |
+| Startup could return before required sockets bound | Shared engine waits for initialization. The public offline integration test occupies TCP and UDP in turn, then retries with the same identity. |
+| Desktop network policy leaked into the mobile role | Dedicated production client profile skips UPnP, public-IP lookup and server promotion. Relay client and transfer code stay shared. Physical network validation remains open. |
+| Duplicate handles, silent worker death and overloaded lifecycle queue | Storage locks, bounded runtimes and cancellable status waits, terminal failure reporting and separate shutdown signal. Generated Python smoke exercises real binding failures, observer saturation, retries and concurrent close. |
+| SDK release archive and target graphs lacked direct checks | Standalone release AAR consumer, generated declaration checks, device/simulator XCFramework metadata verification and artifact checksums. Native tests remain local. |
+
+Linux x86-64 checks passed for `git diff --check`, `bash -n` on each mobile script and `python3 scripts/mobile/test_exports.py` (three tests). Temporary XCFramework metadata fixtures accepted the expected layout and rejected duplicate variants and a missing module map. See [head-specific CI evidence](https://github.com/jordanlegare/TheMatrix/pull/156/checks) for the Rust suites, host binding smoke and desktop builds. This environment lacks local Cargo, Gradle and native SDKs.
+
+`bash scripts/mobile/validate-local.sh android` stopped at `ANDROID_HOME: Set ANDROID_HOME to the local Android SDK`. The iOS command stopped at `iOS validation requires an Apple-silicon Mac with Xcode.` Next run both [local procedures](mobile-sdk-local.md), record commit, tools, tests and hashes, then verify physical handoff and process recovery. Native acceptance is outstanding irrespective of administrative completion.
+
+### M3 build dependencies
+
+Both existing frontends select torrent intake. The no-default-features engine, process worker and stress build omit librqbit and its torrent stack. Cargo.lock remains shared so desktop and TUI resolve their existing pinned packages. Run `python3 scripts/check-engine-dependencies.py` from the repository root to check the Linux normal/build dependency graph across the SDK, headless, desktop-only and TUI-only feature sets. The local scripts repeat the SDK check with each Rust target. CI also compiles those production modules through its existing feature builds.
 
 | Dependency | Cross-build consideration |
 | --- | --- |
@@ -99,7 +114,7 @@ Both existing frontends select torrent intake. The no-default-features engine, p
 
 The dependency audit is independent of the outstanding M1/M2 lifecycle gates. Next M3 acceptance work is to prove the UniFFI toolchain and perform target builds, packaging and native emulator/simulator binding calls. No SDK artifact or device validation is recorded here.
 
-### M3 binding proof
+### Historical M3 binding proof (v1)
 
 The private workspace member `thematrix-ffi` depends on the headless engine. The original package remains the default workspace member. UniFFI 0.33.0 generates Swift and Kotlin interfaces from the same contract as the host smoke binding. Version 1 exposes an opaque offline Engine, async resume/suspend/shutdown, a local status snapshot and typed errors. The host provides absolute private-state and download paths and a port. Relay serving is disabled for this entry point.
 
@@ -121,7 +136,7 @@ Per maintainer direction, Android and iOS cross-compilation, SDK packaging, nati
 | iOS arm64 device and simulator, Xcode 16.4 | Run `bash scripts/mobile/validate-local.sh ios` on an Apple-silicon Mac with a selected iOS simulator. Local results pending. |
 | iOS XCFramework architecture, API symbols and XCTest | Mandatory in the local script; archive created only after tests pass. Local results pending. |
 
-The Android and iOS tests exercise the generated API against the actual offline engine, including suspension, persisted peer identity restoration and shutdown. No tests or architecture checks are waived. M3 remains in progress until both local native smoke tests have evidence; a green host CI run is not mobile acceptance. Physical-device handoff and mixed-peer transfer evidence belong to M4; native applications and distribution remain later milestones.
+The Android and iOS tests exercise the generated API against the actual offline engine, including suspension, persisted peer identity restoration and shutdown. No tests or architecture checks are waived. M3 native acceptance remains pending until both local native smoke tests have evidence; a green host CI run is not mobile acceptance. Physical-device handoff and mixed-peer transfer evidence belong to M4; native applications and distribution remain later milestones.
 
 #### PR #153 CI evidence and corrections
 

@@ -9,6 +9,10 @@ use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 
 uniffi::setup_scaffolding!();
 
+// Each handle owns a runtime. Different storage roots must not allow an
+// embedding application to create an unlimited number of worker threads.
+static RUNTIMES: Semaphore = Semaphore::const_new(4);
+
 #[uniffi::export]
 pub fn engine_api_version() -> u32 {
     2
@@ -93,6 +97,7 @@ impl Engine {
         if port == 0 {
             return Err(EngineError::InvalidOptions);
         }
+        let slot = RUNTIMES.try_acquire().map_err(|_| EngineError::Busy)?;
         let (paths, locks) = storage::acquire(data_dir.into(), downloads_dir.into())?;
         let (closing, close) = watch::channel(false);
         let (updates, status) = watch::channel(EngineStatus {
@@ -123,6 +128,7 @@ impl Engine {
                 ));
                 drop(runtime);
                 drop(locks);
+                drop(slot);
                 publish(&updates, if clean {
                     EnginePhase::Closed
                 } else {

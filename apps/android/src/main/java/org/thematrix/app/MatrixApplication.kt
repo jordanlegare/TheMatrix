@@ -7,6 +7,7 @@ import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import org.thematrix.engine.Engine
+import org.thematrix.engine.EnginePhase
 import org.thematrix.engine.engineApiVersion
 
 class MatrixApplication : Application() {
@@ -29,6 +30,14 @@ private class NativeWorker(private val app: Application) : Worker {
         val snapshot = handle.resume()
         check(snapshot.peerId.isNotBlank())
         Status.Running(snapshot.peerId.takeLast(8), snapshot.relayServerEnabled)
+    }
+
+    override suspend fun awaitExit() {
+        val handle = checkNotNull(engine)
+        var status = handle.status()
+        while (status.phase == EnginePhase.RUNNING) {
+            status = handle.waitForChange(status.revision)
+        }
     }
 
     override suspend fun shutdown() = withContext(NonCancellable + Dispatchers.IO) {

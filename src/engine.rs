@@ -116,6 +116,12 @@ impl OfflineEngine {
         self.handle.subscribe_bootstrap_address()
     }
 
+    /// Report a terminal error even if no further commands are submitted.
+    pub async fn worker_stopped(&self) {
+        let mut errors = self.handle.subscribe_errors();
+        let _ = errors.wait_for(Option::is_some).await;
+    }
+
     /// Request shutdown and await the worker's post-cleanup acknowledgement.
     pub async fn shutdown(self) -> Result<(), OfflineError> {
         finish_shutdown(self.begin_shutdown()).await
@@ -167,8 +173,7 @@ impl OfflineLifecycle {
     /// Completes on terminal worker failure. Suspended services have no worker.
     pub async fn worker_stopped(&self) {
         if let LifecycleState::Running(engine) = &self.state {
-            let mut errors = engine.handle.subscribe_errors();
-            let _ = errors.wait_for(Option::is_some).await;
+            engine.worker_stopped().await;
         } else {
             std::future::pending::<()>().await;
         }

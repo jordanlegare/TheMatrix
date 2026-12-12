@@ -160,7 +160,10 @@ async fn run_offline_service() -> anyhow::Result<()> {
         snapshot.active_room_id.as_deref().unwrap_or("(no cached room)"),
         if snapshot.relay_server_enabled { "enabled" } else { "disabled" },
     );
-    let signal = tokio::signal::ctrl_c().await;
+    let signal = tokio::select! {
+        signal = tokio::signal::ctrl_c() => signal,
+        () = engine.worker_stopped() => anyhow::bail!("offline P2P worker stopped unexpectedly"),
+    };
     engine.shutdown().await.context("gracefully stop offline P2P service")?;
     signal.context("wait for Ctrl+C while offline P2P service is running")?;
     Ok(())

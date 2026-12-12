@@ -28,7 +28,7 @@ case "$platform" in
             echo "iOS validation requires an Apple-silicon Mac with Xcode." >&2; exit 2;
         }
         : "${IOS_SIMULATOR_UDID:?Select a local iOS simulator with xcrun simctl list devices available}"
-        xcodebuild -version
+        xcodebuild -version | grep -Fx "Xcode 16.4"
         xcrun simctl list devices available | grep -F "$IOS_SIMULATOR_UDID"
         host_lib=libthematrix_ffi.dylib
         export IPHONEOS_DEPLOYMENT_TARGET=15.0
@@ -39,6 +39,7 @@ esac
 
 git rev-parse HEAD
 rustc --version
+command -v python3 >/dev/null
 cargo build --locked -p thematrix-ffi --lib
 mkdir -p target/mobile
 stage=$(mktemp -d "$root/target/mobile/bindings.XXXXXX")
@@ -65,21 +66,34 @@ case "$platform" in
         rm -rf "$root/target/mobile/jniLibs"
         bash scripts/mobile/build-android.sh aarch64-linux-android
         bash scripts/mobile/build-android.sh x86_64-linux-android
-        gradle -p sdk/android assembleRelease
-        archive=$(find sdk/android/build/outputs/aar -name '*-release.aar' -print -quit)
-        test -n "$archive"
+        gradle -p sdk/android :assembleRelease
+        set -- "$root"/sdk/android/build/outputs/aar/*-release.aar
+        [[ $# -eq 1 && -s "$1" ]] || { echo "Expected one release AAR" >&2; exit 1; }
+        archive=$1
         unzip -Z1 "$archive" > "$stage/aar-entries"
         grep -Fx 'jni/arm64-v8a/libthematrix_ffi.so' "$stage/aar-entries"
         grep -Fx 'jni/x86_64/libthematrix_ffi.so' "$stage/aar-entries"
+        for abi in arm64-v8a x86_64; do
+            unzip -p "$archive" "jni/$abi/libthematrix_ffi.so" > "$stage/$abi.so"
+            nm="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+            "$nm" -D --defined-only --extern-only "$stage/$abi.so" > "$stage/$abi.nm"
+            python3 scripts/mobile/check-exports.py "$stage/swift/TheMatrixEngineFFI.h" "$stage/$abi.nm"
+            if [[ -f "target/mobile/jniLibs/$abi/libc++_shared.so" ]]; then
+                grep -Fx "jni/$abi/libc++_shared.so" "$stage/aar-entries"
+            fi
+        done
         unzip -p "$archive" classes.jar > "$stage/engine-classes.jar"
         jar tf "$stage/engine-classes.jar" > "$stage/engine-classes"
         grep -Fx 'org/thematrix/engine/Engine.class' "$stage/engine-classes"
         gradle -p sdk/android connectedDebugAndroidTest
+        gradle -p sdk/android/consumer "-PengineAar=$archive" :connectedDebugAndroidTest
         cp "$archive" "$dist/"
+        (cd "$dist" && sha256sum ./*.aar > SHA256SUMS)
         ;;
     ios)
         rustup target add aarch64-apple-ios aarch64-apple-ios-sim
         for target in aarch64-apple-ios aarch64-apple-ios-sim; do
+            python3 scripts/check-engine-dependencies.py --sdk-target "$target"
             cargo build --locked --release -p thematrix-ffi --lib --target "$target"
         done
         rm -rf "$root/target/mobile/ios" "$root/target/mobile/headers"
@@ -92,6 +106,7 @@ case "$platform" in
         )
         tar -czf "$dist/TheMatrixEngine-iOS.tar.gz" -C target/mobile/ios \
             Package.swift Sources Tests TheMatrixEngineFFI.xcframework
+        (cd "$dist" && shasum -a 256 TheMatrixEngine-iOS.tar.gz > SHA256SUMS)
         ;;
 esac
 printf 'Local %s SDK validation passed: %s\n' "$platform" "$dist"

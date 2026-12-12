@@ -3,6 +3,9 @@ package org.thematrix.app
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -18,6 +21,7 @@ sealed interface Status {
 
 interface Worker {
     suspend fun start(): Status.Running
+    suspend fun awaitExit()
     suspend fun shutdown()
 }
 
@@ -37,7 +41,17 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
             try {
                 val snapshot = worker.start()
                 if (!signal.isCompleted) current.value = snapshot
-                signal.await()
+                if (!signal.isCompleted) coroutineScope {
+                    val exit = async { worker.awaitExit() }
+                    try {
+                        select<Unit> {
+                            signal.onAwait { }
+                            exit.onAwait { result = Status.Failed }
+                        }
+                    } finally {
+                        exit.cancel()
+                    }
+                }
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {

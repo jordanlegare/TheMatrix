@@ -3,6 +3,9 @@
 import asyncio
 from pathlib import Path
 import socket
+import subprocess
+import sys
+import thematrix_ffi
 import tempfile
 from unittest import TestCase
 
@@ -25,6 +28,19 @@ async def smoke(root):
     invalid.touch()
     with raises(EngineError.StorageUnavailable):
         Engine(str(invalid), str(downloads), 4001)
+
+    alias = root / "alias"
+    alias.symlink_to(root, target_is_directory=True)
+    with raises(EngineError.InvalidOptions):
+        Engine(str(alias), str(downloads), 4001)
+
+    handles = [Engine(str(root / f"state-{i}"), str(root / f"files-{i}"), 4001)
+               for i in range(4)]
+    try:
+        with raises(EngineError.Busy):
+            Engine(str(data), str(downloads), 4001)
+    finally:
+        await asyncio.gather(*(handle.shutdown() for handle in handles))
 
     with socket.socket() as listener:
         listener.bind(("0.0.0.0", 0))
@@ -79,4 +95,14 @@ async def smoke(root):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as root:
+        if sys.platform.startswith("linux"):
+            bindings = Path(thematrix_ffi.__file__).resolve().parent
+            symbols = Path(root) / "exports.txt"
+            with symbols.open("wb") as output:
+                subprocess.run(["nm", "-D", "--defined-only", "--extern-only",
+                                bindings / "libthematrix_ffi.so"], stdout=output, check=True)
+            scripts = Path(__file__).resolve().parents[3] / "scripts" / "mobile"
+            subprocess.run([sys.executable, scripts / "test_exports.py"], check=True)
+            subprocess.run([sys.executable, scripts / "check-exports.py",
+                            bindings / "TheMatrixEngineFFI.h", symbols], check=True)
         asyncio.run(asyncio.wait_for(smoke(Path(root)), timeout=90))

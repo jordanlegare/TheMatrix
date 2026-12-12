@@ -2,7 +2,7 @@
 
 Mobile SDKs are built and validated on developer-owned machines, not GitHub Actions. GitHub runs the existing host Rust regression suite and host UniFFI binding test only. The local SDKs are not standalone installable phone applications; M5/M6 add the native app interfaces.
 
-Run from the repository root at the commit being validated. Install the tools below yourself; do not run the build as root or place credentials in the repository. Keep logs and generated artifacts local unless explicitly sharing evidence.
+Install Python 3.9 or later for archive checks. Run from the repository root at the commit being validated. Install the tools below yourself; do not run the build as root or place credentials in the repository. Keep logs and generated artifacts local unless explicitly sharing evidence.
 
 ## Android — Linux x86_64
 
@@ -28,7 +28,7 @@ adb shell getprop sys.boot_completed
 bash scripts/mobile/validate-local.sh android
 ```
 
-The command generates Swift/Kotlin source from the local Rust library, builds both Android ABIs at API 26, verifies ELF architecture and contract symbols, checks the AAR contents and Kotlin Engine class, and runs the real offline lifecycle instrumentation tests on the emulator. The tested AAR is copied to a fresh `target/mobile/validated-android.*` directory after successful instrumentation. Gradle's intermediate AAR is not acceptance evidence by itself.
+The command generates Swift/Kotlin source from the local Rust library, builds both Android ABIs at API 26, verifies ELF architecture and contract symbols, checks the AAR contents and Kotlin Engine class, and runs instrumentation twice on the emulator. The standalone consumer in `sdk/android/consumer` repeats the real worker tests against the release AAR with explicit JNA and coroutine dependencies. It has no generated source or SDK project dependency. The tested AAR is copied to a fresh `target/mobile/validated-android.*` directory after successful instrumentation. Gradle's intermediate AAR is not acceptance evidence by itself.
 
 Import the resulting AAR in a local Android project; local file dependencies do not convey transitive metadata, so include JNA 5.17.0 (Android AAR) and kotlinx-coroutines-android 1.10.1. The SDK uses AGP 8.8.2 and compileSdk 35.
 
@@ -44,9 +44,22 @@ export IOS_SIMULATOR_UDID="REPLACE_WITH_LOCAL_IPHONE_SIMULATOR_UDID"
 bash scripts/mobile/validate-local.sh ios
 ```
 
-The command generates bindings from the local macOS library, builds device and simulator arm64 Rust libraries with the iOS 15 deployment target, verifies architecture and symbols, creates the XCFramework and runs the Swift XCTest lifecycle suite. It archives the Swift package in a fresh `target/mobile/validated-ios.*` directory only after successful tests. Add the generated package in Xcode using a local Swift package dependency (extract the archive first). No signing or distribution is performed.
+The command generates bindings from the local macOS library, builds device and simulator arm64 Rust libraries with the iOS 15 deployment target, verifies architecture and symbols, creates the XCFramework and runs the Swift XCTest lifecycle suite. The package check requires distinct iOS device and simulator entries with the expected headers and module maps. It archives the Swift package in a fresh `target/mobile/validated-ios.*` directory only after successful tests. Add the generated package in Xcode using a local Swift package dependency (extract the archive first). No signing or distribution is performed.
+
+## SDK lifecycle contract v2
+
+Regenerate the Swift or Kotlin wrapper and ship it with its matching native libraries. Check `engineApiVersion() == 2` before constructing a handle. The SDK contract version is independent of the application version and transfer formats. Bindings generated against v1 must be replaced. Existing peer identities and provider data require no migration.
+
+- Construct off the UI thread with a nonzero port and two dedicated, absolute, disjoint directories under app-private storage. Construction can create directories and persistent empty lock files. Never supply user-selected directories or untrusted paths. The SDK rejects final symlinks and parent traversal. It relies on the platform to secure parent directories against replacement. Locks coordinate participating SDK instances, so keep desktop profiles separate. Use the same paths on restart.
+- Up to four SDK runtimes can coexist per process. Each owns two asynchronous worker threads, up to four blocking threads and eight queued commands. A suspended handle retains its runtime and storage locks. `Busy` indicates capacity or a lock conflict. Wait for a release before retrying. `StorageUnavailable` covers filesystem failures.
+- Await `resume()` before showing the local peer. Required TCP and QUIC listener registration and startup must succeed. External reachability needs independent confirmation. The mobile profile retains signed discovery, cached trust, relay client behavior and verified storage. It skips public-IP lookup and UPnP and stays a Kademlia client. It never enables relay serving.
+- Read `status()`, then await `waitForChange(revision)` with the last revision. Consume the returned snapshot and pass its revision to the next call. Up to eight pending waits share one latest-value stream. Revisions can skip. Cancel the wait when the screen disappears. No callbacks or polling loop are required. Stop watching at `Closed` or `ShutdownFailed`, which return immediately. `Failed` indicates startup, worker or suspension failure. Surface a generic error and use an explicit retry after resolving the cause.
+- A cancelled queued resume can be skipped. An already executing command runs to completion. Reconcile through status and await `suspend()` when backgrounded. A cancelled suspension still requests cleanup. `shutdown()` bypasses the command queue, finishes active work, rejects queued commands and waits for runtime disposal and storage release. Concurrent and repeated shutdown calls share the terminal result. Dispose the Kotlin handle with `close()` afterwards. Last-reference disposal alone gives no completion guarantee.
+- The SDK exposes offline lifecycle and local identity only. Online Matrix, secret wrapping, native transfer commands, process-kill recovery and handoff still need independent implementation or device evidence. Do not infer those capabilities from the smoke tests.
 
 ## Evidence and repeatability
+
+Each local SDK run checks the target Cargo graph, compares defined native exports with the generated C header, and writes `SHA256SUMS` beside the successful artifact. Verify with `sha256sum -c SHA256SUMS` on Linux or `shasum -a 256 -c SHA256SUMS` on macOS. Keep the artifact and its checksum together. Checksums detect accidental changes and provide no signing guarantee.
 
 The validation command regenerates only the SDK build outputs under `target/mobile` (bindings, JNI libraries, iOS package and headers); it does not touch user engine data. Do not run two validations concurrently in the same checkout. Native test reports, architecture checks and command output remain local; preserve the exact Git commit, host OS/architecture, Rust and platform tool versions, commands, pass/fail output and artifact path/checksum in the migration tracker or PR. Do not mark M3 complete until both local native smoke tests pass. Physical-device interoperability and full transfer tests are later gates.
 

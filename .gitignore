@@ -10,3 +10,7 @@
 /sdk/android/.kotlin/
 /sdk/android/build/
 /sdk/android/local.properties
+/sdk/android/consumer/.gradle/
+/sdk/android/consumer/.kotlin/
+/sdk/android/consumer/build/
+/sdk/android/consumer/local.properties

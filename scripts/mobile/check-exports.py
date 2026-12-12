@@ -1,0 +1,31 @@
+"""Compare generated UniFFI C declarations to defined ELF or Mach-O exports."""
+
+from pathlib import Path
+import re
+import sys
+
+
+def verify(header, symbols):
+    expected = set(re.findall(r"\b((?:uniffi|ffi)_thematrix_ffi_\w+)\s*\(", header))
+    required = {"uniffi_thematrix_ffi_fn_" + name for name in (
+        "func_engine_api_version", "constructor_engine_new", "free_engine",
+        "method_engine_resume", "method_engine_suspend", "method_engine_shutdown",
+        "method_engine_status", "method_engine_wait_for_change",
+    )}
+    if required - expected:
+        raise ValueError(f"missing SDK declarations: {sorted(required - expected)}")
+    # llvm-nm -D --defined-only --extern-only or xcrun nm -gU.
+    defined = {fields[-1].lstrip("_") for line in symbols.splitlines()
+               if len(fields := line.split()) >= 3 and fields[-2] in {"T", "W"}}
+    if expected - defined:
+        raise ValueError(f"missing SDK exports: {sorted(expected - defined)}")
+    return len(expected)
+
+
+if __name__ == "__main__":
+    header_path, symbol_path = map(Path, sys.argv[1:])
+    try:
+        count = verify(header_path.read_text(), symbol_path.read_text())
+    except ValueError as error:
+        sys.exit(str(error))
+    print(f"Verified {count} generated declarations against {symbol_path.name}")
