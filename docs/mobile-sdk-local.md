@@ -21,7 +21,22 @@ The first command reports missing tools without installing anything. A report wi
 
 The helper verifies downloaded Gradle, Rustup and Android CLI archives against pinned SHA-256 values. The optional local Temurin 17 download uses Adoptium release metadata. Existing SDK paths can be supplied via ANDROID_HOME. Set JAVA_HOME and GRADLE_HOME for custom locations. Gradle goes under ~/.local/opt when missing. Android Studio itself is optional. Use a disposable emulator because the connected tests install and remove packages.
 
-If you chose to save the environment, load it in your current terminal and follow the displayed emulator instructions. The helper offers an optional Bash startup line. It never changes release signing keys.
+### Build and run the debug APK
+
+Disconnect phones and other emulators. Connected tests install and remove packages. Run the following command with your disposable x86_64 AVD. It loads the saved environment if present, runs the prerequisite audit, starts or reuses `thematrix-m3`, waits up to five minutes for boot and runs SDK and app validation. If you skipped saving the environment, first apply the exports printed by setup.
+
+```bash
+bash scripts/mobile/build-android.sh
+```
+
+After validation the launcher copies the APK to `~/Downloads/TheMatrix/APK/TheMatrix-debug.apk`, verifies the copy, then installs and opens it on the emulator. Failed validation leaves any previous export in place. If installation fails after export the new APK remains available. The emulator stays open. This is a debug build for local testing.
+
+- Use `--avd NAME` to select a different disposable emulator. See `emulator -list-avds` for names.
+- Use `--update` to run `git pull --ff-only origin main` on a clean main checkout before building. The default builds the current checkout.
+- Run `python3 scripts/mobile/test_android_build.py` for offline launcher tests with simulated tools.
+- The internal arguments `aarch64-linux-android` and `x86_64-linux-android` still build individual native libraries.
+
+For validation alone with an already running disposable emulator, use the following commands.
 
 ```bash
 source "${XDG_CONFIG_HOME:-$HOME/.config}/thematrix/android-env.sh"

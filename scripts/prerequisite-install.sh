@@ -430,5 +430,5 @@ if ask 'Check running emulators with adb and optionally start one?'; then
     fi
 fi
 echo 'From the repository root, with only your disposable emulator connected:'
-echo '  bash scripts/mobile/validate-android-app.sh'
-echo 'This builds and tests the debug APK. No release key is created or used.'
+printf '  bash scripts/mobile/build-android.sh --avd %q\n' "$avd"
+echo 'This tests, exports to ~/Downloads/TheMatrix/APK and launches the debug APK. No release key is used.'
