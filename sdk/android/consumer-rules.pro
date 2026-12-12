@@ -1,0 +1,2 @@
+-keep class org.thematrix.engine.** { *; }
+-keep class com.sun.jna.** { *; }
