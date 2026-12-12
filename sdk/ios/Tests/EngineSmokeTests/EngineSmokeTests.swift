@@ -18,6 +18,10 @@ final class EngineSmokeTests: XCTestCase {
             // Disposable simulator fixture only. Production iOS needs Keychain.
             let key = Data((0..<32).map { _ in UInt8.random(in: .min ... .max) })
             try await engine.unlockIdentity(profileKey: key)
+            do {
+                _ = try await engine.matrixCommand(action: .snapshot)
+                XCTFail("Unauthenticated Matrix snapshot accepted")
+            } catch EngineError.MatrixRejected {}
             try await engine.configureRelayOnly(enabled: true)
             let first = try await engine.resume()
             let running = try await engine.waitForChange(revision: initial.revision)
