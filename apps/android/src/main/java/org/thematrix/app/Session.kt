@@ -41,6 +41,11 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
     fun inspect(request: Inspection) {
         val owner = runningScope ?: return
         if (current.value !is Status.Running || read?.isCompleted == false) return
+        if (request is Inspection.Control) {
+            val state = view.value as? Inventory.Local ?: return
+            if (request.page != state.page || request.item !in state.items ||
+                !request.item.allows(request.operation)) return
+        }
         if (request is Inspection.SetBlocked) {
             val state = view.value
             val allowed = if (request.blocked) {

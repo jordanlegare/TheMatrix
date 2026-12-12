@@ -16,7 +16,7 @@ NAMES = ["uniffi_thematrix_ffi_fn_" + suffix for suffix in (
     "method_network_seed", "method_network_download", "method_network_progress",
     "method_network_peer_state", "method_network_set_blocked", "method_network_blocked_peers",
     "method_network_discover", "method_network_providers", "method_network_seeding",
-    "method_network_cancel", "method_network_stop_seeding",
+    "method_network_local_transfer", "method_network_local_transfers", "method_network_cancel", "method_network_stop_seeding",
 )] + ["ffi_thematrix_ffi_rustbuffer_free", "uniffi_thematrix_ffi_checksum_method_engine_resume"]
 HEADER = "\n".join(f"void {name}(void);" for name in NAMES)
 

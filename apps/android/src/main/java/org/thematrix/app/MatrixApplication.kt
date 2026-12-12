@@ -7,6 +7,7 @@ import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import org.thematrix.engine.Engine
+import org.thematrix.engine.LocalTransfer
 import org.thematrix.sdk.unlockAndroidIdentity
 import org.thematrix.engine.EnginePhase
 import org.thematrix.engine.engineApiVersion
@@ -40,6 +41,19 @@ private class NativeWorker(private val app: Application) : Worker {
     override suspend fun inspect(request: Inspection): Inventory = withContext(Dispatchers.IO) {
         checkNotNull(engine).network().use { network ->
             when (request) {
+                is Inspection.Local -> Inventory.Local(request, network.localTransfers(request.after).map { it.item() })
+                is Inspection.Control -> {
+                    val id = request.item.id
+                    val current = network.localTransfer(id)?.item()
+                    val notice = if (current == null || current.total != request.item.total ||
+                        current.phase != request.item.phase || !current.allows(request.operation)) {
+                        "Transfer changed. Check its current status."
+                    } else when (request.operation) {
+                        LocalOperation.CANCEL -> if (network.cancel(id)) "Cancelled." else "No active download to cancel."
+                        LocalOperation.STOP_SEEDING -> if (network.stopSeeding(id)) "Local seed removed." else "No local seed found."
+                    }
+                    Inventory.Local(request.page, network.localTransfers(request.page.after).map { it.item() }, notice)
+                }
                 is Inspection.Page -> {
                     if (request.refresh) network.refresh()
                     val state = network.snapshot()
@@ -81,13 +95,15 @@ private class NativeWorker(private val app: Application) : Worker {
         }
     }
 
+    private fun LocalTransfer.item() = LocalItem(transferId, phase, completed, total, seeding)
+
     private fun org.thematrix.engine.Network.detail(
         selection: Inspection.Detail,
         notice: String? = null
     ): Inventory.Detail {
         val id = selection.id
         val seed = seed(id)
-        val progress = progress(id)
+        val local = localTransfer(id)?.item() ?: LocalItem(id, null, 0uL, 0uL, false)
         val routes = seed.providers.take(8).map { peer ->
             val state = peerState(peer)
             val route = when {
@@ -99,14 +115,7 @@ private class NativeWorker(private val app: Application) : Worker {
             Provider(peer, route, state.blocked)
         }
         return Inventory.Detail(
-            selection, seed.size, seed.providers.size, seeding(id),
-            progress?.let { progressLabel(it.completed, it.total, it.complete, it.failed) }
-                ?: "No retained download status",
-            seed.sha256, routes, providers(id).size,
-            progress?.complete == true, progress?.failed == true, notice,
-            progress?.let {
-                if (it.total == 0uL) 0f else (it.completed.toDouble() / it.total.toDouble()).toFloat().coerceIn(0f, 1f)
-            }
+            selection, seed.size, seed.providers.size, local, seed.sha256, routes, providers(id).size, notice
         )
     }
 

@@ -57,6 +57,8 @@ class EngineSmokeTest {
                         network.refresh()
                         assertTrue(network.transferIds(0u).isEmpty())
                         assertTrue(network.providers("absent").isEmpty())
+                        assertTrue(network.localTransfers("").isEmpty())
+                        assertNull(network.localTransfer("absent"))
                         assertNull(network.progress("absent"))
                         assertFalse(network.seeding("absent"))
                         assertFalse(network.cancel("absent"))

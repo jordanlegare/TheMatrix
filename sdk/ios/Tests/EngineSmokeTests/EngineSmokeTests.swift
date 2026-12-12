@@ -31,6 +31,8 @@ final class EngineSmokeTests: XCTestCase {
             try await network.refresh()
             XCTAssertTrue(try network.transferIds(offset: 0).isEmpty)
             XCTAssertTrue(try network.providers(transferId: "absent").isEmpty)
+            XCTAssertTrue(try network.localTransfers(after: "").isEmpty)
+            XCTAssertNil(try network.localTransfer(transferId: "absent"))
             XCTAssertNil(try network.progress(transferId: "absent"))
             XCTAssertFalse(try network.seeding(transferId: "absent"))
             let cancelled = try await network.cancel(transferId: "absent")
