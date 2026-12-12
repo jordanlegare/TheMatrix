@@ -60,6 +60,7 @@ func connectionCount(data: String, downloads: String, port: UInt16) async throws
 
 | Method | When to use it |
 | --- | --- |
+| `configureRelayOnly(enabled)` | Select mobile routing while suspended, before resume. Defaults to direct-first. A running worker returns Busy. The choice survives suspension on this engine. Reapply it when constructing a new engine. Direct upstream relay control remains permitted. |
 | `resume()` | Await startup. The snapshot includes `peerId` and `relayServerEnabled`. Mobile workers can use relays and remain Kademlia clients. Startup does not establish external reachability. |
 | `network()` | Await a Network handle after resume. Calling it before startup succeeds raises `NotRunning`. |
 | `status()` | Read the current phase and revision synchronously. |
@@ -116,6 +117,6 @@ See the [Android smoke test](../sdk/android/src/androidTest/java/org/thematrix/s
 
 ### Production call coverage
 
-The current SDK has 22 public calls across two version queries, the Engine constructor, six Engine methods and thirteen Network methods. The host smoke test intercepts calls to the generated Python binding's real native library and checks invocation against the generated C header. It records symbol names only. New calls require a contract update in `scripts/mobile/check-exports.py`, native smoke call sites in both languages, a host invocation and a reference in `stress_core.rs`. Run `python3 scripts/mobile/test_exports.py` for the source and symbol tests. Only the local Android and iOS validation commands compile and exercise the mobile clients.
+The current SDK has 23 public calls across two version queries, the Engine constructor, seven Engine methods and thirteen Network methods. The host smoke test intercepts calls to the generated Python binding's real native library and checks invocation against the generated C header. It records symbol names only. New calls require a contract update in `scripts/mobile/check-exports.py`, native smoke call sites in both languages, a host invocation and a reference in `stress_core.rs`. Run `python3 scripts/mobile/test_exports.py` for the source and symbol tests. Only the local Android and iOS validation commands compile and exercise the mobile clients.
 
-The empty-profile tests check typed rejection of unknown transfers and self-blocks. The stress runner additionally checks an Engine-owned Network before and after suspension, and uses its developer-only fixtures for real authorized transfers. Calling every entry point does not exercise every outcome. Matrix login, device verification, room administration, chat, outbound file import and relay settings still lack production SDK operations. Keep synthetic membership and workload controls out of mobile builds.
+The empty-profile tests check typed rejection of unknown transfers and self-blocks. The stress runner additionally checks an Engine-owned Network before and after suspension, and uses its developer-only fixtures for real authorized transfers. Calling every entry point does not exercise every outcome. Matrix login, device verification, room administration, chat, and outbound file import still lack production SDK operations. Keep synthetic membership and workload controls out of mobile builds.

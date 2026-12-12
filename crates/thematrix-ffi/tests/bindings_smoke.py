@@ -66,7 +66,10 @@ async def smoke(root):
     try:
         with raises(EngineError.NotRunning):
             await engine.network()
+        await engine.configure_relay_only(True)
         first = await engine.resume()
+        with raises(EngineError.Busy):
+            await engine.configure_relay_only(False)
         network = await engine.network()
         assert network.snapshot().peer_id == first.peer_id
         own = network.peer_state(first.peer_id)
@@ -108,6 +111,7 @@ async def smoke(root):
         assert (await change).revision > running.revision
         await engine.suspend()
         assert engine.status().phase == EnginePhase.SUSPENDED
+        await engine.configure_relay_only(False)
         assert (await engine.resume()).peer_id == first.peer_id
     finally:
         await asyncio.gather(engine.shutdown(), engine.shutdown())

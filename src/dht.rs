@@ -951,6 +951,8 @@ struct RouteFailure {
 
 #[derive(Debug, Default)]
 struct RelayRoutePolicy {
+    // Mobile workers never inherit a process-global desktop setting.
+    mobile_relay_only: Option<bool>,
     direct_control_peers: HashSet<libp2p::PeerId>,
     pins: HashMap<libp2p::PeerId, Vec<Multiaddr>>,
     pending: HashMap<ConnectionId, libp2p::PeerId>,
@@ -975,6 +977,10 @@ fn normalized_peer_route(address: &Multiaddr, peer: libp2p::PeerId) -> Multiaddr
 }
 
 impl RelayRoutePolicy {
+    fn relay_only(&self) -> bool {
+        self.mobile_relay_only.unwrap_or_else(crate::config::relay_only_mode_enabled)
+    }
+
     fn pending_for(&self, peer: &libp2p::PeerId) -> bool {
         self.pending.values().any(|owner| owner == peer)
     }
@@ -1017,7 +1023,7 @@ impl RelayRoutePolicy {
     }
     fn admit_endpoint(&mut self, connection_id: ConnectionId, peer: libp2p::PeerId, route: &Multiaddr)
         -> std::result::Result<libp2p::swarm::dummy::ConnectionHandler, libp2p::swarm::ConnectionDenied> {
-        if !self.allows_endpoint(peer, route, crate::config::relay_only_mode_enabled()) {
+        if !self.allows_endpoint(peer, route, self.relay_only()) {
             #[cfg(feature = "swarm-stress")]
             if self.pins.contains_key(&peer) {
                 let count = self.denied_established.entry(peer).or_default();
@@ -1039,7 +1045,7 @@ impl NetworkBehaviour for RelayRoutePolicy {
         addresses: &[Multiaddr], _: libp2p::core::Endpoint,
     ) -> std::result::Result<Vec<Multiaddr>, libp2p::swarm::ConnectionDenied> {
         if let Some(peer) = maybe_peer {
-            if !self.allows_dial(peer, addresses, crate::config::relay_only_mode_enabled()) {
+            if !self.allows_dial(peer, addresses, self.relay_only()) {
                 if self.pins.get(&peer).is_none_or(|pin| !pin.is_empty()) {
                     self.required.insert(peer);
                 }
@@ -2629,6 +2635,7 @@ pub async fn start_offline_with_downloads_dir(
 }
 
 pub(crate) async fn start_mobile(
+    relay_only: bool,
     listen_port: u16,
     reservation: Option<StressListenerReservation>,
     data_dir: PathBuf,
@@ -2636,14 +2643,14 @@ pub(crate) async fn start_mobile(
 ) -> Result<DhtHandle> {
     start_worker(
         listen_port, None, data_dir, downloads_dir, false, false,
-        WorkerNetwork::Mobile { loopback_only: reservation.is_some() }, reservation,
+        WorkerNetwork::Mobile { loopback_only: reservation.is_some(), relay_only }, reservation,
     ).await
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WorkerNetwork {
     Production,
-    Mobile { loopback_only: bool },
+    Mobile { loopback_only: bool, relay_only: bool },
     #[cfg(feature = "swarm-stress")]
     LocalStress,
     #[cfg(test)]
@@ -3206,6 +3213,22 @@ fn should_start_immediate_relay_fallback(
 #[cfg(test)]
 mod relay_circuit_route_tests {
     use super::*;
+
+    #[test]
+    fn mobile_routing_is_per_worker_and_keeps_relay_control_connections() {
+        let peer = libp2p::PeerId::random();
+        let relay = libp2p::PeerId::random();
+        let direct: Multiaddr = "/ip4/127.0.0.1/tcp/4100".parse().unwrap();
+        let circuit: Multiaddr = format!("{direct}/p2p/{relay}/p2p-circuit").parse().unwrap();
+        let mut strict = RelayRoutePolicy { mobile_relay_only: Some(true), ..Default::default() };
+        strict.direct_control_peers.insert(relay);
+        let normal = RelayRoutePolicy { mobile_relay_only: Some(false), ..Default::default() };
+        assert!(!strict.allows_dial(peer, std::slice::from_ref(&direct), strict.relay_only()));
+        assert!(!strict.allows_endpoint(peer, &direct, strict.relay_only()));
+        assert!(strict.allows_endpoint(peer, &circuit, strict.relay_only()));
+        assert!(strict.allows_endpoint(relay, &direct, strict.relay_only()));
+        assert!(normal.allows_endpoint(peer, &direct, normal.relay_only()));
+    }
 
     #[test]
     fn relay_only_route_filter_drops_direct_addresses_and_keeps_circuit_addresses() {
@@ -4192,7 +4215,7 @@ impl BootstrapRouting<'_> {
         // reconnect diagnostics, but expose only circuits to the active routing
         // table when relay-only mode is enabled. Direct relay-server addresses
         // are retained separately below for reservation control traffic.
-        if !crate::config::relay_only_mode_enabled() || is_relayed {
+        if !self.swarm.behaviour().route_policy.relay_only() || is_relayed {
             let known_addresses = self.bootstrap_addresses.entry(peer_id).or_default();
             if !known_addresses.contains(&transport_address) {
                 known_addresses.push(transport_address.clone());
@@ -4236,7 +4259,7 @@ impl BootstrapRouting<'_> {
             .count();
         let connection_slot_available = !is_room_peer
             || connected_room_peers + dialing_room_peers < room_peer_connection_limit();
-        if (!crate::config::relay_only_mode_enabled() || is_relayed || relay_server_candidate)
+        if (!self.swarm.behaviour().route_policy.relay_only() || is_relayed || relay_server_candidate)
             && !self.swarm.is_connected(&peer_id)
             && !self.dialing_peer_ids.contains(&peer_id)
             && connection_slot_available
@@ -4305,7 +4328,7 @@ impl BootstrapRouting<'_> {
             .map(|(address, _)| address.clone()).collect();
         let offers_relay_service = announcement.capabilities.iter()
             .any(|capability| capability == "relay");
-        let relay_only_mode = crate::config::relay_only_mode_enabled();
+        let relay_only_mode = self.swarm.behaviour().route_policy.relay_only();
         let routing_parsed = parsed.iter()
             .filter(|(_, address)| {
                 let relay_only_allows_address =
@@ -4834,7 +4857,12 @@ async fn run_node(
     // public-NAT assumption so they can exercise the real provider path offline.
     // Mobile participates in the production swarm without router port mappings,
     // external IP lookup or promotion to a routing/relay server.
-    let mobile = matches!(network, WorkerNetwork::Mobile { .. });
+    let mobile_policy = match network {
+        WorkerNetwork::Mobile { relay_only, .. } => Some(relay_only),
+        _ => None,
+    };
+    let mobile = mobile_policy.is_some();
+    let relay_only = || mobile_policy.unwrap_or_else(crate::config::relay_only_mode_enabled);
     let skip_external_network_setup = network != WorkerNetwork::Production;
     let candidate_address = if skip_external_network_setup {
         None
@@ -4884,6 +4912,7 @@ async fn run_node(
         })
         .build();
 
+    swarm.behaviour_mut().route_policy.mobile_relay_only = mobile_policy;
     swarm.behaviour_mut().kademlia.set_mode(Some(kad::Mode::Client));
     // The stress harness keeps both sockets reserved during directory,
     // identity, and Swarm setup. Release them only just before libp2p binds.
@@ -4895,7 +4924,7 @@ async fn run_node(
         { false }
     };
     let loopback_only = !matches!(
-        network, WorkerNetwork::Production | WorkerNetwork::Mobile { loopback_only: false }
+        network, WorkerNetwork::Production | WorkerNetwork::Mobile { loopback_only: false, .. }
     );
     let listen_ip = if loopback_only { "127.0.0.1" } else { "0.0.0.0" };
     let listen_addresses = [
@@ -5883,7 +5912,7 @@ async fn run_node(
                         // Existing authorized route cache; do not bypass policy.
                         let routes = bootstrap_addresses.get(&peer).cloned().unwrap_or_default();
                         for route in routes {
-                            if swarm.behaviour().route_policy.allows_dial(peer, std::slice::from_ref(&route), crate::config::relay_only_mode_enabled()) {
+                            if swarm.behaviour().route_policy.allows_dial(peer, std::slice::from_ref(&route), relay_only()) {
                                 let _ = swarm.behaviour_mut().kademlia.add_address(&peer, route);
                             }
                         }
@@ -6092,7 +6121,7 @@ async fn run_node(
                             .is_none_or(|allowed| allowed.contains(address)));
                         let mut alternatives = failed.map(|addr| inventory_ranked_recovery_routes(
                             peer_id, active_room_announcements.get(&peer_id), &candidates,
-                            addr, crate::config::relay_only_mode_enabled(), false,
+                            addr, relay_only(), false,
                         )).unwrap_or_default();
                         alternatives.retain(|address| !pending_seed_inventory_requests.route_failure_score(&peer_id, address, now).0);
                         alternatives.sort_by_key(|address| pending_seed_inventory_requests.route_failure_score(&peer_id, address, now));
@@ -6211,7 +6240,7 @@ async fn run_node(
                         (explicit || signed.as_ref().is_some_and(|record| record.addresses.iter()
                             .filter_map(|address| split_peer_address(address).ok())
                             .any(|(address, owner)| owner == peer_id && address == *route)))
-                        && policy.allows_dial(peer_id, std::slice::from_ref(route), crate::config::relay_only_mode_enabled())).collect();
+                        && policy.allows_dial(peer_id, std::slice::from_ref(route), relay_only())).collect();
                     if routes.is_empty() { continue; }
                     let dial = libp2p::swarm::dial_opts::DialOpts::peer_id(peer_id)
                         .condition(libp2p::swarm::dial_opts::PeerCondition::Disconnected)
@@ -6252,7 +6281,7 @@ async fn run_node(
                     .chain(dialing_peer_ids.iter().map(ToString::to_string))
                     .chain(swarm.behaviour().route_policy.pins.keys().map(ToString::to_string))
                     .chain(swarm.behaviour().route_policy.required.iter().filter(|peer|
-                        swarm.behaviour().route_policy.strict(peer, crate::config::relay_only_mode_enabled())).map(ToString::to_string))
+                        swarm.behaviour().route_policy.strict(peer, relay_only())).map(ToString::to_string))
                     .collect::<HashSet<_>>();
                 let mut retry_state_changed = false;
                 // retry_candidates_excluding returns every saved address for
@@ -6286,7 +6315,7 @@ async fn run_node(
                     {
                         continue;
                     }
-                    let relay_only_mode = crate::config::relay_only_mode_enabled();
+                    let relay_only_mode = relay_only();
                     let addresses = if relay_only_mode {
                         relay_circuit_transport_addresses(&addresses)
                     } else {
@@ -6320,7 +6349,7 @@ async fn run_node(
                     let forced_route = stress_forced_peer_dial_addresses.contains_key(&peer_id);
                     #[cfg(not(feature = "swarm-stress"))]
                     let forced_route = false;
-                    let dial_opts = if forced_route || crate::config::relay_only_mode_enabled() {
+                    let dial_opts = if forced_route || relay_only() {
                         // Stress pins and production relay-only mode must not silently
                         // regain direct addresses from behaviour address providers.
                         dial_builder.build()
@@ -9437,7 +9466,7 @@ async fn run_node(
                         let peer_text = peer_id.to_string();
                         let relay_server_candidate = peer_directory.supports_capability(&peer_text, "relay")
                             || peer_directory.is_explicit_bootstrap(&peer_text);
-                        if crate::config::relay_only_mode_enabled()
+                        if relay_only()
                             && !endpoint.is_relayed()
                             && !relay_server_candidate
                         {
@@ -9658,7 +9687,7 @@ async fn run_node(
                         let relay_routes = bootstrap_addresses.get(&peer_id)
                             .map(|addresses| relay_circuit_transport_addresses(addresses))
                             .unwrap_or_default();
-                        if !crate::config::relay_only_mode_enabled()
+                        if !relay_only()
                             && !swarm.behaviour().route_policy.required.contains(&peer_id)
                             && should_start_immediate_relay_fallback(
                                 true,
@@ -9855,7 +9884,7 @@ async fn run_node(
                                 let routes = inventory_recovery_routes(
                                     peer_id, active_room_announcements.get(&peer_id),
                                     bootstrap_addresses.get(&peer_id).map(Vec::as_slice).unwrap_or_default(),
-                                    endpoint.get_remote_address(), crate::config::relay_only_mode_enabled(),
+                                    endpoint.get_remote_address(), relay_only(),
                                 );
                                 (routes, allowed)
                             } else {
@@ -9868,7 +9897,7 @@ async fn run_node(
                             let policy = &mut swarm.behaviour_mut().route_policy;
                             let may_initiate = policy.pins.get(&peer_id).is_none_or(|pin| !pin.is_empty());
                             if remains_authorized && has_circuit && may_initiate
-                                && (!endpoint.is_relayed() || policy.strict(&peer_id, crate::config::relay_only_mode_enabled()) || recovering) {
+                                && (!endpoint.is_relayed() || policy.strict(&peer_id, relay_only()) || recovering) {
                                 policy.required.insert(peer_id);
                             }
                             // A forced/required route is serviced by the priority
@@ -10024,7 +10053,7 @@ async fn run_node(
                                     if !is_circuit && remote_supports_relay && identified_relay_base.is_none() {
                                         identified_relay_base = Some(address.clone());
                                     }
-                                    if crate::config::relay_only_mode_enabled() && !is_circuit {
+                                    if relay_only() && !is_circuit {
                                         continue;
                                     }
                                     let addresses = bootstrap_addresses.entry(peer_id).or_default();
@@ -10087,7 +10116,7 @@ async fn run_node(
                                     );
                                     info!(%peer_id, "Identify did not advertise Circuit Relay v2 HOP support; removed it from upstream relay candidates");
                                 }
-                                if crate::config::relay_only_mode_enabled() && !remote_supports_relay {
+                                if relay_only() && !remote_supports_relay {
                                     let direct_connections = peer_connection_routes.get(&peer_id)
                                         .map(|routes| routes.iter()
                                             .filter_map(|(connection_id, (relayed, _))| (!*relayed).then_some(*connection_id))
@@ -14261,7 +14290,7 @@ fn drive_room_seed_inventory_queue(
             continue;
         }
         if swarm.behaviour().route_policy.required.contains(&peer_id)
-            && swarm.behaviour().route_policy.strict(&peer_id, crate::config::relay_only_mode_enabled()) {
+            && swarm.behaviour().route_policy.strict(&peer_id, swarm.behaviour().route_policy.relay_only()) {
             // Required strict reconnects have an independent route-aware budget.
             continue;
         }

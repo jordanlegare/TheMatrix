@@ -147,6 +147,7 @@ pub struct OfflineLifecycle {
     options: OfflineOptions,
     state: LifecycleState,
     mobile: bool,
+    mobile_relay_only: bool,
     #[cfg(feature = "stress-core")]
     stress_listener: Option<dht::StressListenerReservation>,
 }
@@ -160,7 +161,7 @@ enum LifecycleState {
 impl OfflineLifecycle {
     pub fn new(options: OfflineOptions) -> Self {
         Self {
-            options, state: LifecycleState::Suspended, mobile: false,
+            options, state: LifecycleState::Suspended, mobile: false, mobile_relay_only: false,
             #[cfg(feature = "stress-core")]
             stress_listener: None,
         }
@@ -173,6 +174,7 @@ impl OfflineLifecycle {
             options: OfflineOptions::with_paths(paths, port, false),
             state: LifecycleState::Suspended,
             mobile: true,
+            mobile_relay_only: false,
             #[cfg(feature = "stress-core")]
             stress_listener: None,
         }
@@ -188,6 +190,15 @@ impl OfflineLifecycle {
         anyhow::ensure!(matches!(self.state, LifecycleState::Suspended), "worker still active");
         self.options.listen_port = port;
         self.stress_listener = Some(reservation);
+        Ok(())
+    }
+
+    /// Select routing before any listener or dial is started. A live policy
+    /// change requires a coordinated suspend and a new Network generation.
+    pub fn configure_relay_only(&mut self, enabled: bool) -> Result<()> {
+        anyhow::ensure!(self.mobile && matches!(self.state, LifecycleState::Suspended),
+            "relay policy requires a suspended mobile engine");
+        self.mobile_relay_only = enabled;
         Ok(())
     }
 
@@ -243,7 +254,7 @@ impl OfflineLifecycle {
         if self.mobile {
             let downloads = options.downloads_dir.context("missing mobile downloads directory")
                 .map_err(OfflineError::Start)?;
-            let handle = dht::start_mobile(options.listen_port, reservation, options.data_dir, downloads)
+            let handle = dht::start_mobile(self.mobile_relay_only, options.listen_port, reservation, options.data_dir, downloads)
                 .await.map_err(OfflineError::Start)?;
             return OfflineEngine::from_worker(handle).await;
         }

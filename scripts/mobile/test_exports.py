@@ -9,7 +9,7 @@ import unittest
 verify = runpy.run_path(str(Path(__file__).with_name("check-exports.py")))["verify"]
 NAMES = ["uniffi_thematrix_ffi_fn_" + suffix for suffix in (
     "func_engine_api_version", "constructor_engine_new", "free_engine",
-    "method_engine_resume", "method_engine_suspend", "method_engine_shutdown",
+    "method_engine_configure_relay_only", "method_engine_resume", "method_engine_suspend", "method_engine_shutdown",
     "method_engine_status", "method_engine_wait_for_change",
     "func_network_api_version", "method_engine_network", "free_network",
     "method_network_snapshot", "method_network_refresh", "method_network_transfer_ids",

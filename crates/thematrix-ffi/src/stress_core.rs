@@ -124,10 +124,14 @@ impl Engine {
     }
 
     fn command(&self, name: &str, call: extern "C" fn(Handle) -> Handle) -> Result<()> {
+        self.finish_command(name, call(self.reference()?))
+    }
+
+    fn finish_command(&self, name: &str, future: Handle) -> Result<()> {
         unsafe {
             complete(
                 name,
-                call(self.reference()?),
+                future,
                 sdk::ffi_thematrix_ffi_rust_future_poll_void,
                 sdk::ffi_thematrix_ffi_rust_future_complete_void,
                 sdk::ffi_thematrix_ffi_rust_future_free_void,
@@ -162,6 +166,8 @@ fn checkpoint() -> Result<()> {
         if initial.phase != EnginePhase::Suspended {
             return Err("expected suspended SDK engine".to_owned());
         }
+        engine.finish_command("configure_relay_only",
+            sdk::uniffi_thematrix_ffi_fn_method_engine_configure_relay_only(engine.reference()?, 0))?;
         let snapshot: EngineSnapshot = engine.record("resume",
             sdk::uniffi_thematrix_ffi_fn_method_engine_resume(engine.reference()?),
         )?;
