@@ -10,6 +10,8 @@ import org.thematrix.engine.Engine
 import org.thematrix.engine.LocalTransfer
 import org.thematrix.sdk.unlockAndroidIdentity
 import org.thematrix.engine.EnginePhase
+import org.thematrix.engine.MatrixAction
+import org.thematrix.engine.MatrixView
 import org.thematrix.engine.engineApiVersion
 import org.thematrix.engine.networkApiVersion
 
@@ -21,7 +23,7 @@ class MatrixApplication : Application() {
 private class NativeWorker(private val app: Application) : Worker {
     private var engine: Engine? = null
 
-    override suspend fun start(relayOnly: Boolean) = withContext(Dispatchers.IO) {
+    private suspend fun prepare(relayOnly: Boolean): Engine {
         check(engineApiVersion() == 2u && networkApiVersion() == 1u)
         val root = app.noBackupFilesDir
         val data = File(root, "data")
@@ -33,9 +35,33 @@ private class NativeWorker(private val app: Application) : Worker {
         engine = handle
         handle.unlockAndroidIdentity(app, data)
         handle.configureRelayOnly(relayOnly)
+        return handle
+    }
+
+    private suspend fun resume(handle: Engine): Status.Running {
         val snapshot = handle.resume()
         check(snapshot.peerId.isNotBlank())
-        Status.Running(snapshot.peerId.takeLast(8), snapshot.relayServerEnabled)
+        return Status.Running(snapshot.peerId.takeLast(8), snapshot.relayServerEnabled)
+    }
+
+    override suspend fun start(relayOnly: Boolean) = withContext(Dispatchers.IO) {
+        resume(prepare(relayOnly))
+    }
+
+    override suspend fun connectMatrix(relayOnly: Boolean, login: MatrixAction.Connect): MatrixView = withContext(Dispatchers.IO) {
+        prepare(relayOnly).matrixCommand(login)
+    }
+
+    override suspend fun selectMatrixRoom(action: MatrixAction): Pair<Status.Running, MatrixView> = withContext(Dispatchers.IO) {
+        val handle = checkNotNull(engine)
+        val selected = handle.matrixCommand(action)
+        checkNotNull(selected.roomId)
+        val running = resume(handle)
+        running to handle.matrixCommand(MatrixAction.Snapshot)
+    }
+
+    override suspend fun matrixCommand(action: MatrixAction): MatrixView = withContext(Dispatchers.IO) {
+        checkNotNull(engine).matrixCommand(action)
     }
 
     override suspend fun inspect(request: Inspection): Inventory = withContext(Dispatchers.IO) {
