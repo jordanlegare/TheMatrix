@@ -23,7 +23,7 @@ The helper verifies downloaded Gradle, Rustup and Android CLI archives against p
 
 ### Build and run the debug APK
 
-Disconnect phones and other emulators before installing. Run the following command with your disposable x86_64 AVD. It loads the saved environment if present, audits compilation prerequisites, generates the SDK bindings and both native libraries, and runs `gradle :assembleDebug` from `apps/android`. It then verifies and exports the APK before starting or reusing `thematrix-m3` and waiting up to five minutes for boot. If you skipped saving the environment, first apply the exports printed by setup.
+Disconnect phones and other emulators before installing. Run the following command with your disposable x86_64 AVD. It loads the saved environment if present, audits compilation prerequisites, generates the SDK bindings and both native libraries, and runs `gradle :assembleDebug` from `apps/android`. It then verifies and exports the APK before starting or reusing `thematrix-m3` and waiting up to five minutes for boot. If you skipped saving the environment, first apply the exports printed by setup. The launcher detects Gradle 8.10.2 from the configured `GRADLE_HOME`, PATH or the standard installation directories, resolves symlinks and exports the actual installation root as `GRADLE_HOME` for all child build processes. It prints the selected path before compilation.
 
 ```bash
 bash scripts/mobile/build-android.sh
