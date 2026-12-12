@@ -211,3 +211,16 @@ Linux checks passed for `git diff --check` and `python3 scripts/mobile/test_expo
 | iOS | `bash scripts/mobile/validate-local.sh ios` requires Apple silicon and Xcode. The disposable Swift test key exercises the new binding only. Production Keychain work remains M6. |
 
 No native acceptance or full secure-storage parity is claimed.
+
+### M5 Android local transfers — partial
+
+[PR #168](https://github.com/jordanlegare/TheMatrix/pull/168) adds a Compose view over [two new UniFFI reads](https://github.com/jordanlegare/TheMatrix/commit/9ca1504b6697edac16466139d6dfb9020843fe8e). It shows retained incoming status and current seeds even after a remote offer disappears. Confirmed cancellation and stopping a seed use the existing Rust commands. Retry still requires a current authorized offer. Provider availability no longer hides Download. The bounded worker cache can lose history after eviction or restart. See the [SDK contract](sdk.md#manage-local-transfers).
+
+| Platform | Evidence and remaining gates |
+| --- | --- |
+| Linux host | The [engine bindings run](https://github.com/jordanlegare/TheMatrix/actions/runs/48984899761) generated Kotlin, Swift and Python, invoked all 27 production calls through Python, passed 15 stress-core tests and both TCP and QUIC checks. The native runner compared local pages and individual rows against real source seeds and verified downloads. [PR checks](https://github.com/jordanlegare/TheMatrix/pull/168/checks) track the final bindings and Rust suites including the local paging regression. |
+| Local Linux | Passed `git diff --check`, `bash -n` for each mobile script, `python3 scripts/mobile/test_exports.py` (5) and `python3 scripts/mobile/test_prerequisites.py` (6). Cargo and Gradle unavailable locally. |
+| Android | `bash scripts/mobile/validate-android-app.sh` stopped at missing ANDROID_HOME. Run the Kotlin and Compose tests, record the debug APK hash and follow the [withdrawal, restart and accessibility checks](mobile-sdk-local.md#android-routing-transfers-and-local-blocks) on an emulator and physical device with desktop and relay. |
+| iOS | `bash scripts/mobile/validate-local.sh ios` requires an Apple-silicon Mac and Xcode. Swift smoke coverage added, execution pending. |
+
+M5 remains open. Matrix session protection, sign-in and verification, rooms and chat, file import/export and outbound sharing, notifications and user-initiated background transfers still require implementation and device evidence.

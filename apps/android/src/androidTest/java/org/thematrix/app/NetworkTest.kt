@@ -28,6 +28,12 @@ class NetworkTest {
         ui.onNodeWithContentDescription("Relay only").assertIsOff().performScrollTo().performClick()
         val first = start()
         ui.onNodeWithText("Relay only").assertExists()
+        ui.onNodeWithText("Local transfers").performScrollTo().performClick()
+        ui.waitUntil(10_000) { app.session.inventory.value is Inventory.Local }
+        ui.onNodeWithText("Refresh transfers").performScrollTo().performClick()
+        ui.waitUntil(10_000) { app.session.inventory.value is Inventory.Local }
+        ui.onNodeWithText("Back to inventory").performScrollTo().performClick()
+        ui.waitUntil(10_000) { app.session.inventory.value is Inventory.Page }
         ui.onNodeWithText("Blocked peers").performScrollTo().performClick()
         ui.waitUntil(10_000) { app.session.inventory.value is Inventory.Blocks }
         ui.onNodeWithText("Back to inventory").performScrollTo().performClick()

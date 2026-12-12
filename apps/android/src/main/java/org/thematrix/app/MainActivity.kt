@@ -71,7 +71,7 @@ private fun Dashboard(session: Session) {
         }
     }
     val scroll = rememberScrollState()
-    LaunchedEffect(inventory is Inventory.Detail, (inventory as? Inventory.Page)?.offset) {
+    LaunchedEffect(inventory is Inventory.Detail, (inventory as? Inventory.Page)?.offset, (inventory as? Inventory.Local)?.page) {
         scroll.scrollTo(0)
     }
     Column(
@@ -128,6 +128,7 @@ private fun InventoryPanel(session: Session, state: Inventory, metered: Boolean)
             Text((state as? Inventory.Changed)?.notice ?: "Selection or network unavailable. Check status before retrying.")
             Button(onClick = { session.inspect(Inspection.Page()) }) { Text("Reload inventory") }
         }
+        is Inventory.Local -> LocalTransfers(state, session)
         is Inventory.Blocks -> {
             val back = { session.inspect(Inspection.Page()) }
             BackHandler(onBack = back)
@@ -143,6 +144,7 @@ private fun InventoryPanel(session: Session, state: Inventory, metered: Boolean)
             }
         }
         is Inventory.Page -> {
+            Button({ session.inspect(Inspection.Local()) }, Modifier.fillMaxWidth()) { Text("Local transfers") }
             TextButton({ session.inspect(Inspection.Blocks()) }) { Text("Blocked peers") }
             Text("Connections: ${state.connections} · Inventory entries: ${state.entries}", color = matrixColors.secondary)
             if (state.requestedRefresh) Text("Refresh requested. Reload to see later replies.")
@@ -169,6 +171,60 @@ private fun InventoryPanel(session: Session, state: Inventory, metered: Boolean)
 }
 
 @Composable
+private fun LocalTransfers(state: Inventory.Local, session: Session) {
+    val back = { session.inspect(Inspection.Page()) }
+    BackHandler(onBack = back)
+    var pending by remember(state) { mutableStateOf<Inspection.Control?>(null) }
+    TextButton(onClick = back) { Text("Back to inventory") }
+    Text("Local transfers", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+    Text("Recent download updates and files shared from this device. Retry from a current peer offer.")
+    state.notice?.let { Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
+    Button({ session.inspect(state.page) }) { Text("Refresh transfers") }
+    if (state.page.after.isNotEmpty()) {
+        TextButton({ session.inspect(Inspection.Local()) }) { Text("First page") }
+    }
+    if (state.items.isEmpty()) Text("No local transfers on this page.")
+    state.items.forEachIndexed { index, item ->
+        Card(colors = CardDefaults.cardColors(containerColor = matrixColors.surfaceVariant)) {
+            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Transfer ${index + 1} · ${suffix(item.id)}", fontFamily = FontFamily.Monospace)
+                Text(item.label())
+                item.fraction?.let { value ->
+                    LinearProgressIndicator(progress = { value }, modifier = Modifier.fillMaxWidth())
+                }
+                if (item.active) {
+                    OutlinedButton({ pending = Inspection.Control(state.page, item, LocalOperation.CANCEL) }) {
+                        Text("Cancel download")
+                    }
+                }
+                if (item.seeding) {
+                    Text("Seeding locally", color = matrixColors.primary)
+                    OutlinedButton({ pending = Inspection.Control(state.page, item, LocalOperation.STOP_SEEDING) }) {
+                        Text("Stop seeding")
+                    }
+                }
+            }
+        }
+    }
+    state.next?.let { next ->
+        TextButton({ session.inspect(next) }) { Text("Next page") }
+    }
+    pending?.let { request ->
+        val cancel = request.operation == LocalOperation.CANCEL
+        AlertDialog(
+            onDismissRequest = { pending = null },
+            title = { Text(if (cancel) "Cancel download?" else "Stop seeding?") },
+            text = {
+                Text("Transfer · ${suffix(request.item.id)}. " +
+                    if (cancel) "Verified progress may be reused on retry." else "The local copy will remain.")
+            },
+            confirmButton = { Button({ pending = null; session.inspect(request) }) { Text("Confirm") } },
+            dismissButton = { TextButton({ pending = null }) { Text("Go back") } }
+        )
+    }
+}
+
+@Composable
 private fun TransferPanel(state: Inventory.Detail, session: Session, metered: Boolean) {
     val back = { session.inspect(Inspection.Page(state.selection.offset)) }
     BackHandler(onBack = back)
@@ -179,31 +235,33 @@ private fun TransferPanel(state: Inventory.Detail, session: Session, metered: Bo
     TextButton(onClick = back) { Text("Back to inventory") }
     Text("Transfer · ${suffix(state.selection.id)}", style = MaterialTheme.typography.titleLarge)
     Text("${state.size} bytes · SHA-256 ${state.digest.take(12)}…", fontFamily = FontFamily.Monospace)
-    state.fraction?.let { value ->
+    state.local.fraction?.let { value ->
         LinearProgressIndicator(progress = { value }, modifier = Modifier.fillMaxWidth())
     }
-    Text(state.progress, color = matrixColors.primary)
+    Text(state.local.label(), color = matrixColors.primary)
     state.notice?.let { Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
     Button({ session.inspect(state.selection) }) { Text("Update status") }
-    if (!state.complete && !state.failed && (state.fraction != null || state.notice != null)) {
+    if (state.local.active) {
         OutlinedButton({ pending = action(Operation.CANCEL) }) { Text("Cancel download") }
     }
-    if (state.seeding) {
+    if (state.local.seeding) {
         OutlinedButton({ pending = action(Operation.STOP_SEEDING) }) { Text("Stop seeding") }
     } else Text("Not seeding locally")
     HorizontalDivider()
     Text("Providers", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
     Text("${state.providerCount} advertised · ${state.discovered} discovered")
-    OutlinedButton({ session.inspect(action(Operation.DISCOVER)) }) { Text("Find providers") }
+    if (state.local.canDownload) {
+        OutlinedButton({ session.inspect(action(Operation.DISCOVER)) }) { Text("Find providers") }
+    }
     if (state.providerCount > state.providers.size) Text("Showing the first eight advertised providers.")
     state.providers.forEach { peer ->
         Card(colors = CardDefaults.cardColors(containerColor = matrixColors.surfaceVariant)) {
             Column(Modifier.fillMaxWidth().padding(16.dp)) {
                 Text("Peer · ${suffix(peer.id)} · ${peer.route}")
                 if (!peer.blocked) BlockControl(session, peer.id, true)
-                if (!state.complete && !state.seeding && !peer.blocked && (state.fraction == null || state.failed)) {
+                if (state.local.canDownload && !peer.blocked) {
                     Button({ pending = action(Operation.DOWNLOAD, peer.id) }) {
-                        Text(if (state.failed) "Retry download" else "Download")
+                        Text(if (state.local.failed) "Retry download" else "Download")
                     }
                 }
             }

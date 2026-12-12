@@ -5,6 +5,7 @@ import kotlinx.coroutines.test.runTest
 
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import org.thematrix.engine.LocalPhase
 
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class SessionTest {
@@ -161,9 +162,45 @@ class SessionTest {
 
     @Test
     fun byteCountAloneCannotConfirmCompletion() {
-        assertEquals("Incomplete · 8 of 8 bytes", progressLabel(8uL, 8uL, false, false))
-        assertEquals("Complete · 8 of 8 bytes", progressLabel(8uL, 8uL, true, false))
-        assertEquals("Failed, cancelled or unavailable · 8 of 8 bytes", progressLabel(8uL, 8uL, false, true))
+        val row = LocalItem("id", LocalPhase.TRANSFERRING, 8uL, 8uL, false)
+        assertEquals("Downloading · 8 of 8 bytes", row.label())
+        assertEquals("Complete · 8 of 8 bytes", row.copy(phase = LocalPhase.COMPLETE).label())
+        assertEquals("Cancelled · 8 of 8 bytes", row.copy(phase = LocalPhase.CANCELLED).label())
+        assertEquals(false, row.canDownload)
+        assertEquals(true, row.copy(phase = LocalPhase.AVAILABLE).canDownload)
+        assertEquals(false, row.copy(phase = LocalPhase.AVAILABLE, seeding = true).canDownload)
+    }
+
+    @Test
+    fun localControlsRequireCurrentPageAndApplicableAction() = runTest {
+        val worker = ControlledWorker()
+        worker.ready.complete(Status.Running("12345678", false))
+        worker.closed.complete(Unit)
+        val page = Inspection.Local()
+        val seed = LocalItem("seed", null, 0uL, 0uL, true)
+        val done = LocalItem("done", LocalPhase.COMPLETE, 8uL, 8uL, false)
+        val rows = List(62) { seed.copy(id = "a$it") } + listOf(done, seed)
+        val local = Inventory.Local(page, rows)
+        assertEquals(Inspection.Local("seed"), local.next)
+        assertEquals(null, local.copy(items = listOf(seed)).next)
+        val session = Session(this, worker)
+        session.start()
+        testScheduler.advanceUntilIdle()
+        worker.response = { local }
+        session.inspect(page)
+        testScheduler.advanceUntilIdle()
+        val stop = Inspection.Control(page, seed, LocalOperation.STOP_SEEDING)
+        session.inspect(stop.copy(page = Inspection.Local("older")))
+        session.inspect(stop.copy(item = seed.copy(id = "withdrawn")))
+        session.inspect(Inspection.Control(page, done, LocalOperation.CANCEL))
+        session.inspect(stop)
+        session.inspect(stop)
+        testScheduler.advanceUntilIdle()
+        session.stop()
+        testScheduler.advanceUntilIdle()
+        session.inspect(stop)
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf(Inspection.Page(), page, stop), worker.requests)
     }
 
     @Test
@@ -199,8 +236,9 @@ class SessionTest {
         worker.closed.complete(Unit)
         val selected = Inspection.Detail("id", 0u)
         worker.response = {
-            Inventory.Detail(selected, 100uL, 1, false, "Incomplete", "digest",
-                listOf(Provider("peer", "Direct", false)), 1, false, false)
+            Inventory.Detail(selected, 100uL, 1,
+                LocalItem("id", LocalPhase.TRANSFERRING, 0uL, 100uL, false), "digest",
+                listOf(Provider("peer", "Direct", false)), 1)
         }
         val session = Session(this, worker)
         session.start()
