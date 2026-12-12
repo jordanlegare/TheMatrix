@@ -226,3 +226,9 @@ The Android SDK initializes the platform certificate verifier before Matrix logi
 1. Run `bash scripts/mobile/validate-android-app.sh` on the disposable emulator. The SDK and archive tests each open a temporary Keystore profile twice, initialize TLS and check missing-session rejection without sending credentials. The app test checks cancellation of both consent paths.
 2. Run `bash scripts/mobile/build-android.sh` and install over the existing build with the same signing key. Try an existing password-enabled Matrix account on the correct HTTPS homeserver. Cancel and retry, approve, then confirm that encrypted room selection appears.
 3. Disconnect and choose **Restore saved Matrix session** on the original server. Use Restore also if sign-in succeeded but initial synchronization failed. A saved session is never overwritten by a new password attempt. Check the reported failure stage for a wrong server, rejected credentials or network outage. Do not include credentials or private identifiers in reports.
+
+### Diagnose debug APK packaging
+
+Run `bash scripts/mobile/build-android.sh --build-only` to assemble and export without contacting a device. The launcher prints the location of a private Gradle stack trace under `target/mobile/assemble-debug.*.log`. Look for the deepest `Caused by:` entry if `:packageDebug` fails. Review logs for local paths before sharing excerpts.
+
+The app packages Cargo's already stripped Rust libraries unchanged. Its Gradle daemon defaults to a 2 GiB maximum heap. After a packaging failure, the launcher prints disk and file size limits and retries assembly once with `--rerun-tasks --no-build-cache`. It stops immediately for detected space, quota, file size or permission errors. Correct those conditions before retrying. Both packaged Rust libraries must match the verified SDK inputs before export. The launcher leaves existing exported APKs and device profiles alone on failure.

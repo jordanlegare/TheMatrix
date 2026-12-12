@@ -21,6 +21,11 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
+    // Cargo's release profile strips this library before we verify its JNI
+    // and UniFFI exports. Package the verified bytes without a second strip.
+    packaging {
+        jniLibs.keepDebugSymbols += "**/libthematrix_ffi.so"
+    }
     buildFeatures { compose = true }
 }
 
