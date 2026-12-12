@@ -1376,11 +1376,12 @@ pub struct StressPeerDialAddressState {
 }
 
 #[cfg(feature = "swarm-stress")]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct StressRelayReservationState {
     pub address_known: bool,
     pub dial_pending: bool,
     pub retry_in_secs: u64,
+    pub last_failure: Option<String>,
     pub request_pending: bool,
     pub accepted: bool,
     pub accepted_age_ms: Option<u128>,
@@ -1669,10 +1670,32 @@ fn relay_can_accept_reservation(
         .is_none_or(|load| load.can_accept_reservation(now))
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct RelayReservationRetry {
     consecutive_failures: u8,
     retry_at: u64,
+    #[cfg(feature = "swarm-stress")]
+    last_failure: Option<String>,
+}
+
+// Identify can return multiple valid transport addresses in any order.
+// Replacing a pending or accepted listener solely because the first Identify
+// address differs can abandon an in-flight HOP request and create a second
+// reservation on another connection. Signed route changes and revocations
+// still go through the normal authoritative announcement handling.
+fn identified_relay_address(
+    existing: Option<&Multiaddr>,
+    identified_base: Option<Multiaddr>,
+    fallback_base: Option<Multiaddr>,
+    peer: libp2p::PeerId,
+    reservation_active: bool,
+) -> Option<Multiaddr> {
+    if reservation_active && let Some(existing) = existing {
+        return Some(existing.clone());
+    }
+    identified_base.map(|address| address.with(Protocol::P2p(peer)))
+        .or_else(|| existing.cloned())
+        .or_else(|| fallback_base.map(|address| address.with(Protocol::P2p(peer))))
 }
 
 // The relay transport opens its own DisconnectedAndNotDialing dial if
@@ -7333,6 +7356,8 @@ async fn run_node(
                             dial_pending: swarm.behaviour().route_policy.pending_for(&relay_peer_id),
                             retry_in_secs: relay_reservation_backoff.get(&relay_peer_id)
                                 .map_or(0, |b| b.retry_at.saturating_sub(unix_time())),
+                            last_failure: relay_reservation_backoff.get(&relay_peer_id)
+                                .and_then(|b| b.last_failure.clone()),
                             request_pending: relay_reservations.contains(&relay_peer_id),
                             accepted: accepted_relay_reservations.contains(&relay_peer_id),
                             accepted_age_ms: accepted_relay_reservation_at.get(&relay_peer_id)
@@ -9815,6 +9840,14 @@ async fn run_node(
                         let _ = network_available_tx.send(!connected_peer_ids.is_empty());
                     }
                     libp2p::swarm::SwarmEvent::NewListenAddr { address, .. } => {
+                        // In a loopback-only worker all participants can reach
+                        // the bound direct listener. Publish it immediately so
+                        // the relay cannot answer the first HOP request with an
+                        // empty address list while Identify is still in flight.
+                        // Never infer public reachability for production binds.
+                        if loopback_only && relay_server_enabled && !is_relay_circuit_address(&address) {
+                            swarm.add_external_address(address.clone());
+                        }
                         info!(%address, "DHT transport is listening");
                     }
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Ping(event)) => {
@@ -9948,16 +9981,15 @@ async fn run_node(
                                 // through Identify before enrolling it as an upstream
                                 // relay in the offline cached topology.
                                 if remote_supports_relay {
-                                    if let Some(relay_base) = identified_relay_base.clone()
-                                        .or_else(|| relay_addresses.get(&peer_id).cloned().map(|mut address| {
-                                            let _ = address.pop();
-                                            address
-                                        }))
-                                        .or_else(|| bootstrap_addresses.get(&peer_id)
+                                    if let Some(relay_address) = identified_relay_address(
+                                        relay_addresses.get(&peer_id),
+                                        identified_relay_base,
+                                        bootstrap_addresses.get(&peer_id)
                                             .and_then(|addresses| addresses.iter().find(|address| !is_relay_circuit_address(address)))
-                                            .cloned())
-                                    {
-                                        let relay_address = relay_base.with(Protocol::P2p(peer_id));
+                                            .cloned(),
+                                        peer_id,
+                                        relay_reservations.contains(&peer_id),
+                                    ) {
                                         let changed = relay_addresses
                                             .insert(peer_id, relay_address.clone())
                                             .is_some_and(|previous| previous != relay_address);
@@ -10176,6 +10208,9 @@ async fn run_node(
                         }
                     }
                     libp2p::swarm::SwarmEvent::ExpiredListenAddr { listener_id, address } => {
+                        if loopback_only && !is_relay_circuit_address(&address) {
+                            swarm.remove_external_address(&address);
+                        }
                         if let Some(relay_peer_id) = relay_reservation_listeners.remove(&listener_id) {
                             relay_reservations.remove(&relay_peer_id);
                             accepted_relay_reservations.remove(&relay_peer_id);
@@ -10211,6 +10246,13 @@ async fn run_node(
                         }
                     }
                     libp2p::swarm::SwarmEvent::ListenerClosed { listener_id, addresses, reason } => {
+                        if loopback_only {
+                            for address in &addresses {
+                                if !is_relay_circuit_address(address) {
+                                    swarm.remove_external_address(address);
+                                }
+                            }
+                        }
                         if let Some(relay_peer_id) = relay_reservation_listeners.remove(&listener_id) {
                             relay_reservations.remove(&relay_peer_id);
                             accepted_relay_reservations.remove(&relay_peer_id);
@@ -10219,6 +10261,10 @@ async fn run_node(
                                 relay_peer_id,
                                 unix_time(),
                             );
+                            #[cfg(feature = "swarm-stress")]
+                            if let Some(retry) = relay_reservation_backoff.get_mut(&relay_peer_id) {
+                                retry.last_failure = Some(format!("{reason:?}").chars().take(2048).collect());
+                            }
                             warn!(
                                 %relay_peer_id,
                                 ?reason,
@@ -14687,6 +14733,27 @@ mod tests {
             announcement_addresses_with_direct_fallback(std::slice::from_ref(&relay), None, 499),
             vec![relay.to_string()],
             "relay-only peers must retain their normal route announcement",
+        );
+    }
+
+    #[test]
+    fn identify_does_not_replace_an_active_relay_listener_with_another_transport() {
+        let relay = libp2p::PeerId::random();
+        let tcp: Multiaddr = "/ip4/127.0.0.1/tcp/4001".parse().unwrap();
+        let quic: Multiaddr = "/ip4/127.0.0.1/udp/4001/quic-v1".parse().unwrap();
+        let existing = tcp.clone().with(Protocol::P2p(relay));
+        let alternative = quic.clone().with(Protocol::P2p(relay));
+        assert_eq!(
+            identified_relay_address(Some(&existing), Some(quic.clone()), None, relay, true),
+            Some(existing.clone()),
+        );
+        assert_eq!(
+            identified_relay_address(Some(&existing), Some(quic), None, relay, false),
+            Some(alternative),
+        );
+        assert_eq!(
+            identified_relay_address(None, None, Some(tcp), relay, false),
+            Some(existing),
         );
     }
 
