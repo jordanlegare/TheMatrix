@@ -151,6 +151,7 @@ pub struct OfflineLifecycle {
     identities: Option<crate::mobile_identity::Identities>,
     matrix_keys: Option<crate::mobile_matrix::MatrixSecrets>,
     matrix: Option<crate::matrix::MatrixController>,
+    online_required: bool,
     requires_unlock: bool,
     #[cfg(feature = "stress-core")]
     stress_listener: Option<dht::StressListenerReservation>,
@@ -169,6 +170,7 @@ impl OfflineLifecycle {
             identities: None,
             matrix_keys: None,
             matrix: None,
+            online_required: false,
             requires_unlock: false,
             #[cfg(feature = "stress-core")]
             stress_listener: None,
@@ -186,6 +188,7 @@ impl OfflineLifecycle {
             identities: None,
             matrix_keys: None,
             matrix: None,
+            online_required: false,
             requires_unlock: false,
             #[cfg(feature = "stress-core")]
             stress_listener: None,
@@ -229,6 +232,9 @@ impl OfflineLifecycle {
         if let A::Connect { homeserver, username, password, restore } = action {
             anyhow::ensure!(self.mobile && matches!(self.state, LifecycleState::Suspended)
                 && self.matrix.is_none(), "disconnect the existing engine before Matrix login");
+            self.online_required = true;
+            anyhow::ensure!(homeserver.len() <= 2048 && username.len() <= 1024 && password.len() <= 16 * 1024,
+                "Matrix credentials exceed input limit");
             let keys = self.matrix_keys.as_ref().context("unlock the protected mobile profile first")?;
             let identities = self.identities.as_ref().context("unlock the protected mobile profile first")?;
             let paths = StoragePaths { data_dir: self.options.data_dir.clone(),
@@ -242,14 +248,14 @@ impl OfflineLifecycle {
         let matrix = self.matrix.as_ref().context("connect to Matrix first")?;
         let mut notice = String::new();
         match action {
-            A::Connect { .. } => unreachable!("handled above"),
+            A::Connect { .. } => anyhow::bail!("Matrix connection action already handled"),
             A::CreateRoom | A::JoinRoom(_) => {
                 anyhow::ensure!(matches!(self.state, LifecycleState::Suspended) && matrix.active_room_id().is_none(),
                     "stop and restore the Matrix session to select another room");
                 match action {
                     A::CreateRoom => { matrix.create_encrypted_room().await?; }
-                    A::JoinRoom(id) => { matrix.join_encrypted_room(id.trim()).await?; }
-                    _ => unreachable!(),
+                    A::JoinRoom(id) => { matrix.join_mobile_room(id.trim()).await?; }
+                    _ => anyhow::bail!("invalid room action"),
                 }
                 notice = "Encrypted room selected.".into();
             }
@@ -268,6 +274,11 @@ impl OfflineLifecycle {
             A::Invite(user) => {
                 anyhow::ensure!(matches!(self.state, LifecycleState::Running(_)), "start the authorized room first");
                 notice = invite_notice(matrix.authorize_and_invite(user.trim()).await?);
+                if let LifecycleState::Running(engine) = &self.state
+                    && engine.handle.announce_peer().await.is_err()
+                {
+                    notice.push_str(" Signed peer announcement refresh not confirmed.");
+                }
             }
             A::AutoDownload(enabled) => {
                 anyhow::ensure!(matches!(self.state, LifecycleState::Running(_)), "start the authorized room first");
@@ -305,11 +316,18 @@ impl OfflineLifecycle {
 
     /// Completes on terminal worker failure. Suspended services have no worker.
     pub async fn worker_stopped(&self) {
-        if let LifecycleState::Running(engine) = &self.state {
-            engine.worker_stopped().await;
-        } else {
-            std::future::pending::<()>().await;
-        }
+        let worker = async {
+            if let LifecycleState::Running(engine) = &self.state {
+                engine.worker_stopped().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let matrix = async {
+            if let Some(matrix) = &self.matrix { matrix.sync_stopped().await; }
+            else { std::future::pending::<()>().await; }
+        };
+        tokio::select! { _ = worker => {}, _ = matrix => {} }
     }
 
     pub async fn resume(&mut self) -> Result<OfflineSnapshot, OfflineError> {
@@ -337,6 +355,9 @@ impl OfflineLifecycle {
     ) -> Result<OfflineEngine, OfflineError> {
         let options = self.options.clone();
         if self.mobile {
+            if self.online_required && self.matrix.is_none() {
+                return Err(OfflineError::Start(anyhow::anyhow!("restore Matrix before resuming online mode")));
+            }
             if self.requires_unlock && self.identities.is_none() {
                 return Err(OfflineError::Start(anyhow::anyhow!("identity unlock required")));
             }
