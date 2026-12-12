@@ -71,3 +71,33 @@ async fn cancelled_suspend_is_joined_before_resuming_same_identity() -> Result<(
         anyhow::Ok(())
     }).await.context("timed out during cancelled suspension recovery")?
 }
+
+#[tokio::test]
+async fn mobile_rejects_occupied_tcp_and_quic_then_retries() -> Result<()> {
+    use std::net::UdpSocket;
+    let root = tempfile::tempdir()?;
+    let tcp = TcpListener::bind(("0.0.0.0", 0))?;
+    let port = tcp.local_addr()?.port();
+    let udp = UdpSocket::bind(("0.0.0.0", port))?;
+    let mut lifecycle = thematrix::OfflineLifecycle::mobile(
+        thematrix::StoragePaths {
+            data_dir: root.path().join("data"),
+            downloads_dir: root.path().join("downloads"),
+        },
+        port,
+    );
+
+    timeout(Duration::from_secs(60), async {
+        assert!(matches!(lifecycle.resume().await, Err(OfflineError::Start(_))));
+        drop(tcp);
+        assert!(matches!(lifecycle.resume().await, Err(OfflineError::Start(_))));
+        drop(udp);
+        let started = lifecycle.resume().await?;
+        assert!(!started.relay_server_enabled);
+        TcpStream::connect(("127.0.0.1", port)).await?;
+        lifecycle.suspend().await?;
+        assert_eq!(started.peer_id, lifecycle.resume().await?.peer_id);
+        lifecycle.suspend().await?;
+        anyhow::Ok(())
+    }).await.context("mobile listener recovery timed out")?
+}

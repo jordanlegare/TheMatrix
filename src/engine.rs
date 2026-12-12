@@ -67,7 +67,7 @@ impl OfflineOptions {
     }
 }
 
-/// Local status at observation time. A started worker may still be binding its listeners.
+/// Local startup is complete. This does not imply external reachability.
 pub struct OfflineSnapshot {
     pub peer_id: String,
     pub active_room_id: Option<String>,
@@ -85,6 +85,10 @@ pub struct OfflineEngine {
 impl OfflineEngine {
     pub async fn start(options: OfflineOptions) -> Result<Self, OfflineError> {
         let handle = options.start_worker().await.map_err(OfflineError::Start)?;
+        Self::from_worker(handle).await
+    }
+
+    async fn from_worker(handle: dht::DhtHandle) -> Result<Self, OfflineError> {
         let worker = handle.clone();
         let (stop, cancellation) = oneshot::channel();
         let stopped = tokio::spawn(async move {
@@ -92,7 +96,11 @@ impl OfflineEngine {
             let _ = cancellation.await;
             worker.shutdown().await
         });
-        Ok(Self { handle, stop, stopped })
+        // Install the drop guard before awaiting the worker so cancellation
+        // cannot strand a live swarm with its own command sender.
+        let engine = Self { handle, stop, stopped };
+        engine.handle.wait_for_startup().await.map_err(OfflineError::Start)?;
+        Ok(engine)
     }
 
     pub fn snapshot(&self) -> OfflineSnapshot {
@@ -132,6 +140,7 @@ async fn finish_shutdown(
 pub struct OfflineLifecycle {
     options: OfflineOptions,
     state: LifecycleState,
+    mobile: bool,
 }
 
 enum LifecycleState {
@@ -142,15 +151,48 @@ enum LifecycleState {
 
 impl OfflineLifecycle {
     pub fn new(options: OfflineOptions) -> Self {
-        Self { options, state: LifecycleState::Suspended }
+        Self { options, state: LifecycleState::Suspended, mobile: false }
+    }
+
+    /// Use the production transports and signed relay client without serving
+    /// relay reservations, promoting to a DHT server or mapping router ports.
+    pub fn mobile(paths: StoragePaths, port: u16) -> Self {
+        Self {
+            options: OfflineOptions::with_paths(paths, port, false),
+            state: LifecycleState::Suspended,
+            mobile: true,
+        }
+    }
+
+    /// Completes on terminal worker failure. Suspended services have no worker.
+    pub async fn worker_stopped(&self) {
+        if let LifecycleState::Running(engine) = &self.state {
+            let mut errors = engine.handle.subscribe_errors();
+            let _ = errors.wait_for(Option::is_some).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
     }
 
     pub async fn resume(&mut self) -> Result<OfflineSnapshot, OfflineError> {
         if let LifecycleState::Running(engine) = &self.state {
+            if engine.handle.worker_stopped() {
+                self.state = LifecycleState::Suspended;
+                return Err(OfflineError::Start(anyhow::anyhow!("offline worker exited")));
+            }
             return Ok(engine.snapshot());
         }
         self.finish_suspension().await?;
-        let engine = OfflineEngine::start(self.options.clone()).await?;
+        let engine = if self.mobile {
+            let options = self.options.clone();
+            let downloads = options.downloads_dir.context("missing mobile downloads directory")
+                .map_err(OfflineError::Start)?;
+            let handle = dht::start_mobile(options.listen_port, options.data_dir, downloads)
+                .await.map_err(OfflineError::Start)?;
+            OfflineEngine::from_worker(handle).await?
+        } else {
+            OfflineEngine::start(self.options.clone()).await?
+        };
         let snapshot = engine.snapshot();
         self.state = LifecycleState::Running(Box::new(engine));
         Ok(snapshot)

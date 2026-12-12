@@ -1,15 +1,17 @@
 //! Versioned offline lifecycle bindings. Each handle owns one runtime.
 
-use std::{path::PathBuf, sync::Arc};
+mod storage;
 
-use thematrix::{OfflineLifecycle, OfflineOptions, StoragePaths};
-use tokio::sync::{mpsc, oneshot};
+use std::sync::Arc;
+
+use thematrix::OfflineLifecycle;
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 
 uniffi::setup_scaffolding!();
 
 #[uniffi::export]
 pub fn engine_api_version() -> u32 {
-    1
+    2
 }
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -18,7 +20,7 @@ pub enum EngineError {
     InvalidOptions,
     #[error("could not initialize the engine runtime")]
     RuntimeUnavailable,
-    #[error("engine command queue is full")]
+    #[error("engine resources are busy")]
     Busy,
     #[error("engine has closed")]
     Closed,
@@ -26,6 +28,8 @@ pub enum EngineError {
     StartFailed,
     #[error("offline worker shutdown failed")]
     ShutdownFailed,
+    #[error("application storage is unavailable")]
+    StorageUnavailable,
 }
 
 #[derive(uniffi::Record)]
@@ -34,17 +38,48 @@ pub struct EngineSnapshot {
     pub relay_server_enabled: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum EnginePhase {
+    Suspended,
+    Starting,
+    Running,
+    Suspending,
+    Failed,
+    Closing,
+    Closed,
+    ShutdownFailed,
+}
+
+#[derive(Clone, Copy, uniffi::Record)]
+pub struct EngineStatus {
+    pub revision: u64,
+    pub phase: EnginePhase,
+}
+
+fn publish(status: &watch::Sender<EngineStatus>, phase: EnginePhase) {
+    status.send_if_modified(|state| {
+        if state.phase == phase {
+            return false;
+        }
+        state.revision = state.revision.wrapping_add(1);
+        state.phase = phase;
+        true
+    });
+}
+
 type Reply<T> = oneshot::Sender<Result<T, EngineError>>;
 
 enum Command {
     Resume(Reply<EngineSnapshot>),
     Suspend(Reply<()>),
-    Close(Reply<()>),
 }
 
 #[derive(uniffi::Object)]
 pub struct Engine {
     commands: mpsc::Sender<Command>,
+    closing: watch::Sender<bool>,
+    status: watch::Receiver<EngineStatus>,
+    observers: Semaphore,
 }
 
 #[uniffi::export]
@@ -55,19 +90,15 @@ impl Engine {
         downloads_dir: String,
         port: u16,
     ) -> Result<Arc<Self>, EngineError> {
-        let data_dir = PathBuf::from(data_dir);
-        let downloads_dir = PathBuf::from(downloads_dir);
-        if !data_dir.is_absolute() || !downloads_dir.is_absolute() || port == 0 {
+        if port == 0 {
             return Err(EngineError::InvalidOptions);
         }
-        let options = OfflineOptions::with_paths(
-            StoragePaths {
-                data_dir,
-                downloads_dir,
-            },
-            port,
-            false,
-        );
+        let (paths, locks) = storage::acquire(data_dir.into(), downloads_dir.into())?;
+        let (closing, close) = watch::channel(false);
+        let (updates, status) = watch::channel(EngineStatus {
+            revision: 0,
+            phase: EnginePhase::Suspended,
+        });
         let (commands, receiver) = mpsc::channel(8);
         let (ready, started) = std::sync::mpsc::sync_channel(1);
         std::thread::Builder::new()
@@ -84,17 +115,30 @@ impl Engine {
                 if ready.send(()).is_err() {
                     return;
                 }
-                let closing = runtime.block_on(serve(OfflineLifecycle::new(options), receiver));
+                let clean = runtime.block_on(serve(
+                    OfflineLifecycle::mobile(paths, port),
+                    receiver,
+                    close,
+                    &updates,
+                ));
                 drop(runtime);
-                if let Some((reply, result)) = closing {
-                    let _ = reply.send(result);
-                }
+                drop(locks);
+                publish(&updates, if clean {
+                    EnginePhase::Closed
+                } else {
+                    EnginePhase::ShutdownFailed
+                });
             })
             .map_err(|_| EngineError::RuntimeUnavailable)?;
         started
             .recv()
             .map_err(|_| EngineError::RuntimeUnavailable)?;
-        Ok(Arc::new(Self { commands }))
+        Ok(Arc::new(Self {
+            commands,
+            closing,
+            status,
+            observers: Semaphore::new(8),
+        }))
     }
 
     pub async fn resume(&self) -> Result<EngineSnapshot, EngineError> {
@@ -106,7 +150,38 @@ impl Engine {
     }
 
     pub async fn shutdown(&self) -> Result<(), EngineError> {
-        self.request(Command::Close).await
+        // A full command queue must never prevent shutdown. All callers
+        // observe the same terminal result, including after cancellation.
+        self.closing.send_replace(true);
+        let mut status = self.status.clone();
+        let result = status
+            .wait_for(|s| matches!(s.phase, EnginePhase::Closed | EnginePhase::ShutdownFailed))
+            .await
+            .map_err(|_| EngineError::ShutdownFailed)?
+            .phase;
+        match result {
+            EnginePhase::Closed => Ok(()),
+            _ => Err(EngineError::ShutdownFailed),
+        }
+    }
+
+    pub fn status(&self) -> EngineStatus {
+        *self.status.borrow()
+    }
+
+    /// Latest-value subscription. A revision gap means intermediate states
+    /// coalesced. Cancelling the foreign future releases its observer permit.
+    pub async fn wait_for_change(&self, revision: u64) -> Result<EngineStatus, EngineError> {
+        let _permit = self.observers.try_acquire().map_err(|_| EngineError::Busy)?;
+        let mut status = self.status.clone();
+        let next = *status
+            .wait_for(|s| {
+                s.revision != revision
+                    || matches!(s.phase, EnginePhase::Closed | EnginePhase::ShutdownFailed)
+            })
+            .await
+            .map_err(|_| EngineError::Closed)?;
+        Ok(next)
     }
 }
 
@@ -115,6 +190,9 @@ impl Engine {
         &self,
         command: impl FnOnce(Reply<T>) -> Command,
     ) -> Result<T, EngineError> {
+        if *self.closing.borrow() {
+            return Err(EngineError::Closed);
+        }
         let (reply, received) = oneshot::channel();
         self.commands
             .try_send(command(reply))
@@ -129,10 +207,28 @@ impl Engine {
 async fn serve(
     mut lifecycle: OfflineLifecycle,
     mut receiver: mpsc::Receiver<Command>,
-) -> Option<(Reply<()>, Result<(), EngineError>)> {
-    while let Some(command) = receiver.recv().await {
+    mut close: watch::Receiver<bool>,
+    updates: &watch::Sender<EngineStatus>,
+) -> bool {
+    loop {
+        let command = tokio::select! {
+            biased;
+            _ = close.changed() => break,
+            _ = lifecycle.worker_stopped() => {
+                let _ = lifecycle.suspend().await;
+                publish(updates, EnginePhase::Failed);
+                continue;
+            }
+            command = receiver.recv() => command,
+        };
         match command {
-            Command::Resume(reply) => {
+            Some(Command::Resume(reply)) => {
+                if reply.is_closed() {
+                    continue;
+                }
+                if updates.borrow().phase != EnginePhase::Running {
+                    publish(updates, EnginePhase::Starting);
+                }
                 let result = lifecycle
                     .resume()
                     .await
@@ -141,29 +237,30 @@ async fn serve(
                         relay_server_enabled: state.relay_server_enabled,
                     })
                     .map_err(|_| EngineError::StartFailed);
+                publish(updates, if result.is_ok() {
+                    EnginePhase::Running
+                } else {
+                    EnginePhase::Failed
+                });
                 let _ = reply.send(result);
             }
-            Command::Suspend(reply) => {
-                let _ = reply.send(
-                    lifecycle
-                        .suspend()
-                        .await
-                        .map_err(|_| EngineError::ShutdownFailed),
-                );
+            Some(Command::Suspend(reply)) => {
+                if updates.borrow().phase == EnginePhase::Running {
+                    publish(updates, EnginePhase::Suspending);
+                }
+                let result = lifecycle.suspend().await.map_err(|_| EngineError::ShutdownFailed);
+                publish(updates, if result.is_ok() {
+                    EnginePhase::Suspended
+                } else {
+                    EnginePhase::Failed
+                });
+                let _ = reply.send(result);
             }
-            Command::Close(reply) => {
-                receiver.close();
-                return Some((
-                    reply,
-                    lifecycle
-                        .suspend()
-                        .await
-                        .map_err(|_| EngineError::ShutdownFailed),
-                ));
-            }
+            None => break,
         }
     }
-    // Last foreign reference was dropped without explicit close.
-    let _ = lifecycle.suspend().await;
-    None
+    receiver.close();
+    drop(receiver);
+    publish(updates, EnginePhase::Closing);
+    lifecycle.suspend().await.is_ok()
 }

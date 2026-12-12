@@ -18,7 +18,7 @@ private class NativeWorker(private val app: Application) : Worker {
     private var engine: Engine? = null
 
     override suspend fun start() = withContext(Dispatchers.IO) {
-        check(engineApiVersion() == 1u)
+        check(engineApiVersion() == 2u)
         val root = app.noBackupFilesDir
         val handle = Engine(
             File(root, "data").absolutePath,

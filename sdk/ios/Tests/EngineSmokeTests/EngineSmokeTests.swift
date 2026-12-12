@@ -5,17 +5,22 @@ import TheMatrixEngine
 
 final class EngineSmokeTests: XCTestCase {
     func testRestartPreservesIdentity() async throws {
-        XCTAssertEqual(engineApiVersion(), 1)
+        XCTAssertEqual(engineApiVersion(), 2)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let engine = try Engine(dataDir: root.appendingPathComponent("data").path,
                                 downloadsDir: root.appendingPathComponent("downloads").path,
                                 port: try availablePort())
         do {
+            let initial = engine.status()
+            XCTAssertEqual(initial.phase, .suspended)
             let first = try await engine.resume()
+            let running = try await engine.waitForChange(revision: initial.revision)
+            XCTAssertEqual(running.phase, .running)
             XCTAssertFalse(first.peerId.isEmpty)
             XCTAssertFalse(first.relayServerEnabled)
             try await engine.suspend()
+            XCTAssertEqual(engine.status().phase, .suspended)
             let second = try await engine.resume()
             XCTAssertEqual(first.peerId, second.peerId)
         } catch {
@@ -23,6 +28,8 @@ final class EngineSmokeTests: XCTestCase {
             throw error
         }
         try await engine.shutdown()
+        try await engine.shutdown()
+        XCTAssertEqual(engine.status().phase, .closed)
     }
 
     private func availablePort() throws -> UInt16 {
