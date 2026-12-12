@@ -52,6 +52,8 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
     val matrixView = matrix.asStateFlow()
     private val working = MutableStateFlow(false)
     val matrixBusy = working.asStateFlow()
+    private val networkNotice = MutableStateFlow("")
+    val offlineNotice = networkNotice.asStateFlow()
     private val failure = MutableStateFlow<String?>(null)
     val matrixError = failure.asStateFlow()
 
@@ -94,7 +96,8 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
 
     private fun submit(action: MatrixAction?, onSuccess: () -> Unit, execute: suspend () -> MatrixView) {
         val owner = runningScope ?: return
-        if (matrix.value == null || working.value || matrixRead?.isCompleted == false) return
+        if (working.value || matrixRead?.isCompleted == false) return
+        if (matrix.value == null && action !is MatrixAction.Bootstrap && action !is MatrixAction.RelayOnly) return
         if (current.value == Status.RoomPicker && action != MatrixAction.Snapshot) return
         if (current.value !is Status.Running && current.value != Status.RoomPicker) return
         if (action is MatrixAction.Connect || action is MatrixAction.CreateRoom || action is MatrixAction.JoinRoom) return
@@ -105,7 +108,13 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
                 val next = execute()
                 if (current.value is Status.Running || current.value == Status.RoomPicker) {
                     val previous = matrix.value
-                    matrix.value = if (!next.snapshotAvailable && next.roomId != null && previous != null && previous.roomId == next.roomId) {
+                    if (action == MatrixAction.GoOffline || previous == null) {
+                        matrix.value = null
+                        networkNotice.value = next.notice
+                        onSuccess()
+                        return@launch
+                    }
+                    matrix.value = if (!next.snapshotAvailable && next.roomId != null && previous.roomId == next.roomId) {
                         next.copy(members = previous.members, membersTotal = previous.membersTotal, timeline = previous.timeline)
                     } else next
                     onSuccess()
@@ -113,6 +122,11 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {
+                if (action == MatrixAction.GoOffline) {
+                    failure.value = "Matrix shutdown unconfirmed. Stopping the network."
+                    stop()
+                    return@launch
+                }
                 failure.value = if (action == null)
                     "Share not confirmed. Check storage, room membership and recipients’ signed peer keys. Refresh before retrying."
                 else "Matrix action not confirmed. Refresh before retrying."
@@ -183,6 +197,7 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
         val signal = CompletableDeferred<Unit>()
         stopSignal = signal
         current.value = Status.Starting
+        networkNotice.value = ""
         matrix.value = null
         failure.value = null
         val online = login != null

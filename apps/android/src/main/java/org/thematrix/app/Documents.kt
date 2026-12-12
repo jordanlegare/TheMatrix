@@ -91,9 +91,13 @@ internal fun ShareDocument(session: Session, view: MatrixView, busy: Boolean) {
                     val columns = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
                     context.contentResolver.query(uri, columns, null, null, null).use { cursor ->
                         val row = cursor?.takeIf { it.moveToFirst() }
-                        val name = row?.getColumnIndex(columns[0])?.takeIf { it >= 0 }?.let { row.getString(it) }
-                        val size = row?.getColumnIndex(columns[1])?.takeIf { it >= 0 && !row.isNull(it) }
-                            ?.let { row.getLong(it) }?.takeIf { it >= 0 }
+                        val name = row?.let { c ->
+                            c.getColumnIndex(columns[0]).takeIf { it >= 0 }?.let(c::getString)
+                        }
+                        val size = row?.let { c ->
+                            c.getColumnIndex(columns[1]).takeIf { it >= 0 && !c.isNull(it) }
+                                ?.let(c::getLong)?.takeIf { it >= 0 }
+                        }
                         SelectedDocument(room, uri, documentName(name), size)
                     }
                 }
@@ -249,4 +253,40 @@ internal fun SaveDownload(session: Session, item: LocalItem) {
         }
     }, enabled = !busy) { Text("Save verified copy as…") }
     if (status.isNotBlank()) Text(status)
+}
+
+@Composable
+internal fun DiagnosticExport(session: Session, page: Inventory.Page) {
+    val scope = rememberCoroutineScope()
+    val resolver = LocalContext.current.contentResolver
+    var message by remember { mutableStateOf("") }
+    var report by remember { mutableStateOf("") }
+    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        session.finishPicker()
+        val snapshot = report
+        report = ""
+        if (uri != null && uri.scheme == "content" && snapshot.isNotEmpty()) scope.launch {
+            message = try {
+                withContext(Dispatchers.IO) {
+                    checkNotNull(resolver.openOutputStream(uri, "wt")).use { it.write(snapshot.toByteArray()) }
+                }
+                "Diagnostics saved."
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { "Could not save diagnostics." }
+        }
+    }
+    TextButton({
+        val running = session.status.value as? Status.Running ?: return@TextButton
+        report = buildString {
+            appendLine("TheMatrix Android · SDK ${android.os.Build.VERSION.SDK_INT}")
+            appendLine("Matrix connected = ${session.matrixView.value != null}")
+            appendLine("Relay server = ${running.servingRelay}")
+            appendLine("Connections = ${page.connections}")
+            appendLine("Inventory entries = ${page.entries}")
+            appendLine("Visible page size = ${page.ids.size}")
+            appendLine("Refresh requested = ${page.requestedRefresh}")
+        }
+        session.pick({ message = "No document picker available." }) { save.launch("thematrix-diagnostics.txt") }
+    }) { Text("Save diagnostics without identifiers") }
+    if (message.isNotBlank()) Text(message)
 }

@@ -203,6 +203,14 @@ fn checkpoint() -> Result<()> {
         {
             return Err("SDK identity, role or lifecycle mismatch".to_owned());
         }
+        let absent: Option<String> = engine.record("verified_download",
+            sdk::uniffi_thematrix_ffi_fn_method_engine_verified_download(
+                engine.reference()?, input("missing-download-receipt"),
+            ),
+        )?;
+        if absent.is_some() {
+            return Err("export exposed an unverified download".into());
+        }
         let network = engine.network()?;
         let state = network.snapshot()?;
         if state.peer_id != snapshot.peer_id || state.relay_server != snapshot.relay_server_enabled {
@@ -424,6 +432,25 @@ fn queue(plan: &api::Workload) -> Result<()> {
                 }
             }
             Err("SDK omitted a confirmed inventory entry".into())
+        })?;
+        at(index, "catalogue", || {
+            let count = network.snapshot()?.inventory_entries;
+            for offset in (0..count).step_by(64) {
+                let h = network.reference()?;
+                let entries: Vec<net::CatalogueEntry> = decode(checked("network.catalogue", |s| {
+                    net::uniffi_thematrix_ffi_fn_method_network_catalogue(h, offset as u32, s)
+                })?)?;
+                if entries.len() > 64 {
+                    return Err("oversized catalogue page".into());
+                }
+                if let Some(entry) = entries.iter().find(|row| row.transfer_id == plan.transfer_id) {
+                    if entry.filename.is_empty() || entry.size != plan.bytes {
+                        return Err("catalogue metadata disagrees with source fixture".into());
+                    }
+                    return Ok(());
+                }
+            }
+            Err("SDK catalogue omitted a confirmed inventory entry".into())
         })?;
         at(index, "seed", || {
             let h = network.reference()?;

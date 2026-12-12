@@ -9242,7 +9242,7 @@ async fn run_node(
                         if let Some(controller) = controller.as_ref() {
                             controller.clear_dht_announcement_targets();
                         }
-                        relay_server_enabled |= crate::config::current().relay.offline_server_enabled;
+                        relay_server_enabled |= !mobile && crate::config::current().relay.offline_server_enabled;
                         relay_server_enabled_state.store(relay_server_enabled, Ordering::Release);
                         info!(
                             relay_server_enabled,

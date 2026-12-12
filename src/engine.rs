@@ -245,6 +245,39 @@ impl OfflineLifecycle {
             self.matrix = Some(controller);
             return Ok(view);
         }
+        if matches!(action, A::GoOffline | A::RelayOnly { .. } | A::Bootstrap { .. }) {
+            let LifecycleState::Running(engine) = &self.state else {
+                anyhow::bail!("no running network");
+            };
+            anyhow::ensure!(self.mobile, "mobile network required");
+            let notice = match action {
+                A::GoOffline => {
+                    anyhow::ensure!(self.matrix.is_some(), "Matrix is already detached");
+                    // Detach removes callbacks before awaiting SDK cleanup. An error
+                    // must not leave an apparently online UI with a paused controller.
+                    let detached = engine.handle.detach_matrix().await;
+                    self.matrix = None;
+                    self.online_required = false;
+                    detached?;
+                    "Offline P2P active with cached room membership."
+                }
+                A::Bootstrap { address } => {
+                    anyhow::ensure!(address.len() <= 2048, "address too long");
+                    engine.handle.add_bootstrap_address(address.trim().to_owned()).await?;
+                    "Bootstrap address queued."
+                }
+                A::RelayOnly { enabled } => {
+                    engine.handle.set_relay_only_mode(enabled).await?;
+                    self.mobile_relay_only = enabled;
+                    "Routing preference applied."
+                }
+                _ => anyhow::bail!("invalid network action"),
+            };
+            return Ok(match &self.matrix {
+                Some(matrix) => mobile_matrix::view(matrix, notice.into(), true).await,
+                None => crate::MobileMatrixView { notice: notice.into(), ..Default::default() },
+            });
+        }
         let matrix = self.matrix.as_ref().context("connect to Matrix first")?;
         let mut notice = String::new();
         let mut roster = None;
@@ -299,21 +332,8 @@ impl OfflineLifecycle {
                     notice.push_str(" Peer announcement refresh not confirmed.");
                 }
             }
-            A::Bootstrap { address } => {
-                let LifecycleState::Running(engine) = &self.state else {
-                    anyhow::bail!("no running network");
-                };
-                anyhow::ensure!(address.len() <= 2048, "address too long");
-                engine.handle.add_bootstrap_address(address.trim().to_owned()).await?;
-                notice = "Bootstrap address queued.".into();
-            }
-            A::RelayOnly { enabled } => {
-                let LifecycleState::Running(engine) = &self.state else {
-                    anyhow::bail!("no running network");
-                };
-                engine.handle.set_relay_only_mode(enabled).await?;
-                self.mobile_relay_only = enabled;
-                notice = "Routing preference applied.".into();
+            A::Bootstrap { .. } | A::RelayOnly { .. } | A::GoOffline => {
+                anyhow::bail!("network action already handled");
             }
             A::Send(body) => {
                 anyhow::ensure!(matches!(self.state, LifecycleState::Running(_)), "start the authorized room first");
@@ -346,8 +366,8 @@ impl OfflineLifecycle {
         Ok(view)
     }
 
-    /// Select routing before any listener or dial is started. A live policy
-    /// change requires a coordinated suspend and a new Network generation.
+    /// Select routing before any listener or dial is started. For live changes
+    /// use the serialized RelayOnly action on a running mobile worker.
     pub fn configure_relay_only(&mut self, enabled: bool) -> Result<()> {
         anyhow::ensure!(self.mobile && matches!(self.state, LifecycleState::Suspended),
             "relay policy requires a suspended mobile engine");

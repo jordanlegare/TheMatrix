@@ -117,6 +117,7 @@ pub enum MobileMatrixAction {
     InviteRoster { contents: String },
     Bootstrap { address: String },
     RelayOnly { enabled: bool },
+    GoOffline,
 }
 
 impl MobileMatrixAction {
@@ -142,6 +143,7 @@ pub struct MobileMatrixMessage {
     pub body: String,
     pub file: bool,
 }
+#[derive(Default)]
 pub struct MobileMatrixView {
     pub user_id: String,
     pub room_id: Option<String>,

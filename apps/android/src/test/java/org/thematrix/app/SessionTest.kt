@@ -95,6 +95,30 @@ class SessionTest {
     }
 
     @Test
+    fun explicitDetachKeepsWorkerAndRejectsSubsequentChat() = runTest {
+        val worker = ControlledWorker()
+        worker.closed.complete(Unit)
+        val session = Session(this, worker)
+        session.startOnline(false, MatrixAction.Connect("https://matrix.example.org", "", "", true))
+        testScheduler.advanceUntilIdle()
+        session.selectRoom(MatrixAction.CreateRoom)
+        testScheduler.advanceUntilIdle()
+        session.matrixCommand(MatrixAction.GoOffline)
+        testScheduler.advanceUntilIdle()
+        assertEquals(null, session.matrixView.value)
+        assertEquals(Status.Running("12345678", false), session.status.value)
+        assertEquals(0, worker.stops)
+        session.matrixCommand(MatrixAction.Send("must not send"))
+        testScheduler.advanceUntilIdle()
+        session.matrixCommand(MatrixAction.RelayOnly(true))
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf(MatrixAction.GoOffline, MatrixAction.RelayOnly(true)), worker.commands)
+        session.stop()
+        testScheduler.advanceUntilIdle()
+        assertEquals(1, worker.stops)
+    }
+
+    @Test
     fun stopInRoomPickerDoesNotStartNetwork() = runTest {
         val worker = ControlledWorker()
         worker.closed.complete(Unit)
@@ -124,6 +148,12 @@ class SessionTest {
 
     private class ControlledWorker : Worker {
         val selected = mutableListOf<MatrixAction>()
+        val commands = mutableListOf<MatrixAction>()
+        override suspend fun matrixCommand(action: MatrixAction): MatrixView {
+            commands += action
+            return connected.copy(userId = "", notice = "Offline")
+        }
+
         var rejectLogin = false
         private val connected = MatrixView("@alice:example.org", null, emptyList(), 0uL,
             emptyList(), 0uL, emptyList(), false, false, "", null)

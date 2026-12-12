@@ -64,6 +64,8 @@ private fun Dashboard(session: Session) {
     val matrix by session.matrixView.collectAsState()
     val matrixBusy by session.matrixBusy.collectAsState()
     val matrixError by session.matrixError.collectAsState()
+    val offlineNotice by session.offlineNotice.collectAsState()
+    var confirmOffline by remember { mutableStateOf(false) }
     var roomTab by remember { mutableStateOf("Chat") }
     LaunchedEffect(matrix?.roomId) { roomTab = "Chat" }
     var relayOnly by rememberSaveable { mutableStateOf(false) }
@@ -146,6 +148,17 @@ private fun Dashboard(session: Session) {
         if (running && online != null) {
             Text("Room · ${online.roomId.orEmpty()}", fontFamily = FontFamily.Monospace)
             Text("Signed in as ${online.userId}")
+            TextButton({ confirmOffline = true }, enabled = !matrixBusy) { Text("Keep P2P and disconnect Matrix") }
+            if (confirmOffline) AlertDialog(
+                onDismissRequest = { confirmOffline = false },
+                title = { Text("Switch to cached room access?") },
+                text = { Text("Transfers and seeds stay active. Membership changes and new messages will not sync until you reconnect.") },
+                confirmButton = { Button({
+                    confirmOffline = false
+                    session.matrixCommand(MatrixAction.GoOffline)
+                }, enabled = !matrixBusy) { Text("Keep P2P") } },
+                dismissButton = { TextButton({ confirmOffline = false }) { Text("Cancel") } }
+            )
             if (online.notice.isNotEmpty()) Text(online.notice, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf("Chat", "Members", "Swarm").forEach { tab ->
@@ -160,7 +173,11 @@ private fun Dashboard(session: Session) {
                     InventoryPanel(session, inventory, link?.metered != false)
                 }
             }
-        } else if (running) InventoryPanel(session, inventory, link?.metered != false)
+        } else if (running) {
+            if (offlineNotice.isNotEmpty()) Text(offlineNotice)
+            RoutingPanel(session, matrixBusy, relayOnly) { relayOnly = it }
+            InventoryPanel(session, inventory, link?.metered != false)
+        }
     }
 }
 
@@ -327,6 +344,7 @@ private fun InventoryPanel(session: Session, state: Inventory, metered: Boolean)
             Button({ session.inspect(Inspection.Local()) }, Modifier.fillMaxWidth()) { Text("Local transfers") }
             TextButton({ session.inspect(Inspection.Blocks()) }) { Text("Blocked peers") }
             Text("Connections: ${state.connections} · Inventory entries: ${state.entries}", color = matrixColors.secondary)
+            DiagnosticExport(session, state)
             if (state.requestedRefresh) Text("Refresh requested. Reload to see later replies.")
             OutlinedButton(onClick = { session.inspect(Inspection.Page(refresh = true)) }) {
                 Text("Request peer refresh")

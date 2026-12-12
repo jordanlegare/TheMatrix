@@ -100,6 +100,13 @@ async def smoke(root):
         await network.refresh()
         assert network.transfer_ids(0) == []
         assert network.providers("absent") == []
+        with raises(EngineError.MatrixRejected):
+            await engine.matrix_command(thematrix_ffi.MatrixAction.GO_OFFLINE())
+        for enabled in (True, False):
+            offline = await engine.matrix_command(thematrix_ffi.MatrixAction.RELAY_ONLY(enabled))
+            assert offline.room_id is None and not offline.user_id
+            assert network.snapshot().peer_id == first.peer_id
+            assert not network.snapshot().relay_server
         assert not network.catalogue(0)
         assert await engine.verified_download("absent") is None
         assert not network.seeding("absent")
