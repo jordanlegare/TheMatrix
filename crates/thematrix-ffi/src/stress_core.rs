@@ -173,7 +173,7 @@ fn checkpoint() -> Result<()> {
         // The shared stress profile must remain readable by the unprotected
         // fixture on rejoin. Exercise invalid provisioning without migrating it.
         let invalid = sdk::uniffi_thematrix_ffi_fn_method_engine_unlock_identity(
-            engine.reference()?, RustBuffer::from_vec(Vec::new()),
+            engine.reference()?, <Vec<u8> as uniffi::Lower<UniFfiTag>>::lower(Vec::new()),
         );
         match engine.finish_command("unlock_identity", invalid) {
             Err(error) if error == "unlock_identity: SDK InvalidOptions" => {}

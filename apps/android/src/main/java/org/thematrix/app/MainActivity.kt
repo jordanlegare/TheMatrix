@@ -87,13 +87,14 @@ private fun Dashboard(session: Session) {
                     Status.Starting -> "Starting…"
                     is Status.Running -> "Peer · ${state.peerSuffix}"
                     Status.Stopping -> "Stopping…"
-                    Status.Failed -> "Worker unavailable. Check storage and engine installation."
+                    Status.Failed -> "Could not start. Check device unlock, storage and SDK installation. Keep app data for recovery."
                     Status.ShutdownFailed -> "Shutdown unconfirmed. Restart the app process."
                 }
                 Text(label, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                     style = MaterialTheme.typography.titleLarge)
                 if (status == Status.Idle || status == Status.Failed) {
                     Text("Connect with trusted peers already on this device. Leaving the app stops networking.")
+                    Text("Starting protects this device’s peer keys with Android Keystore. Older builds cannot open the upgraded profile.")
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("Relay only", Modifier.weight(1f))
                         Switch(relayOnly, { relayOnly = it }, Modifier.semantics { contentDescription = "Relay only" })

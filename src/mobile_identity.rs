@@ -88,6 +88,9 @@ impl IdentityKey {
                 ensure!(bytes.as_slice() == MARKER || bytes.as_slice() == expected, "conflicting identity");
             }
         }
+        // A retry may follow a failed directory sync during first publication.
+        #[cfg(unix)]
+        fs::File::open(root)?.sync_all()?;
         // Invalid legacy encodings prevent an older build minting replacements.
         for (path, previous) in paths.iter().zip(old) {
             if previous.as_ref().is_none_or(|bytes| bytes.as_slice() != MARKER) {
