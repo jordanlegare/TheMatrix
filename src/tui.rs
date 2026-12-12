@@ -2332,6 +2332,14 @@ mod tests {
     }
 
     #[test]
+    fn relay_routing_is_separate_from_server_mode() {
+        for (screen, tab) in [(Screen::Login, Tab::Chat), (Screen::RoomPicker, Tab::Chat), (Screen::Chat, Tab::Network)] {
+            let app = TuiApp { screen, tab, ..TuiApp::default() };
+            assert!(app.menu_items().iter().any(|entry| matches!(entry.action, Action::ToggleRelayOnly)));
+        }
+    }
+
+    #[test]
     fn transfer_update_stream_reports_lag_and_keeps_newest_updates() {
         let (sender, receiver) = broadcast::channel(1);
         let progress = |transfer_id: &str, phase| TransferProgress {

@@ -7526,7 +7526,7 @@ async fn run_node(
                                 completed_bytes: offer.total_bytes,
                                 total_bytes: offer.total_bytes,
                                 provider_count: None,
-                                sha256: None,
+                                sha256: Some(offer.sha256.clone()),
                             });
                             continue;
                         }

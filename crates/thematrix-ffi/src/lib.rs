@@ -85,6 +85,7 @@ enum Command {
     UnlockIdentity(thematrix::IdentityKey, Reply<()>),
     ConfigureRelayOnly(bool, Reply<()>),
     Network(Reply<Arc<Network>>),
+    VerifiedDownload(String, Reply<Option<String>>),
     Matrix(thematrix::MobileMatrixAction, Reply<MatrixView>),
     Resume(Reply<EngineSnapshot>),
     Suspend(Reply<()>),
@@ -178,6 +179,13 @@ impl Engine {
     pub async fn matrix_command(&self, action: MatrixAction) -> Result<MatrixView, EngineError> {
         let action = action.into();
         self.request(|reply| Command::Matrix(action, reply)).await
+    }
+
+    pub async fn verified_download(&self, transfer_id: String) -> Result<Option<String>, EngineError> {
+        if transfer_id.is_empty() || transfer_id.len() > 512 {
+            return Err(EngineError::InvalidOptions);
+        }
+        self.request(|reply| Command::VerifiedDownload(transfer_id, reply)).await
     }
 
     pub async fn network(&self) -> Result<Arc<Network>, EngineError> {
@@ -284,6 +292,15 @@ async fn serve(
                 if !reply.is_closed() {
                     let result = lifecycle.matrix_action(action).await.map(MatrixView::from)
                         .map_err(|_| EngineError::MatrixRejected);
+                    let _ = reply.send(result);
+                }
+            }
+            Some(Command::VerifiedDownload(id, reply)) => {
+                if !reply.is_closed() {
+                    let result = match lifecycle.network() {
+                        Some(network) => network.verified_download(&id).await.map_err(|_| EngineError::StorageUnavailable),
+                        None => Err(EngineError::NotRunning),
+                    };
                     let _ = reply.send(result);
                 }
             }

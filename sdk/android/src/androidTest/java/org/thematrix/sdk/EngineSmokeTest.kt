@@ -61,6 +61,8 @@ class EngineSmokeTest {
                         assertFalse(network.peerState(first.peerId).blocked)
                         assertTrue(network.blockedPeers(0u).isEmpty())
                         network.refresh()
+                        assertTrue(network.catalogue(0u).isEmpty())
+                        assertTrue(engine.verifiedDownload("absent") == null)
                         assertTrue(network.transferIds(0u).isEmpty())
                         assertTrue(network.providers("absent").isEmpty())
                         assertTrue(network.localTransfers("").isEmpty())

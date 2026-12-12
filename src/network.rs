@@ -119,6 +119,27 @@ impl NetworkSession {
         Ok(entry)
     }
 
+    pub fn catalogue(&self, offset: u32) -> Result<Vec<(String, String, u64)>, NetworkFailure> {
+        Ok(self.running()?.room_seed_inventory().into_iter().skip(offset as usize).take(64)
+            .map(|entry| (entry.offer.transfer_id, entry.offer.filename, entry.offer.total_bytes))
+            .collect())
+    }
+
+    /// Recheck a retained incoming receipt against the actual installed bytes.
+    /// Never let callers choose a source path or use an unverified partial file.
+    pub async fn verified_download(&self, id: &str) -> Result<Option<String>, NetworkFailure> {
+        let worker = self.running()?;
+        let Some(row) = worker.download_progress(id) else { return Ok(None) };
+        if row.phase != TransferPhase::Complete || row.completed_bytes != row.total_bytes {
+            return Ok(None);
+        }
+        let Some(digest) = row.sha256 else { return Ok(None) };
+        let path = crate::download_store::find_verified_existing_file(
+            worker.downloads_dir(), &row.filename, row.total_bytes, &digest,
+        ).await.map_err(|_| NetworkFailure::Rejected)?;
+        Ok(path.and_then(|p| p.file_name()?.to_str().map(str::to_owned)))
+    }
+
     pub fn transfer_ids(&self, offset: u32) -> Result<Vec<String>, NetworkFailure> {
         Ok(self.running()?.room_seed_inventory().into_iter()
             .skip(offset as usize).take(64).map(|entry| entry.offer.transfer_id).collect())

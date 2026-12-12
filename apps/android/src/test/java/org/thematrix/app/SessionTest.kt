@@ -12,6 +12,53 @@ import org.thematrix.engine.MatrixView
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class SessionTest {
     @Test
+    fun pickerReturnKeepsSessionButAbandonedPickerStopsWorker() = runTest {
+        val worker = ControlledWorker()
+        worker.ready.complete(Status.Running("12345678", false))
+        worker.closed.complete(Unit)
+        val session = Session(this, worker)
+        session.start()
+        testScheduler.runCurrent()
+        session.beginPicker()
+        session.background()
+        testScheduler.advanceTimeBy(119_000)
+        session.finishPicker()
+        testScheduler.advanceTimeBy(2_000)
+        assertEquals(Status.Running("12345678", false), session.status.value)
+        session.beginPicker()
+        session.background()
+        testScheduler.advanceUntilIdle()
+        assertEquals(Status.Idle, session.status.value)
+        assertEquals(1, worker.stops)
+    }
+
+    @Test
+    fun providerMetadataCannotEscapeStagingOrHideTheExtension() {
+        for (name in listOf(null, "", ".", "..", "a/b", "a\\b", "a:b", "a\nb",
+            "a\u202Etxt", "é".repeat(121))) {
+            assertEquals("shared-file.bin", documentName(name))
+        }
+        assertEquals("résumé.pdf", documentName(" résumé.pdf "))
+    }
+
+    @Test
+    fun documentCopyHandlesBoundariesWithoutWritingBeyondLimit() = runTest {
+        for (size in listOf(0, 1, 65536, 65537, 1572864)) {
+            val data = ByteArray(size) { it.toByte() }
+            val out = java.io.ByteArrayOutputStream()
+            assertEquals(size.toLong(), copyDocument(data.inputStream(), out, size.toLong()))
+            org.junit.Assert.assertArrayEquals(data, out.toByteArray())
+        }
+        val out = java.io.ByteArrayOutputStream()
+        try {
+            copyDocument(ByteArray(65537).inputStream(), out, 65536)
+            org.junit.Assert.fail("Oversize input accepted")
+        } catch (_: IllegalArgumentException) {
+            assertEquals(65536, out.size())
+        }
+    }
+
+    @Test
     fun workerDeathClearsRunningStatus() = runTest {
         val worker = ControlledWorker()
         worker.ready.complete(Status.Running("12345678", false))

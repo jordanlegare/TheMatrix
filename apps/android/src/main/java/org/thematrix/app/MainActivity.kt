@@ -36,8 +36,13 @@ class MainActivity : ComponentActivity() {
     private val session get() = (application as MatrixApplication).session
 
     override fun onStop() {
-        session.stop()
+        session.background()
         super.onStop()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        session.finishPicker()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -150,7 +155,10 @@ private fun Dashboard(session: Session) {
             when (roomTab) {
                 "Chat" -> MatrixChat(session, online, matrixBusy)
                 "Members" -> MatrixMembers(session, online, matrixBusy)
-                "Swarm" -> InventoryPanel(session, inventory, link?.metered != false)
+                "Swarm" -> {
+                    RoutingPanel(session, matrixBusy, relayOnly) { relayOnly = it }
+                    InventoryPanel(session, inventory, link?.metered != false)
+                }
             }
         } else if (running) InventoryPanel(session, inventory, link?.metered != false)
     }
@@ -201,18 +209,21 @@ private fun MatrixRoomPicker(session: Session, view: MatrixView, busy: Boolean) 
     OutlinedButton({ session.matrixCommand(MatrixAction.Snapshot) }, enabled = !busy) { Text("Refresh rooms and invitations") }
     if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
     if (view.rooms.isEmpty()) Text("No known rooms yet. Refresh after Matrix synchronization.")
-    view.rooms.take(40).forEach { room ->
+    var page by remember(view.rooms) { mutableIntStateOf(0) }
+    PageNavigation(page, view.rooms.size) { page = it }
+    view.rooms.drop(page * 40).take(40).forEach { room ->
         OutlinedButton({ session.selectRoom(MatrixAction.JoinRoom(room.roomId)) },
             enabled = !busy, modifier = Modifier.fillMaxWidth()) {
             Text("${if (room.invited) "Accept invitation" else "Open room"} · ${room.roomId}")
         }
     }
-    if (view.roomsTotal > 40uL) Text("Showing first 40 of ${view.roomsTotal} rooms. Enter a room ID to open another.")
+    if (view.roomsTotal > view.rooms.size.toULong()) Text("Showing first ${view.rooms.size} of ${view.roomsTotal} rooms. Enter a room ID to open another.")
 }
 
 @Composable
 private fun MatrixChat(session: Session, view: MatrixView, busy: Boolean) {
     var draft by remember(view.roomId) { mutableStateOf("") }
+    ShareDocument(session, view, busy)
     Text("Encrypted conversation", style = MaterialTheme.typography.titleLarge)
     OutlinedButton({ session.matrixCommand(MatrixAction.Snapshot) }, enabled = !busy) { Text("Refresh messages") }
     if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -235,33 +246,38 @@ private fun MatrixChat(session: Session, view: MatrixView, busy: Boolean) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MatrixMembers(session: Session, view: MatrixView, busy: Boolean) {
     var userId by remember(view.roomId) { mutableStateOf("") }
     var search by remember(view.roomId) { mutableStateOf("") }
     var sort by remember(view.roomId) { mutableStateOf("Name") }
     var invite by remember(view.roomId) { mutableStateOf<String?>(null) }
+    RosterDocuments(session, view, busy)
     Text("Room members · ${view.membersTotal}", style = MaterialTheme.typography.titleLarge)
     OutlinedButton({ session.matrixCommand(MatrixAction.Snapshot) }, enabled = !busy) { Text("Refresh members") }
     if (!view.snapshotAvailable) Text("Membership snapshot not confirmed.")
     OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth(), label = { Text("Search members") }, singleLine = true)
-    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        listOf("Name", "Presence", "Trust").forEach { choice ->
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        listOf("Name", "Presence", "Trust", "Status").forEach { choice ->
             FilterChip(selected = sort == choice, onClick = { sort = choice }, label = { Text(choice) })
         }
     }
     val filtered = view.members.filter { it.userId.contains(search, true) || it.displayName.contains(search, true) }
     val sorted = when (sort) {
         "Presence" -> filtered.sortedBy { it.presence }
+        "Status" -> filtered.sortedBy { it.membership }
         "Trust" -> filtered.sortedByDescending { it.trusted }
         else -> filtered.sortedBy { it.displayName.lowercase() }
     }
-    sorted.take(40).forEach { member ->
+    var page by remember(search, sort, sorted.size) { mutableIntStateOf(0) }
+    PageNavigation(page, sorted.size) { page = it }
+    sorted.drop(page * 40).take(40).forEach { member ->
         TextButton({ userId = member.userId }) { Text("${member.displayName} · ${member.userId}") }
         Text("${member.membership} · ${member.presence} · ${if (member.trusted) "Locally authorized" else "Not locally authorized"}",
             color = matrixColors.secondary, style = MaterialTheme.typography.bodySmall)
     }
-    if (view.membersTotal > 40uL) Text("Showing first 40 members. Core authorization uses the full membership, not this display.")
+    if (view.membersTotal > view.members.size.toULong()) Text("Showing first ${view.members.size} members. Core authorization uses the full membership, not this display.")
     OutlinedTextField(userId, { userId = it }, Modifier.fillMaxWidth(), label = { Text("Matrix user ID (@user:server)") }, singleLine = true)
     Button({ invite = userId.trim() },
         enabled = !busy && userId.trim().startsWith("@")) { Text("Authorize and invite") }
@@ -320,9 +336,14 @@ private fun InventoryPanel(session: Session, state: Inventory, metered: Boolean)
                 TextButton(onClick = { session.inspect(Inspection.Page(state.previous)) }) { Text("Previous page") }
             }
             if (state.ids.isEmpty()) Text("No transfers on this page. A fresh profile has no trusted rooms.")
+            var search by remember(state.offset) { mutableStateOf("") }
+            if (state.ids.isNotEmpty()) OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth(),
+                label = { Text("Search this page by filename or ID") }, singleLine = true)
             state.ids.forEachIndexed { index, id ->
+                val label = state.labels[id].orEmpty()
+                if (!label.contains(search, true) && !id.contains(search, true)) return@forEachIndexed
                 OutlinedCard(onClick = { session.inspect(Inspection.Detail(id, state.offset)) }) {
-                    Text("Transfer ${state.offset.toULong() + index.toULong() + 1uL} · ${suffix(id)}",
+                    Text("$label\nTransfer ${state.offset.toULong() + index.toULong() + 1uL} · ${suffix(id)}",
                         Modifier.fillMaxWidth().padding(16.dp), fontFamily = FontFamily.Monospace)
                 }
             }
@@ -370,6 +391,7 @@ private fun LocalTransfers(state: Inventory.Local, session: Session) {
                 item.fraction?.let { value ->
                     LinearProgressIndicator(progress = { value }, modifier = Modifier.fillMaxWidth())
                 }
+                if (item.phase == org.thematrix.engine.LocalPhase.COMPLETE) SaveDownload(session, item)
                 if (item.canDownload) {
                     OutlinedButton({
                         session.inspect(Inspection.Detail(item.id, 0u, state.page))

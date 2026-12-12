@@ -193,7 +193,7 @@ pub(crate) async fn view(controller: &MatrixController, mut notice: String, load
                 view.snapshot_available = true;
             }
             Err(_) => {
-                if !notice.is_empty() { notice.push_str(" "); }
+                if !notice.is_empty() { notice.push(' '); }
                 notice.push_str("Room history unavailable; refresh to reconcile.");
             }
         }

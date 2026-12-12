@@ -116,7 +116,8 @@ sealed interface Inventory {
         val entries: ULong,
         val offset: UInt,
         val ids: List<String>,
-        val requestedRefresh: Boolean
+        val requestedRefresh: Boolean,
+        val labels: Map<String, String> = emptyMap()
     ) : Inventory {
         val previous get() = offset.coerceAtLeast(64u) - 64u
         val next get() = if (ids.size == 64 && offset <= UInt.MAX_VALUE - 64u) offset + 64u else null

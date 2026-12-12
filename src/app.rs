@@ -3706,6 +3706,15 @@ mod downloads_tests {
     }
 
     #[test]
+    fn choosing_a_known_room_only_prefills_the_join_field() {
+        let mut state = App::default();
+        let _task = update_action(&mut state, Message::ChooseRoom("!test:example.org".into()));
+        assert_eq!(state.room_id, "!test:example.org");
+        assert!(!state.room_transition_pending);
+        assert!(!state.busy);
+    }
+
+    #[test]
     fn participant_export_is_a_commentable_plain_text_matrix_id_list() {
         let contents = room_participant_file_contents(
             "!source:example.org",

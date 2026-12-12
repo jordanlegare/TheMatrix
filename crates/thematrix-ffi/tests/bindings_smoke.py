@@ -100,6 +100,8 @@ async def smoke(root):
         await network.refresh()
         assert network.transfer_ids(0) == []
         assert network.providers("absent") == []
+        assert not network.catalogue(0)
+        assert await engine.verified_download("absent") is None
         assert not network.seeding("absent")
         assert not await network.cancel("absent")
         assert not await network.stop_seeding("absent")
