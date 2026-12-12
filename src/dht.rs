@@ -2575,7 +2575,7 @@ pub async fn start(
         false,
         relay_server_enabled,
         WorkerNetwork::Production,
-        None,
+        None, None,
     ).await
 }
 
@@ -2611,7 +2611,7 @@ pub(crate) async fn start_stress_offline_with_downloads_dir(
         false,
         relay_server_enabled,
         WorkerNetwork::LocalStress,
-        listener_reservation,
+        listener_reservation, None,
     ).await
 }
 
@@ -2630,11 +2630,12 @@ pub async fn start_offline_with_downloads_dir(
         false,
         relay_server_enabled,
         WorkerNetwork::Production,
-        None,
+        None, None,
     ).await
 }
 
 pub(crate) async fn start_mobile(
+    protected: Option<crate::mobile_identity::Identities>,
     relay_only: bool,
     listen_port: u16,
     reservation: Option<StressListenerReservation>,
@@ -2643,7 +2644,7 @@ pub(crate) async fn start_mobile(
 ) -> Result<DhtHandle> {
     start_worker(
         listen_port, None, data_dir, downloads_dir, false, false,
-        WorkerNetwork::Mobile { loopback_only: reservation.is_some(), relay_only }, reservation,
+        WorkerNetwork::Mobile { loopback_only: reservation.is_some(), relay_only }, reservation, protected,
     ).await
 }
 
@@ -2669,6 +2670,7 @@ async fn start_worker(
     relay_server_enabled: bool,
     network: WorkerNetwork,
     port_reservation: Option<StressListenerReservation>,
+    protected: Option<crate::mobile_identity::Identities>,
 ) -> Result<DhtHandle> {
     if listen_port == 0 {
         bail!("DHT listen port must be between 1 and 65535");
@@ -2676,9 +2678,14 @@ async fn start_worker(
     tokio::fs::create_dir_all(&data_dir).await
         .context("could not create P2P application data directory")?;
     restrict_data_directory_permissions(&data_dir)?;
-    let local_peer_id = load_or_create_identity(&data_dir).await?
-        .public().to_peer_id().to_string();
-    let pqc_identity = Arc::new(PqcIdentity::load_or_create(&data_dir).await?);
+    let (identity, pqc_identity) = match protected {
+        Some(pair) => pair,
+        None => (
+            load_or_create_identity(&data_dir).await?,
+            Arc::new(PqcIdentity::load_or_create(&data_dir).await?),
+        ),
+    };
+    let local_peer_id = identity.public().to_peer_id().to_string();
 
     let (tx, rx) = mpsc::channel::<Command>(64);
     let relay_server_enabled_state = Arc::new(AtomicBool::new(relay_server_enabled));
@@ -2750,6 +2757,7 @@ async fn start_worker(
             port_reservation,
             rx,
             WorkerChannels {
+                identity,
                 startup_tx,
                 relay_server_enabled: worker_relay_server_enabled_state,
                 pqc_identity: worker_pqc_identity,
@@ -4030,6 +4038,7 @@ async fn discover_upnp_port_mappings(
 }
 
 struct WorkerChannels {
+    identity: Keypair,
     startup_tx: watch::Sender<bool>,
     relay_server_enabled: Arc<AtomicBool>,
     pqc_identity: Arc<PqcIdentity>,
@@ -4730,6 +4739,7 @@ async fn run_node(
     channels: WorkerChannels,
 ) -> Result<()> {
     let WorkerChannels {
+        identity,
         startup_tx,
         command_sender,
         bootstrap_address_tx,
@@ -4767,9 +4777,6 @@ async fn run_node(
         last_failures: std::sync::Mutex::new(VecDeque::new()),
     };
 
-    // Reuse a stable libp2p identity so Matrix announcements remain bound to
-    // the same peer across application restarts.
-    let identity = load_or_create_identity(&data_dir).await?;
     let mut peer_directory = PeerDirectory::load(&data_dir).await
         .context("could not load peer discovery cache")?;
     let mut provider_catalog = ProviderCatalog::load(&data_dir).await
@@ -11993,7 +12000,8 @@ pub async fn stress_create_signed_room_announcement(
 }
 
 async fn load_or_create_identity(data_dir: &Path) -> Result<Keypair> {
-    let path = data_dir.join("libp2p-identity.key");
+    crate::mobile_identity::require_unprotected(data_dir)?;
+    let path = data_dir.join(crate::mobile_identity::PEER_FILE);
     match tokio::fs::read(&path).await {
         Ok(bytes) => Keypair::from_protobuf_encoding(&bytes)
             .context("saved libp2p identity is invalid; preserve this file to retain the peer ID"),
@@ -17281,7 +17289,7 @@ mod tests {
         data_dir: PathBuf,
         downloads_dir: PathBuf,
     ) -> Result<DhtHandle> {
-        start_worker(listen_port, None, data_dir, downloads_dir, false, false, WorkerNetwork::LoopbackTest, None).await
+        start_worker(listen_port, None, data_dir, downloads_dir, false, false, WorkerNetwork::LoopbackTest, None, None).await
     }
 
     #[tokio::test]

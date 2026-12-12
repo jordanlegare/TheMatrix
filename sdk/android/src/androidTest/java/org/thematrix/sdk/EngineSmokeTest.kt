@@ -39,6 +39,12 @@ class EngineSmokeTest {
                 withTimeout(90_000) {
                     val initial = engine.status()
                     assertEquals(EnginePhase.SUSPENDED, initial.phase)
+                    val key = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+                    try {
+                        engine.unlockIdentity(key)
+                    } finally {
+                        key.fill(0)
+                    }
                     engine.configureRelayOnly(true)
                     val first = engine.resume()
                     assertEquals(EnginePhase.RUNNING, engine.waitForChange(initial.revision).phase)

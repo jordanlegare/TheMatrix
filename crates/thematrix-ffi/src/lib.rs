@@ -78,6 +78,7 @@ fn publish(status: &watch::Sender<EngineStatus>, phase: EnginePhase) {
 type Reply<T> = oneshot::Sender<Result<T, EngineError>>;
 
 enum Command {
+    UnlockIdentity(thematrix::IdentityKey, Reply<()>),
     ConfigureRelayOnly(bool, Reply<()>),
     Network(Reply<Arc<Network>>),
     Resume(Reply<EngineSnapshot>),
@@ -156,6 +157,12 @@ impl Engine {
             status,
             observers: Semaphore::new(8),
         }))
+    }
+
+    /// Platform storage adapter only. Never return the profile key to the UI.
+    pub async fn unlock_identity(&self, profile_key: Vec<u8>) -> Result<(), EngineError> {
+        let key = thematrix::IdentityKey::new(profile_key).map_err(|_| EngineError::InvalidOptions)?;
+        self.request(|reply| Command::UnlockIdentity(key, reply)).await
     }
 
     pub async fn configure_relay_only(&self, enabled: bool) -> Result<(), EngineError> {
@@ -247,6 +254,16 @@ async fn serve(
             command = receiver.recv() => command,
         };
         match command {
+            Some(Command::UnlockIdentity(key, reply)) => {
+                if !reply.is_closed() {
+                    let result = if lifecycle.network().is_some() {
+                        Err(EngineError::Busy)
+                    } else {
+                        lifecycle.unlock_identity(key).await.map_err(|_| EngineError::StorageUnavailable)
+                    };
+                    let _ = reply.send(result);
+                }
+            }
             Some(Command::ConfigureRelayOnly(enabled, reply)) => {
                 if !reply.is_closed() {
                     let _ = reply.send(lifecycle.configure_relay_only(enabled).map_err(|_| EngineError::Busy));

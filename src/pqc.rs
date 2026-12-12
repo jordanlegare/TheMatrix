@@ -25,8 +25,8 @@ pub const MAX_RECIPIENT_ENVELOPES: usize = 256;
 /// Bound the base64-encoded JSON envelope list before decoding or parsing it.
 pub const MAX_ENCODED_RECIPIENT_ENVELOPES_LEN: usize = 768 * 1024;
 const MAX_PQC_ANNOUNCEMENT_CAPABILITY_LEN: usize = 4_096;
-const IDENTITY_FILE: &str = "pqc-hybrid-identity-v1.key";
-const IDENTITY_FILE_LEN: usize = 96;
+pub(crate) const IDENTITY_FILE: &str = "pqc-hybrid-identity-v1.key";
+pub(crate) const IDENTITY_FILE_LEN: usize = 96;
 const ML_KEM_768_PUBLIC_KEY_LEN: usize = 1_184;
 const ML_KEM_768_CIPHERTEXT_LEN: usize = 1_088;
 const X25519_KEY_LEN: usize = 32;
@@ -116,6 +116,7 @@ impl PqcIdentity {
     pub async fn load_or_create(data_dir: &Path) -> Result<Self> {
         tokio::fs::create_dir_all(data_dir).await
             .context("could not create the application data directory for PQC identity")?;
+        crate::mobile_identity::require_unprotected(data_dir)?;
         let path = data_dir.join(IDENTITY_FILE);
         match tokio::fs::read(&path).await {
             Ok(bytes) => {
@@ -125,18 +126,7 @@ impl PqcIdentity {
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let identity = Self::generate()?;
-                let mut seed = identity.ml_kem.to_seed()
-                    .context("ML-KEM identity could not export its seed for persistent storage")?;
-                let mut x25519_secret = identity.x25519.to_bytes();
-                let mut bytes = Zeroizing::new(Vec::with_capacity(IDENTITY_FILE_LEN));
-                bytes.extend_from_slice(seed.as_slice());
-                bytes.extend_from_slice(x25519_secret.as_slice());
-                seed.zeroize();
-                x25519_secret.zeroize();
-                if bytes.len() != IDENTITY_FILE_LEN {
-                    bail!("internal hybrid PQC identity encoding has an unexpected length");
-                }
-
+                let bytes = identity.persisted_bytes()?;
                 let temporary = path.with_extension(format!("key.{}.tmp", uuid::Uuid::new_v4()));
                 let mut options = tokio::fs::OpenOptions::new();
                 options.write(true).create_new(true);
@@ -169,7 +159,23 @@ impl PqcIdentity {
         }
     }
 
-    fn from_persisted_bytes(bytes: &[u8]) -> Result<Self> {
+    pub(crate) fn persisted_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
+        let mut seed = self.ml_kem.to_seed()
+            .context("ML-KEM identity could not export its seed for persistent storage")?;
+        let mut x25519_secret = self.x25519.to_bytes();
+        let mut bytes = Zeroizing::new(Vec::with_capacity(IDENTITY_FILE_LEN));
+        bytes.extend_from_slice(seed.as_slice());
+        bytes.extend_from_slice(x25519_secret.as_slice());
+        seed.zeroize();
+        x25519_secret.zeroize();
+        if bytes.len() != IDENTITY_FILE_LEN {
+            bail!("internal hybrid PQC identity encoding has an unexpected length");
+        }
+
+        Ok(bytes)
+    }
+
+    pub(crate) fn from_persisted_bytes(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != IDENTITY_FILE_LEN {
             bail!("hybrid PQC identity file must be exactly {IDENTITY_FILE_LEN} bytes");
         }
