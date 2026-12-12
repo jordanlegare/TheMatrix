@@ -270,3 +270,7 @@ Run `bash scripts/mobile/validate-android-app.sh` locally on an unlocked emulato
 3. Rotate while on a settings page; confirm the same page is restored without disconnecting solely for a configuration change. Record APK hash, Android version, three-button/gesture mode, and any SystemUI/ANR log if Home or Recents still fails. If those buttons also fail in Settings or another app, diagnose the emulator/SystemUI rather than adding app key interception.
 
 These native gates are local-only; do not treat host CI as an emulator result.
+
+### Release signing password EOF
+
+If APK signing reports `Failed to read Key "thematrix" password ... end of file reached` immediately after creating the signing identity, keep the existing signing directory and rerun the corrected launcher. The PKCS12 store and key share one password; apksigner now reads the single-line password file once using `--ks-pass` and reuses it for the private key. Do not regenerate the certificate, add extra password lines, print the password or delete the profile. No Android data migration is required. Signing remains noninteractive and certificate/export verification stays enabled.

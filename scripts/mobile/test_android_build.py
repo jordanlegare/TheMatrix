@@ -100,9 +100,31 @@ cp "${@: -2:1}" "${@: -1}"
 case "$1" in
     sign)
         [[ $MODE != signing-failed ]] || exit 1
+        shift
+        # Model PasswordRetriever: a repeated file specification consumes
+        # the next line rather than reopening the file.
+        declare -A consumed=()
+        store_password_seen=0
         while (($#)); do
-            if [[ $1 == --out ]]; then shift; output=$1; fi
-            if [[ $# == 1 ]]; then cp "$1" "$output"; fi
+            case "$1" in
+                --ks-pass|--key-pass)
+                    option=$1
+                    shift
+                    [[ $1 == file:* ]] || exit 91
+                    path=${1#file:}
+                    line=$(( ${consumed["$path"]:-0} + 1 ))
+                    consumed["$path"]=$line
+                    if [[ $(awk 'END { print NR }' "$path") -lt $line ]]; then
+                        echo 'Failed to read Key "thematrix" password: end of file reached' >&2
+                        exit 92
+                    fi
+                    if [[ $option == --ks-pass ]]; then store_password_seen=1; fi ;;
+                --out) shift; output=$1 ;;
+                *) if [[ $# == 1 ]]; then
+                       [[ $store_password_seen == 1 && -n ${output:-} ]] || exit 93
+                       cp "$1" "$output"
+                   fi ;;
+            esac
             shift
         done ;;
     verify) echo 'Signer #1 certificate SHA-256 digest: fixture' ;;
@@ -254,6 +276,22 @@ esac
                 self.assertEqual(log.read_text().count(":assembleDebug"), 0 if mode == "failed" else 1)
                 log.unlink()
                 self.assertFalse(self.output.exists())
+
+    def test_retry_after_signer_failure_reuses_single_line_credentials(self):
+        self.launch("signing-failed", ("--build-only",), success=False)
+        keydir = self.root / ".config/thematrix/android-release-signing"
+        key = keydir / "release.p12"
+        password = keydir / "password"
+        before_key = key.read_bytes()
+        before_password = password.read_bytes()
+        self.assertEqual(len(before_password.splitlines()), 1)
+        self.assertFalse(self.release_output.exists())
+        result = self.launch(args=("--build-only",))
+        self.assertEqual(before_key, key.read_bytes())
+        self.assertEqual(before_password, password.read_bytes())
+        self.assertEqual((self.root / "sign-log").read_text().splitlines(), ["keytool"])
+        self.assertEqual(self.release_output.read_bytes(), self.fixture.read_bytes())
+        self.assertNotIn(before_password.decode().strip(), result.stdout + result.stderr)
 
     def test_release_signing_key_reused(self):
         self.launch(args=("--build-only",))
