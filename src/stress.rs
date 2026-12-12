@@ -1281,6 +1281,7 @@ fn has_partial_in_flight_progress(
         && pending_requests > 0
 }
 
+#[cfg(any(test, feature = "stress-core"))]
 fn partial_in_flight_consumers(
     candidates: &[(usize, Option<transfer::TransferProgress>, usize)],
 ) -> Vec<(usize, u64)> {
@@ -1500,65 +1501,87 @@ async fn run_repeated_transfer_cycle(
         }
     }
 
-    for index in &consumers {
-        let manual = matches!(cycle, 1 | 2);
-        #[cfg(feature = "stress-core")]
-        if manual && nodes[*index].owner.is_some() {
-            nodes[*index].sdk("providers", &provider_id, Some(&offer), 0).await?;
+    // Arm the provider before the first SDK download is queued. A fast
+    // loopback transfer must not outrun the cancellation observer. Only the
+    // selected consumer's later batches are held; the others run normally.
+    let cancellation_target = if cycle == 0 {
+        let index = consumers[0];
+        let peer = nodes[index].handle.local_peer_id().parse::<PeerId>()?;
+        nodes[0].handle.stress_hold_cancellation_requests(Some((transfer_id.clone(), peer))).await?;
+        Some(index)
+    } else {
+        None
+    };
+
+    let started_and_cancelled: Result<Option<(usize, u64)>> = async {
+        for index in consumers.iter().filter(|&&index| Some(index) != cancellation_target)
+            .chain(cancellation_target.iter())
+        {
+            let manual = matches!(cycle, 1 | 2);
+            #[cfg(feature = "stress-core")]
+            if manual && nodes[*index].owner.is_some() {
+                nodes[*index].sdk("providers", &provider_id, Some(&offer), 0).await?;
+            }
+            nodes[*index].request_file(&offer, &provider_id, manual).await
+                .with_context(|| format!("start download on peer {index} in cycle {cycle} (manual={manual})"))?;
         }
-        nodes[*index].request_file(&offer, &provider_id, manual).await
-            .with_context(|| format!("start download on peer {index} in cycle {cycle} (manual={manual})"))?;
-    }
 
-    // A live cancellation exercises the active/queued cleanup path. Manual retry
-    // is intentionally submitted with the same transfer ID so the suppression
-    // marker and authenticated resume state are both tested.
-    if cycle == 0 {
-        // Consumers run concurrently and can finish at very different times.
-        // Do not pin the cancellation test to consumers[0]: a fast first client
-        // may already be Complete while a later client still has verified
-        // partial bytes and outstanding chunk requests. Scan all clients and
-        // cancel whichever is currently eligible. If it completes between the
-        // snapshot and command handling, try the next eligible consumer.
-        let (cancel_index, cancel_checkpoint) = timeout(Duration::from_secs(90), async {
+        let Some(index) = cancellation_target else { return Ok(None); };
+        let checkpoint = timeout(Duration::from_secs(90), async {
             loop {
-                let mut candidates = Vec::with_capacity(consumers.len());
-                for index in &consumers {
-                    let progress = nodes[*index].handle.stress_transfer_progress(&transfer_id);
-                    let state = nodes[*index].handle.stress_resource_counts().private_worker_state;
-                    if let Some(progress) = progress.as_ref()
-                        && matches!(
-                            progress.phase,
-                            TransferPhase::Failed | TransferPhase::DiscoveryFailed | TransferPhase::Unavailable
-                        )
-                    {
-                        bail!(
-                            "consumer {index} failed before the partial-progress cancellation checkpoint: phase={:?} bytes={}/{}",
-                            progress.phase, progress.completed_bytes, progress.total_bytes,
-                        );
-                    }
-                    if let Some(error) = nodes[*index].handle.worker_error() {
-                        bail!("consumer {index} worker stopped before cancellation test: {error}");
-                    }
-                    candidates.push((*index, progress, state.pending_file_requests));
+                let node = &nodes[index];
+                if let Some(error) = node.handle.worker_error() {
+                    bail!("consumer {index} worker stopped before cancellation test: {error}");
                 }
-
-                for (index, verified_bytes) in partial_in_flight_consumers(&candidates) {
-                    let cancelled = nodes[index].cancel(&offer).await
-                        .context("cancel repeated-cycle transfer at partial-progress checkpoint")?;
-                    if cancelled {
-                        return Ok((index, verified_bytes));
-                    }
-                    // The transfer may have completed after the progress/count
-                    // snapshot but before CancelDownload reached its worker.
-                    // Re-scan all consumers instead of failing on that race.
+                let progress = node.handle.stress_transfer_progress(&transfer_id);
+                if let Some(progress) = &progress
+                    && matches!(progress.phase, TransferPhase::Complete | TransferPhase::Failed
+                        | TransferPhase::DiscoveryFailed | TransferPhase::Unavailable)
+                {
+                    bail!("consumer {index} reached {:?} before the controlled cancellation checkpoint: {}/{}",
+                        progress.phase, progress.completed_bytes, progress.total_bytes);
                 }
-                sleep(Duration::from_millis(2)).await;
+                if let Some((verified, pending)) = node.handle.stress_cancellation_checkpoint(&transfer_id).await?
+                    && let Some(mut progress) = progress
+                {
+                    progress.completed_bytes = verified;
+                    if has_partial_in_flight_progress(&progress, pending) {
+                        if !node.cancel(&offer).await.context("cancel repeated-cycle transfer at partial-progress checkpoint")? {
+                            bail!("consumer {index} did not cancel the controlled in-flight transfer");
+                        }
+                        // The production cancellation command publishes actual
+                        // retained bytes; verify them rather than trusting the
+                        // earlier observer's progress snapshot.
+                        let cancelled = node.handle.stress_transfer_progress(&transfer_id)
+                            .context("missing cancellation receipt")?;
+                        if cancelled.phase != TransferPhase::Cancelled
+                            || cancelled.completed_bytes < verified
+                            || cancelled.completed_bytes >= cancelled.total_bytes
+                        {
+                            bail!("consumer {index} cancellation did not retain partial verified progress: {:?} {}/{}",
+                                cancelled.phase, cancelled.completed_bytes, cancelled.total_bytes);
+                        }
+                        return Ok((index, cancelled.completed_bytes));
+                    }
+                }
+                sleep(Duration::from_millis(10)).await;
             }
         }).await.with_context(|| format!(
-            "cycle {cycle}: no consumer reached partial verified progress with requests still in flight before the cancellation deadline; {}",
+            "cycle {cycle}: controlled consumer did not reach partial verified progress with requests still in flight; {}",
             repeated_cycle_diagnostics(nodes, &consumers, &transfer_id, &provider_id),
         ))??;
+        Ok(Some(checkpoint))
+    }.await;
+
+    // Always disarm, including on a queue/cancellation error. No held channel
+    // survives into the manual retry or any subsequent cycle.
+    if cancellation_target.is_some() {
+        let released = nodes[0].handle.stress_hold_cancellation_requests(None).await;
+        if started_and_cancelled.is_ok() {
+            released.context("release cancellation fixture")?;
+        }
+    }
+    if let Some((cancel_index, cancel_checkpoint)) = started_and_cancelled? {
         tracing::info!(
             cycle,
             consumer = cancel_index,
