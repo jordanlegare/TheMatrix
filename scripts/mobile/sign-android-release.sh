@@ -42,9 +42,13 @@ fi
 chmod 700 "$keydir"
 chmod 600 "$keydir/release.p12" "$keydir/password"
 "$tools/zipalign" -P 16 -f 4 "$unsigned" "$work/aligned.apk"
+# PKCS12 uses the same password for the store and the private key.
+# apksigner consumes successive lines when a password file is referenced
+# twice; our persistent credential contains only one line. Omit --key-pass
+# so it reuses the store password. Do not prompt for an unexpected key password.
 "$tools/apksigner" sign --ks "$keydir/release.p12" --ks-type PKCS12 \
     --ks-key-alias thematrix --ks-pass "file:$keydir/password" \
-    --key-pass "file:$keydir/password" --out "$work/signed.apk" "$work/aligned.apk"
+    --out "$work/signed.apk" "$work/aligned.apk" </dev/null
 "$tools/apksigner" verify --verbose --print-certs "$work/signed.apk"
 "$tools/zipalign" -c -P 16 4 "$work/signed.apk"
 if [[ -e $dest/TheMatrix-release.apk ]]; then

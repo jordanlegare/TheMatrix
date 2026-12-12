@@ -285,3 +285,7 @@ Replaces fixed parent Back navigation with bounded, saved route history and dele
 ### M5 — Signed physical-device APK build (partial)
 
 The local Android launcher assembles and verifies a non-debuggable signed release APK before assembling the emulator debug APK. Local signing credentials remain outside the repository, are reused across builds, and are checked against the previous release certificate. Added offline launcher regression cases and a documented sideload workflow. Actual APK signing, native compilation, emulator or physical-device installation remain unverified; M5 remains open.
+
+### M5 — Android release signing password EOF (partial)
+
+The maintainer reported apksigner exhausting the single-line password file after successful PKCS12 creation. The launcher now supplies the store password only and lets apksigner reuse it for the key, with stdin closed. The offline signing fixture models sequential password-file reads and tests reuse after a failed first signing attempt. Existing signing identity, certificate verification and exports are preserved. Actual Android signing and device validation remain local acceptance gates.
