@@ -21,9 +21,21 @@ The first command reports missing tools without installing anything. A report wi
 
 The helper verifies downloaded Gradle, Rustup and Android CLI archives against pinned SHA-256 values. The optional local Temurin 17 download uses Adoptium release metadata. Existing SDK paths can be supplied via ANDROID_HOME. Set JAVA_HOME and GRADLE_HOME for custom locations. Gradle goes under ~/.local/opt when missing. Android Studio itself is optional. Use a disposable emulator because the connected tests install and remove packages.
 
+### Assemble an APK without an emulator
+
+For an installable debug APK alone, run from the repository root after setup.
+
+```bash
+bash scripts/mobile/build-android.sh --apk-only
+```
+
+The prerequisite audit and Gradle version output are preliminary checks. After generating the bindings and both native libraries, the script enters `apps/android` and runs `gradle :assembleDebug --console=plain`. Look for **Assembled APK** with the Gradle output path, then **Exported debug APK** at `~/Downloads/TheMatrix/APK/TheMatrix-debug.apk`. An SDK AAR cannot be installed as an app.
+
+This mode checks the four native library entries and compares the exported copy byte for byte. It skips standalone SDK packaging, unit tests, device tests, installation and launch. It provides no device acceptance evidence. If a step fails, keep the first error and the printed stage. A previous export may still exist.
+
 ### Build and run the debug APK
 
-Disconnect phones and other emulators. Connected tests install and remove packages. Run the following command with your disposable x86_64 AVD. It loads the saved environment if present, runs the prerequisite audit, starts or reuses `thematrix-m3`, waits up to five minutes for boot and runs SDK and app validation. If you skipped saving the environment, first apply the exports printed by setup.
+Disconnect phones and other emulators. Connected tests install and remove packages. Run the following command with your disposable x86_64 AVD. It loads the saved environment if present, runs the prerequisite audit, starts or reuses `thematrix-m3`, waits up to five minutes for boot and builds the APK before the standalone SDK and connected tests. The full mode exports only after all gates pass. If you skipped saving the environment, first apply the exports printed by setup.
 
 ```bash
 bash scripts/mobile/build-android.sh

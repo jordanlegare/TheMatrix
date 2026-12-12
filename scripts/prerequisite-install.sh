@@ -8,9 +8,10 @@ fi
 set -uo pipefail
 case ${1:-} in
     --check) audit=1 ;;
+    --check-apk) audit=2 ;;
     '') audit=0 ;;
     --help|-h)
-        echo 'Usage: bash scripts/prerequisite-install.sh [--check]'
+        echo 'Usage: bash scripts/prerequisite-install.sh [--check | --check-apk]'
         echo 'Set ANDROID_HOME, JAVA_HOME or GRADLE_HOME first for custom locations.'
         echo 'Exit 0 = prerequisites found, 1 = missing, 2 = unsupported or cancelled.'
         exit 0 ;;
@@ -259,21 +260,21 @@ tools_install() {
         7ec965280a073311c339e571cd5de778b9975026cfcbe79f2b1cdcb1e15317ee
 }
 tools="$sdk/cmdline-tools/latest/bin"
-step 'Android SDK command-line tools (sdkmanager and avdmanager)' tools_check tools_install
+(( audit == 2 )) || step 'Android SDK command-line tools (sdkmanager and avdmanager)' tools_check tools_install
 build="$sdk/build-tools/35.0.0"
 export PATH="$tools:$sdk/platform-tools:$sdk/emulator:$build:$PATH"
 sdk_check() {
     local llvm=$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin t
     sdk_needed=()
-    [[ -x $sdk/platform-tools/adb ]] || sdk_needed+=(platform-tools)
+    (( audit == 2 )) || [[ -x $sdk/platform-tools/adb ]] || sdk_needed+=(platform-tools)
     [[ -s $sdk/platforms/android-35/android.jar ]] || sdk_needed+=('platforms;android-35')
     [[ -x $build/zipalign && -x $build/apksigner && -x $build/aapt2 ]] || sdk_needed+=('build-tools;35.0.0')
     for t in aarch64-linux-android26-clang x86_64-linux-android26-clang \
         aarch64-linux-android26-clang++ x86_64-linux-android26-clang++ llvm-ar llvm-ranlib llvm-nm llvm-readelf; do
         if [[ ! -x $llvm/$t ]]; then sdk_needed+=("ndk;$ndk"); break; fi
     done
-    [[ -x $sdk/emulator/emulator ]] || sdk_needed+=(emulator)
-    [[ -s $sdk/system-images/android-35/google_apis/x86_64/system.img ]] || sdk_needed+=("$image")
+    (( audit == 2 )) || [[ -x $sdk/emulator/emulator ]] || sdk_needed+=(emulator)
+    (( audit == 2 )) || [[ -s $sdk/system-images/android-35/google_apis/x86_64/system.img ]] || sdk_needed+=("$image")
     if (( ${#sdk_needed[@]} )); then
         printf '  Missing SDK package: %s\n' "${sdk_needed[@]}"
         return 1
@@ -285,7 +286,11 @@ sdk_install() {
     "$tools/sdkmanager" --sdk_root="$sdk" --licenses &&
         "$tools/sdkmanager" --sdk_root="$sdk" "${sdk_needed[@]}"
 }
-step 'API 35, build tools, platform tools, NDK, emulator and system image' sdk_check sdk_install
+if (( audit == 2 )); then
+    step 'API 35, build tools and NDK' sdk_check sdk_install
+else
+    step 'API 35, build tools, platform tools, NDK, emulator and system image' sdk_check sdk_install
+fi
 
 kvm_check() {
     [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]] || return 1
@@ -310,7 +315,7 @@ kvm_install() {
         pause
     fi
 }
-step 'KVM hardware acceleration and current user access' kvm_check kvm_install
+(( audit == 2 )) || step 'KVM hardware acceleration and current user access' kvm_check kvm_install
 
 avd_check() {
     [[ -x $sdk/emulator/emulator ]] || return 1
@@ -352,7 +357,7 @@ avd_install() {
     echo 'Use the default hardware profile or answer the avdmanager questions.'
     "$tools/avdmanager" create avd -n "$avd" -k "$image"
 }
-step 'Disposable Android emulator profile (thematrix-m3)' avd_check avd_install
+(( audit == 2 )) || step 'Disposable Android emulator profile (thematrix-m3)' avd_check avd_install
 
 if (( ${#missing[@]} )); then
     printf '\nOutstanding prerequisites:\n'
@@ -360,6 +365,7 @@ if (( ${#missing[@]} )); then
     echo 'Complete these steps and rerun the installer. No build was started.'
     exit 1
 fi
+if (( audit == 2 )); then echo 'APK build prerequisites found.'; exit 0; fi
 echo 'Static prerequisites found. A running x86_64 emulator is required for validation.'
 (( !audit )) || exit 0
 

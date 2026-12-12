@@ -5,6 +5,12 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 root=$(pwd)
 export CARGO_TARGET_DIR="$root/target"
 platform=${1:-}
+mode=${2:-}
+case "$platform:$mode" in
+    android:|android:--apk-only|android:--with-app|ios:) ;;
+    *) echo "Usage: bash scripts/mobile/validate-local.sh android [--apk-only|--with-app] or ios" >&2; exit 2 ;;
+esac
+trap 'echo "Build failed at validate-local.sh line $LINENO: $BASH_COMMAND" >&2' ERR
 case "$platform" in
     android)
         [[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]] || {
@@ -12,15 +18,20 @@ case "$platform" in
         }
         : "${ANDROID_HOME:?Set ANDROID_HOME to the local Android SDK}"
         export PATH="$ANDROID_HOME/platform-tools:$PATH"
-        command -v gradle >/dev/null
+        command -v gradle >/dev/null || {
+            echo "Gradle missing from build PATH. Load the saved android-env.sh or set GRADLE_HOME." >&2
+            exit 1
+        }
         gradle --version | grep -Fx 'Gradle 8.10.2'
-        adb get-state | grep -Fx device
-        [[ "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" == 1 ]] || {
-            echo "Start an Android emulator and select it with ANDROID_SERIAL if needed." >&2; exit 2;
-        }
-        [[ "$(adb shell getprop ro.product.cpu.abi | tr -d '\r')" == x86_64 ]] || {
-            echo "Use an x86_64 Android emulator." >&2; exit 2;
-        }
+        if [[ $mode != --apk-only ]]; then
+            adb get-state | grep -Fx device
+            [[ "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" == 1 ]] || {
+                echo "Start an Android emulator and select it with ANDROID_SERIAL if needed." >&2; exit 2;
+            }
+            [[ "$(adb shell getprop ro.product.cpu.abi | tr -d '\r')" == x86_64 ]] || {
+                echo "Use an x86_64 Android emulator." >&2; exit 2;
+            }
+        fi
         host_lib=libthematrix_ffi.so
         ;;
     ios)
@@ -59,13 +70,30 @@ mkdir -p target/mobile/bindings
 cp -R "$stage/kotlin" "$stage/swift" target/mobile/bindings/
 
 # A fresh output directory is populated only after all checks pass.
-dist=$(mktemp -d "$root/target/mobile/validated-$platform.XXXXXX")
+if [[ $mode != --apk-only ]]; then
+    dist=$(mktemp -d "$root/target/mobile/validated-$platform.XXXXXX")
+fi
 case "$platform" in
     android)
         rustup target add aarch64-linux-android x86_64-linux-android
         rm -rf "$root/target/mobile/jniLibs"
         bash scripts/mobile/build-android.sh aarch64-linux-android
         bash scripts/mobile/build-android.sh x86_64-linux-android
+        if [[ -n $mode ]]; then
+            (
+                cd "$root/apps/android"
+                printf 'Building Android app in %s\n+ gradle :assembleDebug --console=plain\n' "$PWD"
+                gradle :assembleDebug --console=plain
+            )
+            apks=("$root"/apps/android/build/outputs/apk/debug/*.apk)
+            [[ ${#apks[@]} == 1 && -s ${apks[0]} ]] || {
+                echo "Gradle returned without one nonempty debug APK under apps/android/build/outputs/apk/debug/" >&2
+                exit 1
+            }
+            echo "Assembled APK: ${apks[0]}"
+            if [[ $mode == --apk-only ]]; then exit 0; fi
+        fi
+        echo "Packaging standalone SDK (:assembleRelease produces an AAR)"
         gradle -p sdk/android :assembleRelease
         set -- "$root"/sdk/android/build/outputs/aar/*-release.aar
         [[ $# -eq 1 && -s "$1" ]] || { echo "Expected one release AAR" >&2; exit 1; }

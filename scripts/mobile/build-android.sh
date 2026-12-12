@@ -7,17 +7,19 @@ fail() { echo "$*" >&2; exit 1; }
 # The validator calls this script once per ABI. Only the top-level invocation
 # should start an emulator, run validation and install the resulting app.
 build_app() {
-    local avd=thematrix-m3 update=0 envfile serial devices state log deadline pid=''
+    local avd=thematrix-m3 update=0 apk_only=0 envfile serial devices state log deadline pid=''
     while (($#)); do
         case "$1" in
             --update) update=1 ;;
+            --apk-only) apk_only=1 ;;
             --avd)
                 [[ ${2:-} =~ ^[A-Za-z0-9_.-]+$ ]] || fail 'Supply an AVD name after --avd.'
                 avd=$2
                 shift ;;
             -h|--help)
-                echo 'Usage: bash scripts/mobile/build-android.sh [--update] [--avd NAME]'
+                echo 'Usage: bash scripts/mobile/build-android.sh [--update] [--apk-only | --avd NAME]'
                 echo 'Build, test, export and launch a debug APK on a disposable x86_64 emulator.'
+                echo 'Use --apk-only to assemble and export without device tests, installation or launch.'
                 echo 'Use --update to fast-forward a clean main checkout before building.'
                 return ;;
             *) fail "Unknown argument: $1. See --help." ;;
@@ -29,13 +31,23 @@ build_app() {
         [[ $(git branch --show-current) == main && -z $(git status --porcelain) ]] ||
             fail 'Use --update only on a clean main branch.'
         git pull --ff-only origin main
+        if (( apk_only )); then exec bash scripts/mobile/build-android.sh --apk-only; fi
         exec bash scripts/mobile/build-android.sh --avd "$avd"
     fi
     envfile="${XDG_CONFIG_HOME:-$HOME/.config}/thematrix/android-env.sh"
     if [[ -f $envfile ]]; then source "$envfile"; fi
-    bash scripts/prerequisite-install.sh --check
+    if [[ -n ${GRADLE_HOME:-} ]]; then export PATH="$GRADLE_HOME/bin:$PATH"; fi
+    if (( apk_only )); then
+        bash scripts/prerequisite-install.sh --check-apk
+    else
+        bash scripts/prerequisite-install.sh --check
+    fi
     : "${ANDROID_HOME:?Load your Android environment or rerun scripts/prerequisite-install.sh and save it.}"
     export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+    if (( apk_only )); then
+        bash scripts/mobile/validate-android-app.sh --apk-only
+        return
+    fi
     echo "Using disposable emulator $avd. Connected tests install and remove apps."
     deadline=$((SECONDS + 300))
     while :; do

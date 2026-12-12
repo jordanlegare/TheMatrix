@@ -234,3 +234,9 @@ On Linux, Python 3.12.16 passed all five export tests and six prerequisite tests
 ### M5 local Android APK build — partial
 
 The [one-command launcher](mobile-sdk-local.md#build-and-run-the-debug-apk) runs the existing SDK and app gates before exporting and opening a debug APK. Linux checks passed for `python3 scripts/mobile/test_android_build.py` (five simulated launcher tests), `python3 scripts/mobile/test_prerequisites.py` (six tests), `python3 scripts/mobile/test_exports.py` (five tests), shell syntax and `git diff --check`. Running `bash scripts/mobile/build-android.sh` on this host stopped at the prerequisite audit. Android SDK, Gradle, Rust and KVM are unavailable here. Run on a configured Linux workstation and record the APK checksum, emulator tests, physical desktop/relay exchange, accessibility and lifecycle results before closing M5.
+
+### M5 Android assembly and export — partial
+
+After #170, the app path now explicitly enters `apps/android` and invokes `:assembleDebug` before standalone SDK packaging. [APK-only mode](mobile-sdk-local.md#assemble-an-apk-without-an-emulator) can export without an emulator. Default validation still requires SDK, unit and device tests before export.
+
+On Linux, `python3 scripts/mobile/test_android_build.py` (6), `python3 scripts/mobile/test_prerequisites.py` (7), `python3 scripts/mobile/test_exports.py` (5), shell syntax and `git diff --check` passed. The assembly regression uses simulated tools with an initially empty output directory, including a successful Gradle exit without an APK. The real `bash scripts/mobile/build-android.sh --apk-only` stopped at missing prerequisites including Gradle, Rust and the Android SDK. Verify assembly and checksum on a configured host, then run full validation and record emulator, physical desktop/relay, lifecycle and accessibility results. M5 remains open.

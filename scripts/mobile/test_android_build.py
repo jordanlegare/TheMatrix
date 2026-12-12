@@ -17,9 +17,9 @@ class AndroidBuild(unittest.TestCase):
         self.mobile.mkdir(parents=True)
         for script in ("build-android.sh", "validate-android-app.sh"):
             shutil.copy(Path(__file__).with_name(script), self.mobile)
-        (self.mobile.parent / "prerequisite-install.sh").write_text('[[ $1 == --check ]]\n')
+        (self.mobile.parent / "prerequisite-install.sh").write_text('[[ $1 == --check || $1 == --check-apk ]]\n')
         (self.mobile / "validate-local.sh").write_text(
-            '[[ $1 == android && $ANDROID_SERIAL == emulator-5554 ]]\n')
+            '[[ $1 == android && $2 == --with-app && $ANDROID_SERIAL == emulator-5554 ]]\n')
         envfile = self.root / ".config/thematrix/android-env.sh"
         envfile.parent.mkdir(parents=True)
         envfile.write_text('export ANDROID_HOME="$HOME/sdk"\n')
@@ -66,6 +66,57 @@ sleep 6
                      AVD=avd, TMPDIR=str(self.root)),
             capture_output=True, text=True, timeout=12)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+        return result.stdout + result.stderr
+
+    def test_apk_only_requires_real_assembly_step_in_app_directory(self):
+        # Keep the actual orchestration scripts. Simulate tools, never Gradle output
+        # in the app directory until the precise assembly task is executed.
+        shutil.copy(Path(__file__).with_name("validate-local.sh"), self.mobile)
+        (self.mobile.parent / "check-engine-dependencies.py").touch()
+        (self.mobile / "check-exports.py").touch()
+        template = self.root / "template.zip"
+        self.apk.rename(template)
+        shutil.rmtree(self.root / "apps/android/build")
+        tools = self.root / "sdk/platform-tools"
+        for name, script in {
+            "git": "echo head", "rustc": "echo rust", "rustup": "exit 0",
+            "llvm-readelf": "echo AArch64 X86-64", "llvm-nm": "exit 0",
+            "cargo": r'''
+if [[ $1 == run ]]; then
+    while [[ $1 != --out-dir ]]; do shift; done
+    mkdir -p "$2/org/thematrix/engine"
+    touch "$2/org/thematrix/engine/Engine.kt" "$2"/Engine.{swift,h,modulemap}
+elif [[ $* == *--target* ]]; then
+    dir="target/${!#}/release"
+    mkdir -p "$dir"
+    echo lib > "$dir/libthematrix_ffi.so"
+fi''',
+            "gradle": r'''
+echo "$PWD $*" >> "$HOME/log"
+if [[ $1 == --version ]]; then echo 'Gradle 8.10.2'; exit; fi
+[[ $PWD == "$HOME/apps/android" && $1 == :assembleDebug ]] || exit 91
+for abi in arm64-v8a x86_64; do
+    test -s "$HOME/target/mobile/jniLibs/$abi/libthematrix_ffi.so" || exit 92
+done
+if [[ $MODE == no_output ]]; then exit 0; fi
+mkdir -p "$(dirname "$APK")"
+cp "$HOME/template.zip" "$APK"
+''',
+        }.items():
+            path = tools / name
+            path.write_text("#!/bin/bash\nset -eu\n" + script + "\n")
+            path.chmod(0o755)
+        args = ("--apk-only",)
+        report = self.launch("no_output", args, success=False)
+        self.assertIn("Gradle returned without", report)
+        self.assertFalse(self.output.exists())
+        report = self.launch(args=args)
+        self.assertIn("Assembled APK:", report)
+        self.assertEqual(self.output.read_bytes(), template.read_bytes())
+        log = (self.root / "log").read_text()
+        self.assertIn("apps/android :assembleDebug", log)
+        self.assertNotIn("devices", log)
+        self.assertNotIn("connectedDebugAndroidTest", log)
 
     def test_native_targets_bypass_app_launcher(self):
         probe = self.root / "scripts/check-engine-dependencies.py"

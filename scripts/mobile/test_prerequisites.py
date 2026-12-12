@@ -74,6 +74,18 @@ class Setup(unittest.TestCase):
         self.assertIn("build-tools;35.0.0", self.setup_run(code=1))
         self.assertFalse((self.home / ".config").exists())
 
+    def test_apk_audit_requires_compiler_but_no_device(self):
+        (self.sdk / "emulator/emulator").unlink()
+        (self.sdk / "platform-tools/adb").unlink()
+        (self.sdk / "system-images/android-35/google_apis/x86_64/system.img").unlink()
+        args = ["bash", str(self.script), "--check-apk"]
+        result = subprocess.run(args, env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        (self.sdk / "build-tools/35.0.0/aapt2").unlink()
+        result = subprocess.run(args, env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("build-tools;35.0.0", result.stdout)
+
     def test_skip_and_quit(self):
         self.tool(self.tools / "rustc", "echo rustc 1.95.0")
         self.assertIn("Rust 1.96+", self.setup_run("\ns\n", 1))
