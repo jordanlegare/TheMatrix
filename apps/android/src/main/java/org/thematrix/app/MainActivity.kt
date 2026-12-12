@@ -35,8 +35,10 @@ class MainActivity : ComponentActivity() {
     private val session get() = (application as MatrixApplication).session
 
     override fun onStop() {
-        session.background()
+        // Rotation/multi-window configuration replacement is not a user
+        // leaving the task. The application-owned session survives recreation.
         super.onStop()
+        if (!isChangingConfigurations) session.background()
     }
 
     override fun onResume() {

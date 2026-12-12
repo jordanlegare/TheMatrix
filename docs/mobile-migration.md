@@ -275,3 +275,7 @@ The Android SDK now moves the synced encrypted profile into place without a hard
 ### M5 — Chat, downloads and connected peers (partial)
 
 Following #179, Android opens the room timeline with a bottom composer, task pages and persisted choices. Automatic offers can use a live signed sender or an exact inventory entry before Kademlia lookup. The shared worker rechecks the requester's connection before Matrix fallback sends. Android 10+ supports explicit verified export through MediaStore. All 35 host script tests passed. [Native Compose, download and two-device acceptance](mobile-sdk-local.md#chat-and-p2p-verification) remains open.
+
+### M5 — Android system navigation (partial)
+
+Replaces fixed parent Back navigation with bounded, saved route history and delegates root Back to Android. Native Home/Recents remain system-owned; configuration recreation no longer stops the application-owned session, and native engine exit observers use the IO dispatcher. Existing true-background shutdown and protected session storage remain unchanged. Added local Compose/UI Automator system-button regressions and [device checks](mobile-sdk-local.md#android-system-navigation-checks). Native compilation and emulator/physical-device evidence remain open; M5 is not complete.

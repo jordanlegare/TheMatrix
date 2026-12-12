@@ -4,6 +4,9 @@ import androidx.activity.compose.setContent
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.UiDevice
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.thematrix.engine.MatrixMessage
@@ -11,6 +14,34 @@ import org.thematrix.engine.MatrixView
 
 class RoomScreenTest {
     @get:Rule val ui = createAndroidComposeRule<MainActivity>()
+
+    @Test
+    fun systemBackFollowsVisitedPagesInsteadOfFixedParents() {
+        val activity = ui.activity
+        val session = (activity.application as MatrixApplication).session
+        val room = MatrixView("@me:example.org", "!test:example.org", emptyList(), 0uL, emptyList(), 0uL,
+            emptyList(), true, false, "", null)
+        ui.runOnUiThread {
+            activity.setContent {
+                MaterialTheme {
+                    RoomScreen(session, Status.Running("12345678", false), room, false,
+                        Inventory.Page(1uL, 0uL, 0uL, emptyList(), false), null, false, {}, null, "")
+                }
+            }
+        }
+        val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
+        ui.onNodeWithText("Settings").performClick()
+        ui.onNodeWithText("Downloads").performScrollTo().performClick()
+        ui.onNodeWithText("Files").performClick()
+        ui.onNodeWithContentDescription("Back to Downloads").assertIsDisplayed()
+        assertTrue(device.pressBack())
+        ui.onNodeWithContentDescription("Back to Settings").assertIsDisplayed()
+        assertTrue(device.pressBack())
+        ui.onNodeWithContentDescription("Back to Chat").assertIsDisplayed()
+        assertTrue(device.pressBack())
+        ui.onNodeWithTag("Encrypted message").assertIsDisplayed()
+        ui.onNodeWithContentDescription("Back to Chat").assertDoesNotExist()
+    }
 
     @Test
     fun composerSurvivesSettingsAndFileNavigation() {
