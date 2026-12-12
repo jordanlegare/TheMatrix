@@ -22,7 +22,7 @@ fn checked<T>(name: &str, call: impl FnOnce(&mut RustCallStatus) -> T) -> Result
             let error: net::NetworkError = decode(buffer)?;
             return Err(format!("{name}: SDK {error:?}"));
         }
-        if status.code == RustCallStatusCode::Error && name == "unlock_identity" {
+        if status.code == RustCallStatusCode::Error && matches!(name, "unlock_identity" | "matrix_command") {
             let error: sdk::EngineError = decode(buffer)?;
             return Err(format!("{name}: SDK {error:?}"));
         }
@@ -179,6 +179,16 @@ fn checkpoint() -> Result<()> {
             Err(error) if error == "unlock_identity: SDK InvalidOptions" => {}
             Err(error) => return Err(error),
             Ok(()) => return Err("accepted empty identity key".into()),
+        }
+        // Matrix requires a protected profile and authenticated session. This
+        // exercises the new ABI without contacting a homeserver in swarm CI.
+        let action = <sdk::matrix::MatrixAction as uniffi::Lower<UniFfiTag>>::lower(sdk::matrix::MatrixAction::Snapshot);
+        let matrix: Result<sdk::matrix::MatrixView> = engine.record("matrix_command",
+            sdk::uniffi_thematrix_ffi_fn_method_engine_matrix_command(engine.reference()?, action));
+        match matrix {
+            Err(error) if error == "matrix_command: SDK MatrixRejected" => {},
+            Err(error) => return Err(error),
+            Ok(_) => return Err("unauthenticated Matrix snapshot was accepted".into()),
         }
         engine.finish_command("configure_relay_only",
             sdk::uniffi_thematrix_ffi_fn_method_engine_configure_relay_only(engine.reference()?, 0))?;
