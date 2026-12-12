@@ -48,6 +48,16 @@ bash scripts/mobile/validate-android-app.sh
 
 A successful audit checks tools and emulator availability. The separate validation runs the actual builds and device tests. See [Android foreground app](#android-foreground-app-m5-partial) for APK installation and [identity protection](#android-identity-migration) before launching. Run `python3 scripts/mobile/test_prerequisites.py` as an ordinary Linux user to exercise installer prompts with temporary tools.
 
+### Java and Kotlin JVM target
+
+The Android app, SDK library (`:engine` when included by the app), and standalone AAR consumer all use JDK 17 and explicitly target JVM 17 for Java and Kotlin. This prevents Gradle's inconsistent JVM-target error (Java 1.8 versus Kotlin 17). Keep JVM target validation enabled; no Android minimum API change is required by this configuration. With the saved environment loaded and SDK bindings/native libraries generated, run the following targeted compile regression before the full native validation:
+
+```bash
+gradle -p apps/android :engine:compileDebugJavaWithJavac :engine:compileDebugKotlin :compileDebugJavaWithJavac :compileDebugKotlin
+```
+
+The full `bash scripts/mobile/validate-android-app.sh` also builds the SDK and the standalone consumer on the developer workstation.
+
 ### Manual setup
 
 Install Rust (repository minimum 1.96), a JDK 17, the normal native build prerequisites (C/C++ compiler, make, Perl, pkg-config), unzip, Android Studio or Android command-line tools, and Gradle 8.10.2. Enable hardware virtualization/KVM for the emulator. Obtain tools from the [Android developer site](https://developer.android.com/studio) and [Gradle distribution site](https://gradle.org/releases/).

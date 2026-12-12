@@ -1,3 +1,5 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
 // Standalone consumer. No project dependency or generated source paths here.
 plugins {
     id("com.android.application") version "8.8.2"
@@ -7,6 +9,10 @@ plugins {
 android {
     namespace = "org.thematrix.archivesmoke"
     compileSdk = 35
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
     defaultConfig {
         minSdk = 26
         targetSdk = 35
@@ -15,6 +21,14 @@ android {
     }
     sourceSets["androidTest"].java.srcDir("../src/androidTest/java")
 }
+
+kotlin {
+    jvmToolchain(17)
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
+    }
+}
+
 
 dependencies {
     implementation(files(providers.gradleProperty("engineAar").get()))
