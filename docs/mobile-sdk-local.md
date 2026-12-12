@@ -1,5 +1,7 @@
 # Local mobile SDK installation and validation (M3)
 
+For Kotlin and Swift examples, transfer operations and error handling, see the [SDK guide and API reference](sdk.md).
+
 Mobile SDKs are built and validated on developer-owned machines, not GitHub Actions. GitHub runs the existing host Rust regression suite and host UniFFI binding test only. The local SDKs are not standalone installable phone applications; M5/M6 add the native app interfaces.
 
 Install Python 3.9 or later for archive checks. Run from the repository root at the commit being validated. Install the tools below yourself; do not run the build as root or place credentials in the repository. Keep logs and generated artifacts local unless explicitly sharing evidence.
@@ -48,14 +50,14 @@ The command generates bindings from the local macOS library, builds device and s
 
 ## SDK lifecycle contract v2
 
-Regenerate the Swift or Kotlin wrapper and ship it with its matching native libraries. Check `engineApiVersion() == 2` before constructing a handle. The SDK contract version is independent of the application version and transfer formats. Bindings generated against v1 must be replaced. Existing peer identities and provider data require no migration.
+Regenerate the Swift or Kotlin wrapper and ship it with its matching native libraries. Check `engineApiVersion() == 2` and `networkApiVersion() == 1` before constructing a handle. In Kotlin, compare with `2u` and `1u`. The SDK contract version is independent of the application version and transfer formats. Bindings generated against v1 must be replaced. Existing peer identities and provider data require no migration.
 
 - Construct off the UI thread with a nonzero port and two dedicated, absolute, disjoint directories under app-private storage. Construction can create directories and persistent empty lock files. Never supply user-selected directories or untrusted paths. The SDK rejects final symlinks and parent traversal. It relies on the platform to secure parent directories against replacement. Locks coordinate participating SDK instances, so keep desktop profiles separate. Use the same paths on restart.
 - Up to four SDK runtimes can coexist per process. Each owns two asynchronous worker threads, up to four blocking threads and eight queued commands. A suspended handle retains its runtime and storage locks. `Busy` indicates capacity or a lock conflict. Wait for a release before retrying. `StorageUnavailable` covers filesystem failures.
 - Await `resume()` before showing the local peer. Required TCP and QUIC listener registration and startup must succeed. External reachability needs independent confirmation. The mobile profile retains signed discovery, cached trust, relay client behavior and verified storage. It skips public-IP lookup and UPnP and stays a Kademlia client. It never enables relay serving.
 - Read `status()`, then await `waitForChange(revision)` with the last revision. Consume the returned snapshot and pass its revision to the next call. Up to eight pending waits share one latest-value stream. Revisions can skip. Cancel the wait when the screen disappears. No callbacks or polling loop are required. Stop watching at `Closed` or `ShutdownFailed`, which return immediately. `Failed` indicates startup, worker or suspension failure. Surface a generic error and use an explicit retry after resolving the cause.
 - A cancelled queued resume can be skipped. An already executing command runs to completion. Reconcile through status and await `suspend()` when backgrounded. A cancelled suspension still requests cleanup. `shutdown()` bypasses the command queue, finishes active work, rejects queued commands and waits for runtime disposal and storage release. Concurrent and repeated shutdown calls share the terminal result. Dispose the Kotlin handle with `close()` afterwards. Last-reference disposal alone gives no completion guarantee.
-- The SDK exposes offline lifecycle and local identity only. Online Matrix, secret wrapping, native transfer commands, process-kill recovery and handoff still need independent implementation or device evidence. Do not infer those capabilities from the smoke tests.
+- After resume, await `network()` to access [Network v1](sdk.md#network-v1). Reacquire it after each suspension. The lifecycle smoke tests alone do not verify transfers, process-kill recovery or device handoff.
 
 ## Evidence and repeatability
 

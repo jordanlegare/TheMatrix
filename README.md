@@ -18,6 +18,12 @@ Use the Iced desktop application for a graphical workspace, or start the Ratatui
 
 > **Production release notice:** v1.1.2 is a patch release following v1.1.1. It is not an independent security certification. The project has not received an external security audit, and automated network tests cannot establish compatibility with every home router, carrier-grade NAT, firewall, or ISP. Keep independent backups and do not use TheMatrix as the sole copy of important data.
 
+## Android and iOS SDK
+
+The [SDK guide and API reference](docs/sdk.md) shows how to embed TheMatrix’s Rust engine in Kotlin or Swift through UniFFI. **Engine v2** starts and stops offline P2P networking and restores the local peer identity. **Network v1** lets your app inspect connections and relay routes, list available files, discover providers, download and cancel transfers, manage seeding, and block or unblock peers.
+
+Build the [Android AAR or iOS Swift package](docs/mobile-sdk-local.md) locally. After `resume()`, call `network()` to get a handle for the running worker. A fresh profile has no trusted room peers. Matrix sign-in and room setup are outside the offline SDK.
+
 ## What's new in v1.1.2
 
 - After a provider delivers a verified batch, subsequent requests prefer that same connection. This addresses downloads that advanced in 96 KiB steps and repeatedly fell back to provider discovery.
@@ -317,7 +323,8 @@ A single room with more than 16,384 eligible relay records receives HTTP 507 fro
 
 - [Terminal interface guide](docs/terminal-ui.md) — navigation, keyboard controls, and terminal workflows.
 - [Matrix peer discovery](docs/matrix-peer-discovery.md) — how encrypted room announcements establish the current room's peer directory.
-- [Local Android and iOS SDK builds](docs/mobile-sdk-local.md) — offline engine v2, lifecycle, packaging and native smoke tests. See the [migration tracker](docs/mobile-migration.md) for outstanding acceptance gates.
+- [SDK guide and API reference](docs/sdk.md) — Kotlin and Swift examples, transfers and error handling.
+- [Local Android and iOS SDK builds](docs/mobile-sdk-local.md) — packaging and native smoke tests. See the [migration tracker](docs/mobile-migration.md) for outstanding acceptance gates.
 - [Network resilience guide](docs/network-resilience.md) — reconnection, trust, relay behavior, and transfer recovery.
 - [License](LICENSE) — The Unlicense.
 
