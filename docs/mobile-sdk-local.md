@@ -49,3 +49,19 @@ The command generates bindings from the local macOS library, builds device and s
 ## Evidence and repeatability
 
 The validation command regenerates only the SDK build outputs under `target/mobile` (bindings, JNI libraries, iOS package and headers); it does not touch user engine data. Do not run two validations concurrently in the same checkout. Native test reports, architecture checks and command output remain local; preserve the exact Git commit, host OS/architecture, Rust and platform tool versions, commands, pass/fail output and artifact path/checksum in the migration tracker or PR. Do not mark M3 complete until both local native smoke tests pass. Physical-device interoperability and full transfer tests are later gates.
+
+## Android foreground app (M5, partial)
+
+Use the Linux prerequisites and an isolated x86-64 emulator above. The app uses the SDK project directly. The local command regenerates bindings and native libraries, runs the SDK checks, then builds and exercises the debug app. It checks for both Rust and JNA in both ABI directories and prints the APK checksum. Use a disposable emulator because connected instrumentation installs and removes test packages.
+
+```bash
+bash scripts/mobile/validate-android-app.sh
+# After validation, install the debug build on the selected test device.
+gradle -p apps/android :installDebug
+```
+
+Launch **TheMatrix**. Networking starts only after **Start offline P2P**. The app uses the Rust offline engine with port 4001, relay serving disabled and private data and download directories inside Android's no-backup area. A fresh install has no Matrix room or cached contacts. The displayed peer suffix identifies the local worker for comparison. It does not establish listener readiness, connectivity or successful peer exchange. The app does not request credentials or export files. Sandbox storage alone does not provide Keystore wrapping.
+
+**Stop networking** and Activity `onStop` both request shutdown. The process-level session waits for Rust shutdown before releasing the binding and permitting another start. Rotation or leaving the app can therefore require another tap. An unconfirmed shutdown blocks restart until process replacement. Android may kill the process without a final callback. No foreground service, wake lock or background transfer is requested.
+
+For manual verification, compare the peer suffix after rotation, backgrounding and a process restart. Check that the app never starts automatically. Use TalkBack and large text to check the controls, live status and scroll order. Record device model, Android version, ABI, commit, APK checksum and outcomes. Exclude private paths and full peer IDs. The debug build uses the SDK's API 35 baseline. Review [Play target requirements](https://developer.android.com/google/play/requirements/target-sdk) before distribution. See also [Activity lifecycle](https://developer.android.com/guide/components/activities/activity-lifecycle) and [Compose setup](https://developer.android.com/develop/ui/compose/setup).

@@ -43,12 +43,12 @@ cargo build --locked -p thematrix-ffi --lib
 mkdir -p target/mobile
 stage=$(mktemp -d "$root/target/mobile/bindings.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
-cargo run --locked -p thematrix-ffi --features bindgen --bin thematrix-bindgen -- \
-    generate --no-format --language swift --language kotlin --out-dir "$stage" "target/debug/$host_lib"
-mkdir -p "$stage/kotlin" "$stage/swift"
-find "$stage" -maxdepth 1 -name '*.kt' -exec cp {} "$stage/kotlin/" \;
-find "$stage" -maxdepth 1 \( -name '*.swift' -o -name '*.h' -o -name '*.modulemap' \) -exec cp {} "$stage/swift/" \;
-test -n "$(find "$stage/kotlin" -name '*.kt' -print -quit)"
+for language in kotlin swift; do
+    cargo run --locked -p thematrix-ffi --features bindgen --bin thematrix-bindgen -- \
+        generate --no-format --language "$language" --out-dir "$stage/$language" "target/debug/$host_lib"
+done
+# UniFFI emits Kotlin sources inside the configured package hierarchy.
+test -n "$(find "$stage/kotlin/org/thematrix/engine" -name '*.kt' -print -quit)"
 test -n "$(find "$stage/swift" -name '*.swift' -print -quit)"
 test -n "$(find "$stage/swift" -name '*.h' -print -quit)"
 test -n "$(find "$stage/swift" -name '*.modulemap' -print -quit)"
