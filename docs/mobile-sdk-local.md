@@ -23,20 +23,21 @@ The helper verifies downloaded Gradle, Rustup and Android CLI archives against p
 
 ### Build and run the debug APK
 
-Disconnect phones and other emulators. Connected tests install and remove packages. Run the following command with your disposable x86_64 AVD. It loads the saved environment if present, runs the prerequisite audit, starts or reuses `thematrix-m3`, waits up to five minutes for boot and runs SDK and app validation. If you skipped saving the environment, first apply the exports printed by setup.
+Disconnect phones and other emulators before installing. Run the following command with your disposable x86_64 AVD. It loads the saved environment if present, audits compilation prerequisites, generates the SDK bindings and both native libraries, and runs `gradle :assembleDebug` from `apps/android`. It then verifies and exports the APK before starting or reusing `thematrix-m3` and waiting up to five minutes for boot. If you skipped saving the environment, first apply the exports printed by setup.
 
 ```bash
 bash scripts/mobile/build-android.sh
 ```
 
-After validation the launcher copies the APK to `~/Downloads/TheMatrix/APK/TheMatrix-debug.apk`, verifies the copy, then installs and opens it on the emulator. Failed validation leaves any previous export in place. If installation fails after export the new APK remains available. The emulator stays open. This is a debug build for local testing.
+The launcher checks the APK's Rust and JNA libraries for both ABIs, copies it to `~/Downloads/TheMatrix/APK/TheMatrix-debug.apk`, verifies the copy, then installs and opens it on the emulator. Failed assembly or APK verification leaves any previous export in place. If emulator startup or installation fails after export, the new APK remains available. The emulator stays open. This is a debug build for local testing, not evidence of passing SDK or device tests.
 
+- Use `--build-only` to build and export without starting or contacting an emulator. KVM, an AVD and emulator system images are not required for this mode.
 - Use `--avd NAME` to select a different disposable emulator. See `emulator -list-avds` for names.
 - Use `--update` to run `git pull --ff-only origin main` on a clean main checkout before building. The default builds the current checkout.
 - Run `python3 scripts/mobile/test_android_build.py` for offline launcher tests with simulated tools.
 - The internal arguments `aarch64-linux-android` and `x86_64-linux-android` still build individual native libraries.
 
-For validation alone with an already running disposable emulator, use the following commands.
+Full validation is separate from APK assembly. With an already running disposable emulator, use the following commands to exercise SDK instrumentation, standalone AAR integration, app unit tests and app instrumentation. These gates remain required for native acceptance.
 
 ```bash
 source "${XDG_CONFIG_HOME:-$HOME/.config}/thematrix/android-env.sh"
