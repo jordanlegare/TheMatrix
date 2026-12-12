@@ -2,7 +2,9 @@
 
 mod storage;
 pub mod network;
+pub mod matrix;
 use network::Network;
+use matrix::{MatrixAction, MatrixView};
 
 use std::sync::Arc;
 
@@ -38,6 +40,8 @@ pub enum EngineError {
     StorageUnavailable,
     #[error("resume the engine first")]
     NotRunning,
+    #[error("Matrix action failed; check credentials, encrypted room membership, connectivity or profile recovery")]
+    MatrixRejected,
 }
 
 #[derive(uniffi::Record)]
@@ -81,6 +85,7 @@ enum Command {
     UnlockIdentity(thematrix::IdentityKey, Reply<()>),
     ConfigureRelayOnly(bool, Reply<()>),
     Network(Reply<Arc<Network>>),
+    Matrix(thematrix::MobileMatrixAction, Reply<MatrixView>),
     Resume(Reply<EngineSnapshot>),
     Suspend(Reply<()>),
 }
@@ -167,6 +172,12 @@ impl Engine {
 
     pub async fn configure_relay_only(&self, enabled: bool) -> Result<(), EngineError> {
         self.request(|reply| Command::ConfigureRelayOnly(enabled, reply)).await
+    }
+
+    /// Matrix sign-in, room selection, chat and authorization use the owned runtime.
+    pub async fn matrix_command(&self, action: MatrixAction) -> Result<MatrixView, EngineError> {
+        let action = action.into();
+        self.request(|reply| Command::Matrix(action, reply)).await
     }
 
     pub async fn network(&self) -> Result<Arc<Network>, EngineError> {
@@ -267,6 +278,13 @@ async fn serve(
             Some(Command::ConfigureRelayOnly(enabled, reply)) => {
                 if !reply.is_closed() {
                     let _ = reply.send(lifecycle.configure_relay_only(enabled).map_err(|_| EngineError::Busy));
+                }
+            }
+            Some(Command::Matrix(action, reply)) => {
+                if !reply.is_closed() {
+                    let result = lifecycle.matrix_action(action).await.map(MatrixView::from)
+                        .map_err(|_| EngineError::MatrixRejected);
+                    let _ = reply.send(result);
                 }
             }
             Some(Command::Network(reply)) => {
