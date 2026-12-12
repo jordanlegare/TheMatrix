@@ -126,3 +126,17 @@ The Android and iOS tests exercise the generated API against the actual offline 
 [Engine bindings run 48875727534](https://github.com/jordanlegare/TheMatrix/actions/runs/48875727534) on `068f6cf`: host bindings and both iOS Rust target builds passed. Both Android target jobs failed before Cargo with `sdkmanager: command not found` (exit 127); Android smoke was skipped. iOS packaging failed with `lipo: unknown architecture specification flag` because the archive path followed the architecture list; simulator tests were skipped. Rust CI passed separately in [run 48875727538](https://github.com/jordanlegare/TheMatrix/actions/runs/48875727538).
 
 Follow-ups `f173a6b` and `bb99926` attempted Android SDK provisioning and corrected iOS archive verification. [Subsequent Engine bindings run](https://github.com/jordanlegare/TheMatrix/actions/runs/48881136149) remained red; [Rust CI](https://github.com/jordanlegare/TheMatrix/actions/runs/48881136162) passed. The maintainer subsequently moved all native mobile validation to local machines, not a waiver of native acceptance. Record the exact local commit, tool versions, commands, outputs and artifact checksums before closing M3.
+
+## M5 — native Android (partial)
+
+[PR #155](https://github.com/jordanlegare/TheMatrix/pull/155) follows the maintainer sequencing decision in [#154](https://github.com/jordanlegare/TheMatrix/pull/154). It builds on [#153](https://github.com/jordanlegare/TheMatrix/pull/153) at `ae8288a`. Main at `57a3df4` contains M0 only. Integrate the SDK stack before relying on this app on main. Earlier evidence gaps remain open, including local M3 and physical M4 validation.
+
+[Implementation 40b6835](https://github.com/jordanlegare/TheMatrix/commit/40b68353fc35ecbfa1ef16c772910d02273ad595) adds a Compose launcher, explicit offline start/stop, private application paths, local diagnostics, serialized cleanup, session regressions and an emulator test against the Rust worker. UniFFI Kotlin output retains its package directories. No changes to Rust protocols, authorization, encryption, transfers or relay policy in this increment.
+
+| Evidence | Result |
+| --- | --- |
+| Linux x86-64, `git diff --check` and `bash -n` for each mobile script | Passed. Temporary shell fixtures accepted nested Kotlin and dual-ABI archive entries, rejected a wrong package and missing x86-64 JNA. Source manifests parsed with backup disabled and INTERNET as the sole declared permission. |
+| GitHub host checks | [Rust CI](https://github.com/jordanlegare/TheMatrix/actions/runs/48914662801) and [bindings](https://github.com/jordanlegare/TheMatrix/actions/runs/48914662806) started on the implementation commit. Consult the PR checks for the latest head. Neither job builds Android. |
+| Linux, `bash scripts/mobile/validate-android-app.sh` | Stopped at `ANDROID_HOME: Set ANDROID_HOME to the local Android SDK`. No Gradle, adb or Rust tools available here. Kotlin tests, SDK, APK, emulator and physical-device gates unverified. |
+
+Next run the [local Android procedure](mobile-sdk-local.md#android-foreground-app-m5-partial) and record results, including accessibility and process restart. Extend the shared API for secure login and device verification, rooms, messaging and transfers. Keystore wrapping, URI import/export, notifications, permitted transfer lifecycle, relay settings and end-to-end exchange with desktop and relay peers remain open.
