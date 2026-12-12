@@ -1,3 +1,5 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
 plugins {
     id("com.android.application") version "8.8.2"
     id("com.android.library") version "8.8.2" apply false
@@ -8,6 +10,10 @@ plugins {
 android {
     namespace = "org.thematrix.app"
     compileSdk = 35
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
     defaultConfig {
         applicationId = "org.thematrix.app"
         minSdk = 26
@@ -17,6 +23,14 @@ android {
     }
     buildFeatures { compose = true }
 }
+
+kotlin {
+    jvmToolchain(17)
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
+    }
+}
+
 
 dependencies {
     implementation(project(":engine"))
