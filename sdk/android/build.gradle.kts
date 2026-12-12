@@ -31,6 +31,8 @@ kotlin {
 }
 
 dependencies {
+    // Android-mode UniFFI bindings import androidx.annotation.RequiresApi.
+    api("androidx.annotation:annotation:1.9.1")
     api("net.java.dev.jna:jna:5.17.0@aar")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.1")
     androidTestImplementation("androidx.test:runner:1.6.2")
