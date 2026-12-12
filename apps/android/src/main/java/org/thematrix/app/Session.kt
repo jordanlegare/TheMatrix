@@ -30,6 +30,7 @@ interface Worker {
     suspend fun connectMatrix(relayOnly: Boolean, login: MatrixAction.Connect): MatrixView = error("Matrix unavailable")
     suspend fun selectMatrixRoom(action: MatrixAction): Pair<Status.Running, MatrixView> = error("Matrix unavailable")
     suspend fun matrixCommand(action: MatrixAction): MatrixView = error("Matrix unavailable")
+    suspend fun awaitMatrixExit(): Unit = kotlinx.coroutines.awaitCancellation()
     suspend fun awaitExit()
     suspend fun shutdown()
 }
@@ -72,7 +73,7 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
                 val next = worker.matrixCommand(action)
                 if (current.value is Status.Running || current.value == Status.RoomPicker) {
                     val previous = matrix.value
-                    matrix.value = if (!next.snapshotAvailable && next.roomId != null && previous?.roomId == next.roomId) {
+                    matrix.value = if (!next.snapshotAvailable && next.roomId != null && previous != null && previous.roomId == next.roomId) {
                         next.copy(members = previous.members, membersTotal = previous.membersTotal, timeline = previous.timeline)
                     } else next
                     onSuccess()
@@ -158,12 +159,15 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
                     roomChoice = choice
                     runningScope = this
                     current.value = Status.RoomPicker
+                    val exit = async { worker.awaitMatrixExit() }
                     val selected = try {
                         select<MatrixAction?> {
                             signal.onAwait { null }
                             choice.onAwait { it }
+                            exit.onAwait { error("Matrix synchronization stopped") }
                         }
                     } finally {
+                        exit.cancel()
                         runningScope = null
                         roomChoice = null
                         matrixRead?.cancelAndJoin()
