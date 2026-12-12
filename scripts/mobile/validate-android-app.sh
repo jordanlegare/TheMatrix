@@ -30,6 +30,11 @@ fi
         if ! grep -Eq "^> Task :packageDebug FAILED|Execution failed for task ':packageDebug'" "$log"; then
             exit 1
         fi
+        if grep -Eq 'OutOfMemoryError: (Java heap space|GC overhead limit exceeded)' "$log"; then
+            echo "Gradle ran out of Java heap while packaging the APK." >&2
+            echo "Check org.gradle.jvmargs in ${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties for an override of the project's -Xmx4g. Increase the heap if RAM permits." >&2
+            exit 1
+        fi
         echo "APK packaging failed. Free space and shell file size limit:" >&2
         df -h . "${TMPDIR:-/tmp}" >&2 || true
         ulimit -f >&2

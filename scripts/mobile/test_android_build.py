@@ -48,6 +48,7 @@ case "$*" in
     ":assembleDebug --stacktrace --console=plain")
         if [[ $MODE == package-* ]]; then
             echo "> Task :packageDebug FAILED" >&2
+            if [[ $MODE == package-heap ]]; then echo "Caused by: java.lang.OutOfMemoryError: Java heap space" >&2; fi
             if [[ $MODE == package-full ]]; then echo "Caused by: No space left on device" >&2; fi
             exit 1
         fi
@@ -97,6 +98,7 @@ sleep 6
                      AVD=avd, TMPDIR=str(self.root)),
             capture_output=True, text=True, timeout=12)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+        return result
 
     def test_native_targets_bypass_app_launcher(self):
         probe = self.root / "scripts/check-engine-dependencies.py"
@@ -194,6 +196,15 @@ sleep 6
         self.assertNotIn("install -r", calls)
         log = next((self.root / "target/mobile").glob("assemble-debug.*.log"))
         self.assertIn("Caused by: persistent packaging error", log.read_text())
+
+    def test_heap_exhaustion_reports_override_without_rebuilding(self):
+        properties = Path(__file__).resolve().parents[2] / "apps/android/gradle.properties"
+        self.assertIn("org.gradle.jvmargs=-Xmx4g", properties.read_text())
+        result = self.launch("package-heap", success=False)
+        self.assertIn(str(self.root / ".gradle/gradle.properties"), result.stderr)
+        self.assertIn("-Xmx4g", result.stderr)
+        self.assertEqual((self.root / "log").read_text().count(":assembleDebug"), 1)
+        self.assertFalse(self.output.exists())
 
     def test_no_retry_for_full_disk_or_unrelated_failure(self):
         for mode in ("package-full", "failed"):
