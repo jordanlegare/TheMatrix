@@ -6,6 +6,7 @@ import TheMatrixEngine
 final class EngineSmokeTests: XCTestCase {
     func testRestartPreservesIdentity() async throws {
         XCTAssertEqual(engineApiVersion(), 2)
+        XCTAssertEqual(networkApiVersion(), 1)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let engine = try Engine(dataDir: root.appendingPathComponent("data").path,
@@ -19,10 +20,44 @@ final class EngineSmokeTests: XCTestCase {
             XCTAssertEqual(running.phase, .running)
             XCTAssertFalse(first.peerId.isEmpty)
             XCTAssertFalse(first.relayServerEnabled)
+            let network = try await engine.network()
+            XCTAssertEqual(try network.snapshot().peerId, first.peerId)
+            XCTAssertFalse(try network.peerState(peerId: first.peerId).blocked)
+            try await network.refresh()
+            XCTAssertTrue(try network.transferIds(offset: 0).isEmpty)
+            XCTAssertTrue(try network.providers(transferId: "absent").isEmpty)
+            XCTAssertNil(try network.progress(transferId: "absent"))
+            XCTAssertFalse(try network.seeding(transferId: "absent"))
+            let cancelled = try await network.cancel(transferId: "absent")
+            let removed = try await network.stopSeeding(transferId: "absent")
+            XCTAssertFalse(cancelled)
+            XCTAssertFalse(removed)
+            do {
+                _ = try network.seed(transferId: "absent")
+                XCTFail("Accepted missing seed")
+            } catch NetworkError.UnknownSeed {}
+            do {
+                try await network.discover(transferId: "absent", digest: "invalid")
+                XCTFail("Accepted missing discovery target")
+            } catch NetworkError.UnknownSeed {}
+            do {
+                try await network.download(transferId: "absent", digest: "invalid", provider: "invalid")
+                XCTFail("Accepted missing download")
+            } catch NetworkError.UnknownSeed {}
+            do {
+                try await network.setBlocked(peerId: first.peerId, blocked: true)
+                XCTFail("Allowed self-block")
+            } catch NetworkError.Rejected {}
             try await engine.suspend()
+            do {
+                _ = try network.snapshot()
+                XCTFail("Accepted stale network")
+            } catch NetworkError.Stopped {}
             XCTAssertEqual(engine.status().phase, .suspended)
             let second = try await engine.resume()
             XCTAssertEqual(first.peerId, second.peerId)
+            let restored = try await engine.network()
+            XCTAssertEqual(try restored.snapshot().peerId, first.peerId)
         } catch {
             try await engine.shutdown()
             throw error

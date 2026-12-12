@@ -3,6 +3,7 @@ package org.thematrix.app
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.selects.select
@@ -21,6 +22,7 @@ sealed interface Status {
 
 interface Worker {
     suspend fun start(): Status.Running
+    suspend fun inspect(request: Inspection): Inventory
     suspend fun awaitExit()
     suspend fun shutdown()
 }
@@ -30,6 +32,29 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
     private val current = MutableStateFlow<Status>(Status.Idle)
     val status = current.asStateFlow()
     private var stopSignal: CompletableDeferred<Unit>? = null
+
+    private val view = MutableStateFlow<Inventory>(Inventory.Loading)
+    val inventory = view.asStateFlow()
+    private var runningScope: CoroutineScope? = null
+    private var read: Job? = null
+
+    fun inspect(request: Inspection) {
+        val owner = runningScope ?: return
+        if (current.value !is Status.Running || read?.isCompleted == false) return
+        view.value = Inventory.Loading
+        read = owner.launch {
+            val result = try {
+                worker.inspect(request)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                Inventory.Unavailable
+            } catch (_: LinkageError) {
+                Inventory.Unavailable
+            }
+            if (current.value is Status.Running) view.value = result
+        }
+    }
 
     fun start() {
         if (current.value != Status.Idle && current.value != Status.Failed) return
@@ -42,6 +67,8 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
                 val snapshot = worker.start()
                 if (!signal.isCompleted) current.value = snapshot
                 if (!signal.isCompleted) coroutineScope {
+                    runningScope = this
+                    inspect(Inspection.Page())
                     val exit = async { worker.awaitExit() }
                     try {
                         select<Unit> {
@@ -49,6 +76,9 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
                             exit.onAwait { result = Status.Failed }
                         }
                     } finally {
+                        runningScope = null
+                        read?.cancel()
+                        read = null
                         exit.cancel()
                     }
                 }
@@ -60,6 +90,7 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
                 result = Status.Failed
             } finally {
                 current.value = Status.Stopping
+                view.value = Inventory.Loading
                 try {
                     worker.shutdown()
                 } catch (error: CancellationException) {

@@ -158,6 +158,17 @@ Follow-ups `f173a6b` and `bb99926` attempted Android SDK provisioning and correc
 
 Next run the [local Android procedure](mobile-sdk-local.md#android-foreground-app-m5-partial) and record results, including accessibility and process restart. Extend the shared API for secure login and device verification, rooms, messaging and transfers. Keystore wrapping, URI import/export, notifications, permitted transfer lifecycle, relay settings and end-to-end exchange with desktop and relay peers remain open.
 
+### M5 Android swarm and transfer diagnostics — partial
+
+[PR #163](https://github.com/jordanlegare/TheMatrix/pull/163) builds on main at `9819a67`. [Implementation ba3019a](https://github.com/jordanlegare/TheMatrix/commit/ba3019a683be1901a727e6b3bf5f43f7cd73e411) uses Network v1 for foreground counts, peer refresh, 64-entry pages and selected transfer status. One inspection runs at a time. The session cancels and joins it before shutdown. Rust retains authorization and completion decisions. No protocol, storage or relay changes.
+
+| Platform and command | Evidence |
+| --- | --- |
+| Linux, `git diff --check main..HEAD` and `bash -n` for each `scripts/mobile/*.sh` | Passed on the implementation tree. [PR checks](https://github.com/jordanlegare/TheMatrix/pull/163/checks) cover Rust and host bindings only. |
+| Linux, `bash scripts/mobile/validate-android-app.sh` | Blocked before build by missing ANDROID_HOME. No Android SDK, Gradle or Cargo available. SessionTest and NetworkTest changes remain unexecuted. |
+
+Next run the [local Android checks](mobile-sdk-local.md#android-foreground-app-m5-partial), including the [inventory procedure](mobile-sdk-local.md#inspect-a-foreground-worker). Record APK hash, emulator and physical desktop/relay exchange, accessibility and lifecycle results. A fresh profile lacks trusted rooms. Secure sign-in, verification, room/chat UI, transfer actions, file access, protected secrets, relay controls and notifications remain open. M5 stays incomplete.
+
 ### M3 host stress coverage and M7 load evidence
 
 [PR #157](https://github.com/jordanlegare/TheMatrix/pull/157) adds the [native stress-core runner](large-swarm-stress.md#stress-core-through-uniffi). [Host CI on 7f81ced](https://github.com/jordanlegare/TheMatrix/actions/runs/48943984462) passed the production binding smoke test and the opt-in UniFFI two-peer checks on TCP and QUIC with Rust core v1.1.2 and SDK API 2. Each verified one encrypted download, preserved the SDK participant's identity and recovered 1/1 links. The launcher also includes the shared focused regressions. The four opt-in socket tests, 256-worker overnight runs, mobile target acceptance and device evidence remain local validation gates. No release or mobile acceptance status changes.
@@ -169,3 +180,7 @@ Engine API v2 adds asynchronous `network()` after resume. Regenerate all languag
 The [failure guide](large-swarm-stress.md#locating-sdk-failures) describes independent SDK and core checks. [Host bindings at 3ca5343](https://github.com/jordanlegare/TheMatrix/actions/runs/48945267184) and [Rust CI](https://github.com/jordanlegare/TheMatrix/actions/runs/48945267160) passed. Six native regressions passed, four opt-in tests were ignored. TCP and QUIC verified inventory, wrong-digest rejection, encrypted download, receipt, stale-handle rejection, rejoin and block/unblock. Subsequent changes add provider lookup, cancellation, seeding, relay state and [per-sample SDK calls](large-swarm-stress.md#sdk-coverage-during-the-soak). Track the expanded checks separately on [PR #157](https://github.com/jordanlegare/TheMatrix/pull/157/checks). Local SDK regeneration, device tests and overnight evidence remain pending.
 
 [Network soak smoke on 1e0fb9b](https://github.com/jordanlegare/TheMatrix/actions/runs/48946110687) passed seven tests and both short transport runs. Each logged one repeat download with matching receipt, successful seed removal on both peers and one SDK sample covering both workers. Four opt-in cases were excluded on that revision. The subsequent host workflow explicitly includes all bounded socket cases, including a 15 MiB in-flight cancellation and retry before Kademlia publication checks. The 256-worker profile assigns seven of eight downloads to mobile clients. Long runs remain local.
+
+### M5 dependency — production SDK call coverage in [PR #163](https://github.com/jordanlegare/TheMatrix/pull/163)
+
+The [22-call SDK contract](sdk.md#production-call-coverage) now includes Android and iOS Network smoke cases, generated Python ABI invocation checks and a stress-core Engine.network checkpoint. On Linux, `python3 scripts/mobile/test_exports.py` passed five tests and `python3 -m py_compile crates/thematrix-ffi/tests/bindings_smoke.py` passed. Source checks alone cannot verify native calls. [Host CI](https://github.com/jordanlegare/TheMatrix/pull/163/checks) runs the real binding and stress client. Android validation remains blocked by missing ANDROID_HOME and `bash scripts/mobile/validate-local.sh ios` requires an Apple-silicon Mac with Xcode. Run both locally and record results before native acceptance. M5 remains open.

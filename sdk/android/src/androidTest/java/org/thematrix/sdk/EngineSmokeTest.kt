@@ -13,12 +13,24 @@ import org.junit.runner.RunWith
 import org.thematrix.engine.Engine
 import org.thematrix.engine.EnginePhase
 import org.thematrix.engine.engineApiVersion
+import org.thematrix.engine.networkApiVersion
+import org.thematrix.engine.NetworkException
 
 @RunWith(AndroidJUnit4::class)
 class EngineSmokeTest {
+    private suspend inline fun <reified E : NetworkException> expectError(call: suspend () -> Unit) {
+        try {
+            call()
+            fail("Expected ${E::class.java.simpleName}")
+        } catch (error: NetworkException) {
+            if (error !is E) throw error
+        }
+    }
+
     @Test
     fun restartsWithTheSameIdentity() = runBlocking {
         assertEquals(2u, engineApiVersion())
+        assertEquals(1u, networkApiVersion())
         val files = InstrumentationRegistry.getInstrumentation().targetContext.filesDir
         val root = File(files, UUID.randomUUID().toString())
         val port = ServerSocket(0).use { it.localPort.toUShort() }
@@ -31,9 +43,28 @@ class EngineSmokeTest {
                     assertEquals(EnginePhase.RUNNING, engine.waitForChange(initial.revision).phase)
                     assertTrue(first.peerId.isNotEmpty())
                     assertFalse(first.relayServerEnabled)
-                    engine.suspend()
+                    engine.network().use { network ->
+                        assertEquals(first.peerId, network.snapshot().peerId)
+                        assertFalse(network.peerState(first.peerId).blocked)
+                        network.refresh()
+                        assertTrue(network.transferIds(0u).isEmpty())
+                        assertTrue(network.providers("absent").isEmpty())
+                        assertNull(network.progress("absent"))
+                        assertFalse(network.seeding("absent"))
+                        assertFalse(network.cancel("absent"))
+                        assertFalse(network.stopSeeding("absent"))
+                        expectError<NetworkException.UnknownSeed> { network.seed("absent") }
+                        expectError<NetworkException.UnknownSeed> { network.discover("absent", "invalid") }
+                        expectError<NetworkException.UnknownSeed> {
+                            network.download("absent", "invalid", "invalid")
+                        }
+                        expectError<NetworkException.Rejected> { network.setBlocked(first.peerId, true) }
+                        engine.suspend()
+                        expectError<NetworkException.Stopped> { network.snapshot() }
+                    }
                     assertEquals(EnginePhase.SUSPENDED, engine.status().phase)
                     assertEquals(first.peerId, engine.resume().peerId)
+                    engine.network().use { assertEquals(first.peerId, it.snapshot().peerId) }
                 }
             } finally {
                 engine.shutdown()

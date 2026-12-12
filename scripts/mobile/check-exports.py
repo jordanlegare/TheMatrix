@@ -20,6 +20,11 @@ def verify(header, symbols):
     )}
     if required - expected:
         raise ValueError(f"missing SDK declarations: {sorted(required - expected)}")
+    public_calls = {name for name in expected if re.match(
+        r"uniffi_thematrix_ffi_fn_(func|constructor|method)_", name
+    )}
+    if public_calls - required:
+        raise ValueError(f"unreviewed SDK calls: {sorted(public_calls - required)}")
     # llvm-nm -D --defined-only --extern-only or xcrun nm -gU.
     defined = {fields[-1].lstrip("_") for line in symbols.splitlines()
                if len(fields := line.split()) >= 3 and fields[-2] in {"T", "W"}}
