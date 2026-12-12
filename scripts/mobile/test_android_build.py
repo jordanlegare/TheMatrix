@@ -18,7 +18,8 @@ class AndroidBuild(unittest.TestCase):
             shutil.copy(Path(__file__).with_name(script), self.mobile)
         (self.mobile.parent / "prerequisite-install.sh").write_text('[[ $1 == --check-build ]]\n')
         (self.mobile / "validate-local.sh").write_text(
-            '[[ $1 == android && ( $# == 1 || $2 == --build-only ) ]]\n')
+            '[[ $1 == android && ( $# == 1 || $2 == --build-only ) ]] || exit 1\n'
+            'if [[ $# == 2 ]]; then printf "%s" "${GRADLE_HOME:?}" > "$HOME/gradle-home"; fi\n')
         envfile = self.root / ".config/thematrix/android-env.sh"
         envfile.parent.mkdir(parents=True)
         envfile.write_text('export ANDROID_HOME="$HOME/sdk"\n')
@@ -40,6 +41,7 @@ case "$*" in
     *) exit 99 ;;
 esac''',
             "gradle": r'''
+if [[ $1 == --version ]]; then echo Gradle 8.10.2; exit 0; fi
 echo "$PWD $*" >> "$HOME/log"
 [[ $PWD == "$HOME/apps/android" && $MODE != failed ]] || exit 1
 case "$*" in
@@ -58,6 +60,12 @@ sleep 6
             path = tools / name
             path.write_text("#!/bin/bash\n" + script + "\n")
             path.chmod(0o755)
+        self.gradle_home = self.root / "custom gradle"
+        self.gradle_bin = self.gradle_home / "bin/gradle"
+        self.gradle_bin.parent.mkdir(parents=True)
+        (tools / "gradle").rename(self.gradle_bin)
+        self.gradle_link = tools / "gradle"
+        self.gradle_link.symlink_to(self.gradle_bin)
         self.apk = self.root / "apps/android/build/outputs/apk/debug/test app.apk"
         self.apk.parent.mkdir(parents=True)
         self.fixture = self.root / "fixture.apk"
@@ -109,6 +117,26 @@ sleep 6
         self.assertEqual(self.fixture.read_bytes(), self.output.read_bytes())
         self.assertEqual((self.root / "log").read_text().splitlines(),
                          [f"{self.root}/apps/android :assembleDebug"])
+
+    def test_gradle_home_resolves_path_symlink(self):
+        self.launch(args=("--build-only",))
+        self.assertEqual((self.root / "gradle-home").read_text(), str(self.gradle_home))
+
+    def test_gradle_home_discovered_without_path(self):
+        self.gradle_link.unlink()
+        installed = self.root / ".local/opt/gradle-8.10.2"
+        installed.parent.mkdir(parents=True)
+        self.gradle_home.rename(installed)
+        self.launch(args=("--build-only",))
+        self.assertEqual((self.root / "gradle-home").read_text(), str(installed))
+
+    def test_explicit_gradle_home(self):
+        self.gradle_link.unlink()
+        envfile = self.root / ".config/thematrix/android-env.sh"
+        with envfile.open("a") as env:
+            env.write('export GRADLE_HOME="$HOME/custom gradle"\n')
+        self.launch(args=("--build-only",))
+        self.assertEqual((self.root / "gradle-home").read_text(), str(self.gradle_home))
 
     def test_full_validator_still_runs_tests(self):
         result = subprocess.run(
