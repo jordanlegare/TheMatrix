@@ -2649,6 +2649,7 @@ pub async fn start_offline_with_downloads_dir(
 }
 
 pub(crate) async fn start_mobile(
+    matrix: Option<MatrixController>,
     protected: Option<crate::mobile_identity::Identities>,
     relay_only: bool,
     listen_port: u16,
@@ -2657,7 +2658,7 @@ pub(crate) async fn start_mobile(
     downloads_dir: PathBuf,
 ) -> Result<DhtHandle> {
     start_worker(
-        listen_port, None, data_dir, downloads_dir, false, false,
+        listen_port, matrix, data_dir, downloads_dir, false, false,
         WorkerNetwork::Mobile { loopback_only: reservation.is_some(), relay_only }, reservation, protected,
     ).await
 }
