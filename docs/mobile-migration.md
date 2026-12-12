@@ -184,3 +184,17 @@ The [failure guide](large-swarm-stress.md#locating-sdk-failures) describes indep
 ### M5 dependency — production SDK call coverage in [PR #163](https://github.com/jordanlegare/TheMatrix/pull/163)
 
 The [22-call SDK contract](sdk.md#production-call-coverage) now includes Android and iOS Network smoke cases, generated Python ABI invocation checks and a stress-core Engine.network checkpoint. On Linux, `python3 scripts/mobile/test_exports.py` passed five tests and `python3 -m py_compile crates/thematrix-ffi/tests/bindings_smoke.py` passed. Source checks alone cannot verify native calls. [Host CI](https://github.com/jordanlegare/TheMatrix/pull/163/checks) runs the real binding and stress client. Android validation remains blocked by missing ANDROID_HOME and `bash scripts/mobile/validate-local.sh ios` requires an Apple-silicon Mac with Xcode. Run both locally and record results before native acceptance. M5 remains open.
+
+### M5 Android transfer controls and routing — partial
+
+[PR #164](https://github.com/jordanlegare/TheMatrix/pull/164) follows the merged [#163 host checks](https://github.com/jordanlegare/TheMatrix/pull/163/checks). [29f9fa9](https://github.com/jordanlegare/TheMatrix/commit/29f9fa9b8a0c483f5a6e6e1fd2a6760810c9b397) passed the [host binding and stress workflow](https://github.com/jordanlegare/TheMatrix/actions/runs/48973351521) for suspended-engine relay configuration. The next change adds blockedPeers, bringing the [SDK](sdk.md#production-call-coverage) to 24 production calls. See [current checks](https://github.com/jordanlegare/TheMatrix/pull/164/checks) for that revision.
+
+| Capability | Implementation and remaining gate |
+| --- | --- |
+| Routing | Engine-specific relay-only before resume, direct-first by default. Verify signed circuits and relay control on physical devices. |
+| Transfers and peer policy | Android discovery, selected provider download, retry, cancellation, seeding removal and block list. Requires existing room trust and a current offer. Pause, durable independent task listing and export remain open. |
+| Handoff | Android foreground network observation and unmetered refresh. Adaptive Rust policy, metered budgets and verified handoff remain open. |
+| Matrix and security | No new login path. Desktop session-file persistence cannot serve as the mobile secret adapter. Next implement protected storage and session ownership before sign-in, verification, rooms, invitations, chat and outbound sharing. |
+| Background | Foreground shutdown retained. Notifications, permitted scheduled work and background transfer lifecycle remain open. |
+
+Linux checks passed for `git diff --check` and `python3 scripts/mobile/test_exports.py` (five tests). `bash scripts/mobile/validate-android-app.sh` stopped at missing ANDROID_HOME. `bash scripts/mobile/validate-local.sh ios` requires an Apple-silicon Mac with Xcode. Run the [local procedure](mobile-sdk-local.md#android-routing-transfers-and-local-blocks), record Kotlin unit and Compose results, APK checksum, accessibility, emulator and physical-device desktop/relay exchange. No native acceptance claimed.

@@ -124,10 +124,14 @@ impl Engine {
     }
 
     fn command(&self, name: &str, call: extern "C" fn(Handle) -> Handle) -> Result<()> {
+        self.finish_command(name, call(self.reference()?))
+    }
+
+    fn finish_command(&self, name: &str, future: Handle) -> Result<()> {
         unsafe {
             complete(
                 name,
-                call(self.reference()?),
+                future,
                 sdk::ffi_thematrix_ffi_rust_future_poll_void,
                 sdk::ffi_thematrix_ffi_rust_future_complete_void,
                 sdk::ffi_thematrix_ffi_rust_future_free_void,
@@ -162,6 +166,8 @@ fn checkpoint() -> Result<()> {
         if initial.phase != EnginePhase::Suspended {
             return Err("expected suspended SDK engine".to_owned());
         }
+        engine.finish_command("configure_relay_only",
+            sdk::uniffi_thematrix_ffi_fn_method_engine_configure_relay_only(engine.reference()?, 0))?;
         let snapshot: EngineSnapshot = engine.record("resume",
             sdk::uniffi_thematrix_ffi_fn_method_engine_resume(engine.reference()?),
         )?;
@@ -253,6 +259,14 @@ impl Network {
                 net::uniffi_thematrix_ffi_fn_method_network_peer_state(h, input(provider), s)
             })?)?;
             if state.blocked == blocked && state.connected != blocked {
+                // The isolated probe profile only blocks this one provider.
+                let h = self.reference()?;
+                let peers: Vec<String> = decode(checked("network.blocked_peers", |s| {
+                    net::uniffi_thematrix_ffi_fn_method_network_blocked_peers(h, 0, s)
+                })?)?;
+                if peers.iter().any(|id| id == provider) != blocked {
+                    return Err("block list and peer state disagree".into());
+                }
                 return Ok(());
             }
             if Instant::now() >= deadline {

@@ -78,6 +78,7 @@ fn publish(status: &watch::Sender<EngineStatus>, phase: EnginePhase) {
 type Reply<T> = oneshot::Sender<Result<T, EngineError>>;
 
 enum Command {
+    ConfigureRelayOnly(bool, Reply<()>),
     Network(Reply<Arc<Network>>),
     Resume(Reply<EngineSnapshot>),
     Suspend(Reply<()>),
@@ -155,6 +156,10 @@ impl Engine {
             status,
             observers: Semaphore::new(8),
         }))
+    }
+
+    pub async fn configure_relay_only(&self, enabled: bool) -> Result<(), EngineError> {
+        self.request(|reply| Command::ConfigureRelayOnly(enabled, reply)).await
     }
 
     pub async fn network(&self) -> Result<Arc<Network>, EngineError> {
@@ -242,6 +247,11 @@ async fn serve(
             command = receiver.recv() => command,
         };
         match command {
+            Some(Command::ConfigureRelayOnly(enabled, reply)) => {
+                if !reply.is_closed() {
+                    let _ = reply.send(lifecycle.configure_relay_only(enabled).map_err(|_| EngineError::Busy));
+                }
+            }
             Some(Command::Network(reply)) => {
                 let _ = reply.send(lifecycle.network().map(Network::wrap).ok_or(EngineError::NotRunning));
             }

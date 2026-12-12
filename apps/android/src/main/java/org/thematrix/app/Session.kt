@@ -21,7 +21,7 @@ sealed interface Status {
 }
 
 interface Worker {
-    suspend fun start(): Status.Running
+    suspend fun start(relayOnly: Boolean): Status.Running
     suspend fun inspect(request: Inspection): Inventory
     suspend fun awaitExit()
     suspend fun shutdown()
@@ -41,6 +41,19 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
     fun inspect(request: Inspection) {
         val owner = runningScope ?: return
         if (current.value !is Status.Running || read?.isCompleted == false) return
+        if (request is Inspection.SetBlocked) {
+            val state = view.value
+            val allowed = if (request.blocked) {
+                state is Inventory.Detail && state.providers.any { it.id == request.peer && !it.blocked }
+            } else {
+                state is Inventory.Blocks && request.peer in state.peers
+            }
+            if (!allowed) return
+        }
+        if (request is Inspection.Action) {
+            val detail = view.value as? Inventory.Detail ?: return
+            if (detail.selection != request.selection || detail.digest != request.digest) return
+        }
         view.value = Inventory.Loading
         read = owner.launch {
             val result = try {
@@ -56,7 +69,7 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
         }
     }
 
-    fun start() {
+    fun start(relayOnly: Boolean = false) {
         if (current.value != Status.Idle && current.value != Status.Failed) return
         val signal = CompletableDeferred<Unit>()
         stopSignal = signal
@@ -64,7 +77,7 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
         scope.launch {
             var result: Status = Status.Idle
             try {
-                val snapshot = worker.start()
+                val snapshot = worker.start(relayOnly)
                 if (!signal.isCompleted) current.value = snapshot
                 if (!signal.isCompleted) coroutineScope {
                     runningScope = this

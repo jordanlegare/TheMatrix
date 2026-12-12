@@ -39,6 +39,7 @@ class EngineSmokeTest {
                 withTimeout(90_000) {
                     val initial = engine.status()
                     assertEquals(EnginePhase.SUSPENDED, initial.phase)
+                    engine.configureRelayOnly(true)
                     val first = engine.resume()
                     assertEquals(EnginePhase.RUNNING, engine.waitForChange(initial.revision).phase)
                     assertTrue(first.peerId.isNotEmpty())
@@ -46,6 +47,7 @@ class EngineSmokeTest {
                     engine.network().use { network ->
                         assertEquals(first.peerId, network.snapshot().peerId)
                         assertFalse(network.peerState(first.peerId).blocked)
+                        assertTrue(network.blockedPeers(0u).isEmpty())
                         network.refresh()
                         assertTrue(network.transferIds(0u).isEmpty())
                         assertTrue(network.providers("absent").isEmpty())
@@ -63,6 +65,7 @@ class EngineSmokeTest {
                         expectError<NetworkException.Stopped> { network.snapshot() }
                     }
                     assertEquals(EnginePhase.SUSPENDED, engine.status().phase)
+                    engine.configureRelayOnly(false)
                     assertEquals(first.peerId, engine.resume().peerId)
                     engine.network().use { assertEquals(first.peerId, it.snapshot().peerId) }
                 }
