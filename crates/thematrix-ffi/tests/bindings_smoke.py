@@ -14,6 +14,8 @@ from thematrix_ffi import Engine, EngineError, EnginePhase, engine_api_version
 
 async def smoke(root):
     assert engine_api_version() == 2
+    assert not hasattr(thematrix_ffi, "stress_core")
+    assert not hasattr(thematrix_ffi, "stress_core_build")
     raises = TestCase().assertRaises
     data, downloads = root / "state", root / "downloads"
     for state, dest, port in [

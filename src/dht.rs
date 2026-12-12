@@ -2498,18 +2498,19 @@ pub async fn start_offline_with_downloads_dir(
 
 pub(crate) async fn start_mobile(
     listen_port: u16,
+    loopback_only: bool,
     data_dir: PathBuf,
     downloads_dir: PathBuf,
 ) -> Result<DhtHandle> {
     start_worker(
-        listen_port, None, data_dir, downloads_dir, false, false, WorkerNetwork::Mobile, None,
+        listen_port, None, data_dir, downloads_dir, false, false, WorkerNetwork::Mobile { loopback_only }, None,
     ).await
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WorkerNetwork {
     Production,
-    Mobile,
+    Mobile { loopback_only: bool },
     #[cfg(feature = "swarm-stress")]
     LocalStress,
     #[cfg(test)]
@@ -4629,7 +4630,7 @@ async fn run_node(
     // public-NAT assumption so they can exercise the real provider path offline.
     // Mobile participates in the production swarm without router port mappings,
     // external IP lookup or promotion to a routing/relay server.
-    let mobile = network == WorkerNetwork::Mobile;
+    let mobile = matches!(network, WorkerNetwork::Mobile { .. });
     let skip_external_network_setup = network != WorkerNetwork::Production;
     let candidate_address = if skip_external_network_setup {
         None
@@ -4762,7 +4763,9 @@ async fn run_node(
         #[cfg(not(test))]
         { false }
     };
-    let loopback_only = !matches!(network, WorkerNetwork::Production | WorkerNetwork::Mobile);
+    let loopback_only = !matches!(
+        network, WorkerNetwork::Production | WorkerNetwork::Mobile { loopback_only: false }
+    );
     let listen_ip = if loopback_only { "127.0.0.1" } else { "0.0.0.0" };
     let listen_addresses = [
         format!("/ip4/{listen_ip}/tcp/{listen_port}"),

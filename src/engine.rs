@@ -147,6 +147,7 @@ pub struct OfflineLifecycle {
     options: OfflineOptions,
     state: LifecycleState,
     mobile: bool,
+    loopback_only: bool,
 }
 
 enum LifecycleState {
@@ -157,7 +158,7 @@ enum LifecycleState {
 
 impl OfflineLifecycle {
     pub fn new(options: OfflineOptions) -> Self {
-        Self { options, state: LifecycleState::Suspended, mobile: false }
+        Self { options, state: LifecycleState::Suspended, mobile: false, loopback_only: false }
     }
 
     /// Use the production transports and signed relay client without serving
@@ -167,7 +168,15 @@ impl OfflineLifecycle {
             options: OfflineOptions::with_paths(paths, port, false),
             state: LifecycleState::Suspended,
             mobile: true,
+            loopback_only: false,
         }
+    }
+
+    /// Keep developer SDK probes off public interfaces without changing
+    /// relay or Kademlia policy for the mobile role.
+    #[cfg(feature = "swarm-stress")]
+    pub fn mobile_stress(paths: StoragePaths, port: u16) -> Self {
+        Self { loopback_only: true, ..Self::mobile(paths, port) }
     }
 
     /// Completes on terminal worker failure. Suspended services have no worker.
@@ -192,7 +201,7 @@ impl OfflineLifecycle {
             let options = self.options.clone();
             let downloads = options.downloads_dir.context("missing mobile downloads directory")
                 .map_err(OfflineError::Start)?;
-            let handle = dht::start_mobile(options.listen_port, options.data_dir, downloads)
+            let handle = dht::start_mobile(options.listen_port, self.loopback_only, options.data_dir, downloads)
                 .await.map_err(OfflineError::Start)?;
             OfflineEngine::from_worker(handle).await?
         } else {

@@ -839,7 +839,11 @@ fn build_offer(transfer_id: String, filename: String, bytes: &[u8]) -> Result<Fi
     Ok(offer)
 }
 
-async fn run_live_network_test(settings: &Settings) -> Result<String> {
+async fn run_live_network_test(
+    settings: &Settings,
+    sdk_ids: Option<&[String]>,
+    check_only: bool,
+) -> Result<String> {
     // Independent invocations must not inherit prior seed catalogues,
     // transfer receipts or signed room membership. Controlled restarts reuse
     // the exact NodeSpec paths within this run, including the peer identity.
@@ -850,6 +854,11 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
         Ok(other) => bail!("THEMATRIX_STRESS_REUSE_STATE must be 0 or 1, got {other:?}"),
         Err(error) => return Err(anyhow::anyhow!("could not read stress state reuse setting: {error}")),
     };
+    // SDK runs hand off fresh, already initialized identities. Never clear
+    // existing trust records on that path.
+    if sdk_ids.is_some() && !reuse_state {
+        bail!("stress-core requires its dedicated SDK state directory");
+    }
     let live_root = if reuse_state { settings.root.clone() }
         else { settings.root.join("runs").join(uuid::Uuid::new_v4().to_string()) };
     fs::create_dir_all(&live_root)?;
@@ -884,6 +893,9 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
         // controlled restarts within this run must still prove their durability.
         for (spec, _) in &batch_specs {
             let peer_directory = spec.data_dir.join("peer-directory.json");
+            if sdk_ids.is_some() {
+                continue;
+            }
             match fs::remove_file(&peer_directory) {
                 Ok(()) => tracing::debug!(
                     path = %peer_directory.display(),
@@ -932,9 +944,23 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
     nodes.sort_by_key(|node| node.index);
 
     let result: Result<String> = async {
+        if let Some(ids) = sdk_ids {
+            for node in &nodes {
+                if node.handle.local_peer_id() != ids[node.index] {
+                    bail!("stress-core identity mismatch at worker {}", node.index);
+                }
+            }
+            println!("[STRESS CORE] verified {} SDK identities against live workers", ids.len());
+        }
         let graph = live_topology(nodes.len(), settings.fanout);
         apply_signed_room_views(&nodes, &graph).await?;
         wait_for_overlay(&nodes, &graph).await?;
+        if check_only {
+            restart_node(&mut nodes[1], &settings.transport).await?;
+            apply_signed_room_views(&nodes, &graph).await?;
+            wait_for_overlay(&nodes, &graph).await?;
+            return Ok("two-peer SDK handoff and signed restart verified".to_owned());
+        }
         let relay_summary = wait_for_relay_reservations(&nodes, &graph, settings.relay_nodes).await
             .context("relay-server/client reservation scenario failed")?;
         let actual_connections: usize = nodes.iter()
@@ -1088,10 +1114,17 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
         ))
     }.await;
 
+    let mut shutdown_error = None;
     for node in &nodes {
         if let Err(error) = node.handle.shutdown().await {
             tracing::warn!(peer = node.index, %error, "could not gracefully stop a live stress node");
+            shutdown_error.get_or_insert(error);
         }
+    }
+    if sdk_ids.is_some() && result.is_ok()
+        && let Some(error) = shutdown_error
+    {
+        return Err(error).context("stress-core worker shutdown failed");
     }
     result
 }
@@ -2566,7 +2599,28 @@ fn report_text(metrics: &[MilestoneMetrics], live_summary: &str, settings: &Sett
 }
 
 pub async fn run() -> Result<()> {
+    run_staged(Settings::from_env()?, None).await
+}
+
+/// Entry point for the generated developer binding. The same stages, settings
+/// and acceptance criteria apply to the complete CLI and SDK runs.
+pub async fn run_sdk_stress(ids: Vec<String>, check_only: bool) -> Result<()> {
     let settings = Settings::from_env()?;
+    if ids.len() != settings.live_nodes || ids.iter().collect::<HashSet<_>>().len() != ids.len() {
+        bail!("stress-core requires one distinct SDK identity per live worker");
+    }
+    if check_only {
+        if ids.len() != 2 || settings.relay_nodes != 0 {
+            bail!("stress-core check requires two clients and no relay servers");
+        }
+        let summary = run_live_network_test(&settings, Some(&ids), true).await?;
+        println!("[STRESS CORE CHECK] {summary}");
+        return Ok(());
+    }
+    run_staged(settings, Some(&ids)).await
+}
+
+async fn run_staged(settings: Settings, sdk_ids: Option<&[String]>) -> Result<()> {
     fs::create_dir_all(&settings.root)
         .with_context(|| format!("create stress data root {}", settings.root.display()))?;
     if let Some(parent) = settings.csv_output.parent()
@@ -2605,7 +2659,7 @@ pub async fn run() -> Result<()> {
 
     println!("\n[STRESS MILESTONE: PASS] all configured virtual populations paginated and reconciled successfully.");
     println!("\n[STRESS LIVE STAGE] Starting real libp2p inventory, encrypted transfer, restart recovery, and overnight soak...");
-    let live_summary = run_live_network_test(&settings).await
+    let live_summary = run_live_network_test(&settings, sdk_ids, false).await
         .context("live libp2p overlay/transfer/restart/overnight validation failed")?;
     println!("\n[LIVE NETWORK + OVERNIGHT SOAK: PASS] {live_summary}");
     println!("\n[STRESS] Building the final human-readable report.");

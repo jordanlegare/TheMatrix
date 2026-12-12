@@ -30,5 +30,10 @@ jobs:
           cp target/debug/libthematrix_ffi.so target/bindings/
           PYTHONPATH=target/bindings python3 crates/thematrix-ffi/tests/bindings_smoke.py
 
+      - name: Check SDK-to-core handoff and restart on two loopback peers
+        run: |
+          python3 -B scripts/test_stress_core.py
+          bash scripts/stress-core.sh --check
+
   # Android/iOS target builds, SDK packaging and native smoke tests run locally.
   # See docs/mobile-sdk-local.md; host verification remains a CI gate.

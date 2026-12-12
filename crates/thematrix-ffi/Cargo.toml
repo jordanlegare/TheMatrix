@@ -14,6 +14,8 @@ path = "src/bindgen.rs"
 required-features = ["bindgen"]
 
 [features]
+# Developer host only. Never include the stress surface in mobile SDK packages.
+stress-core = ["thematrix/swarm-stress"]
 bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
 
 [dependencies]
