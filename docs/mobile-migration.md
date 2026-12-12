@@ -157,3 +157,7 @@ Follow-ups `f173a6b` and `bb99926` attempted Android SDK provisioning and correc
 | Linux, `bash scripts/mobile/validate-android-app.sh` | Stopped at `ANDROID_HOME: Set ANDROID_HOME to the local Android SDK`. No Gradle, adb or Rust tools available here. Kotlin tests, SDK, APK, emulator and physical-device gates unverified. |
 
 Next run the [local Android procedure](mobile-sdk-local.md#android-foreground-app-m5-partial) and record results, including accessibility and process restart. Extend the shared API for secure login and device verification, rooms, messaging and transfers. Keystore wrapping, URI import/export, notifications, permitted transfer lifecycle, relay settings and end-to-end exchange with desktop and relay peers remain open.
+
+### M3 host stress coverage and M7 load evidence
+
+[PR #157](https://github.com/jordanlegare/TheMatrix/pull/157) adds the [native stress-core runner](large-swarm-stress.md#stress-core-through-uniffi). [Host CI on 7f81ced](https://github.com/jordanlegare/TheMatrix/actions/runs/48943984462) passed the production binding smoke test and the opt-in UniFFI two-peer checks on TCP and QUIC with Rust core v1.1.2 and SDK API 2. Each verified one encrypted download, preserved the SDK participant's identity and recovered 1/1 links. The launcher also includes the shared focused regressions. The four opt-in socket tests, 256-worker overnight runs, mobile target acceptance and device evidence remain local validation gates. No release or mobile acceptance status changes.

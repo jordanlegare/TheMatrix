@@ -29,9 +29,6 @@ jobs:
         run: |
           cp target/debug/libthematrix_ffi.so target/bindings/
           PYTHONPATH=target/bindings python3 crates/thematrix-ffi/tests/bindings_smoke.py
-
-  # Android/iOS target builds, SDK packaging and native smoke tests run locally.
-  # See docs/mobile-sdk-local.md; host verification remains a CI gate.
       - name: Verify stress-core through generated host ABI functions
         run: |
           bash -n scripts/stress-core.sh
@@ -41,3 +38,6 @@ jobs:
             THEMATRIX_STRESS_DIR="$RUNNER_TEMP/core-$transport" THEMATRIX_STRESS_TRANSPORT="$transport" \
               cargo run "${flags[@]}" -- --check
           done
+
+  # Android/iOS target builds, SDK packaging and native smoke tests run locally.
+  # See docs/mobile-sdk-local.md; host verification remains a CI gate.

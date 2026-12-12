@@ -213,6 +213,59 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
 
+    fn focused(case: u8) -> Result<()> {
+        checked("stress_focused", |s| api::uniffi_thematrix_ffi_fn_func_stress_focused(case, s))
+    }
+
+    #[test]
+    #[ignore = "local swarm regression"]
+    fn occupied_port_reports_worker_bind_failure_before_room_setup() -> Result<()> {
+        focused(0)
+    }
+
+    #[test]
+    fn quic_restart_preserves_identity_and_advertises_a_ready_new_listener() -> Result<()> {
+        focused(1)
+    }
+
+    #[test]
+    #[ignore = "local swarm regression"]
+    fn inventory_push_recovers_suppressed_consumer_negotiation() -> Result<()> {
+        focused(2)
+    }
+
+    #[test]
+    #[ignore = "local swarm regression"]
+    fn forced_relay_recovery_with_inventory_tcp_and_quic() -> Result<()> {
+        focused(3)
+    }
+
+    #[test]
+    #[ignore = "local swarm regression"]
+    fn kademlia_repeated_and_unique_content_lifecycle() -> Result<()> {
+        focused(4)
+    }
+
+    #[test]
+    fn simulated_rooms_cover_partial_final_room_and_cross_room_edges() -> Result<()> {
+        focused(5)
+    }
+
+    #[test]
+    fn cancellation_checkpoint_requires_partial_verified_progress_and_in_flight_work() -> Result<()> {
+        focused(6)
+    }
+
+    #[test]
+    fn cancellation_checkpoint_selects_any_active_consumer_not_a_completed_first_client() -> Result<()> {
+        focused(7)
+    }
+
+    #[test]
+    fn restored_seed_inventory_targets_only_direct_sparse_room_neighbors() -> Result<()> {
+        focused(8)
+    }
+
     #[test]
     fn ffi_rejects_out_of_order_operations_and_releases_session() -> Result<()> {
         checked("close", |s| api::uniffi_thematrix_ffi_fn_func_stress_close(s))?;

@@ -14,6 +14,29 @@ It has two different scale classes. They must not be confused:
 
 The live workers use the production DHT and libp2p code. They are not separate OS processes or machines. A signed synthetic room snapshot goes through the production DHT room-update command, but does not invoke the Matrix SDK or a real homeserver. Overlay neighbors are admitted only by these signed snapshots; the harness must not add them through `add_bootstrap_address`, because explicit operator trust is intentionally preserved when a peer leaves a room. At the beginning of each run, the harness removes only each `live-peer-*/data/peer-directory.json` cache to discard explicit-bootstrap trust left by older stress runs. It retains the persistent identity key and provider seed snapshots so restart tests still cover those durable records.
 
+## Stress-core through UniFFI
+
+Run the following from the checkout root on a dedicated development machine. Allow at least 16 hours for both transports plus compilation, focused tests and setup.
+
+```sh
+bash scripts/stress-core.sh
+```
+
+The launcher mirrors `scripts/stress-60000.sh`. It runs all nine focused swarm tests including the opt-in socket cases, plus a session-order regression. TCP adds the 60,000 simulated users to the standard directory tiers. QUIC repeats the standard tiers. Each transport uses 256 live workers, fanout 8, 16 relay servers, eight transfer clients, 15 MiB files, 32 cycles at 900-second intervals, 30-second samples and restarts every 7,200 seconds for eight hours. The launcher attempts both transports even after a test or transport failure and returns nonzero if any failed.
+
+Each run writes the Git commit, available version tags, build and focused logs, results and per-transport evidence under `thematrix-stress-run/core-*/`. Keep the worker state private because it contains identities. On a version-tagged checkout the launcher checks the linked Rust core version against the first local v-number tag pointing at HEAD. Set `THEMATRIX_STRESS_CORE_TAG=v1.1.2` to select or require an expected version even in an untagged build. The executable also requires SDK API 2. It creates no Git tags.
+
+For a single transport, use the existing environment variables below. Omit `-- --check` to run the full scenario sequence with those settings.
+
+```sh
+THEMATRIX_STRESS_TRANSPORT=quic cargo run --locked --release --no-default-features \
+  -p thematrix-ffi --features stress-core --bin stress-core -- --check
+```
+
+The native Rust executable calls generated UniFFI C ABI functions only for engine and scenario operations. It checks call statuses, lifts records, polls asynchronous futures and releases handles. The SDK's normal Engine API handles a checkpoint on a real participant's saved identity. The runner verifies resume, status changes, suspend, shutdown and rejoining the overlay. The short check uses two loopback peers and one verified 1 MiB download. It skips the directory benchmarks, relay roles, membership churn, forced circuit and soak.
+
+The full run invokes separate developer-only UniFFI operations for directory reconciliation, startup, signed membership, reservations, seeding, inventory, encrypted download, restart, churn, forced circuit, soak and reporting. These reuse the swarm scenario implementations inside Rust. Individual DHT operations remain internal. Mobile clients use the mobile lifecycle and relay workers use the server-capable lifecycle. The opt-in exports are absent from ordinary SDK builds. This host exercise does not establish that mobile API v2 exposes independent file or relay commands, or that physical devices passed the workload.
+
 ## Million-user protocol stress run
 
 ```sh

@@ -10,10 +10,18 @@ mkdir -p thematrix-stress-run
 out=$(mktemp -d "$PWD/thematrix-stress-run/core-XXXXXXXX")
 printf 'Stress-core evidence: %s\n' "$out"
 git rev-parse HEAD > "$out/commit.txt"
+git tag --points-at HEAD --list 'v[0-9]*' > "$out/tags.txt"
+if [[ -s "$out/tags.txt" ]]; then
+    export THEMATRIX_STRESS_CORE_TAG="${THEMATRIX_STRESS_CORE_TAG:-$(head -n 1 "$out/tags.txt")}"
+    grep -Fxq -- "$THEMATRIX_STRESS_CORE_TAG" "$out/tags.txt" || {
+        echo "Requested core tag does not point at HEAD" >&2
+        exit 1
+    }
+fi
 flags=(--locked --release --no-default-features -p thematrix-ffi --features stress-core --bin stress-core)
 cargo build "${flags[@]}" 2>&1 | tee "$out/build.log"
 status=0
-if cargo test "${flags[@]}" -- --test-threads=1 2>&1 | tee "$out/focused-tests.log"; then
+if cargo test "${flags[@]}" -- --include-ignored --test-threads=1 2>&1 | tee "$out/focused-tests.log"; then
     echo "focused PASS" | tee -a "$out/results.txt"
 else
     echo "focused FAIL" | tee -a "$out/results.txt"

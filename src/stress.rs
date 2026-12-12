@@ -876,6 +876,18 @@ enum Harness {
     Core,
 }
 
+async fn start_reserved(
+    spec: NodeSpec,
+    reservation: dht::StressListenerReservation,
+    harness: Harness,
+) -> Result<StressNode> {
+    match harness {
+        Harness::Swarm => start_node(spec, Some(reservation)).await,
+        #[cfg(feature = "stress-core")]
+        Harness::Core => core::resume_node(spec, reservation, None).await,
+    }
+}
+
 async fn start_live_nodes(settings: &Settings, harness: Harness) -> Result<Vec<StressNode>> {
     // Independent invocations must not inherit prior seed catalogues,
     // transfer receipts or signed room membership. Controlled restarts reuse
@@ -935,13 +947,7 @@ async fn start_live_nodes(settings: &Settings, harness: Harness) -> Result<Vec<S
 
         let batch_indexes = batch_specs.iter().map(|(spec, _)| spec.index).collect::<Vec<_>>();
         let batch_results = join_all(batch_specs.into_iter().map(|(spec, reservation)| {
-            async move {
-                match harness {
-                    Harness::Swarm => start_node(spec, Some(reservation)).await,
-                    #[cfg(feature = "stress-core")]
-                    Harness::Core => core::resume_node(spec, reservation, None).await,
-                }
-            }
+            start_reserved(spec, reservation, harness)
         })).await;
         let mut batch_nodes = Vec::with_capacity(batch_indexes.len());
         let mut batch_error = None;
@@ -1118,8 +1124,7 @@ async fn verify_downloads(nodes: &[StressNode], settings: &Settings, fixture: &m
     Ok(throughput)
 }
 
-async fn recover_peer(nodes: &mut [StressNode], graph: &[HashSet<usize>], settings: &Settings) -> Result<(usize, usize, usize)> {
-    let restart_index = settings.live_nodes / 2;
+async fn recover_peer(nodes: &mut [StressNode], graph: &[HashSet<usize>], settings: &Settings, restart_index: usize) -> Result<(usize, usize, usize)> {
     restart_node(&mut nodes[restart_index], &settings.transport).await
         .with_context(|| format!("restart live stress peer {restart_index} using its persisted identity"))?;
     apply_signed_room_views(nodes, graph).await?;
@@ -1154,7 +1159,7 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
         confirm_inventory(&nodes, settings, &fixture).await?;
         let throughput = verify_downloads(&nodes, settings, &mut fixture).await?;
         let (restart_index, recovered_connections, min_degree) =
-            recover_peer(&mut nodes, &graph, settings).await?;
+            recover_peer(&mut nodes, &graph, settings, settings.live_nodes / 2).await?;
         let control_plane_summary = run_control_plane_scenarios(&mut nodes, &graph).await
             .context("signed room churn / peer block-unblock control-plane scenarios failed")?;
         let forced_relay_summary = run_forced_relay_circuit(&mut nodes, &graph, settings).await
@@ -2715,13 +2720,11 @@ pub async fn run() -> Result<()> {
 }
 
 
-#[cfg(test)]
-mod tests {
+#[cfg(any(test, feature = "stress-core"))]
+mod focused {
     use super::*;
 
-    #[tokio::test]
-    #[ignore = "uses an occupied local listener port; run explicitly with swarm-stress"]
-    async fn occupied_port_reports_worker_bind_failure_before_room_setup() -> Result<()> {
+    pub(super) async fn occupied_port_reports_worker_bind_failure_before_room_setup() -> Result<()> {
         let root = std::env::temp_dir().join(format!("thematrix-bind-{}", uuid::Uuid::new_v4()));
         let (port, occupied) = dht::reserve_stress_listener_port()?;
         // Keep the reserving sockets open and independent of the worker.
@@ -2738,17 +2741,16 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn quic_restart_preserves_identity_and_advertises_a_ready_new_listener() -> Result<()> {
+    pub(super) async fn quic_restart_preserves_identity_and_advertises_a_ready_new_listener(harness: Harness) -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut nodes = Vec::new();
         for index in 0..2 {
             let (port, reservation) = dht::reserve_stress_listener_port()?;
             let dir = root.path().join(index.to_string());
-            nodes.push(start_node(NodeSpec {
+            nodes.push(start_reserved(NodeSpec {
                 index, port, data_dir: dir.join("data"), downloads_dir: dir.join("downloads"),
                 transport: "quic".into(), relay_server: false,
-            }, Some(reservation)).await?);
+            }, reservation, harness).await?);
         }
         wait_for_listeners(&nodes).await?;
         let graph = [HashSet::from([1]), HashSet::from([0])];
@@ -2763,27 +2765,25 @@ mod tests {
         assert!(nodes[1].handle.stress_listener_ready(&nodes[1].address).await?);
         apply_signed_room_views(&nodes, &graph).await?;
         wait_for_overlay(&nodes, &graph).await?;
-        for node in nodes {
-            node.handle.shutdown().await?;
+        for mut node in nodes {
+            node.stop().await?;
         }
         Ok(())
     }
 
     // Intentionally opt-in: actual local TCP/UDP listeners and circuit relay
     // transports, but no virtual milestones or multi-hour soak.
-    #[tokio::test]
-    #[ignore = "requires local TCP/QUIC listeners; run explicitly with swarm-stress"]
-    async fn inventory_push_recovers_suppressed_consumer_negotiation() -> Result<()> {
+    pub(super) async fn inventory_push_recovers_suppressed_consumer_negotiation(harness: Harness) -> Result<()> {
         let root = std::env::temp_dir().join(format!("thematrix-inventory-push-{}", uuid::Uuid::new_v4()));
         let mut nodes = Vec::new();
         let result: Result<()> = async {
             for index in 0..2 {
                 let (port, reservation) = dht::reserve_stress_listener_port()?;
-                nodes.push(start_node(NodeSpec {
+                nodes.push(start_reserved(NodeSpec {
                     index, port, data_dir: root.join(format!("{index}/data")),
                     downloads_dir: root.join(format!("{index}/downloads")),
                     transport: "tcp".to_owned(), relay_server: index == 0,
-                }, Some(reservation)).await?);
+                }, reservation, harness).await?);
             }
             wait_for_listeners(&nodes).await?;
             let provider = nodes[0].handle.local_peer_id().to_owned();
@@ -2828,14 +2828,12 @@ mod tests {
             }
             Ok(())
         }.await;
-        for node in &nodes { let _ = node.handle.shutdown().await; }
+        for node in &mut nodes { let _ = node.stop().await; }
         let _ = tokio::fs::remove_dir_all(&root).await;
         result
     }
 
-    #[tokio::test]
-    #[ignore = "requires local TCP/QUIC listeners; run explicitly with swarm-stress"]
-    async fn forced_relay_recovery_with_inventory_tcp_and_quic() -> Result<()> {
+    pub(super) async fn forced_relay_recovery_with_inventory_tcp_and_quic(harness: Harness) -> Result<()> {
         for transport in ["tcp", "quic"] {
             let root = std::env::temp_dir().join(format!("thematrix-relay-{transport}-{}", uuid::Uuid::new_v4()));
             let mut settings = Settings::from_env()?;
@@ -2845,13 +2843,13 @@ mod tests {
             let result: Result<()> = async {
                 for index in 0..3 {
                     let (port, reservation) = dht::reserve_stress_listener_port()?;
-                    nodes.push(start_node(NodeSpec {
+                    nodes.push(start_reserved(NodeSpec {
                         index, port,
                         data_dir: root.join(format!("{index}/data")),
                         downloads_dir: root.join(format!("{index}/downloads")),
                         transport: transport.to_owned(),
                         relay_server: index == 0,
-                    }, Some(reservation)).await?);
+                    }, reservation, harness).await?);
                 }
                 wait_for_listeners(&nodes).await?;
                 let graph = live_topology(3, 2);
@@ -2861,16 +2859,14 @@ mod tests {
                 run_forced_relay_circuit(&mut nodes, &graph, &settings).await?;
                 Ok(())
             }.await;
-            for node in &nodes { let _ = node.handle.shutdown().await; }
+            for node in &mut nodes { let _ = node.stop().await; }
             let _ = tokio::fs::remove_dir_all(&root).await;
             result.with_context(|| format!("forced relay recovery over {transport}"))?;
         }
         Ok(())
     }
 
-    #[tokio::test]
-    #[ignore = "requires local TCP/UDP listeners; run explicitly with swarm-stress"]
-    async fn kademlia_repeated_and_unique_content_lifecycle() -> Result<()> {
+    pub(super) async fn kademlia_repeated_and_unique_content_lifecycle(harness: Harness) -> Result<()> {
         let root = std::env::temp_dir().join(format!("thematrix-provider-lifecycle-{}", uuid::Uuid::new_v4()));
         let mut settings = Settings::from_env()?;
         settings.live_nodes = 3;
@@ -2882,11 +2878,11 @@ mod tests {
         let result: Result<()> = async {
             for index in 0..3 {
                 let (port, reservation) = dht::reserve_stress_listener_port()?;
-                nodes.push(start_node(NodeSpec {
+                nodes.push(start_reserved(NodeSpec {
                     index, port, data_dir: root.join(format!("{index}/data")),
                     downloads_dir: root.join(format!("{index}/downloads")),
                     transport: settings.transport.clone(), relay_server: index == 0,
-                }, Some(reservation)).await?);
+                }, reservation, harness).await?);
             }
             wait_for_listeners(&nodes).await?;
             let graph = live_topology(3, 2);
@@ -2902,13 +2898,12 @@ mod tests {
             run_repeated_transfer_cycle(&mut nodes, &settings, &source, 2).await?;
             Ok(())
         }.await;
-        for node in &nodes { let _ = node.handle.shutdown().await; }
+        for node in &mut nodes { let _ = node.stop().await; }
         let _ = tokio::fs::remove_dir_all(&root).await;
         result
     }
 
-    #[test]
-    fn simulated_rooms_cover_partial_final_room_and_cross_room_edges() -> Result<()> {
+    pub(super) fn simulated_rooms_cover_partial_final_room_and_cross_room_edges() -> Result<()> {
         let metrics = benchmark_scale_milestone(135, 2, 66)?;
         assert_eq!(metrics.directory_records, 135);
         assert_eq!(metrics.edges, 270);
@@ -2917,8 +2912,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn cancellation_checkpoint_requires_partial_verified_progress_and_in_flight_work() {
+    pub(super) fn cancellation_checkpoint_requires_partial_verified_progress_and_in_flight_work() {
         let mut progress = transfer::TransferProgress {
             transfer_id: "stress-cancel-checkpoint".to_owned(),
             origin_room_id: Some(STRESS_ROOM_ID.to_owned()),
@@ -2944,8 +2938,7 @@ mod tests {
         assert!(!has_partial_in_flight_progress(&progress, 1));
     }
 
-    #[test]
-    fn cancellation_checkpoint_selects_any_active_consumer_not_a_completed_first_client() {
+    pub(super) fn cancellation_checkpoint_selects_any_active_consumer_not_a_completed_first_client() {
         let make_progress = |phase, completed_bytes| transfer::TransferProgress {
             transfer_id: "stress-cancel-selection".to_owned(),
             origin_room_id: Some(STRESS_ROOM_ID.to_owned()),
@@ -2974,8 +2967,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn restored_seed_inventory_targets_only_direct_sparse_room_neighbors() {
+    pub(super) fn restored_seed_inventory_targets_only_direct_sparse_room_neighbors() {
         let graph = build_sparse_topology(10, 3);
         let neighbors = sparse_room_neighbor_indexes(&graph, 0);
 
@@ -2990,6 +2982,60 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "uses an occupied local listener port; run explicitly with swarm-stress"]
+    async fn occupied_port_reports_worker_bind_failure_before_room_setup() -> Result<()> {
+        focused::occupied_port_reports_worker_bind_failure_before_room_setup().await
+    }
+
+    #[tokio::test]
+    async fn quic_restart_preserves_identity_and_advertises_a_ready_new_listener() -> Result<()> {
+        focused::quic_restart_preserves_identity_and_advertises_a_ready_new_listener(Harness::Swarm).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local TCP/QUIC listeners; run explicitly with swarm-stress"]
+    async fn inventory_push_recovers_suppressed_consumer_negotiation() -> Result<()> {
+        focused::inventory_push_recovers_suppressed_consumer_negotiation(Harness::Swarm).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local TCP/QUIC listeners; run explicitly with swarm-stress"]
+    async fn forced_relay_recovery_with_inventory_tcp_and_quic() -> Result<()> {
+        focused::forced_relay_recovery_with_inventory_tcp_and_quic(Harness::Swarm).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local TCP/UDP listeners; run explicitly with swarm-stress"]
+    async fn kademlia_repeated_and_unique_content_lifecycle() -> Result<()> {
+        focused::kademlia_repeated_and_unique_content_lifecycle(Harness::Swarm).await
+    }
+
+    #[test]
+    fn simulated_rooms_cover_partial_final_room_and_cross_room_edges() -> Result<()> {
+        focused::simulated_rooms_cover_partial_final_room_and_cross_room_edges()
+    }
+
+    #[test]
+    fn cancellation_checkpoint_requires_partial_verified_progress_and_in_flight_work() {
+        focused::cancellation_checkpoint_requires_partial_verified_progress_and_in_flight_work()
+    }
+
+    #[test]
+    fn cancellation_checkpoint_selects_any_active_consumer_not_a_completed_first_client() {
+        focused::cancellation_checkpoint_selects_any_active_consumer_not_a_completed_first_client()
+    }
+
+    #[test]
+    fn restored_seed_inventory_targets_only_direct_sparse_room_neighbors() {
+        focused::restored_seed_inventory_targets_only_direct_sparse_room_neighbors()
+    }
+}
 
 #[cfg(test)]
 mod startup_tests {

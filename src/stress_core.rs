@@ -8,6 +8,8 @@ pub(super) async fn resume_node(
     reservation: dht::StressListenerReservation,
     previous: Option<OfflineLifecycle>,
 ) -> Result<StressNode> {
+    fs::create_dir_all(&spec.data_dir)?;
+    fs::create_dir_all(&spec.downloads_dir)?;
     let mut owner = previous.unwrap_or_else(|| {
         let paths = StoragePaths {
             data_dir: spec.data_dir.clone(),
@@ -65,7 +67,27 @@ pub struct CoreStress {
     probe: Option<(StoragePaths, u16, OfflineLifecycle)>,
 }
 
+fn checkpoint_index(settings: &Settings) -> usize {
+    // The SDK checkpoint must always exercise a mobile client.
+    (settings.live_nodes / 2).max(settings.relay_nodes)
+}
+
 impl CoreStress {
+    pub async fn focused(case: u8) -> Result<()> {
+        match case {
+            0 => super::focused::occupied_port_reports_worker_bind_failure_before_room_setup().await,
+            1 => super::focused::quic_restart_preserves_identity_and_advertises_a_ready_new_listener(Harness::Core).await,
+            2 => super::focused::inventory_push_recovers_suppressed_consumer_negotiation(Harness::Core).await,
+            3 => super::focused::forced_relay_recovery_with_inventory_tcp_and_quic(Harness::Core).await,
+            4 => super::focused::kademlia_repeated_and_unique_content_lifecycle(Harness::Core).await,
+            5 => super::focused::simulated_rooms_cover_partial_final_room_and_cross_room_edges(),
+            6 => { super::focused::cancellation_checkpoint_requires_partial_verified_progress_and_in_flight_work(); Ok(()) },
+            7 => { super::focused::cancellation_checkpoint_selects_any_active_consumer_not_a_completed_first_client(); Ok(()) },
+            8 => { super::focused::restored_seed_inventory_targets_only_direct_sparse_room_neighbors(); Ok(()) },
+            _ => bail!("unknown focused test {case}"),
+        }
+    }
+
     pub fn new(check: bool) -> Result<Self> {
         let mut settings = Settings::from_env()?;
         if check {
@@ -95,7 +117,7 @@ impl CoreStress {
             bail!("checkpoint requested out of order");
         }
         self.next = Step::Closed;
-        let node = &mut self.nodes[self.settings.live_nodes / 2];
+        let node = &mut self.nodes[checkpoint_index(&self.settings)];
         let (port, lease) = dht::reserve_stress_listener_port()?;
         let id = node.handle.local_peer_id().to_owned();
         node.stop().await?;
@@ -166,7 +188,7 @@ impl CoreStress {
                 if self.probe.is_some() {
                     bail!("SDK checkpoint was not claimed");
                 }
-                let (peer, recovered, required) = recover_peer(nodes, graph, settings).await?;
+                let (peer, recovered, required) = recover_peer(nodes, graph, settings, checkpoint_index(settings)).await?;
                 self.summary.push(format!("peer {peer} retained identity and recovered {recovered}/{required} links"));
                 if self.check { Step::Finish } else { Step::Membership }
             }

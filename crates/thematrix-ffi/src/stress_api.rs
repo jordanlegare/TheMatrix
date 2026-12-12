@@ -108,5 +108,18 @@ pub(super) fn take_probe(
     port: u16,
 ) -> Result<Option<thematrix::OfflineLifecycle>, crate::EngineError> {
     let mut slot = SESSION.try_lock().map_err(|_| crate::EngineError::Busy)?;
-    Ok(slot.as_mut().and_then(|session| session.suite.take_probe(paths, port)))
+    match slot.as_mut() {
+        None => Ok(None),
+        Some(session) => session.suite.take_probe(paths, port)
+            .map(Some).ok_or(crate::EngineError::InvalidOptions),
+    }
+}
+
+#[uniffi::export]
+pub fn stress_focused(case: u8) -> Result<(), StressError> {
+    let runtime = Runtime::new().map_err(|_| StressError::Failed)?;
+    runtime.block_on(CoreStress::focused(case)).map_err(|error| {
+        eprintln!("stress-core focused case {case}: {error:#}");
+        StressError::Failed
+    })
 }
