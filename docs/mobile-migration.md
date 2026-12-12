@@ -158,6 +158,17 @@ Follow-ups `f173a6b` and `bb99926` attempted Android SDK provisioning and correc
 
 Next run the [local Android procedure](mobile-sdk-local.md#android-foreground-app-m5-partial) and record results, including accessibility and process restart. Extend the shared API for secure login and device verification, rooms, messaging and transfers. Keystore wrapping, URI import/export, notifications, permitted transfer lifecycle, relay settings and end-to-end exchange with desktop and relay peers remain open.
 
+### M5 Android swarm and transfer diagnostics — partial
+
+[PR #163](https://github.com/jordanlegare/TheMatrix/pull/163) builds on main at `9819a67`. [Implementation ba3019a](https://github.com/jordanlegare/TheMatrix/commit/ba3019a683be1901a727e6b3bf5f43f7cd73e411) uses Network v1 for foreground counts, peer refresh, 64-entry pages and selected transfer status. One inspection runs at a time. The session cancels and joins it before shutdown. Rust retains authorization and completion decisions. No protocol, storage or relay changes.
+
+| Platform and command | Evidence |
+| --- | --- |
+| Linux, `git diff --check main..HEAD` and `bash -n` for each `scripts/mobile/*.sh` | Passed on the implementation tree. [PR checks](https://github.com/jordanlegare/TheMatrix/pull/163/checks) cover Rust and host bindings only. |
+| Linux, `bash scripts/mobile/validate-android-app.sh` | Blocked before build by missing ANDROID_HOME. No Android SDK, Gradle or Cargo available. SessionTest and NetworkTest changes remain unexecuted. |
+
+Next run the [local Android checks](mobile-sdk-local.md#android-foreground-app-m5-partial), including the [inventory procedure](mobile-sdk-local.md#inspect-a-foreground-worker). Record APK hash, emulator and physical desktop/relay exchange, accessibility and lifecycle results. A fresh profile lacks trusted rooms. Secure sign-in, verification, room/chat UI, transfer actions, file access, protected secrets, relay controls and notifications remain open. M5 stays incomplete.
+
 ### M3 host stress coverage and M7 load evidence
 
 [PR #157](https://github.com/jordanlegare/TheMatrix/pull/157) adds the [native stress-core runner](large-swarm-stress.md#stress-core-through-uniffi). [Host CI on 7f81ced](https://github.com/jordanlegare/TheMatrix/actions/runs/48943984462) passed the production binding smoke test and the opt-in UniFFI two-peer checks on TCP and QUIC with Rust core v1.1.2 and SDK API 2. Each verified one encrypted download, preserved the SDK participant's identity and recovered 1/1 links. The launcher also includes the shared focused regressions. The four opt-in socket tests, 256-worker overnight runs, mobile target acceptance and device evidence remain local validation gates. No release or mobile acceptance status changes.
