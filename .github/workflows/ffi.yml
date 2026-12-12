@@ -33,7 +33,7 @@ jobs:
         run: |
           bash -n scripts/stress-core.sh
           flags=(--locked --no-default-features -p thematrix-ffi --features stress-core --bin stress-core)
-          cargo test "${flags[@]}" -- --test-threads=1
+          cargo test "${flags[@]}" -- --include-ignored --test-threads=1 --nocapture
           for transport in tcp quic; do
             THEMATRIX_STRESS_DIR="$RUNNER_TEMP/core-$transport" THEMATRIX_STRESS_TRANSPORT="$transport" \
               cargo run "${flags[@]}" -- --check

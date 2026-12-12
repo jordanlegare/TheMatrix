@@ -68,14 +68,26 @@ pub struct CoreStress {
     probe: Option<(StoragePaths, u16, OfflineLifecycle)>,
 }
 
+// Keep a second routing server within one hop of the source while
+// reserving the first consumer slots for mobile clients.
+pub(super) fn relay(index: usize, settings: &Settings) -> bool {
+    let count = settings.relay_nodes;
+    if count == 0 {
+        return false;
+    }
+    let first = settings.fanout.max(2).min(settings.live_nodes - count + 1);
+    index == 0 || (first..first + count - 1).contains(&index)
+}
+
 fn checkpoint_index(settings: &Settings) -> usize {
     // The SDK checkpoint must always exercise a mobile client.
-    (settings.live_nodes / 2).max(settings.relay_nodes)
+    let middle = settings.live_nodes / 2;
+    if relay(middle, settings) { 1 } else { middle }
 }
 
 pub struct Workload {
     pub peers: Vec<String>,
-    pub relays: u32,
+    pub relays: Vec<u32>,
     pub consumers: u32,
     pub transfer_id: String,
     pub digest: String,
@@ -91,7 +103,8 @@ impl CoreStress {
         let offer = &self.fixture.as_ref()?.offer;
         Some(Workload {
             peers: self.nodes.iter().map(|n| n.handle.local_peer_id().to_owned()).collect(),
-            relays: self.settings.relay_nodes as u32,
+            relays: (0..self.nodes.len()).filter(|&i| relay(i, &self.settings))
+                .map(|i| i as u32).collect(),
             consumers: self.settings.transfer_clients as u32,
             transfer_id: offer.transfer_id.clone(),
             digest: offer.sha256.clone(),
@@ -110,6 +123,22 @@ impl CoreStress {
             6 => { super::focused::cancellation_checkpoint_requires_partial_verified_progress_and_in_flight_work(); Ok(()) },
             7 => { super::focused::cancellation_checkpoint_selects_any_active_consumer_not_a_completed_first_client(); Ok(()) },
             8 => { super::focused::restored_seed_inventory_targets_only_direct_sparse_room_neighbors(); Ok(()) },
+            9 => {
+                let mut settings = Settings::from_env()?;
+                for n in 2..=256 {
+                    settings.live_nodes = n;
+                    settings.fanout = 8.min(n - 1);
+                    for count in 0..n {
+                        settings.relay_nodes = count;
+                        if (0..n).filter(|&i| relay(i, &settings)).count() != count
+                            || relay(1, &settings) || relay(checkpoint_index(&settings), &settings)
+                        {
+                            bail!("invalid SDK role assignment n={n} relays={count}");
+                        }
+                    }
+                }
+                Ok(())
+            }
             _ => bail!("unknown focused test {case}"),
         }
     }

@@ -22,7 +22,7 @@ Run the following from the checkout root on a dedicated development machine. All
 bash scripts/stress-core.sh
 ```
 
-The launcher mirrors `scripts/stress-60000.sh`. It runs all nine focused swarm tests including the opt-in socket cases, plus a session-order regression. TCP adds the 60,000 simulated users to the standard directory tiers. QUIC repeats the standard tiers. Each transport uses 256 live workers, fanout 8, 16 relay servers, eight transfer clients, 15 MiB files, 32 cycles at 900-second intervals, 30-second samples and restarts every 7,200 seconds for eight hours. The launcher attempts both transports even after a test or transport failure and returns nonzero if any failed.
+The launcher mirrors `scripts/stress-60000.sh`. It runs all nine focused swarm tests including the opt-in socket cases, plus session-order, request-token and worker-role regressions. TCP adds the 60,000 simulated users to the standard directory tiers. QUIC repeats the standard tiers. Each transport uses 256 live workers, fanout 8, 16 relay servers, eight transfer clients, 15 MiB files, 32 cycles at 900-second intervals, 30-second samples and restarts every 7,200 seconds for eight hours. The launcher attempts both transports even after a test or transport failure and returns nonzero if any failed.
 
 Each run writes the Git commit, available version tags, build and focused logs, results and per-transport evidence under `thematrix-stress-run/core-*/`. Keep the worker state private because it contains identities. On a version-tagged checkout the launcher checks the linked Rust core version against the first local v-number tag pointing at HEAD. Set `THEMATRIX_STRESS_CORE_TAG=v1.1.2` to select or require an expected version even in an untagged build. The executable also requires SDK API 2. It creates no Git tags.
 
@@ -54,6 +54,7 @@ Read the last `peer=N operation=...` line in each transport's `run.log` and the 
 
 The scenario thread requests one SDK operation at a time. The native client obtains a generation-specific Network through UniFFI, calls the generated method and replies with the matching request token. A missing reply, dropped client, failed SDK call or invalid token fails the stage. No SDK call is made while holding the request queue lock.
 
+- The 256-worker profile uses relay workers 0 and 8 through 22. Consumers 1 through 7 exercise mobile policy, and consumer 8 also serves as a routing peer. This preserves 16 servers and eight direct consumers.
 - Every resource sample reads every live worker through the SDK, checks identity and prints the number of successful checks. Restarted workers must provide fresh handles.
 - Each repeated transfer checks live inventory, queues a download, compares receipts with independently verified bytes, checks automatic seeding and stops the consumer and provider seeds. Cycle 1 tests partial cancellation and manual retry. Cycles 2 and 3 check Kademlia discovery and provider results through the SDK before exercising the generic manual download fixture.
 - The forced circuit checks the SDK's relayed flag on both endpoints before the receiver requests the payload. Core-side checks independently require a real circuit and verify installed plaintext.

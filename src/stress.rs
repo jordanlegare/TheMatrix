@@ -970,7 +970,11 @@ async fn start_live_nodes(settings: &Settings, harness: Harness) -> Result<Vec<S
                     data_dir: live_root.join(format!("live-peer-{index:04}/data")),
                     downloads_dir: live_root.join(format!("live-peer-{index:04}/downloads")),
                     transport: settings.transport.clone(),
-                    relay_server: index < settings.relay_nodes,
+                    relay_server: match harness {
+                        Harness::Swarm => index < settings.relay_nodes,
+                        #[cfg(feature = "stress-core")]
+                        Harness::Core => core::relay(index, settings),
+                    },
                 },
                 reservation,
             ));
@@ -2975,7 +2979,13 @@ mod focused {
         settings.live_nodes = 3;
         settings.fanout = 2;
         settings.transfer_clients = 2;
-        settings.relay_nodes = 1;
+        // A mobile worker never promotes to a Kademlia server. Keep a
+        // second routing peer so provider publication has a remote store.
+        settings.relay_nodes = match harness {
+            Harness::Swarm => 1,
+            #[cfg(feature = "stress-core")]
+            Harness::Core => 2,
+        };
         settings.transport = "tcp".to_owned();
         let mut nodes = Vec::new();
         let result: Result<()> = async {
@@ -2984,15 +2994,20 @@ mod focused {
                 nodes.push(start_reserved(NodeSpec {
                     index, port, data_dir: root.join(format!("{index}/data")),
                     downloads_dir: root.join(format!("{index}/downloads")),
-                    transport: settings.transport.clone(), relay_server: index == 0,
+                    transport: settings.transport.clone(), relay_server: index == 0 || (index == 2 && settings.relay_nodes == 2),
                 }, reservation, harness).await?);
             }
             wait_for_listeners(&nodes).await?;
             let graph = live_topology(3, 2);
             apply_signed_room_views(&nodes, &graph).await?;
             wait_for_overlay(&nodes, &graph).await?;
-            wait_for_relay_reservations(&nodes, &graph, 1).await?;
+            wait_for_relay_reservations(&nodes, &graph, settings.relay_nodes).await?;
             let source = root.join("shared-content.bin");
+            #[cfg(feature = "stress-core")]
+            if matches!(harness, Harness::Core) {
+                tokio::fs::write(&source, vec![0x37_u8; 15 * 1024 * 1024]).await?;
+                run_repeated_transfer_cycle(&mut nodes, &settings, &source, 0).await?;
+            }
             tokio::fs::write(&source, vec![0x5a_u8; 1024 * 1024]).await?;
             // Republish the same digest after the previous lifecycle removed it;
             // then verify a completely new content-addressed record.

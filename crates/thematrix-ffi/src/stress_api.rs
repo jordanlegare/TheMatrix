@@ -127,7 +127,7 @@ pub fn stress_focused(case: u8) -> Result<(), StressError> {
 #[derive(uniffi::Record)]
 pub struct Workload {
     pub peers: Vec<String>,
-    pub relays: u32,
+    pub relays: Vec<u32>,
     pub consumers: u32,
     pub transfer_id: String,
     pub digest: String,

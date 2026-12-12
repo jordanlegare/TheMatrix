@@ -263,7 +263,7 @@ fn prepare() -> Result<api::Workload> {
         let index = idx as u32;
         at(index, "snapshot", || {
             let state = Network::open(index)?.snapshot()?;
-            if state.peer_id != *id || state.relay_server != (index < plan.relays) || state.connections == 0 {
+            if state.peer_id != *id || state.relay_server != plan.relays.contains(&index) || state.connections == 0 {
                 return Err("SDK identity, role or connected count disagrees with live overlay".into());
             }
             Ok(())
@@ -504,7 +504,8 @@ fn run(check: bool) -> Result<()> {
         queue(&plan)?;
         step!(uniffi_thematrix_ffi_fn_func_stress_download);
         verify_progress(&plan)?;
-        let checkpoint_index = (plan.peers.len() as u32 / 2).max(plan.relays);
+        let middle = plan.peers.len() as u32 / 2;
+        let checkpoint_index = if plan.relays.contains(&middle) { 1 } else { middle };
         let old = Network::open(checkpoint_index)?;
         println!("[stress-core] SDK checkpoint, resume, status, suspend and shutdown");
         at(checkpoint_index, "engine_checkpoint", checkpoint)?;
@@ -606,6 +607,11 @@ mod tests {
     #[test]
     fn restored_seed_inventory_targets_only_direct_sparse_room_neighbors() -> Result<()> {
         focused(8)
+    }
+
+    #[test]
+    fn mobile_consumer_and_checkpoint_for_every_supported_population() -> Result<()> {
+        focused(9)
     }
 
     #[test]
