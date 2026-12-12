@@ -2,3 +2,11 @@
 .env
 *.log
 .DS_Store
+/apps/android/.gradle/
+/apps/android/.kotlin/
+/apps/android/build/
+/apps/android/local.properties
+/sdk/android/.gradle/
+/sdk/android/.kotlin/
+/sdk/android/build/
+/sdk/android/local.properties
