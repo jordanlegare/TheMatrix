@@ -22,13 +22,13 @@ case "$platform" in
         command -v gradle >/dev/null
         gradle --version | grep -Fx 'Gradle 8.10.2'
         if (( !build_only )); then
-        adb get-state | grep -Fx device
-        [[ "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" == 1 ]] || {
-            echo "Start an Android emulator and select it with ANDROID_SERIAL if needed." >&2; exit 2;
-        }
-        [[ "$(adb shell getprop ro.product.cpu.abi | tr -d '\r')" == x86_64 ]] || {
-            echo "Use an x86_64 Android emulator." >&2; exit 2;
-        }
+            adb get-state | grep -Fx device
+            [[ "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" == 1 ]] || {
+                echo "Start an Android emulator and select it with ANDROID_SERIAL if needed." >&2; exit 2;
+            }
+            [[ "$(adb shell getprop ro.product.cpu.abi | tr -d '\r')" == x86_64 ]] || {
+                echo "Use an x86_64 Android emulator." >&2; exit 2;
+            }
         fi
         host_lib=libthematrix_ffi.so
         ;;
@@ -43,7 +43,7 @@ case "$platform" in
         export IPHONEOS_DEPLOYMENT_TARGET=15.0
         ;;
     *)
-        echo "Usage: bash scripts/mobile/validate-local.sh android|ios" >&2; exit 2 ;;
+        echo "Usage: bash scripts/mobile/validate-local.sh android [--build-only] | ios" >&2; exit 2 ;;
 esac
 
 git rev-parse HEAD
