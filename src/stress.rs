@@ -1474,8 +1474,12 @@ async fn run_repeated_transfer_cycle(
         match discovery {
             Ok(result) => result?,
             Err(error) => {
+                let missing = consumers.iter().copied().filter(|&i| {
+                    !nodes[i].handle.provider_peers().get(&transfer_id)
+                        .is_some_and(|providers| providers.contains(&provider_id))
+                }).collect::<Vec<_>>();
                 let diagnostics = provider_lifecycle_diagnostics(nodes, &consumers, &offer).await;
-                return Err(error).with_context(|| format!("cycle {cycle}: Kademlia provider discovery did not return the advertising peer; {diagnostics}"));
+                return Err(error).with_context(|| format!("cycle {cycle}: Kademlia provider discovery did not return the advertising peer; missing_consumers={missing:?}; {diagnostics}"));
             }
         }
     }
@@ -3007,6 +3011,29 @@ mod focused {
             if matches!(harness, Harness::Core) {
                 tokio::fs::write(&source, vec![0x37_u8; 15 * 1024 * 1024]).await?;
                 run_repeated_transfer_cycle(&mut nodes, &settings, &source, 0).await?;
+
+                // Mirror the overnight precondition: all consumers still seed
+                // the initial content when a fresh transfer reuses its digest.
+                settings.file_mib = 1;
+                let mut initial = seed_fixture(&nodes, &settings).await?;
+                confirm_inventory(&nodes, &settings, &initial).await?;
+                let started = Instant::now();
+                for node in &nodes[1..] {
+                    node.request_file(&initial.offer, &initial.provider, false).await?;
+                }
+                verify_queued_downloads(&nodes, &settings, &mut initial, started).await?;
+                timeout(Duration::from_secs(45), async {
+                    while !nodes.iter().all(|node| node.handle.seeded_files().iter()
+                        .any(|seed| seed.transfer_id == initial.offer.transfer_id)) {
+                        sleep(Duration::from_millis(100)).await;
+                    }
+                }).await.context("initial SDK seed handoff did not complete")?;
+                run_repeated_transfer_cycle(&mut nodes, &settings, &initial.source, 1).await?;
+                for node in &nodes {
+                    if !node.unseed(&initial.offer).await? {
+                        bail!("peer {} lost original seed after repeated digest", node.index);
+                    }
+                }
             }
             tokio::fs::write(&source, vec![0x5a_u8; 1024 * 1024]).await?;
             // Republish the same digest after the previous lifecycle removed it;

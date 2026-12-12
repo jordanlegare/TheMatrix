@@ -484,3 +484,20 @@ response open and checks that retirement ends the outbound request
 without waiting for its ordinary response timeout. Run the original
 stress scenario unchanged to establish whether the observed stall
 is resolved.
+
+### Repeated digest missing the original provider
+
+If periodic action 2 reports a Kademlia discovery timeout, start with `missing_consumers`. The first transfer remains seeded while the next transfer reuses its digest. A local provider record, a successful publication query or a room inventory hit alone cannot prove that a remote lookup returned the original provider.
+
+Inspect each consumer's terminal `requests`, `successes` and `failures` for the final lookup attempt. A query can finish with no top-level error even when individual RPCs failed. Compare the provider records' `address_bytes` with routing-table occupancy. These byte counts exclude protobuf overhead and closer peers, so they are a lower bound on address data for the listed records, not a captured frame length.
+
+Kademlia sends provider and closer-peer routes in the same response. Multiple circuit routes per peer can exceed the libp2p-kad 0.48 default 16 KiB receive limit. The shared worker accepts frames up to 64 KiB. Older readers retain their own limits. The protocol name, provider authorization, retries and 60-second source-discovery gate are unchanged.
+
+Run the loopback decoder regression and the SDK repeated-content regression from the checkout root.
+
+```sh
+cargo test --locked --no-default-features --lib relay_dense_provider_replies_fit_bounded_kademlia_frames
+cargo test --locked --no-default-features -p thematrix-ffi --features stress-core --bin stress-core kademlia_repeated_and_unique_content_lifecycle -- --ignored --test-threads=1 --nocapture
+```
+
+For full validation run `bash scripts/stress-core.sh` on a dedicated host. Check all eight consumers for the original provider during action 2 and the unique digest during action 3 on TCP and QUIC.

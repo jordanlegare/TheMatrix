@@ -137,6 +137,7 @@ fn finish_kad_query(swarm: &mut libp2p::Swarm<Behaviour>, id: kad::QueryId) {
 }
 
 struct ProviderDiscoveryState {
+    rpc: Option<(u32, u32, u32)>,
     offer: FileOffer,
     attempts: u8,
     started_at: Option<Instant>,
@@ -145,9 +146,13 @@ struct ProviderDiscoveryState {
 }
 impl ProviderDiscoveryState {
     fn new(offer: FileOffer, now: Instant) -> Self {
-        Self { offer, attempts: 0, started_at: None, retry_at: now, last_outcome: "queued".to_owned() }
+        Self { offer, rpc: None, attempts: 0, started_at: None, retry_at: now, last_outcome: "queued".to_owned() }
+    }
+    fn record_rpc(&mut self, stats: &kad::QueryStats) {
+        self.rpc = Some((stats.num_requests(), stats.num_successes(), stats.num_failures()));
     }
     fn started(&mut self, now: Instant) {
+        self.rpc = None;
         self.attempts = self.attempts.saturating_add(1);
         self.started_at = Some(now);
         self.last_outcome = "lookup in flight".to_owned();
@@ -314,7 +319,17 @@ const SEED_INVENTORY_RESPONSE_DEADLINE: Duration = Duration::from_secs(30);
 const SEED_INVENTORY_REPLACEMENT_DEADLINE: Duration = Duration::from_secs(12);
 const SEED_INVENTORY_ADMISSION_WARN: Duration = Duration::from_secs(20);
 const KADEMLIA_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
-// Inventory discovery walks the signed room peer directory in bounded batches.
+// GET_PROVIDERS can carry 20 closer peers plus 20 providers. Their
+// qualified circuit routes share one frame. Keep a hard decoder bound
+// while allowing ten to twelve relay routes per peer in a dense room.
+const KADEMLIA_MAX_PACKET_BYTES: usize = 64 * 1024;
+
+fn kademlia_behaviour(peer_id: libp2p::PeerId) -> kad::Behaviour<MemoryStore> {
+    let mut config = kad::Config::new(kad::PROTOCOL_NAME);
+    config.set_max_packet_size(KADEMLIA_MAX_PACKET_BYTES);
+    kad::Behaviour::with_config(peer_id, kademlia_memory_store(peer_id), config)
+}
+
 fn kademlia_memory_store(peer_id: libp2p::PeerId) -> MemoryStore {
     // Keep a configurable, meaningful in-memory bound. The provider catalogue
     // remains durable on disk and direct room inventory is independent of Kademlia.
@@ -4683,7 +4698,7 @@ async fn run_node(
 
             Behaviour {
                 route_policy: RelayRoutePolicy { direct_control_peers: initial_direct_control_peers.clone(), ..Default::default() },
-                kademlia: kad::Behaviour::new(peer_id, kademlia_memory_store(peer_id)),
+                kademlia: kademlia_behaviour(peer_id),
                 ping: ping::Behaviour::new(ping::Config::new().with_interval(P2P_PING_INTERVAL).with_timeout(P2P_PING_TIMEOUT)),
                 recipient_progress: request_response::json::Behaviour::<RecipientProgressRequest, RecipientProgressResponse>::new(
                     [(
@@ -7062,7 +7077,7 @@ async fn run_node(
                         let now = Instant::now();
                         let publication = provider_publications.get(&key);
                         let local_provider_records = swarm.behaviour_mut().kademlia.store_mut().providers(&provider_key(&key.0, key.1))
-                            .into_iter().map(|record| format!("{} addresses={} expires={:?}", record.provider, record.addresses.len(), record.expires)).collect();
+                            .into_iter().map(|record| format!("{} addresses={} address_bytes={} expires={:?}", record.provider, record.addresses.len(), record.addresses.iter().map(Multiaddr::len).sum::<usize>(), record.expires)).collect();
                         let routing_peers = kad_routing_peers(&mut swarm);
                         let mut missing_room_routes: Vec<_> = swarm.connected_peers()
                             .filter(|peer| active_room_peer_ids.contains(*peer) && !routing_peers.contains(*peer))
@@ -10587,9 +10602,12 @@ async fn run_node(
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Kademlia(kad::Event::OutboundQueryProgressed {
                         id,
                         result: kad::QueryResult::GetProviders(Ok(kad::GetProvidersOk::FinishedWithNoAdditionalRecord { .. })),
-                        ..
+                        stats, ..
                     })) => {
                         if let Some((offer, providers)) = pending_discovery_queries.remove(&id) {
+                            if let Some(state) = standalone_discoveries.get_mut(&offer.transfer_id) {
+                                state.record_rpc(&stats);
+                            }
                             complete_standalone_discovery(&mut standalone_discoveries, &mut discovery_outcomes,
                                 &transfer_updates, &offer, providers.len(), None, Instant::now());
                         }
@@ -10631,9 +10649,12 @@ async fn run_node(
                     libp2p::swarm::SwarmEvent::Behaviour(BehaviourEvent::Kademlia(kad::Event::OutboundQueryProgressed {
                         id,
                         result: kad::QueryResult::GetProviders(Err(error)),
-                        ..
+                        stats, ..
                     })) => {
                         if let Some((offer, providers)) = pending_discovery_queries.remove(&id) {
+                            if let Some(state) = standalone_discoveries.get_mut(&offer.transfer_id) {
+                                state.record_rpc(&stats);
+                            }
                             complete_standalone_discovery(&mut standalone_discoveries, &mut discovery_outcomes,
                                 &transfer_updates, &offer, providers.len(), Some(error.to_string()), Instant::now());
                         }
@@ -12064,9 +12085,12 @@ fn complete_standalone_discovery(
         return;
     }
     let attempts = state.attempts;
+    let rpc = state.rpc.map(|(requests, successes, failures)| {
+        format!("requests={requests} successes={successes} failures={failures}")
+    }).unwrap_or_else(|| "no terminal RPC statistics".to_owned());
     states.remove(&offer.transfer_id);
     if outcomes.len() >= 128 { outcomes.pop_front(); }
-    outcomes.push_back((offer.transfer_id.clone(), format!("terminal attempts={attempts} authorized_providers={count} error={error:?}")));
+    outcomes.push_back((offer.transfer_id.clone(), format!("terminal attempts={attempts} authorized_providers={count} {rpc} error={error:?}")));
     tracing::info!(transfer_id = %offer.transfer_id, count, attempts, ?error, "Kademlia availability query completed");
     let _ = updates.send(transfer::TransferProgress {
         transfer_id: offer.transfer_id.clone(), origin_room_id: offer.origin_room_id.clone(),
@@ -16230,6 +16254,110 @@ mod tests {
             if batch < 15 { assert_eq!(assigned, verified); }
             else { assert!(assigned == verified || assigned == other); }
         }
+    }
+
+    // Exercise the actual protobuf decoder over TCP. A local provider for
+    // the same digest is reported first and must not mask a lost remote reply.
+    async fn relay_dense_lookup(legacy_reader: bool, routes: usize) -> Result<bool> {
+        fn node(legacy_reader: bool) -> Result<libp2p::Swarm<kad::Behaviour<MemoryStore>>> {
+            Ok(SwarmBuilder::with_new_identity()
+                .with_tokio()
+                .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default)?
+                .with_behaviour(move |key| {
+                    let id = key.public().to_peer_id();
+                    if legacy_reader {
+                        kad::Behaviour::new(id, kademlia_memory_store(id))
+                    } else {
+                        kademlia_behaviour(id)
+                    }
+                })?
+                .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(15)))
+                .build())
+        }
+
+        use libp2p::swarm::SwarmEvent;
+        let mut server = node(false)?;
+        let mut client = node(legacy_reader)?;
+        let server_id = *server.local_peer_id();
+        let client_id = *client.local_peer_id();
+        server.behaviour_mut().set_mode(Some(kad::Mode::Server));
+        server.listen_on("/ip4/127.0.0.1/tcp/0".parse()?)?;
+        let address = loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = server.select_next_some().await {
+                break address;
+            }
+        };
+        let key = provider_key(&"b".repeat(64), 3);
+        client.behaviour_mut().store_mut().add_provider(
+            kad::ProviderRecord::new(key.clone(), client_id, vec![]),
+        )?;
+        server.behaviour_mut().store_mut().add_provider(
+            kad::ProviderRecord::new(key.clone(), server_id, vec![]),
+        )?;
+        // GET_PROVIDERS includes both closer peers and providers. Give
+        // eight of the sixteen routing peers a provider record as well.
+        for i in 0..16 {
+            let peer = libp2p::PeerId::random();
+            let mut addresses = Vec::new();
+            for _ in 0..routes {
+                let relay = libp2p::PeerId::random();
+                let route: Multiaddr = format!(
+                    "/ip4/127.0.0.1/tcp/0/p2p/{relay}/p2p-circuit/p2p/{peer}"
+                ).parse()?;
+                server.behaviour_mut().add_address(&peer, route.clone());
+                addresses.push(route);
+            }
+            if i < 8 {
+                server.behaviour_mut().store_mut().add_provider(
+                    kad::ProviderRecord::new(key.clone(), peer, addresses),
+                )?;
+            }
+        }
+        client.behaviour_mut().add_address(&server_id, address);
+        let query = client.behaviour_mut().get_providers(key);
+        let mut saw_local = false;
+        let mut served = false;
+        loop {
+            tokio::select! {
+                event = server.select_next_some() => {
+                    if let SwarmEvent::Behaviour(kad::Event::InboundRequest {
+                        request: kad::InboundRequest::GetProvider { num_provider_peers, .. },
+                    }) = event {
+                        assert_eq!(num_provider_peers, 9);
+                        served = true;
+                    }
+                }
+                event = client.select_next_some() => {
+                    let SwarmEvent::Behaviour(kad::Event::OutboundQueryProgressed {
+                        id, result: kad::QueryResult::GetProviders(result), stats, ..
+                    }) = event else { continue };
+                    if id != query { continue; }
+                    match result? {
+                        kad::GetProvidersOk::FoundProviders { providers, .. } => {
+                            saw_local |= providers.contains(&client_id);
+                            if providers.contains(&server_id) {
+                                assert!(saw_local && served);
+                                return Ok(true);
+                            }
+                        }
+                        kad::GetProvidersOk::FinishedWithNoAdditionalRecord { .. } => {
+                            assert!(saw_local && served && stats.num_failures() > 0);
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_dense_provider_replies_fit_bounded_kademlia_frames() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            assert!(!relay_dense_lookup(true, 11).await?);
+            assert!(relay_dense_lookup(false, 11).await?);
+            assert!(!relay_dense_lookup(false, 36).await?);
+            Ok::<_, anyhow::Error>(())
+        }).await?
     }
 
     async fn test_file_swarm() -> Result<(libp2p::Swarm<TestFileTransfer>, Multiaddr)> {
