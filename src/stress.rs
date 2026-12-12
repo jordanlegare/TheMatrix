@@ -739,7 +739,7 @@ async fn wait_for_relay_reservations(
             .then_some(index)
     }).context("relay-server roles exist but no ordinary client is adjacent to a relay server")?;
 
-    timeout(Duration::from_secs(60), async {
+    let result = timeout(Duration::from_secs(60), async {
         loop {
             let client_reservations = nodes[relay_client_index]
                 .handle.stress_resource_counts().private_worker_state.accepted_client_relay_reservations;
@@ -756,12 +756,28 @@ async fn wait_for_relay_reservations(
             }
             sleep(Duration::from_millis(250)).await;
         }
-    }).await.context("ordinary client did not obtain an upstream Circuit Relay v2 reservation from a configured relay server")?
-        .map(|(client_reservations, server_reservations)| {
-            format!(
-                "client node {relay_client_index} has {client_reservations} accepted upstream reservation(s); relay servers report {server_reservations} accepted reservation(s)"
-            )
-        })
+    }).await;
+    match result {
+        Ok(result) => {
+            let (client, servers) = result?;
+            Ok(format!("client node {relay_client_index} has {client} accepted upstream reservation(s); relay servers report {servers} accepted reservation(s)"))
+        }
+        Err(error) => {
+            let client = &nodes[relay_client_index];
+            let mut diagnostics = Vec::new();
+            for &index in &graph[relay_client_index] {
+                if !nodes[index].relay_server { continue; }
+                let id = nodes[index].handle.local_peer_id();
+                let state = timeout(Duration::from_secs(2),
+                    client.handle.stress_relay_reservation_state(id.to_owned())).await;
+                diagnostics.push(format!("relay={index} connected={} state={state:?}",
+                    client.handle.connected_peer_ids().contains(id)));
+            }
+            Err(error).with_context(|| format!(
+                "client {relay_client_index} did not obtain an upstream Circuit Relay v2 reservation: {diagnostics:?}"
+            ))
+        }
+    }
 }
 
 
