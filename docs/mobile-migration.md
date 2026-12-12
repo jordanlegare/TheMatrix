@@ -1,5 +1,7 @@
 # TheMatrix 2.0 migration tracker
 
+M5 launcher artwork: the maintainer-approved Android icon is bundled in the main app resources for both build variants, with a manifest/adaptive drawable regression test. See [Android launcher artwork](android-launcher-icon.md) for local resource compilation and device acceptance. Native verification remains open.
+
 ## M0 — baseline and architecture (design review pending)
 
 Baseline: [main at 95f6ccc](https://github.com/jordanlegare/TheMatrix/commit/95f6ccc13af1c29abc9d44fa565868a7ce8333d6), package 1.1.2. The latest merged release was [PR 147](https://github.com/jordanlegare/TheMatrix/pull/147). No implementation PR was open at initial inspection. This milestone centralizes the existing local data path used by Iced, Ratatui, terminal logging and the offline service. Choosing a different root would strand identities, sessions and provider snapshots. The resolver tests cover the OS root, the lowercase directory name and the temporary-directory fallback.
