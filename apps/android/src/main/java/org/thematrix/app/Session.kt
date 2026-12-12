@@ -38,6 +38,8 @@ internal fun startupGuidance(error: Exception, online: Boolean, choosingRoom: Bo
     }
 }
 
+data class ExportStatus(val id: String, val busy: Boolean, val message: String)
+
 sealed interface Status {
     data object Idle : Status
     data object Starting : Status
@@ -50,6 +52,7 @@ sealed interface Status {
 
 interface Worker {
     suspend fun start(relayOnly: Boolean): Status.Running
+    suspend fun connections(): ULong = 0uL
     suspend fun verifiedDownload(id: String): String? = null
     suspend fun inspect(request: Inspection): Inventory
     suspend fun connectMatrix(relayOnly: Boolean, login: MatrixAction.Connect): MatrixView = error("Matrix unavailable")
@@ -108,6 +111,7 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
     }
 
     fun matrixCommand(action: MatrixAction, onSuccess: () -> Unit = {}) {
+        if (action == MatrixAction.RefreshTimeline) return
         submit(action, onSuccess) { worker.matrixCommand(action) }
     }
 
@@ -162,13 +166,89 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
         }
     }
 
+    // Called only by the foreground room. Never let a late read replace a
+    // command result, a different session or a user's pending send.
+    suspend fun refreshChat() {
+        val owner = runningScope ?: return
+        val previous = matrix.value ?: return
+        if (current.value !is Status.Running || working.value) return
+        val next = try {
+            worker.matrixCommand(MatrixAction.RefreshTimeline)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            previous.copy(snapshotAvailable = false)
+        }
+        if (owner !== runningScope || current.value !is Status.Running ||
+            working.value || previous !== matrix.value || next.roomId != previous.roomId ||
+            previous.userId != next.userId) return
+        matrix.value = if (next.snapshotAvailable) previous.copy(timeline = next.timeline, snapshotAvailable = true)
+            else previous.copy(snapshotAvailable = false)
+    }
+
+    // Poll the current read-only page without a loading screen or replaying
+    // an action. A new selection, command or filter invalidates the reply.
+    suspend fun refreshTransfers() {
+        val owner = runningScope ?: return
+        val before = view.value
+        if (current.value !is Status.Running || read?.isCompleted == false) return
+        val request = when (before) {
+            is Inventory.Page -> Inspection.Page(before.offset)
+            is Inventory.Detail -> before.selection
+            is Inventory.Local -> before.page
+            else -> return
+        }
+        val next = try {
+            worker.inspect(request)
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { return }
+        if (owner !== runningScope || before !== view.value || current.value !is Status.Running) return
+        view.value = when {
+            next is Inventory.Local && before is Inventory.Local -> next.copy(notice = before.notice)
+            next is Inventory.Detail && before is Inventory.Detail -> next.copy(notice = before.notice)
+            next is Inventory.Page && before is Inventory.Page -> next
+            else -> return
+        }
+    }
+
+    suspend fun connections(): ULong? {
+        val owner = runningScope ?: return null
+        return try {
+            worker.connections().takeIf { owner === runningScope && current.value is Status.Running }
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { null }
+    }
+
     suspend fun verifiedDownload(item: LocalItem): String? {
         val owner = runningScope ?: return null
-        val local = inventory.value as? Inventory.Local ?: return null
-        if (current.value !is Status.Running || item !in local.visible ||
-            item.phase != org.thematrix.engine.LocalPhase.COMPLETE) return null
+        if (current.value !is Status.Running || !inventory.value.canExport(item)) return null
         val name = worker.verifiedDownload(item.id)
-        return name.takeIf { owner === runningScope && current.value is Status.Running }
+        return name.takeIf { owner === runningScope && current.value is Status.Running &&
+            inventory.value.canExport(item) }
+    }
+
+    private var exportJob: Job? = null
+    private val exportState = MutableStateFlow<ExportStatus?>(null)
+    val export = exportState.asStateFlow()
+
+    fun exportDownload(context: android.content.Context, item: LocalItem, destination: android.net.Uri?) {
+        val owner = runningScope ?: return
+        if (current.value !is Status.Running || exportState.value?.busy == true ||
+            !inventory.value.canExport(item)) return
+        val app = context.applicationContext
+        exportState.value = ExportStatus(item.id, true, "Verifying and saving…")
+        exportJob = owner.launch {
+            val message = try {
+                val name = checkNotNull(verifiedDownload(item))
+                writeVerifiedCopy(app, name, item.total, destination)
+                if (destination == null) "Saved to Downloads/TheMatrix." else "Verified copy saved."
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {
+                if (destination == null) "Could not verify or save. Refresh and check available space."
+                else "Could not verify or save. Discard any partial copy."
+            }
+            if (owner === runningScope) exportState.value = ExportStatus(item.id, false, message)
+        }
     }
 
     fun filterTransfers(filter: TransferFilter) {
@@ -273,6 +353,9 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
                         }
                     } finally {
                         runningScope = null
+                        exportState.value = null
+                        exportJob?.cancel()
+                        exportJob = null
                         read?.cancel()
                         read = null
                         matrixRead?.cancel()

@@ -114,6 +114,10 @@ private class NativeWorker(private val app: Application) : Worker {
         checkNotNull(engine).matrixCommand(action)
     }
 
+    override suspend fun connections() = withContext(Dispatchers.IO) {
+        checkNotNull(engine).network().use { it.snapshot().connections }
+    }
+
     override suspend fun verifiedDownload(id: String) = withContext(Dispatchers.IO) {
         checkNotNull(engine).verifiedDownload(id)
     }

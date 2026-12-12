@@ -293,6 +293,16 @@ impl OfflineLifecycle {
                 }
                 notice = "Encrypted room selected.".into();
             }
+            A::RefreshTimeline => {
+                anyhow::ensure!(matches!(self.state, LifecycleState::Running(_)), "no active room");
+                return Ok(crate::MobileMatrixView {
+                    user_id: matrix.user_id(),
+                    room_id: matrix.active_room_id(),
+                    timeline: mobile_matrix::messages(matrix.recent_messages().await?),
+                    snapshot_available: true,
+                    ..Default::default()
+                });
+            }
             A::Snapshot => {},
             A::Share { room_id, filename, size } => {
                 let LifecycleState::Running(engine) = &self.state else {

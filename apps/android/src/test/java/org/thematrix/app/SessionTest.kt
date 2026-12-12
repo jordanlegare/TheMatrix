@@ -155,11 +155,58 @@ class SessionTest {
         assertEquals(null, session.matrixView.value)
     }
 
+    @Test
+    fun exportRequiresVisibleCompleteReceiptAndMatchingDetail() {
+        val item = LocalItem("example", LocalPhase.COMPLETE, 45uL, 45uL, true)
+        val detail = Inventory.Detail(Inspection.Detail(item.id, 0u), item.total, 0, item, "abcd", emptyList(), 0)
+        assertEquals(true, detail.canExport(item))
+        assertEquals(false, detail.copy(selection = Inspection.Detail("other", 0u)).canExport(item))
+        val local = Inventory.Local(Inspection.Local(), listOf(item))
+        assertEquals(true, local.canExport(item))
+        assertEquals(false, local.copy(page = Inspection.Local(filter = TransferFilter.ACTIVE)).canExport(item))
+        val partial = item.copy(completed = 44uL)
+        assertEquals(false, detail.copy(local = partial).canExport(partial))
+        assertEquals(false, Inventory.Loading.canExport(item))
+    }
+
+    @Test
+    fun loginHintsExcludeSecretsAndRoomHintsAreAccountScoped() {
+        assertEquals(true, safeServer("https://matrix.example.org:8448"))
+        for (url in listOf("http://example.org", "https://user:secret@example.org",
+            "https://example.org/?token=secret", "https://example.org/#secret")) {
+            assertEquals(false, safeServer(url))
+        }
+        org.junit.Assert.assertNotEquals(roomHint("a", "room"), roomHint("b", "room"))
+    }
+
+    @Test
+    fun timelineRefreshDoesNotReplaceTheRoomOrSettings() = runTest {
+        val worker = ControlledWorker()
+        worker.closed.complete(Unit)
+        val session = Session(this, worker)
+        session.startOnline(false, MatrixAction.Connect("https://matrix.example.org", "alice", "test", false))
+        testScheduler.runCurrent()
+        session.selectRoom(MatrixAction.CreateRoom)
+        testScheduler.runCurrent()
+        val initial = checkNotNull(session.matrixView.value)
+        val message = org.thematrix.engine.MatrixMessage("event", "bob", "hello", false)
+        worker.timeline = initial.copy(timeline = listOf(message), autoDownload = true)
+        session.refreshChat()
+        assertEquals(initial.copy(timeline = listOf(message)), session.matrixView.value)
+        worker.timeline = initial.copy(roomId = "!other:example.org")
+        session.refreshChat()
+        assertEquals(listOf(message), session.matrixView.value?.timeline)
+        session.stop()
+        testScheduler.advanceUntilIdle()
+    }
+
     private class ControlledWorker : Worker {
+        var timeline: MatrixView? = null
         val selected = mutableListOf<MatrixAction>()
         val commands = mutableListOf<MatrixAction>()
         override suspend fun matrixCommand(action: MatrixAction): MatrixView {
             commands += action
+            if (action == MatrixAction.RefreshTimeline) return checkNotNull(timeline)
             return connected.copy(userId = "", notice = "Offline")
         }
 

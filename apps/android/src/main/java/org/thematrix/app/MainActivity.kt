@@ -9,7 +9,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -65,14 +64,14 @@ private fun Dashboard(session: Session) {
     val matrixBusy by session.matrixBusy.collectAsState()
     val matrixError by session.matrixError.collectAsState()
     val offlineNotice by session.offlineNotice.collectAsState()
-    var confirmOffline by remember { mutableStateOf(false) }
-    var roomTab by remember { mutableStateOf("Chat") }
-    LaunchedEffect(matrix?.roomId) { roomTab = "Chat" }
-    // Keep the endpoint and username across a failed startup. The password
-    // remains confined to the login form and is cleared when submitted.
-    val serverField = rememberSaveable { mutableStateOf("https://matrix.org") }
-    val usernameField = remember { mutableStateOf("") }
-    var relayOnly by rememberSaveable { mutableStateOf(false) }
+    val prefs = preferences()
+    val serverField = remember { mutableStateOf(prefs.getString("server", null) ?: "https://matrix.org") }
+    val usernameField = remember { mutableStateOf(prefs.getString("username", null).orEmpty()) }
+    var relayOnly by remember { mutableStateOf(prefs.getBoolean("relay", false)) }
+    fun setRelay(value: Boolean) {
+        relayOnly = value
+        prefs.edit().putBoolean("relay", value).apply()
+    }
     val running = status is Status.Running
     val context = LocalContext.current
     var link by remember { mutableStateOf<Link?>(null) }
@@ -91,104 +90,42 @@ private fun Dashboard(session: Session) {
             }
         }
     }
+    val active = status as? Status.Running
+    if (active != null) {
+        RoomScreen(session, active, matrix, matrixBusy, inventory, link, relayOnly, ::setRelay, matrixError, offlineNotice)
+        return
+    }
     val scroll = rememberScrollState()
-    LaunchedEffect(status) {
-        if (status == Status.Failed || status == Status.RoomPicker) scroll.scrollTo(0)
-    }
-    LaunchedEffect(inventory is Inventory.Detail, (inventory as? Inventory.Page)?.offset, (inventory as? Inventory.Local)?.page) {
-        scroll.scrollTo(0)
-    }
-    Column(
-        Modifier.safeDrawingPadding().imePadding().verticalScroll(scroll).padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
-    ) {
+    LaunchedEffect(status) { scroll.scrollTo(0) }
+    Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding().verticalScroll(scroll).padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("TheMatrix", Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineLarge)
-        Text(if (running && matrix?.roomId != null) "MATRIX · E2EE ROOM" else if (matrix != null) "MATRIX · CONNECTED" else if (running) "OFFLINE P2P" else "MATRIX / P2P",
-            color = matrixColors.primary, fontFamily = FontFamily.Monospace)
-        Card(colors = CardDefaults.cardColors(containerColor = matrixColors.surfaceVariant)) {
-            Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                val label = when (val state = status) {
-                    Status.Idle -> "Stopped"
-                    Status.Starting -> "Connecting or starting…"
-                    Status.RoomPicker -> "Matrix connected"
-                    is Status.Running -> "Peer · ${state.peerSuffix}"
-                    Status.Stopping -> "Stopping…"
-                    Status.Failed -> "Connection stopped"
-                    Status.ShutdownFailed -> "Shutdown unconfirmed. Restart the app process."
-                }
-                Text(label, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                    style = MaterialTheme.typography.titleLarge)
-                if (status == Status.Failed) {
-                    Text(matrixError ?: "The network worker stopped. Check connectivity and retry.",
-                        color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                }
-                if (status == Status.Idle || status == Status.Failed) {
-                    Text("Sign in to your Matrix homeserver, then create or join an encrypted room. Offline P2P is optional for previously trusted peers.")
-                    Text("Starting protects this device’s peer keys with Android Keystore. Older builds cannot open the upgraded profile.")
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Relay only", Modifier.weight(1f))
-                        Switch(relayOnly, { relayOnly = it }, Modifier.semantics { contentDescription = "Relay only" })
-                    }
-                    Text(if (relayOnly) "Room peers require a relay route. Relay servers still connect directly."
-                        else "Try direct routes first, then available relays.")
-                    MatrixLogin(session, relayOnly, serverField, usernameField)
-                    HorizontalDivider()
-                    Text("Cached room only; no Matrix synchronization or new membership authorization.")
-                    OutlinedButton({ session.start(relayOnly) }, Modifier.fillMaxWidth()) { Text("Start offline P2P") }
-                }
-                (status as? Status.Running)?.let { state ->
-                    Text(if (relayOnly) "Relay only" else "Direct first")
-                    Text(if (state.servingRelay) "Relay server enabled" else "Relay server disabled")
-                    link?.let {
-                        Text(if (it.metered && it.label != "Offline") "${it.label} · Metered" else it.label)
-                    }
-                }
-                if (status != Status.Failed) matrixError?.let { Text(it, color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
-                if (running || status == Status.Starting || status == Status.RoomPicker) {
-                    OutlinedButton(session::stop, Modifier.fillMaxWidth()) {
-                        Text(if (matrix != null) "Disconnect (keep room membership)" else "Stop networking")
-                    }
-                }
-            }
+        val label = when (status) {
+            Status.Idle -> "Stopped"
+            Status.Failed -> "Connection stopped"
+            Status.RoomPicker -> "Choose an encrypted room"
+            Status.ShutdownFailed -> "Shutdown unconfirmed. Restart the app process."
+            Status.Stopping -> "Stopping…"
+            else -> "Connecting…"
         }
-        val online = matrix
-        if (status == Status.RoomPicker && online != null) {
-            MatrixRoomPicker(session, online, matrixBusy)
+        Text(label, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color = matrixColors.primary)
+        matrixError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        if (status == Status.Idle || status == Status.Failed) {
+            Text("Sign in for encrypted chat and P2P file sharing.")
+            MatrixLogin(session, relayOnly, serverField, usernameField)
+            HorizontalDivider()
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Relay only", Modifier.weight(1f))
+                Switch(relayOnly, ::setRelay, Modifier.semantics { contentDescription = "Relay only" })
+            }
+            Text(if (relayOnly) "Peer traffic uses relay routes." else "Try direct routes first, then available relays.")
+            OutlinedButton({ session.start(relayOnly) }, Modifier.fillMaxWidth()) { Text("Start offline P2P") }
+            Text("Offline uses cached room access. Starting protects device keys with Android Keystore. Older builds cannot open upgraded profiles.",
+                style = MaterialTheme.typography.bodySmall)
         }
-        if (running && online != null) {
-            Text("Room · ${online.roomId.orEmpty()}", fontFamily = FontFamily.Monospace)
-            Text("Signed in as ${online.userId}")
-            TextButton({ confirmOffline = true }, enabled = !matrixBusy) { Text("Keep P2P and disconnect Matrix") }
-            if (confirmOffline) AlertDialog(
-                onDismissRequest = { confirmOffline = false },
-                title = { Text("Switch to cached room access?") },
-                text = { Text("Transfers and seeds stay active. Membership changes and new messages will not sync until you reconnect.") },
-                confirmButton = { Button({
-                    confirmOffline = false
-                    session.matrixCommand(MatrixAction.GoOffline)
-                }, enabled = !matrixBusy) { Text("Keep P2P") } },
-                dismissButton = { TextButton({ confirmOffline = false }) { Text("Cancel") } }
-            )
-            if (online.notice.isNotEmpty()) Text(online.notice, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("Chat", "Members", "Swarm").forEach { tab ->
-                    FilterChip(selected = roomTab == tab, onClick = { roomTab = tab }, label = { Text(tab) })
-                }
-            }
-            when (roomTab) {
-                "Chat" -> MatrixChat(session, online, matrixBusy)
-                "Members" -> MatrixMembers(session, online, matrixBusy)
-                "Swarm" -> {
-                    RoutingPanel(session, matrixBusy, relayOnly) { relayOnly = it }
-                    InventoryPanel(session, inventory, link?.metered != false)
-                }
-            }
-        } else if (running) {
-            if (offlineNotice.isNotEmpty()) Text(offlineNotice)
-            RoutingPanel(session, matrixBusy, relayOnly) { relayOnly = it }
-            InventoryPanel(session, inventory, link?.metered != false)
+        if (status == Status.RoomPicker) matrix?.let { MatrixRoomPicker(session, it, matrixBusy) }
+        if (status == Status.Starting || status == Status.RoomPicker) {
+            OutlinedButton(session::stop) { Text("Disconnect") }
         }
     }
 }
@@ -198,6 +135,7 @@ private fun MatrixLogin(
     session: Session, relayOnly: Boolean,
     serverField: MutableState<String>, usernameField: MutableState<String>
 ) {
+    val prefs = preferences()
     var homeserver by serverField
     var username by usernameField
     // Never save the password in Bundle, preferences, or diagnostics.
@@ -216,6 +154,11 @@ private fun MatrixLogin(
         if (!homeserver.trim().startsWith("https://") || (!restore && !canConnect)) return
         val login = if (restore) MatrixAction.Connect(homeserver.trim(), "", "", true)
             else MatrixAction.Connect(homeserver.trim(), username.trim(), password, false)
+        if (safeServer(homeserver.trim())) {
+            val edit = prefs.edit().putString("server", homeserver.trim())
+            if (!restore) edit.putString("username", username.trim())
+            edit.apply()
+        }
         password = ""
         session.startOnline(relayOnly, login)
     }
@@ -280,60 +223,35 @@ private fun MatrixRoomPicker(session: Session, view: MatrixView, busy: Boolean) 
     if (view.rooms.isEmpty()) Text("No known rooms yet. Refresh after Matrix synchronization.")
     var page by remember(view.rooms) { mutableIntStateOf(0) }
     PageNavigation(page, view.rooms.size) { page = it }
-    view.rooms.drop(page * 40).take(40).forEach { room ->
+    val prefs = preferences()
+    val recent = remember(view.userId, view.rooms) {
+        val hint = prefs.getString("room", null)
+        if (hint == null) null else view.rooms.firstOrNull { !it.invited && roomHint(view.userId, it.roomId) == hint }
+    }
+    view.rooms.sortedByDescending { it == recent }.drop(page * 40).take(40).forEach { room ->
         OutlinedButton({ session.selectRoom(MatrixAction.JoinRoom(room.roomId)) },
             enabled = !busy, modifier = Modifier.fillMaxWidth()) {
-            Text("${if (room.invited) "Accept invitation" else "Open room"} · ${room.roomId}")
+            Text("${if (room.invited) "Accept invitation" else if (room == recent) "Last room" else "Open room"} · ${room.roomId}")
         }
     }
     if (view.roomsTotal > view.rooms.size.toULong()) Text("Showing first ${view.rooms.size} of ${view.roomsTotal} rooms. Enter a room ID to open another.")
 }
 
-@Composable
-private fun MatrixChat(session: Session, view: MatrixView, busy: Boolean) {
-    var draft by remember(view.roomId) { mutableStateOf("") }
-    ShareDocument(session, view, busy)
-    Text("Encrypted conversation", style = MaterialTheme.typography.titleLarge)
-    OutlinedButton({ session.matrixCommand(MatrixAction.Snapshot) }, enabled = !busy) { Text("Refresh messages") }
-    if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-    if (!view.snapshotAvailable) Text("Current history not confirmed. Refresh before retrying.")
-    if (view.timeline.isEmpty() && view.snapshotAvailable) Text("No recent decrypted messages.")
-    view.timeline.forEach { entry ->
-        Card(colors = CardDefaults.cardColors(containerColor = matrixColors.surfaceVariant)) {
-            Column(Modifier.fillMaxWidth().padding(12.dp)) {
-                Text(entry.sender, color = matrixColors.secondary, style = MaterialTheme.typography.labelMedium)
-                Text(if (entry.file) "File shared: ${entry.body}" else entry.body)
-            }
-        }
-    }
-    val canSend = !busy && draft.isNotBlank() && draft.toByteArray(Charsets.UTF_8).size <= 16 * 1024
-    fun send() {
-        if (!canSend) return
-        val submitted = draft
-        session.matrixCommand(MatrixAction.Send(submitted)) { if (draft == submitted) draft = "" }
-    }
-    MatrixInput("Encrypted message", draft, { draft = it },
-        action = ImeAction.Send, lines = 5, submit = ::send)
-    Button(onClick = ::send, enabled = canSend) {
-        Text("Send encrypted message")
-    }
-}
-
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun MatrixMembers(session: Session, view: MatrixView, busy: Boolean) {
+internal fun MatrixMembers(session: Session, view: MatrixView, busy: Boolean) {
     var userId by remember(view.roomId) { mutableStateOf("") }
     var search by remember(view.roomId) { mutableStateOf("") }
-    var sort by remember(view.roomId) { mutableStateOf("Name") }
+    val prefs = preferences()
+    var sort by remember { mutableStateOf(prefs.getString("sort", null) ?: "Name") }
     var invite by remember(view.roomId) { mutableStateOf<String?>(null) }
-    RosterDocuments(session, view, busy)
     Text("Room members · ${view.membersTotal}", style = MaterialTheme.typography.titleLarge)
     OutlinedButton({ session.matrixCommand(MatrixAction.Snapshot) }, enabled = !busy) { Text("Refresh members") }
     if (!view.snapshotAvailable) Text("Membership snapshot not confirmed.")
     MatrixInput("Search members", search, { search = it }, action = ImeAction.Search)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         listOf("Name", "Presence", "Trust", "Status").forEach { choice ->
-            FilterChip(selected = sort == choice, onClick = { sort = choice }, label = { Text(choice) })
+            FilterChip(selected = sort == choice, onClick = { sort = choice; prefs.edit().putString("sort", choice).apply() }, label = { Text(choice) })
         }
     }
     val filtered = view.members.filter { it.userId.contains(search, true) || it.displayName.contains(search, true) }
@@ -363,18 +281,12 @@ private fun MatrixMembers(session: Session, view: MatrixView, busy: Boolean) {
             dismissButton = { TextButton({ invite = null }) { Text("Cancel") } })
     }
     Text("Pending invitations do not authorize P2P connections. Room membership and signed peer announcements are checked by Rust.")
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("Auto-download", Modifier.weight(1f))
-        Switch(view.autoDownload, { session.matrixCommand(MatrixAction.AutoDownload(it)) }, enabled = !busy,
-            modifier = Modifier.semantics { contentDescription = "Auto-download" })
-    }
-    Text("Enable only if this room's transfers are appropriate for your network and storage.")
     if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
 }
 
 @Composable
-private fun InventoryPanel(session: Session, state: Inventory, metered: Boolean) {
-    Text("Swarm and transfers", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+internal fun InventoryPanel(session: Session, state: Inventory, metered: Boolean) {
+    val prefs = preferences()
     when (state) {
         Inventory.Loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
         Inventory.Unavailable, is Inventory.Changed -> {
@@ -397,7 +309,7 @@ private fun InventoryPanel(session: Session, state: Inventory, metered: Boolean)
             }
         }
         is Inventory.Page -> {
-            Button({ session.inspect(Inspection.Local()) }, Modifier.fillMaxWidth()) { Text("Local transfers") }
+            Button({ session.inspect(Inspection.Local(filter = prefs.transferFilter())) }, Modifier.fillMaxWidth()) { Text("Local transfers") }
             TextButton({ session.inspect(Inspection.Blocks()) }) { Text("Blocked peers") }
             Text("Connections: ${state.connections} · Inventory entries: ${state.entries}", color = matrixColors.secondary)
             DiagnosticExport(session, state)
@@ -434,7 +346,8 @@ private fun InventoryPanel(session: Session, state: Inventory, metered: Boolean)
 private fun LocalTransfers(state: Inventory.Local, session: Session) {
     val back = { session.inspect(Inspection.Page()) }
     BackHandler(onBack = back)
-    var pending by remember(state) { mutableStateOf<Inspection.Control?>(null) }
+    val prefs = preferences()
+    var pending by remember(state.page) { mutableStateOf<Inspection.Control?>(null) }
     TextButton(onClick = back) { Text("Back to inventory") }
     Text("Local transfers", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge)
     Text("Recent download updates and files shared from this device. Retry from a current peer offer.")
@@ -449,7 +362,7 @@ private fun LocalTransfers(state: Inventory.Local, session: Session) {
             val count = state.items.count(filter::matches)
             FilterChip(
                 selected = filter == state.page.filter,
-                onClick = { session.filterTransfers(filter) },
+                onClick = { session.filterTransfers(filter); prefs.edit().putString("filter", filter.name).apply() },
                 label = { Text("${filter.title} ($count)") }
             )
         }
@@ -458,28 +371,30 @@ private fun LocalTransfers(state: Inventory.Local, session: Session) {
     if (state.items.isEmpty()) Text("No local transfers on this page.")
     else if (visible.isEmpty()) Text("No matches on this page. Change the filter or page.")
     visible.forEachIndexed { index, item ->
-        Card(colors = CardDefaults.cardColors(containerColor = matrixColors.surfaceVariant)) {
-            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Transfer ${index + 1} · ${suffix(item.id)}", fontFamily = FontFamily.Monospace)
-                Text(item.label())
-                item.fraction?.let { value ->
-                    LinearProgressIndicator(progress = { value }, modifier = Modifier.fillMaxWidth())
-                }
-                if (item.phase == org.thematrix.engine.LocalPhase.COMPLETE) SaveDownload(session, item)
-                if (item.canDownload) {
-                    OutlinedButton({
-                        session.inspect(Inspection.Detail(item.id, 0u, state.page))
-                    }) { Text(if (item.failed) "Check retry options" else "View current offer") }
-                }
-                if (item.active) {
-                    OutlinedButton({ pending = Inspection.Control(state.page, item, LocalOperation.CANCEL) }) {
-                        Text("Cancel download")
+        key(item.id) {
+            Card(colors = CardDefaults.cardColors(containerColor = matrixColors.surfaceVariant)) {
+                Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Transfer ${index + 1} · ${suffix(item.id)}", fontFamily = FontFamily.Monospace)
+                    Text(item.label())
+                    item.fraction?.let { value ->
+                        LinearProgressIndicator(progress = { value }, modifier = Modifier.fillMaxWidth())
                     }
-                }
-                if (item.seeding) {
-                    Text("Seeding locally", color = matrixColors.primary)
-                    OutlinedButton({ pending = Inspection.Control(state.page, item, LocalOperation.STOP_SEEDING) }) {
-                        Text("Stop seeding")
+                    if (item.phase == org.thematrix.engine.LocalPhase.COMPLETE) SaveDownload(session, item)
+                    if (item.canDownload) {
+                        OutlinedButton({
+                            session.inspect(Inspection.Detail(item.id, 0u, state.page))
+                        }) { Text(if (item.failed) "Check retry options" else "View current offer") }
+                    }
+                    if (item.active) {
+                        OutlinedButton({ pending = Inspection.Control(state.page, item, LocalOperation.CANCEL) }) {
+                            Text("Cancel download")
+                        }
+                    }
+                    if (item.seeding) {
+                        Text("Seeding locally", color = matrixColors.primary)
+                        OutlinedButton({ pending = Inspection.Control(state.page, item, LocalOperation.STOP_SEEDING) }) {
+                            Text("Stop seeding")
+                        }
                     }
                 }
             }
@@ -507,7 +422,7 @@ private fun LocalTransfers(state: Inventory.Local, session: Session) {
 private fun TransferPanel(state: Inventory.Detail, session: Session, metered: Boolean) {
     val back = { session.inspect(state.selection.back()) }
     BackHandler(onBack = back)
-    var pending by remember(state) { mutableStateOf<Inspection.Action?>(null) }
+    var pending by remember(state.selection, state.digest) { mutableStateOf<Inspection.Action?>(null) }
     fun action(operation: Operation, provider: String? = null) =
         Inspection.Action(state.selection, state.digest, operation, provider)
 
@@ -521,6 +436,7 @@ private fun TransferPanel(state: Inventory.Detail, session: Session, metered: Bo
     }
     Text(state.local.label(), color = matrixColors.primary)
     state.notice?.let { Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
+    if (state.canExport(state.local)) SaveDownload(session, state.local)
     Button({ session.inspect(state.selection) }) { Text("Update status") }
     if (state.local.active) {
         OutlinedButton({ pending = action(Operation.CANCEL) }) { Text("Cancel download") }

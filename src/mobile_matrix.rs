@@ -137,6 +137,7 @@ pub enum MobileMatrixAction {
     Bootstrap { address: String },
     RelayOnly { enabled: bool },
     GoOffline,
+    RefreshTimeline,
 }
 
 impl MobileMatrixAction {
@@ -179,6 +180,17 @@ pub struct MobileMatrixView {
 
 fn bounded_text(text: &str) -> String { text.chars().take(4096).collect() }
 
+pub(crate) fn messages(timeline: Vec<crate::matrix::RoomTimelineEntry>) -> Vec<MobileMatrixMessage> {
+    timeline.into_iter().map(|m| {
+        let (body, file) = match m.content {
+            RoomTimelineContent::Chat { body } => (bounded_text(&body), false),
+            RoomTimelineContent::FileShared { filename, total_bytes } =>
+                (format!("{} ({} bytes)", bounded_text(&filename), total_bytes), true),
+        };
+        MobileMatrixMessage { event_id: m.event_id, sender: m.sender, body, file }
+    }).collect()
+}
+
 pub(crate) async fn view(controller: &MatrixController, mut notice: String, load_room: bool) -> MobileMatrixView {
     let mut rooms = controller.known_rooms();
     rooms.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -203,14 +215,7 @@ pub(crate) async fn view(controller: &MatrixController, mut notice: String, load
                         MemberPresence::Offline => "Offline", MemberPresence::Unknown => "Unknown",
                     }.into(),
                 }).collect();
-                view.timeline = snapshot.timeline.into_iter().map(|m| {
-                    let (body, file) = match m.content {
-                        RoomTimelineContent::Chat { body } => (bounded_text(&body), false),
-                        RoomTimelineContent::FileShared { filename, total_bytes } =>
-                            (format!("{} ({} bytes)", bounded_text(&filename), total_bytes), true),
-                    };
-                    MobileMatrixMessage { event_id: m.event_id, sender: m.sender, body, file }
-                }).collect();
+                view.timeline = messages(snapshot.timeline);
                 view.snapshot_available = true;
             }
             Err(_) => {
