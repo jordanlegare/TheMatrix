@@ -36,6 +36,32 @@ Import the resulting AAR in a local Android project; local file dependencies do 
 
 ## iOS — Apple-silicon Mac only
 
+### Guided iOS setup
+
+On the Mac, run from the repository root as your normal user. The installer targets the same Xcode 16.4 and native arm64 host as the validator. Check [Apple’s supported macOS versions](https://developer.apple.com/support/xcode/) before changing your system. Intel Macs, Rosetta terminals and Linux hosts cannot run the iOS validation.
+
+```bash
+bash scripts/prerequisite-install-ios.sh --check
+bash scripts/prerequisite-install-ios.sh
+```
+
+The audit exits 0 when its checks pass, 1 for incomplete setup or 2 for unsupported hosts and invalid arguments. The interactive run offers install/configure, manual setup, skip and quit. Return to Terminal after a manual installation and press Enter to check again. Rerun after quitting to resume discovery.
+
+The installer can open Apple's download page and the selected Xcode for first launch. Handle Apple login, licence review and Xcode installation directly with Apple. Keep existing Xcode versions alongside 16.4. Set `DEVELOPER_DIR` before running for a nonstandard installation. The helper uses process-local selection and never runs `sudo xcode-select --switch`.
+
+When needed, the installer offers Homebrew packages, a checksum-verified Rustup installer or native stable toolchain, both iOS Rust targets and an iOS 18 runtime. It prefers a valid `IOS_SIMULATOR_UDID`, then a booted iPhone, then an available iPhone. It can create and boot a simulator with approval. Use a disposable simulator. You can save the settings to a separate file and optionally load it in future Bash or zsh sessions. Automatic loading affects other Xcode projects in those shells.
+
+If you saved the environment, run the following in the current terminal. Otherwise use the exports printed by the installer first.
+
+```bash
+source "${XDG_CONFIG_HOME:-$HOME/.config}/thematrix/ios-env.sh"
+bash scripts/mobile/validate-local.sh ios
+```
+
+A successful validation produces `target/mobile/validated-ios.*/TheMatrixEngine-iOS.tar.gz` and checksums. This is a Swift SDK with an XCFramework. The installer does not handle signing certificates, provisioning profiles or IPA production. Run `python3 scripts/mobile/test_ios_prerequisites.py` for simulated installer regressions. These do not replace local Xcode validation.
+
+### Manual iOS setup
+
 Apple's Xcode and iOS Simulator are required; an ordinary Linux or Windows computer cannot complete this gate. Use a developer-owned Apple-silicon Mac. Install Rust and Xcode 16.4 with the iOS 18 simulator runtime, finish Xcode first-launch setup and accept its license. Use the installed Xcode path (adjust if different). See [Xcode downloads](https://developer.apple.com/download/all/).
 
 ```bash
