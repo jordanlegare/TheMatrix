@@ -51,12 +51,12 @@ class Setup(unittest.TestCase):
         path.write_text("#!/bin/bash\n" + body + "\n")
         path.chmod(0o755)
 
-    def setup_run(self, answers=None, code=0):
+    def setup_run(self, answers=None, code=0, audit_flag="--check"):
         master, slave = pty.openpty()
         try:
             args = ["bash", str(self.script)]
             if answers is None:
-                args.append("--check")
+                args.append(audit_flag)
             else:
                 os.write(master, answers.encode())
             result = subprocess.run(args, env=self.env, cwd=self.home, stdin=slave,
@@ -73,6 +73,14 @@ class Setup(unittest.TestCase):
         (self.sdk / "build-tools/35.0.0/apksigner").unlink()
         self.assertIn("build-tools;35.0.0", self.setup_run(code=1))
         self.assertFalse((self.home / ".config").exists())
+
+    def test_build_audit_does_not_require_emulator(self):
+        (self.sdk / "emulator/emulator").unlink()
+        (self.sdk / "system-images/android-35/google_apis/x86_64/system.img").unlink()
+        self.assertIn("Emulator setup was not checked", self.setup_run(audit_flag="--check-build"))
+        self.assertIn("Outstanding prerequisites", self.setup_run(code=1))
+        (self.sdk / "build-tools/35.0.0/apksigner").unlink()
+        self.assertIn("build-tools;35.0.0", self.setup_run(code=1, audit_flag="--check-build"))
 
     def test_skip_and_quit(self):
         self.tool(self.tools / "rustc", "echo rustc 1.95.0")
