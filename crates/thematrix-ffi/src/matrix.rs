@@ -17,6 +17,7 @@ pub enum MatrixAction {
     Bootstrap { address: String },
     RelayOnly { enabled: bool },
     GoOffline,
+    RefreshTimeline,
 }
 
 impl From<MatrixAction> for MobileMatrixAction {
@@ -32,6 +33,7 @@ impl From<MatrixAction> for MobileMatrixAction {
             MatrixAction::Bootstrap { address } => Self::Bootstrap { address },
             MatrixAction::RelayOnly { enabled } => Self::RelayOnly { enabled },
             MatrixAction::GoOffline => Self::GoOffline,
+            MatrixAction::RefreshTimeline => Self::RefreshTimeline,
             MatrixAction::Snapshot => Self::Snapshot,
             MatrixAction::Send { body } => Self::Send(body),
             MatrixAction::Authorize { user_id } => Self::Authorize(user_id),

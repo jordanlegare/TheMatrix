@@ -154,7 +154,7 @@ struct RoomPeerTracker {
 #[derive(Clone)]
 struct DhtAnnouncementTargets {
     peers: mpsc::Sender<discovery::RoomPeerUpdate>,
-    offers: mpsc::Sender<transfer::FileOffer>,
+    offers: mpsc::Sender<RoomFileOffer>,
     fallback_requests: mpsc::Sender<(String, String, String)>,
     fallback_completions: mpsc::Sender<(String, String, String)>,
 }
@@ -821,9 +821,16 @@ impl MatrixController {
     }
 
     pub async fn room_snapshot(&self) -> Result<RoomSnapshot> {
+        let (members, offers) = self.replay_dht_announcements().await?;
+        let timeline = self.recent_messages().await?;
+        Ok(RoomSnapshot { members, timeline, offers })
+    }
+
+    // A foreground chat refresh must not replay membership, file offers or
+    // fallback requests. Full reconciliation remains an explicit snapshot.
+    pub(crate) async fn recent_messages(&self) -> Result<Vec<RoomTimelineEntry>> {
         let room_id = self.current_room_id()?;
         let room = self.client.get_room(&room_id).context("selected room is not available")?;
-        let (members, offers) = self.replay_dht_announcements().await?;
 
         // Matrix returns a backwards-paginated chunk newest-first. Reverse it for
         // normal top-to-bottom conversation order in the desktop window.
@@ -851,7 +858,7 @@ impl MatrixController {
             }
         }
 
-        Ok(RoomSnapshot { members, timeline, offers })
+        Ok(timeline)
     }
 
     /// Return every active Matrix room account (joined and pending-invite) in the
@@ -983,6 +990,7 @@ impl MatrixController {
         let room_id = self.current_room_id()?;
         self.ensure_all_members_authorized(&room_id).await?;
         if let Some(dht) = dht.filter(|handle| handle.is_connected_to_network()) {
+            self.ensure_dht_room_snapshot(dht).await?;
             let recipients = self.pqc_recipients_for_room(&room_id, dht.local_peer_id())?;
             transfer::send_file_p2p(
                 &self.client,
@@ -1345,7 +1353,7 @@ impl MatrixController {
     pub fn subscribe_dht_announcements(
         &self,
         peers: mpsc::Sender<discovery::RoomPeerUpdate>,
-        offers: mpsc::Sender<transfer::FileOffer>,
+        offers: mpsc::Sender<RoomFileOffer>,
         fallback_requests: mpsc::Sender<(String, String, String)>,
         fallback_completions: mpsc::Sender<(String, String, String)>,
     ) {
@@ -1508,13 +1516,13 @@ impl MatrixController {
                         {
                             offer.origin_room_id = Some(room.room_id().to_string());
                             let _ = room_updates.send(RoomUpdate::PeerOffer {
-                                sender: user_id,
+                                sender: user_id.clone(),
                                 offer: offer.clone(),
                             });
                             if packet_receiver.auto_download_enabled()
                                 && dht_subscription_generation.load(Ordering::Acquire) == generation
                             {
-                                let _ = targets.offers.send(offer).await;
+                                let _ = targets.offers.send(RoomFileOffer { sender: user_id, offer }).await;
                             }
                         }
                     }
@@ -1826,7 +1834,7 @@ impl MatrixController {
             }
             if self.packet_receiver.auto_download_enabled() {
                 for item in replayed_offers.iter().rev() {
-                    if targets.offers.send(item.offer.clone()).await.is_err() {
+                    if targets.offers.send(item.clone()).await.is_err() {
                         break;
                     }
                 }

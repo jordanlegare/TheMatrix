@@ -2,6 +2,10 @@ package org.thematrix.app
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -107,11 +111,14 @@ internal fun ShareDocument(session: Session, view: MatrixView, busy: Boolean) {
             catch (_: Exception) { error = "Cannot read this document. Choose another file." }
         }
     }
-    OutlinedButton({
+    IconButton({
         error = null
         session.pick({ error = "No document picker available." }) { picker.launch(arrayOf("*/*")) }
-    }, Modifier.fillMaxWidth(), enabled = !busy) { Text("Share a file") }
-    error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+    }, enabled = !busy) { Icon(Icons.Default.Add, "Share a file via P2P") }
+    error?.let { message ->
+        AlertDialog(onDismissRequest = { error = null }, title = { Text("File unavailable") },
+            text = { Text(message) }, confirmButton = { TextButton({ error = null }) { Text("OK") } })
+    }
     selected?.let { file ->
         AlertDialog(onDismissRequest = { selected = null },
             title = { Text("Share encrypted file?") },
@@ -206,7 +213,8 @@ internal fun PageNavigation(page: Int, count: Int, change: (Int) -> Unit) {
 
 @Composable
 internal fun RoutingPanel(session: Session, busy: Boolean, relayOnly: Boolean, applied: (Boolean) -> Unit) {
-    var address by remember { mutableStateOf("") }
+    val prefs = preferences()
+    var address by remember { mutableStateOf(prefs.getString("bootstrap", null).orEmpty()) }
     OutlinedButton({
         val next = !relayOnly
         session.matrixCommand(MatrixAction.RelayOnly(next)) { applied(next) }
@@ -215,49 +223,88 @@ internal fun RoutingPanel(session: Session, busy: Boolean, relayOnly: Boolean, a
     fun addPeer() {
         if (!canAdd) return
         val submitted = address
-        session.matrixCommand(MatrixAction.Bootstrap(submitted.trim())) { if (address == submitted) address = "" }
+        session.matrixCommand(MatrixAction.Bootstrap(submitted.trim())) {
+            prefs.edit().putString("bootstrap", submitted.trim()).apply()
+        }
     }
     MatrixInput("Bootstrap address ending in /p2p/peer-ID", address, { address = it.take(2048) },
         type = KeyboardType.Uri, action = ImeAction.Go, submit = ::addPeer)
     OutlinedButton(::addPeer, enabled = canAdd) { Text("Add bootstrap peer") }
+    TextButton({
+        address = ""
+        prefs.edit().remove("bootstrap").apply()
+    }, enabled = !busy) { Text("Forget saved address") }
 }
+
+internal suspend fun writeVerifiedCopy(context: Context, name: String, size: ULong, destination: Uri?) =
+    withContext(Dispatchers.IO) {
+        val downloads = File(context.noBackupFilesDir, "downloads")
+        val source = File(downloads, name)
+        check(source.name == name && !java.nio.file.Files.isSymbolicLink(source.toPath()))
+        check(source.canonicalFile.parentFile == downloads.canonicalFile && source.isFile)
+        check(source.length().toULong() == size)
+        val resolver = context.contentResolver
+        suspend fun copyTo(uri: Uri) {
+            source.inputStream().use { input ->
+                checkNotNull(resolver.openOutputStream(uri, "wt")).use { output ->
+                    check(copyDocument(input, output, size.toLong()).toULong() == size)
+                }
+            }
+            currentCoroutineContext().ensureActive()
+        }
+        if (destination != null) {
+            require(destination.scheme == "content")
+            copyTo(destination)
+            return@withContext destination
+        }
+        check(Build.VERSION.SDK_INT >= 29)
+        val values = android.content.ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, documentName(name))
+            put(MediaStore.MediaColumns.MIME_TYPE,
+                android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(source.extension.lowercase())
+                    ?: "application/octet-stream")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS + "/TheMatrix/")
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = checkNotNull(resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values))
+        var published = false
+        try {
+            copyTo(uri)
+            values.clear()
+            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+            check(resolver.update(uri, values, null, null) == 1)
+            published = true
+            uri
+        } finally {
+            // Never delete a user-selected document or another download.
+            if (!published) resolver.delete(uri, null, null)
+        }
+    }
 
 @Composable
 internal fun SaveDownload(session: Session, item: LocalItem) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var status by remember(item.id) { mutableStateOf("") }
-    var busy by remember(item.id) { mutableStateOf(false) }
+    val prefs = preferences()
+    val ask = Build.VERSION.SDK_INT < 29 || prefs.getBoolean("ask", false)
+    val export by session.export.collectAsState()
+    val busy = export?.busy == true
+    var error by remember(item.id) { mutableStateOf("") }
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         session.finishPicker()
-        if (uri != null && uri.scheme == "content") scope.launch {
-            busy = true
-            status = "Verifying download…"
-            try {
-                val name = checkNotNull(session.verifiedDownload(item))
-                withContext(Dispatchers.IO) {
-                    val downloads = File(context.noBackupFilesDir, "downloads")
-                    val source = File(downloads, name)
-                    check(source.canonicalFile.parentFile == downloads.canonicalFile && source.isFile)
-                    check(source.length().toULong() == item.total)
-                    source.inputStream().use { input ->
-                        checkNotNull(context.contentResolver.openOutputStream(uri, "wt")).use { output ->
-                            check(copyDocument(input, output, item.total.toLong()).toULong() == item.total)
-                        }
-                    }
-                }
-                status = "Copy saved."
-            } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { status = "Could not verify or save. Discard any partial copy." }
-            finally { busy = false }
-        }
+        if (uri?.scheme == "content") session.exportDownload(context, item, uri)
     }
-    OutlinedButton({
-        session.pick({ status = "No document picker available." }) {
+    fun choose() {
+        error = ""
+        session.pick({ error = "No document picker available." }) {
             save.launch("download-${item.id.takeLast(8).filter { it.isLetterOrDigit() }}.bin")
         }
-    }, enabled = !busy) { Text("Save verified copy as…") }
-    if (status.isNotBlank()) Text(status)
+    }
+    Button({
+        if (ask) choose() else session.exportDownload(context, item, null)
+    }, enabled = !busy) { Text(if (ask) "Save verified copy as…" else "Save to Downloads") }
+    if (!ask) TextButton(::choose, enabled = !busy) { Text("Save as…") }
+    if (error.isNotEmpty()) Text(error)
+    export?.takeIf { it.id == item.id }?.let { Text(it.message) }
 }
 
 @Composable

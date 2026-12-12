@@ -146,3 +146,12 @@ sealed interface Inventory {
         }
     }
 }
+
+internal fun Inventory.canExport(item: LocalItem): Boolean {
+    if (item.phase != LocalPhase.COMPLETE || item.completed != item.total) return false
+    return when (this) {
+        is Inventory.Local -> item in visible
+        is Inventory.Detail -> selection.id == item.id && local == item
+        else -> false
+    }
+}

@@ -17,7 +17,10 @@ class NetworkTest {
         fun start(): Status.Running {
             ui.onNodeWithText("Start offline P2P").performScrollTo().performClick()
             ui.waitUntil(90_000) { app.session.status.value is Status.Running }
+            ui.onNodeWithText("Settings").performClick()
+            ui.onNodeWithText("Network").performScrollTo().performClick()
             ui.onNodeWithText("Relay server disabled").assertExists()
+            ui.onNodeWithText("Files").performClick()
             ui.waitUntil(10_000) { app.session.inventory.value is Inventory.Page }
             ui.onNodeWithText("Connections:", substring = true).assertExists()
             ui.onNodeWithText("Reload inventory").performScrollTo().performClick()
@@ -27,7 +30,10 @@ class NetworkTest {
         ui.onNodeWithText("Stopped").assertExists()
         ui.onNodeWithContentDescription("Relay only").assertIsOff().performScrollTo().performClick()
         val first = start()
+        ui.onNodeWithText("Settings").performClick()
+        ui.onNodeWithText("Network").performScrollTo().performClick()
         ui.onNodeWithText("Relay only").assertExists()
+        ui.onNodeWithText("Files").performClick()
         ui.onNodeWithText("Local transfers").performScrollTo().performClick()
         ui.waitUntil(10_000) { app.session.inventory.value is Inventory.Local }
         ui.onNodeWithText("Needs attention (", substring = true).performScrollTo().performClick()
@@ -44,11 +50,15 @@ class NetworkTest {
         scenario.moveToState(Lifecycle.State.CREATED)
         ui.waitUntil(90_000) { app.session.status.value == Status.Idle }
         scenario.moveToState(Lifecycle.State.RESUMED)
-        ui.onNodeWithText("Swarm and transfers").assertDoesNotExist()
+        ui.onNodeWithText("Local transfers").assertDoesNotExist()
         ui.onNodeWithText("Stopped").assertExists()
         ui.onNodeWithContentDescription("Relay only").assertIsOn().performScrollTo().performClick()
         assertEquals(first, start())
+        ui.onNodeWithText("Settings").performClick()
+        ui.onNodeWithText("Network").performScrollTo().performClick()
         ui.onNodeWithText("Direct first").assertExists()
+        ui.onNodeWithContentDescription("Back to Settings").performClick()
+        ui.onNodeWithText("Session").performScrollTo().performClick()
         ui.onNodeWithText("Stop networking").performScrollTo().performClick()
         ui.waitUntil(90_000) { app.session.status.value == Status.Idle }
         ui.onNodeWithText("Stopped").assertExists()

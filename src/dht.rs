@@ -1987,6 +1987,7 @@ enum Command {
         destination: libp2p::PeerId,
         completed: oneshot::Sender<StressRelayCircuitState>,
     },
+    RoomOffer(crate::matrix::RoomFileOffer),
     DownloadOffer { offer: FileOffer, attempt: u8, manual: bool },
     DispatchDownloadRetry { transfer_id: String, due: Instant },
     DownloadOfferFromRoomPeers {
@@ -2385,7 +2386,7 @@ impl DhtHandle {
     }
 
     pub fn is_connected_to_network(&self) -> bool {
-        *self.network_available.borrow()
+        *self.network_available.borrow() || !self.connected_peer_ids.borrow().is_empty()
     }
 
     /// Peer IDs with an active libp2p connection, independent of Matrix presence.
@@ -2926,7 +2927,7 @@ fn preferred_connection_details(
 fn spawn_matrix_bridges(controller: MatrixController, command_sender: mpsc::Sender<Command>) {
     let (announcement_tx, mut announcement_rx) =
         mpsc::channel::<discovery::RoomPeerUpdate>(64);
-    let (offer_tx, mut offer_rx) = mpsc::channel::<FileOffer>(64);
+    let (offer_tx, mut offer_rx) = mpsc::channel::<crate::matrix::RoomFileOffer>(64);
     let (fallback_tx, mut fallback_rx) = mpsc::channel::<(String, String, String)>(32);
     let (fallback_complete_tx, mut fallback_complete_rx) = mpsc::channel::<(String, String, String)>(32);
     controller.subscribe_dht_announcements(
@@ -2948,7 +2949,7 @@ fn spawn_matrix_bridges(controller: MatrixController, command_sender: mpsc::Send
     let commands = command_sender.clone();
     tokio::spawn(async move {
         while let Some(offer) = offer_rx.recv().await {
-            if commands.send(Command::DownloadOffer { offer, attempt: 0, manual: false }).await.is_err() { break; }
+            if commands.send(Command::RoomOffer(offer)).await.is_err() { break; }
         }
     });
 
@@ -3579,6 +3580,25 @@ fn peer_has_current_room_authorization_at(
             peer_directory.is_room_authorized(&peer_text, room_id, now)
                 || (allow_expired_cached_room && peer_directory.is_cached_room_member(&peer_text, room_id))
         })
+}
+
+// Only a connection to this account in this room counts. An upstream
+// reservation, unrelated peer or expired announcement cannot stand in for it.
+// The overlay tracks both direct and circuit connections by endpoint PeerId.
+fn connected_room_devices(
+    directory: &PeerDirectory,
+    active: &HashSet<libp2p::PeerId>,
+    connected: &HashSet<String>,
+    room: &str,
+    user: &str,
+) -> HashSet<libp2p::PeerId> {
+    let now = unix_time();
+    directory.records().filter(|record| {
+        record.matrix_user_id.as_deref() == Some(user)
+            && connected.contains(&record.peer_id)
+            && directory.is_room_authorized(&record.peer_id, room, now)
+    }).filter_map(|record| record.peer_id.parse::<libp2p::PeerId>().ok())
+        .filter(|peer| active.contains(peer)).collect()
 }
 
 fn peer_is_allowed_for_offer(
@@ -6498,7 +6518,12 @@ async fn run_node(
                 }
             } => {
                 let Some(command) = command? else { break; };
+                let mut room_sender = None;
                 let command = match command {
+                    Command::RoomOffer(item) => {
+                        room_sender = Some(item.sender);
+                        Command::DownloadOffer { offer: item.offer, attempt: 0, manual: false }
+                    }
                     Command::DispatchDownloadRetry { transfer_id, due } => {
                         let Some(retry) = retry_context.take_dispatched_retry(&transfer_id, due) else {
                             continue;
@@ -6508,7 +6533,7 @@ async fn run_node(
                     other => other,
                 };
                 match command {
-                    Command::DispatchDownloadRetry { .. } => unreachable!("retry dispatch normalized above"),
+                    Command::RoomOffer(_) | Command::DispatchDownloadRetry { .. } => unreachable!("normalized above"),
                     Command::ProvideFile { offer, path, download_path, ciphertext_sha256, completed } => {
                         let mut catalog = idle_catalog.take().context("missing idle provider catalog")?;
                         catalog_write = Some(tokio::spawn(async move {
@@ -6657,6 +6682,9 @@ async fn run_node(
                     Command::RequestMatrixFallback { offer } => {
                         let transfer_id = offer.transfer_id.clone();
                         if completed_transfer_ids.contains(&transfer_id)
+                            || downloads.contains_key(&transfer_id)
+                            || finalizing.contains(&transfer_id)
+                            || cancelled_download_ids.contains(&transfer_id)
                             || fallback_pending_ids.contains_key(&transfer_id)
                             || !matrix.as_ref().map(|controller| controller.auto_download_enabled()).unwrap_or(offline_auto_download)
                         {
@@ -6996,6 +7024,14 @@ async fn run_node(
                             let _ = download_updates.send(format!("Cannot fulfill Matrix fallback for {transfer_id} while running offline."));
                             continue;
                         };
+                        // This also covers queued, replayed and delayed fallback requests.
+                        // Do not spend a durable send attempt on a recovered P2P route.
+                        if !connected_room_devices(&peer_directory, &active_room_peer_ids,
+                            &connected_peer_ids, &room_id, &sender).is_empty()
+                        {
+                            info!(%transfer_id, "keeping connected recipient on P2P instead of Matrix fallback");
+                            continue;
+                        }
                         if fallback_inflight.len() >= MAX_MATRIX_FALLBACK_SENDS_IN_FLIGHT {
                             if pending_fallback_sends.len() >= MAX_QUEUED_MATRIX_FALLBACK_SENDS {
                                 let _ = download_updates.send(format!(
@@ -8006,16 +8042,22 @@ async fn run_node(
                             provider_count: None,
                             sha256: None,
                         });
-                        // A failed file stream does not invalidate a verified room
-                        // inventory entry. On a manual retry, rediscover the exact
-                        // live seed from current authorized inventory, not just its
-                        // digest in Kademlia. The original one-shot hint was consumed.
+                        // Prefer the exact live inventory over a DHT lookup even
+                        // on the first automatic attempt. The room manifest may
+                        // beat inventory propagation, so also try its signed sender.
                         let mut room_seed_hint = room_seed_providers_by_transfer.remove(&offer.transfer_id);
-                        if room_seed_hint.is_none() && manual && attempt > 0
+                        if room_seed_hint.is_none() && (!manual || attempt > 0)
                             && let Some(room_id) = offer.origin_room_id.as_ref()
                             && active_room_id.as_ref() == Some(room_id)
                         {
-                            let providers = exact_inventory_providers(&room_seed_inventory_by_peer, &offer);
+                            let mut providers = exact_inventory_providers(&room_seed_inventory_by_peer, &offer);
+                            if !manual {
+                                providers.retain(|peer| connected_peer_ids.contains(&peer.to_string()));
+                                if providers.is_empty() && let Some(sender) = room_sender.as_deref() {
+                                    providers = connected_room_devices(&peer_directory, &active_room_peer_ids,
+                                        &connected_peer_ids, room_id, sender);
+                                }
+                            }
                             if !providers.is_empty() {
                                 room_seed_hint = Some((room_id.clone(), providers));
                             }
@@ -8076,7 +8118,7 @@ async fn run_node(
                                         received_chunks,
                                         in_flight_chunks: HashSet::new(),
                                         resume_files,
-                                        manual: true,
+                                        manual,
                                         discovery_attempt: attempt,
                                     };
                                     let provider_count = state.providers.len();
@@ -15186,6 +15228,15 @@ mod tests {
         }
         assert!(directory.remember_block(&blocked_peer.to_string()));
         let active_room_peers = HashSet::from([current_peer, blocked_peer]);
+        let connected = HashSet::from([current_peer.to_string(), blocked_peer.to_string(), old_room_peer.to_string()]);
+        let devices = |room: &str, user: &str| connected_room_devices(
+            &directory, &active_room_peers, &connected, room, user,
+        );
+        assert_eq!(devices(room_id, "@member:example.org"), HashSet::from([current_peer]));
+        assert!(devices(room_id, "@other:example.org").is_empty());
+        assert!(devices("!other:example.org", "@member:example.org").is_empty());
+        assert!(connected_room_devices(&directory, &active_room_peers, &HashSet::new(),
+            room_id, "@member:example.org").is_empty());
         let requested = vec![
             current_peer.to_string(),
             old_room_peer.to_string(),

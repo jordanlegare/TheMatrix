@@ -271,3 +271,7 @@ The maintainer reported `:packageDebug` failing after 117 declarations were veri
 ### M5 — Android first profile publication (partial)
 
 The Android SDK now moves the synced encrypted profile into place without a hard link. A prior failed install can reuse its Keystore alias. Missing keys, missing or malformed profile files and storage failures have separate guidance. [Emulator verification](mobile-sdk-local.md#android-first-profile-retry) of the new alias-only retry regression, in-place upgrade and live sign-in remains open.
+
+### M5 — Chat, downloads and connected peers (partial)
+
+Following #179, Android opens the room timeline with a bottom composer, task pages and persisted choices. Automatic offers can use a live signed sender or an exact inventory entry before Kademlia lookup. The shared worker rechecks the requester's connection before Matrix fallback sends. Android 10+ supports explicit verified export through MediaStore. All 35 host script tests passed. [Native Compose, download and two-device acceptance](mobile-sdk-local.md#chat-and-p2p-verification) remains open.
