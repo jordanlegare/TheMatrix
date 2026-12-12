@@ -1,5 +1,4 @@
 """Offline launcher checks. No SDK, Git checkout updates or real device access."""
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -19,7 +18,7 @@ class AndroidBuild(unittest.TestCase):
             shutil.copy(Path(__file__).with_name(script), self.mobile)
         (self.mobile.parent / "prerequisite-install.sh").write_text('[[ $1 == --check-build ]]\n')
         (self.mobile / "validate-local.sh").write_text(
-            '[[ $1 == android && $2 == --build-only ]]\n')
+            '[[ $1 == android && ( $# == 1 || $2 == --build-only ) ]]\n')
         envfile = self.root / ".config/thematrix/android-env.sh"
         envfile.parent.mkdir(parents=True)
         envfile.write_text('export ANDROID_HOME="$HOME/sdk"\n')
@@ -42,8 +41,12 @@ case "$*" in
 esac''',
             "gradle": r'''
 echo "$PWD $*" >> "$HOME/log"
-[[ $PWD == "$HOME/apps/android" && $* == :assembleDebug && $MODE != failed ]] || exit 1
-cp "$HOME/fixture.apk" "$APK"
+[[ $PWD == "$HOME/apps/android" && $MODE != failed ]] || exit 1
+case "$*" in
+    :assembleDebug) cp "$HOME/fixture.apk" "$APK" ;;
+    ":testDebugUnitTest :connectedDebugAndroidTest") exit 0 ;;
+    *) exit 1 ;;
+esac
 ''',
             "emulator": r'''
 if [[ $1 == -list-avds ]]; then echo "$AVD"; exit; fi
@@ -106,6 +109,19 @@ sleep 6
         self.assertEqual(self.fixture.read_bytes(), self.output.read_bytes())
         self.assertEqual((self.root / "log").read_text().splitlines(),
                          [f"{self.root}/apps/android :assembleDebug"])
+
+    def test_full_validator_still_runs_tests(self):
+        result = subprocess.run(
+            ["bash", str(self.mobile / "validate-android-app.sh"), "--export-apk"],
+            cwd=self.root.parent,
+            env=dict(HOME=str(self.root), PATH=f"{self.root}/sdk/platform-tools:/usr/bin:/bin",
+                     MODE="", APK=str(self.apk)),
+            capture_output=True, text=True, timeout=12)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.root / "log").read_text().splitlines(),
+                         [f"{self.root}/apps/android :assembleDebug",
+                          f"{self.root}/apps/android :testDebugUnitTest :connectedDebugAndroidTest"])
+        self.assertEqual(self.fixture.read_bytes(), self.output.read_bytes())
 
     def test_preserve_previous_build_on_failure(self):
         self.output.parent.mkdir(parents=True)
