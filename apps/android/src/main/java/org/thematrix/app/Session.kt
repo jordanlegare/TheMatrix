@@ -38,12 +38,17 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
     private var runningScope: CoroutineScope? = null
     private var read: Job? = null
 
+    fun filterTransfers(filter: TransferFilter) {
+        val local = view.value as? Inventory.Local ?: return
+        view.value = local.copy(page = local.page.copy(filter = filter))
+    }
+
     fun inspect(request: Inspection) {
         val owner = runningScope ?: return
         if (current.value !is Status.Running || read?.isCompleted == false) return
         if (request is Inspection.Control) {
             val state = view.value as? Inventory.Local ?: return
-            if (request.page != state.page || request.item !in state.items ||
+            if (request.page != state.page || request.item !in state.visible ||
                 !request.item.allows(request.operation)) return
         }
         if (request is Inspection.SetBlocked) {
@@ -57,7 +62,7 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
         }
         if (request is Inspection.Action) {
             val detail = view.value as? Inventory.Detail ?: return
-            if (detail.selection != request.selection || detail.digest != request.digest) return
+            if (!detail.allows(request)) return
         }
         view.value = Inventory.Loading
         read = owner.launch {

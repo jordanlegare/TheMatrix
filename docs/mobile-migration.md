@@ -224,3 +224,9 @@ No native acceptance or full secure-storage parity is claimed.
 | iOS | `bash scripts/mobile/validate-local.sh ios` requires an Apple-silicon Mac and Xcode. Swift smoke coverage added, execution pending. |
 
 M5 remains open. Matrix session protection, sign-in and verification, rooms and chat, file import/export and outbound sharing, notifications and user-initiated background transfers still require implementation and device evidence.
+
+### M5 Android transfer filters and provider selection — partial
+
+Following [merged #168](https://github.com/jordanlegare/TheMatrix/pull/168), the Android UI filters a single local page without extra network reads. Users can review a current offer from a failed transfer, browse advertised providers in groups of eight and see which peers appeared in discovery. Rust remains responsible for membership and transfer authorization. The existing 27-call SDK contract is unchanged. [PR checks](https://github.com/jordanlegare/TheMatrix/pulls?q=is%3Apr+head%3Afeat%2Fandroid-transfer-insights) cover host regressions only.
+
+On Linux, Python 3.12.16 passed all five export tests and six prerequisite tests. Bash 5.2.37 passed syntax checks on the mobile scripts. `git diff --check` passed. `bash scripts/mobile/validate-android-app.sh` stopped at missing ANDROID_HOME. Gradle and Kotlin compilation were unavailable. Run the [Android procedure](mobile-sdk-local.md#android-routing-transfers-and-local-blocks) with the new session and Compose tests, then record APK checksum, accessibility, lifecycle and emulator and physical-device results against desktop and relay. M5 remains open.

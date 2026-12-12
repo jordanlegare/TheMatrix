@@ -30,8 +30,11 @@ class NetworkTest {
         ui.onNodeWithText("Relay only").assertExists()
         ui.onNodeWithText("Local transfers").performScrollTo().performClick()
         ui.waitUntil(10_000) { app.session.inventory.value is Inventory.Local }
+        ui.onNodeWithText("Needs attention (", substring = true).performScrollTo().performClick()
+        ui.onNodeWithText("Needs attention (", substring = true).assertIsSelected()
         ui.onNodeWithText("Refresh transfers").performScrollTo().performClick()
         ui.waitUntil(10_000) { app.session.inventory.value is Inventory.Local }
+        ui.onNodeWithText("Needs attention (", substring = true).assertIsSelected()
         ui.onNodeWithText("Back to inventory").performScrollTo().performClick()
         ui.waitUntil(10_000) { app.session.inventory.value is Inventory.Page }
         ui.onNodeWithText("Blocked peers").performScrollTo().performClick()

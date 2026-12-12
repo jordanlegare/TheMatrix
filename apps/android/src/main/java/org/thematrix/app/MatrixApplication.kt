@@ -41,7 +41,7 @@ private class NativeWorker(private val app: Application) : Worker {
     override suspend fun inspect(request: Inspection): Inventory = withContext(Dispatchers.IO) {
         checkNotNull(engine).network().use { network ->
             when (request) {
-                is Inspection.Local -> Inventory.Local(request, network.localTransfers(request.after).map { it.item() })
+                is Inspection.Local -> network.localPage(request)
                 is Inspection.Control -> {
                     val id = request.item.id
                     val current = network.localTransfer(id)?.item()
@@ -52,7 +52,7 @@ private class NativeWorker(private val app: Application) : Worker {
                         LocalOperation.CANCEL -> if (network.cancel(id)) "Cancelled." else "No active download to cancel."
                         LocalOperation.STOP_SEEDING -> if (network.stopSeeding(id)) "Local seed removed." else "No local seed found."
                     }
-                    Inventory.Local(request.page, network.localTransfers(request.page.after).map { it.item() }, notice)
+                    network.localPage(request.page, notice)
                 }
                 is Inspection.Page -> {
                     if (request.refresh) network.refresh()
@@ -67,31 +67,49 @@ private class NativeWorker(private val app: Application) : Worker {
                     network.setBlocked(request.peer, request.blocked)
                     Inventory.Blocks(0u, network.blockedPeers(0u))
                 }
-                is Inspection.Detail -> network.detail(request)
-                is Inspection.Action -> {
-                    val id = request.selection.id
-                    val current = network.seed(id)
-                    request.validate(current.sha256, current.providers)
-                    val notice = when (request.operation) {
-                        Operation.DISCOVER -> {
-                            network.discover(id, request.digest)
-                            "Discovery requested. Update status to see replies."
-                        }
-                        Operation.DOWNLOAD -> {
-                            network.download(id, request.digest, checkNotNull(request.provider))
-                            "Download requested. Update status to check progress."
-                        }
-                        Operation.CANCEL -> if (network.cancel(id)) "Cancelled." else "No active download to cancel."
-                        Operation.STOP_SEEDING -> if (network.stopSeeding(id)) "Local seed removed." else "No local seed found."
+                is Inspection.Detail -> network.offer(request)
+                is Inspection.Action -> network.offer(request.selection, request)
+            }
+        }
+    }
+
+    private fun org.thematrix.engine.Network.localPage(page: Inspection.Local, notice: String? = null) =
+        Inventory.Local(page, localTransfers(page.after).map { it.item() }, notice)
+
+    private suspend fun org.thematrix.engine.Network.offer(
+        selection: Inspection.Detail,
+        request: Inspection.Action? = null
+    ): Inventory {
+        var notice: String? = null
+        try {
+            if (request != null) {
+                val id = selection.id
+                val current = seed(id)
+                if (!request.matchesOffer(current.sha256, current.providers)) {
+                    return detail(selection, "Offer changed. Review the current providers and digest.")
+                }
+                val row = localTransfer(id)?.item() ?: LocalItem(id, null, 0uL, 0uL, false)
+                if (!row.allows(request.operation) ||
+                    (request.operation == Operation.DOWNLOAD && peerState(checkNotNull(request.provider)).blocked)) {
+                    return detail(selection, "Transfer changed. Review the current status.")
+                }
+                notice = when (request.operation) {
+                    Operation.DISCOVER -> {
+                        discover(id, request.digest)
+                        "Discovery requested. Update status to see replies."
                     }
-                    // A completed command can remove the last inventory entry.
-                    try {
-                        network.detail(request.selection, notice)
-                    } catch (_: org.thematrix.engine.NetworkException.UnknownSeed) {
-                        Inventory.Changed(notice)
+                    Operation.DOWNLOAD -> {
+                        download(id, request.digest, checkNotNull(request.provider))
+                        "Download requested. Update status to check progress."
                     }
+                    Operation.CANCEL -> if (cancel(id)) "Cancelled." else "No active download to cancel."
+                    Operation.STOP_SEEDING -> if (stopSeeding(id)) "Local seed removed." else "No local seed found."
                 }
             }
+            return detail(selection, notice)
+        } catch (_: org.thematrix.engine.NetworkException.UnknownSeed) {
+            val message = notice ?: "No unique current offer. Request a peer refresh from inventory and try again."
+            return selection.localPage?.let { localPage(it, message) } ?: Inventory.Changed(message)
         }
     }
 
@@ -104,7 +122,9 @@ private class NativeWorker(private val app: Application) : Worker {
         val id = selection.id
         val seed = seed(id)
         val local = localTransfer(id)?.item() ?: LocalItem(id, null, 0uL, 0uL, false)
-        val routes = seed.providers.take(8).map { peer ->
+        val page = selection.forProviderCount(seed.providers.size)
+        val found = providers(id).toSet()
+        val routes = seed.providers.asSequence().drop(page.providerOffset).take(PROVIDER_PAGE_SIZE).map { peer ->
             val state = peerState(peer)
             val route = when {
                 state.blocked -> "Blocked"
@@ -112,10 +132,10 @@ private class NativeWorker(private val app: Application) : Worker {
                 state.relayed -> "Via relay"
                 else -> "Direct"
             }
-            Provider(peer, route, state.blocked)
-        }
+            Provider(peer, route, state.blocked, peer in found)
+        }.toList()
         return Inventory.Detail(
-            selection, seed.size, seed.providers.size, local, seed.sha256, routes, providers(id).size, notice
+            page, seed.size, seed.providers.size, local, seed.sha256, routes, found.size, notice
         )
     }
 

@@ -170,6 +170,7 @@ private fun InventoryPanel(session: Session, state: Inventory, metered: Boolean)
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun LocalTransfers(state: Inventory.Local, session: Session) {
     val back = { session.inspect(Inspection.Page()) }
@@ -181,16 +182,34 @@ private fun LocalTransfers(state: Inventory.Local, session: Session) {
     state.notice?.let { Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
     Button({ session.inspect(state.page) }) { Text("Refresh transfers") }
     if (state.page.after.isNotEmpty()) {
-        TextButton({ session.inspect(Inspection.Local()) }) { Text("First page") }
+        TextButton({ session.inspect(state.page.copy(after = "")) }) { Text("First page") }
     }
+    Text("Filter this page", Modifier.semantics { heading() })
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        TransferFilter.entries.forEach { filter ->
+            val count = state.items.count(filter::matches)
+            FilterChip(
+                selected = filter == state.page.filter,
+                onClick = { session.filterTransfers(filter) },
+                label = { Text("${filter.title} ($count)") }
+            )
+        }
+    }
+    val visible = state.visible
     if (state.items.isEmpty()) Text("No local transfers on this page.")
-    state.items.forEachIndexed { index, item ->
+    else if (visible.isEmpty()) Text("No matches on this page. Change the filter or page.")
+    visible.forEachIndexed { index, item ->
         Card(colors = CardDefaults.cardColors(containerColor = matrixColors.surfaceVariant)) {
             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Transfer ${index + 1} · ${suffix(item.id)}", fontFamily = FontFamily.Monospace)
                 Text(item.label())
                 item.fraction?.let { value ->
                     LinearProgressIndicator(progress = { value }, modifier = Modifier.fillMaxWidth())
+                }
+                if (item.canDownload) {
+                    OutlinedButton({
+                        session.inspect(Inspection.Detail(item.id, 0u, state.page))
+                    }) { Text(if (item.failed) "Check retry options" else "View current offer") }
                 }
                 if (item.active) {
                     OutlinedButton({ pending = Inspection.Control(state.page, item, LocalOperation.CANCEL) }) {
@@ -226,13 +245,15 @@ private fun LocalTransfers(state: Inventory.Local, session: Session) {
 
 @Composable
 private fun TransferPanel(state: Inventory.Detail, session: Session, metered: Boolean) {
-    val back = { session.inspect(Inspection.Page(state.selection.offset)) }
+    val back = { session.inspect(state.selection.back()) }
     BackHandler(onBack = back)
     var pending by remember(state) { mutableStateOf<Inspection.Action?>(null) }
     fun action(operation: Operation, provider: String? = null) =
         Inspection.Action(state.selection, state.digest, operation, provider)
 
-    TextButton(onClick = back) { Text("Back to inventory") }
+    TextButton(onClick = back) {
+        Text(if (state.selection.localPage == null) "Back to inventory" else "Back to local transfers")
+    }
     Text("Transfer · ${suffix(state.selection.id)}", style = MaterialTheme.typography.titleLarge)
     Text("${state.size} bytes · SHA-256 ${state.digest.take(12)}…", fontFamily = FontFamily.Monospace)
     state.local.fraction?.let { value ->
@@ -253,11 +274,19 @@ private fun TransferPanel(state: Inventory.Detail, session: Session, metered: Bo
     if (state.local.canDownload) {
         OutlinedButton({ session.inspect(action(Operation.DISCOVER)) }) { Text("Find providers") }
     }
-    if (state.providerCount > state.providers.size) Text("Showing the first eight advertised providers.")
+    if (state.providerCount == 0) Text("No advertised providers. Refresh the inventory before retrying.")
+    if (state.providerCount > state.providers.size) {
+        val start = state.selection.providerOffset
+        Text("Providers ${start + 1}–${start + state.providers.size} of ${state.providerCount}")
+    }
+    state.previousProviders?.let { previous ->
+        TextButton({ session.inspect(previous) }) { Text("Previous providers") }
+    }
     state.providers.forEach { peer ->
         Card(colors = CardDefaults.cardColors(containerColor = matrixColors.surfaceVariant)) {
             Column(Modifier.fillMaxWidth().padding(16.dp)) {
                 Text("Peer · ${suffix(peer.id)} · ${peer.route}")
+                if (peer.discovered) Text("Found by provider discovery", color = matrixColors.secondary)
                 if (!peer.blocked) BlockControl(session, peer.id, true)
                 if (state.local.canDownload && !peer.blocked) {
                     Button({ pending = action(Operation.DOWNLOAD, peer.id) }) {
@@ -266,6 +295,9 @@ private fun TransferPanel(state: Inventory.Detail, session: Session, metered: Bo
                 }
             }
         }
+    }
+    state.nextProviders?.let { next ->
+        TextButton({ session.inspect(next) }) { Text("More providers") }
     }
     pending?.let { request ->
         val prompt = when (request.operation) {
