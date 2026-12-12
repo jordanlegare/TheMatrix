@@ -5,7 +5,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 fail() { echo "$*" >&2; exit 1; }
 
 # The validator calls this script once per ABI. Only the top-level invocation
-# should start an emulator, run validation and install the resulting app.
+# should assemble the APK and optionally start an emulator and install it.
 build_app() {
     local avd=thematrix-m3 update=0 build_only=0 envfile serial devices state log deadline pid=''
     while (($#)); do
@@ -58,6 +58,7 @@ build_app() {
         return
     fi
     echo "[3/3] Installing the exported APK on disposable emulator $avd"
+    command -v adb >/dev/null || fail 'APK exported. Install Android platform-tools for emulator installation.'
     deadline=$((SECONDS + 300))
     while :; do
         devices=$(adb devices | awk 'NR > 1 && NF {print $1, $2}')
@@ -70,6 +71,7 @@ build_app() {
                 break
             fi
         elif [[ -z $pid ]]; then
+            command -v emulator >/dev/null || fail 'APK exported. Install the Android emulator or use --build-only.'
             emulator -list-avds | grep -Fx -- "$avd" >/dev/null ||
                 fail "No AVD named $avd. Run emulator -list-avds and pass --avd NAME."
             log=$(mktemp "${TMPDIR:-/tmp}/thematrix-emulator.XXXXXXXX")
