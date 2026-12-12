@@ -11,6 +11,8 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.thematrix.engine.Engine
+import org.thematrix.engine.MatrixAction
+import org.thematrix.engine.EngineException
 import org.thematrix.engine.EnginePhase
 import org.thematrix.engine.engineApiVersion
 import org.thematrix.engine.networkApiVersion
@@ -45,6 +47,10 @@ class EngineSmokeTest {
                     } finally {
                         key.fill(0)
                     }
+                    try {
+                        engine.matrixCommand(MatrixAction.Snapshot)
+                        fail("Unauthenticated Matrix snapshot accepted")
+                    } catch (_: EngineException.MatrixRejected) { }
                     engine.configureRelayOnly(true)
                     val first = engine.resume()
                     assertEquals(EnginePhase.RUNNING, engine.waitForChange(initial.revision).phase)
