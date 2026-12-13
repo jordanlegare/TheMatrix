@@ -46,7 +46,11 @@ echo "$PWD $*" >> "$HOME/log"
 [[ $PWD == "$HOME/apps/android" && $MODE != failed ]] || exit 1
 case "$*" in
     ":assembleRelease --stacktrace --console=plain")
-        [[ $MODE != release-failed ]] || exit 1
+        if [[ $MODE == release-failed ]]; then
+            echo "e: file:///LaunchAccess.kt:61:9 Platform declaration clash: setRequired(Z)V" >&2
+            echo "FAILURE: Build failed with an exception." >&2
+            exit 1
+        fi
         cp "$HOME/fixture.apk" "$RELEASE_APK" ;;
     ":assembleDebug --stacktrace --console=plain")
         if [[ $MODE == package-* ]]; then
@@ -302,7 +306,12 @@ esac
         self.assertEqual((self.root / "sign-log").read_text().splitlines(), ["keytool"])
 
     def test_release_failure_never_starts_debug(self):
-        self.launch("release-failed", ("--build-only",), success=False)
+        result = self.launch("release-failed", ("--build-only",), success=False)
+        log = next((self.root / "target/mobile").glob("assemble-release.*.log"))
+        self.assertIn("LaunchAccess.kt:61:9 Platform declaration clash: setRequired(Z)V", result.stderr)
+        self.assertIn(str(log), result.stderr)
+        self.assertIn("FAILURE: Build failed", log.read_text())
+        self.assertFalse((self.root / "sign-log").exists())
         self.assertNotIn(":assembleDebug", (self.root / "log").read_text())
         self.assertFalse(self.release_output.exists())
 

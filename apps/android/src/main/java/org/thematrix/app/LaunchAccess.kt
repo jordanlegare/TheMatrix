@@ -80,7 +80,7 @@ internal class LaunchAccess(context: Context) {
         // Once enabled, loss of enrollment or temporary lockout never turns it off.
         if (!prefs.contains("lock")) {
             when (manager.canAuthenticate(BIOMETRIC_STRONG)) {
-                BiometricManager.BIOMETRIC_SUCCESS -> setRequired(true)
+                BiometricManager.BIOMETRIC_SUCCESS -> persistLockRequirement(true)
                 BiometricManager.BIOMETRIC_STATUS_UNKNOWN -> return request(prompt, Challenge.UNLOCK)
                 BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED,
                 BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE -> allow(false)
@@ -98,7 +98,7 @@ internal class LaunchAccess(context: Context) {
         open = grant.allow(restore && reconnect)
     }
 
-    private fun setRequired(value: Boolean) {
+    private fun persistLockRequirement(value: Boolean) {
         prefs.edit().putBoolean("lock", value).apply()
         required = value
     }
@@ -153,11 +153,11 @@ internal class LaunchAccess(context: Context) {
                 message = ""
                 when (action) {
                     Challenge.UNLOCK -> {
-                        if (!required) setRequired(true)
+                        if (!required) persistLockRequirement(true)
                         allow(true)
                     }
-                    Challenge.ENABLE -> setRequired(true)
-                    Challenge.DISABLE -> setRequired(false)
+                    Challenge.ENABLE -> persistLockRequirement(true)
+                    Challenge.DISABLE -> persistLockRequirement(false)
                 }
             }
 

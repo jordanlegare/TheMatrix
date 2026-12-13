@@ -36,7 +36,17 @@ verify_native_apk() {
     done
 }
 if (( device_apk )); then
-    (cd apps/android && gradle :assembleRelease --stacktrace --console=plain)
+    (
+        cd apps/android
+        mkdir -p ../../target/mobile
+        log=$(mktemp ../../target/mobile/assemble-release.XXXXXXXX.log)
+        if ! gradle :assembleRelease --stacktrace --console=plain 2>&1 | tee "$log"; then
+            # Kotlin reports the source locations before Gradle's long stack trace.
+            grep -E '^e: ' "$log" | head -n 20 >&2 || true
+            echo "Full release Gradle log: $(realpath "$log")" >&2
+            exit 1
+        fi
+    )
     release_apks=(apps/android/build/outputs/apk/release/*-unsigned.apk)
     [[ ${#release_apks[@]} == 1 && -s ${release_apks[0]} ]] ||
         { echo 'Expected exactly one unsigned release APK.' >&2; exit 1; }

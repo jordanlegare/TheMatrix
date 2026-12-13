@@ -1,5 +1,9 @@
 # TheMatrix 2.0 migration tracker
 
+## M5 Android release compilation follow-up
+
+The biometric lock persistence helper now has a distinct JVM name from the generated setter for `required`. The release launcher captures Gradle output in `target/mobile/assemble-release.*.log` and repeats Kotlin error locations after the stack trace on failure. Run `bash scripts/mobile/build-android.sh --build-only` on a provisioned host to verify release and debug compilation. Native verification remains open because this environment lacks the Android SDK.
+
 ## M5 biometric unlock and reconnect
 
 Android now gates profile access on the foreground biometric prompt when enabled. Successful connection metadata is separate from login drafts. The additive UniFFI RestoreRoom action verifies existing encrypted membership without joining. The existing Keystore envelope remains compatible. Local script tests passed (40). The Android build stopped at missing ANDROID_HOME. Native compilation, biometric device checks and live Matrix restoration remain open. See [device checks](mobile-sdk-local.md#android-biometric-unlock).
