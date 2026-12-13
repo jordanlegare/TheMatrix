@@ -310,6 +310,8 @@ async fn serve(
             }
             Some(Command::Matrix(action, reply)) => {
                 if !reply.is_closed() {
+                    let quitting = matches!(action, thematrix::MobileMatrixAction::QuitRoom { .. })
+                        && lifecycle.network().is_some();
                     let result = lifecycle.matrix_action(action).await.map(MatrixView::from)
                         .map_err(|error| {
                             use thematrix::MobileLoginFailure as Failure;
@@ -324,6 +326,9 @@ async fn serve(
                                 None => EngineError::MatrixRejected,
                             }
                         });
+                    if quitting && lifecycle.network().is_none() {
+                        publish(updates, EnginePhase::Suspended);
+                    }
                     let _ = reply.send(result);
                 }
             }

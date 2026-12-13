@@ -177,8 +177,8 @@ impl OfflineLifecycle {
         }
     }
 
-    /// Use the production transports and signed relay client without serving
-    /// relay reservations, promoting to a DHT server or mapping router ports.
+    /// Use the production transports and signed relay client with relay serving off
+    /// by default, without promoting to a DHT server or mapping router ports.
     pub fn mobile(paths: StoragePaths, port: u16) -> Self {
         Self {
             options: OfflineOptions::with_paths(paths, port, false),
@@ -229,6 +229,23 @@ impl OfflineLifecycle {
     pub async fn matrix_action(&mut self, action: crate::MobileMatrixAction) -> Result<crate::MobileMatrixView> {
         use crate::MobileMatrixAction as A;
         use crate::mobile_matrix::{self, invite_notice};
+        if let A::QuitRoom { room_id } = action {
+            anyhow::ensure!(self.mobile && matches!(self.state, LifecycleState::Running(_))
+                && self.matrix.as_ref().and_then(|m| m.active_room_id()).as_deref() == Some(room_id.as_str()),
+                "quit requires the current running Matrix room");
+            // As on desktop, give the swarm a chance to publish its signed
+            // withdrawal before ending Matrix membership.
+            let worker = self.stop_worker().await;
+            let matrix = self.matrix.take().context("missing Matrix controller")?;
+            self.online_required = false;
+            let outcome = matrix.quit_selected_room().await;
+            let paused = matrix.pause_for_offline().await;
+            let mut notice = outcome?;
+            if worker.is_err() || paused.is_err() {
+                notice.push_str(" Network or store shutdown unconfirmed.");
+            }
+            return Ok(crate::MobileMatrixView { notice, ..Default::default() });
+        }
         if let A::Connect { homeserver, username, password, restore } = action {
             anyhow::ensure!(self.mobile && matches!(self.state, LifecycleState::Suspended)
                 && self.matrix.is_none(), "disconnect the existing engine before Matrix login");
@@ -245,7 +262,7 @@ impl OfflineLifecycle {
             self.matrix = Some(controller);
             return Ok(view);
         }
-        if matches!(action, A::GoOffline | A::RelayOnly { .. } | A::Bootstrap { .. }) {
+        if matches!(action, A::GoOffline | A::RelayOnly { .. } | A::RelayServer { .. } | A::Bootstrap { .. }) {
             let LifecycleState::Running(engine) = &self.state else {
                 anyhow::bail!("no running network");
             };
@@ -265,6 +282,11 @@ impl OfflineLifecycle {
                     anyhow::ensure!(address.len() <= 2048, "address too long");
                     engine.handle.add_bootstrap_address(address.trim().to_owned()).await?;
                     "Bootstrap address queued."
+                }
+                A::RelayServer { enabled } => {
+                    engine.handle.set_mobile_relay_server(enabled).await?;
+                    if enabled { "Relay server enabled for this session." }
+                    else { "Relay server disabled. Existing circuits can finish." }
                 }
                 A::RelayOnly { enabled } => {
                     engine.handle.set_relay_only_mode(enabled).await?;
@@ -342,7 +364,7 @@ impl OfflineLifecycle {
                     notice.push_str(" Peer announcement refresh not confirmed.");
                 }
             }
-            A::Bootstrap { .. } | A::RelayOnly { .. } | A::GoOffline => {
+            A::Bootstrap { .. } | A::RelayOnly { .. } | A::RelayServer { .. } | A::QuitRoom { .. } | A::GoOffline => {
                 anyhow::bail!("network action already handled");
             }
             A::Send(body) => {
@@ -477,14 +499,18 @@ impl OfflineLifecycle {
         OfflineEngine::start(options).await
     }
 
-    pub async fn suspend(&mut self) -> Result<(), OfflineError> {
+    async fn stop_worker(&mut self) -> Result<(), OfflineError> {
         if matches!(self.state, LifecycleState::Running(_)) {
             let state = std::mem::replace(&mut self.state, LifecycleState::Suspended);
             if let LifecycleState::Running(engine) = state {
                 self.state = LifecycleState::Suspending(engine.begin_shutdown());
             }
         }
-        let worker = self.finish_suspension().await;
+        self.finish_suspension().await
+    }
+
+    pub async fn suspend(&mut self) -> Result<(), OfflineError> {
+        let worker = self.stop_worker().await;
         let matrix = if let Some(matrix) = self.matrix.take() {
             matrix.pause_for_offline().await.map_err(OfflineError::Shutdown)
         } else { Ok(()) };

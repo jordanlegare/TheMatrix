@@ -195,7 +195,13 @@ internal fun RoomScreen(
                     }
                     Page.NETWORK -> {
                         Text("Peer · ${running.peerSuffix}")
+                        Toggle("Relay server", running.servingRelay, !busy) {
+                            session.matrixCommand(MatrixAction.RelayServer(it))
+                        }
                         Text(if (running.servingRelay) "Relay server enabled" else "Relay server disabled")
+                        Text("Forward traffic for authorized peers until networking stops. This uses data and battery. Turning it off lets existing circuits finish.",
+                            style = MaterialTheme.typography.bodySmall)
+                        HorizontalDivider()
                         Text(if (relayOnly) "Relay only" else "Direct first")
                         link?.let { Text(it.label + if (it.metered) " · Metered" else "") }
                         RoutingPanel(session, busy, relayOnly, setRelay)
@@ -325,6 +331,20 @@ private fun SessionPanel(session: Session, view: MatrixView?, busy: Boolean) {
             confirmButton = { Button({ confirm = false; session.matrixCommand(MatrixAction.GoOffline) },
                 enabled = !busy) { Text("Keep P2P") } },
             dismissButton = { TextButton({ confirm = false }) { Text("Cancel") } })
+    }
+    view?.roomId?.let { roomId ->
+        var quitting by remember(roomId) { mutableStateOf(false) }
+        OutlinedButton({ quitting = true }, enabled = !busy) { Text("Quit and leave room") }
+        if (quitting) AlertDialog(
+            onDismissRequest = { quitting = false },
+            title = { Text("Leave this encrypted room?") },
+            text = { Text("If you created this room and are the last joined account, TheMatrix will try to redact visible chat history and forget the room. This cannot be undone. Copies on devices, servers and backups may remain. Keep the app open until cleanup finishes.") },
+            confirmButton = { Button({
+                quitting = false
+                session.quitRoom(roomId)
+            }, enabled = !busy) { Text("Quit and leave") } },
+            dismissButton = { TextButton({ quitting = false }) { Text("Cancel") } }
+        )
     }
     Button(session::stop) { Text(if (view == null) "Stop networking" else "Disconnect (keep room membership)") }
 }

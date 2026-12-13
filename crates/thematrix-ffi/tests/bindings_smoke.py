@@ -77,6 +77,7 @@ async def smoke(root):
             thematrix_ffi.MatrixAction.EXPORT_ROSTER(),
             thematrix_ffi.MatrixAction.BOOTSTRAP("invalid"),
             thematrix_ffi.MatrixAction.RELAY_ONLY(True),
+            thematrix_ffi.MatrixAction.RELAY_SERVER(True),
         ):
             with raises(EngineError.MatrixRejected):
                 await engine.matrix_command(action)
@@ -89,6 +90,9 @@ async def smoke(root):
             await engine.unlock_identity(profile_key)
         network = await engine.network()
         assert network.snapshot().peer_id == first.peer_id
+        with raises(EngineError.MatrixRejected):
+            await engine.matrix_command(thematrix_ffi.MatrixAction.QUIT_ROOM("!wrong:example.org"))
+        assert engine.status().phase == EnginePhase.RUNNING
         assert network.blocked_peers(0) == []
         own = network.peer_state(first.peer_id)
         assert not own.blocked and not own.connected and not own.relayed
@@ -107,6 +111,10 @@ async def smoke(root):
             assert offline.room_id is None and not offline.user_id
             assert network.snapshot().peer_id == first.peer_id
             assert not network.snapshot().relay_server
+        for serving in (True, True, False):
+            await engine.matrix_command(thematrix_ffi.MatrixAction.RELAY_SERVER(serving))
+            state = network.snapshot()
+            assert state.peer_id == first.peer_id and state.relay_server == serving
         assert not network.catalogue(0)
         assert await engine.verified_download("absent") is None
         assert not network.seeding("absent")
@@ -135,6 +143,8 @@ async def smoke(root):
         for task in pending:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
+        await engine.matrix_command(thematrix_ffi.MatrixAction.RELAY_SERVER(True))
+        assert (await engine.resume()).relay_server_enabled
         change = asyncio.create_task(engine.wait_for_change(running.revision))
         await engine.suspend()
         with raises(thematrix_ffi.NetworkError.Stopped):
@@ -151,7 +161,8 @@ async def smoke(root):
         await engine.unlock_identity(profile_key)
         assert (data / "mobile-identity-v1.bin").is_file()
         await engine.configure_relay_only(False)
-        assert (await engine.resume()).peer_id == first.peer_id
+        resumed = await engine.resume()
+        assert resumed.peer_id == first.peer_id and not resumed.relay_server_enabled
     finally:
         await asyncio.gather(engine.shutdown(), engine.shutdown())
     assert engine.status().phase == EnginePhase.CLOSED

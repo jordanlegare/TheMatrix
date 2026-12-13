@@ -138,6 +138,8 @@ pub enum MobileMatrixAction {
     RelayOnly { enabled: bool },
     GoOffline,
     RefreshTimeline,
+    RelayServer { enabled: bool },
+    QuitRoom { room_id: String },
 }
 
 impl MobileMatrixAction {

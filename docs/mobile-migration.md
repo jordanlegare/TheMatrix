@@ -1,5 +1,15 @@
 # TheMatrix 2.0 migration tracker
 
+## M5 explicit Android room exit
+
+The Session page offers a confirmed quit alongside membership-preserving disconnect. The Android path follows desktop withdrawal before leave. It checks the creation event and fresh joined accounts before last-owner cleanup. Test a private throwaway encrypted room with a second account, including non-creator exit, owner exit with another member, final creator exit, redaction denial, timeout and background during ordinary chat. Verify no shared redaction outside the sole-creator case, no offline room reactivation after successful cleanup and accurate partial-failure notices. Live homeserver and device acceptance remain open.
+
+## M5 Android relay controls and launch screen
+
+Settings → Network now controls Circuit Relay v2 on the running mobile worker. A fresh worker defaults to off. The app shows digital rain while loading preferences and starting the network. The existing foreground shutdown policy still applies.
+
+Local checks passed for the 40 mobile script tests and whitespace. Host binding tests cover live role changes, stable identity and reset after suspension. Android session and device tests cover offline control and restart. Native acceptance remains open because this environment lacks Cargo and the Android SDK. Run `bash scripts/mobile/validate-android-app.sh` locally. On a reachable Android device verify a second authorized peer sees signed capacity appear and disappear, can reserve only while enabled, and keeps ordinary file access. Check cold launch, reduced motion and disconnect during startup.
+
 M5 launcher artwork: the maintainer-approved Android icon is bundled in the main app resources for both build variants, with a manifest/adaptive drawable regression test. See [Android launcher artwork](android-launcher-icon.md) for local resource compilation and device acceptance. Native verification remains open.
 
 ## M0 — baseline and architecture (design review pending)
@@ -118,7 +128,7 @@ The dependency audit is independent of the outstanding M1/M2 lifecycle gates. Ne
 
 ### Historical M3 binding proof (v1)
 
-The private workspace member `thematrix-ffi` depends on the headless engine. The original package remains the default workspace member. UniFFI 0.33.0 generates Swift and Kotlin interfaces from the same contract as the host smoke binding. Version 1 exposes an opaque offline Engine, async resume/suspend/shutdown, a local status snapshot and typed errors. The host provides absolute private-state and download paths and a port. Relay serving is disabled for this entry point.
+The private workspace member `thematrix-ffi` depends on the headless engine. The original package remains the default workspace member. UniFFI 0.33.0 generates Swift and Kotlin interfaces from the same contract as the host smoke binding. Version 1 exposes an opaque offline Engine, async resume/suspend/shutdown, a local status snapshot and typed errors. The host provides absolute private-state and download paths and a port. Relay serving starts disabled. The current mobile API supports explicit opt-in during a running session.
 
 Each live handle owns one runtime with two async worker threads and up to four blocking threads. A queue of eight serializes commands and reports Busy when full. After acceptance a command runs to completion if its caller cancels the wait. A later suspend or resume reconciles state. Shutdown rejects subsequent requests and acknowledges after shutdown and runtime disposal. Dropping the last native reference also initiates cleanup. Await shutdown before disposing the handle or reusing the port and storage. The API carries local peer identity and configured relay status; raw credentials, key material and file buffers remain inside Rust.
 

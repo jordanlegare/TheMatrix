@@ -1,3 +1,5 @@
+mod quit;
+
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -1231,7 +1233,7 @@ impl MatrixController {
             Err(_) => errors.push("timed out pausing the Matrix client stores".to_owned()),
         }
         if errors.is_empty() {
-            info!("Matrix session paused without leaving the selected encrypted room; offline P2P retains its cached authorization");
+            info!("Matrix stores paused");
             Ok(())
         } else {
             Err(anyhow::anyhow!(errors.join("; ")))
@@ -1540,6 +1542,12 @@ impl MatrixController {
         });
     }
 
+    fn history_path(&self, user: &str, room_id: &RoomId) -> PathBuf {
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(format!("{user}:{room_id}"));
+        self.data_dir.join(format!("room-history-{}.json", hex::encode(digest)))
+    }
+
     async fn replay_dht_announcements(&self) -> Result<(Vec<RoomMemberInfo>, Vec<RoomFileOffer>)> {
         let _replay = self.replay_lock.lock().await;
         let mut catch_up = false;
@@ -1597,9 +1605,7 @@ impl MatrixController {
         let mut users: Vec<_> = joined_users.iter()
             .filter(|u| allowed_users.get(*u) == Some(&true)).cloned().collect();
         users.sort();
-        use sha2::Digest as _;
-        let namespace = format!("{}:{}", own_user.as_deref().unwrap_or_default(), room_id);
-        let path = self.data_dir.join(format!("room-history-{}.json", hex::encode(sha2::Sha256::digest(namespace))));
+        let path = self.history_path(own_user.as_deref().unwrap_or_default(), &room_id);
         let mut checkpoint = match tokio::fs::read(&path).await {
             Ok(bytes) => serde_json::from_slice::<ReplayCheckpoint>(&bytes).ok()
                 .filter(|c| c.room_id == room_id.as_str() && c.users == users),
