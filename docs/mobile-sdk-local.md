@@ -219,6 +219,16 @@ Run `bash scripts/mobile/validate-android-app.sh` on the disposable API 35 emula
 - Search dismisses the keyboard while keeping the live member or file filter. Done on a Matrix user ID leaves invitation and authorization to the explicit controls.
 - Go on a bootstrap address invokes Add bootstrap peer only when enabled. Verify the same behavior in online and offline mode.
 
+### Android biometric unlock
+
+The Android app uses AndroidX BiometricPrompt with BIOMETRIC_STRONG. Android selects the eligible sensor. The lock defaults on when strong biometrics are enrolled. Devices without supported hardware or enrollment can start manually before activation. Once enabled, cancellation, lockout or enrollment removal keeps the app locked. Restore enrollment in Android settings and retry. Changing the lock requires biometric confirmation. Security switches appear below the sign-in form and under Settings while connected.
+
+The app checks foreground authorization before opening the existing profile. This is an application lock. It preserves the original Keystore envelope and does not change the wrapping key to require hardware authentication on each use. The app does not receive biometric templates. Recents screenshots are blocked. Rotation preserves the current visit. A system file picker has the existing two-minute grace period.
+
+Connect successfully once on this version. The first run cannot distinguish an older saved form draft from a working connection. With **Reconnect after unlock** enabled, each biometric unlock can start one restore. The app remembers the last successful mode, HTTPS server, account-bound room hash and outbound routing choice. Offline mode restores offline. Relay serving stays off. A failed login leaves the good record intact. Quitting the room clears it. A normal disconnect keeps it. Turn off reconnect to return to the sign-in screen on future unlocks. An expired session, denied membership or lost connectivity requires manual action. There is no automatic fallback to another room or offline mode.
+
+Run the ordinary instrumentation suite on a clean emulator without enrollment. On a second disposable profile with a strong face or fingerprint enrolled, verify cancellation leaves the profile unopened. Rotate during authentication, retry, start a session, background and return. Verify a single restore, wrong-server recovery, membership removal, explicit quit, offline routing, sensor lockout, enrollment removal and the reconnect toggle. Test both saved profiles and new installs without deleting the original profile.
+
 ### Android Keystore consent and Matrix sign-in
 
 First Connect or Restore asks for app consent to protect this installation's identity and Matrix session. Cancelling starts no login and saves no consent. The existing wrapping key does not require biometric authentication. The prompt is an app explanation and choice, separate from Android device unlock. Explicit offline startup still uses the local protected identity. Never clear data or uninstall to troubleshoot a login failure.

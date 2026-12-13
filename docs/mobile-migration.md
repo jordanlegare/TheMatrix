@@ -1,5 +1,9 @@
 # TheMatrix 2.0 migration tracker
 
+## M5 biometric unlock and reconnect
+
+Android now gates profile access on the foreground biometric prompt when enabled. Successful connection metadata is separate from login drafts. The additive UniFFI RestoreRoom action verifies existing encrypted membership without joining. The existing Keystore envelope remains compatible. Local script tests passed (40). The Android build stopped at missing ANDROID_HOME. Native compilation, biometric device checks and live Matrix restoration remain open. See [device checks](mobile-sdk-local.md#android-biometric-unlock).
+
 ## M5 explicit Android room exit
 
 The Session page offers a confirmed quit alongside membership-preserving disconnect. The Android path follows desktop withdrawal before leave. It checks the creation event and fresh joined accounts before last-owner cleanup. Test a private throwaway encrypted room with a second account, including non-creator exit, owner exit with another member, final creator exit, redaction denial, timeout and background during ordinary chat. Verify no shared redaction outside the sole-creator case, no offline room reactivation after successful cleanup and accurate partial-failure notices. Live homeserver and device acceptance remain open.

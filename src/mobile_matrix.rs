@@ -140,6 +140,7 @@ pub enum MobileMatrixAction {
     RefreshTimeline,
     RelayServer { enabled: bool },
     QuitRoom { room_id: String },
+    RestoreRoom(String),
 }
 
 impl MobileMatrixAction {

@@ -39,6 +39,8 @@ kotlin {
 
 dependencies {
     implementation(project(":engine"))
+    implementation("androidx.biometric:biometric:1.1.0")
+    implementation("androidx.fragment:fragment:1.8.6")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.1")
     implementation("androidx.activity:activity-compose:1.10.1")
     val composeBom = platform("androidx.compose:compose-bom:2025.02.00")

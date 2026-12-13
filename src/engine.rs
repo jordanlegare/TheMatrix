@@ -305,11 +305,12 @@ impl OfflineLifecycle {
         let mut roster = None;
         match action {
             A::Connect { .. } => anyhow::bail!("Matrix connection action already handled"),
-            A::CreateRoom | A::JoinRoom(_) => {
+            A::CreateRoom | A::JoinRoom(_) | A::RestoreRoom(_) => {
                 anyhow::ensure!(matches!(self.state, LifecycleState::Suspended) && matrix.active_room_id().is_none(),
                     "stop and restore the Matrix session to select another room");
                 match action {
                     A::CreateRoom => { matrix.create_encrypted_room().await?; }
+                    A::RestoreRoom(hint) => matrix.restore_joined_room(&hint).await?,
                     A::JoinRoom(id) => { matrix.join_encrypted_room(id.trim()).await?; }
                     _ => anyhow::bail!("invalid room action"),
                 }

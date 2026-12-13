@@ -1,7 +1,10 @@
 package org.thematrix.app
 
 import android.os.Bundle
-import androidx.activity.ComponentActivity
+import androidx.fragment.app.FragmentActivity
+import androidx.biometric.BiometricPrompt
+import android.view.WindowManager
+import kotlinx.coroutines.flow.first
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.*
@@ -31,34 +34,60 @@ private val matrixColors = darkColorScheme(
     onSurface = Color(0xFFEAF6F2), onSurfaceVariant = Color(0xFFB7CAC5)
 )
 
-class MainActivity : ComponentActivity() {
-    private val session get() = (application as MatrixApplication).session
+class MainActivity : FragmentActivity() {
+    private val app get() = application as MatrixApplication
+    private val session get() = app.session
+    internal val access get() = app.access
+    private lateinit var prompt: BiometricPrompt
+
+    internal fun changeLock(enabled: Boolean) {
+        access.request(prompt, if (enabled) Challenge.ENABLE else Challenge.DISABLE)
+    }
 
     override fun onStop() {
         // Rotation/multi-window configuration replacement is not a user
         // leaving the task. The application-owned session survives recreation.
         super.onStop()
-        if (!isChangingConfigurations) session.background()
+        if (!isChangingConfigurations) {
+            // Keep the activity-result handlers alive during a bounded SAF handoff.
+            if (!session.inPicker) access.leave(prompt)
+            session.background { access.leave(prompt) }
+        }
     }
 
     override fun onResume() {
         super.onResume()
         session.finishPicker()
+        access.enter(prompt)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        prompt = access.bind(this)
         setContent {
             MaterialTheme(colorScheme = matrixColors) {
                 Surface(Modifier.fillMaxSize(), color = matrixColors.background) {
-                    // Show the launch artwork while Android loads UI preferences.
-                    val ready by produceState(false) {
-                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                            applicationContext.getSharedPreferences("matrix-ui", MODE_PRIVATE).all
+                    if (!access.open) {
+                        LockedScreen(access) { access.request(prompt, Challenge.UNLOCK) }
+                    } else {
+                        val ready by produceState(false) {
+                            session.status.first { it != Status.Stopping }
+                            val saved = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                applicationContext.getSharedPreferences("matrix-ui", MODE_PRIVATE).all
+                                app.connections.read()
+                            }
+                            if (access.consumeRestore() && saved != null) {
+                                val prefs = getSharedPreferences("matrix-ui", MODE_PRIVATE)
+                                val edit = prefs.edit().putBoolean("relay", saved.relayOnly)
+                                saved.server?.let { edit.putString("server", it) }
+                                edit.apply()
+                                session.restore(saved)
+                            }
+                            value = true
                         }
-                        value = true
+                        if (ready) Dashboard(session) else MatrixSplash()
                     }
-                    if (ready) Dashboard(session) else MatrixSplash()
                 }
             }
         }
@@ -138,6 +167,8 @@ private fun Dashboard(session: Session) {
             OutlinedButton({ session.start(relayOnly) }, Modifier.fillMaxWidth()) { Text("Start offline P2P") }
             Text("Offline uses cached room access. Starting protects device keys with Android Keystore. Older builds cannot open upgraded profiles.",
                 style = MaterialTheme.typography.bodySmall)
+            HorizontalDivider()
+            LaunchSettings()
         }
         if (status == Status.RoomPicker) matrix?.let { MatrixRoomPicker(session, it, matrixBusy) }
         if (status == Status.RoomPicker) {

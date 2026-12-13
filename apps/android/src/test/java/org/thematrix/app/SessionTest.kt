@@ -12,6 +12,86 @@ import org.thematrix.engine.MatrixView
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class SessionTest {
     @Test
+    fun foregroundGrantCannotReconnectTwiceOrAfterLeaving() {
+        val grant = ForegroundGrant()
+        grant.enter()
+        assertEquals(false, grant.authorized)
+        assertEquals(false, grant.consumeRestore())
+        grant.leave()
+        assertEquals(false, grant.allow(true))
+        grant.enter()
+        assertEquals(true, grant.allow(true))
+        assertEquals(true, grant.consumeRestore())
+        grant.enter() // Activity recreated
+        grant.allow(true)
+        assertEquals(false, grant.consumeRestore())
+        grant.leave()
+        assertEquals(false, grant.authorized)
+        grant.enter()
+        grant.allow(false)
+        assertEquals(false, grant.consumeRestore())
+    }
+
+    @Test
+    fun restoreRequiresAValidAccountScopedHintAndUsesNoPassword() = runTest {
+        val hint = roomHint("@alice:example.org", "!room:example.org")
+        assertEquals("adda2e559320e9c930067f20d9eefbbfd3734cbf86ea5696bb7e1e30738b7e04", hint)
+        val server = "https://matrix.example.org"
+        val saved = LastConnection(true, server, hint)
+        val worker = ControlledWorker()
+        worker.closed.complete(Unit)
+        val records = mutableListOf<LastConnection?>()
+        val session = Session(this, worker) { records += it }
+        session.restore(saved.copy(hint = null))
+        session.restore(saved.copy(server = "http://example.org"))
+        session.restore(saved.copy(server = null))
+        assertEquals(Status.Idle, session.status.value)
+        session.restore(saved)
+        testScheduler.runCurrent()
+        assertEquals(MatrixAction.Connect(server, "", "", true), worker.login)
+        assertEquals(listOf(MatrixAction.RestoreRoom(hint)), worker.selected)
+        assertEquals(Status.Running("12345678", false), session.status.value)
+        assertEquals(listOf(saved), records)
+        session.matrixCommand(MatrixAction.RelayOnly(false))
+        testScheduler.runCurrent()
+        assertEquals(saved.copy(relayOnly = false), records.last())
+        session.quitRoom("!room:example.org")
+        testScheduler.advanceUntilIdle()
+        assertEquals(null, records.last())
+    }
+
+    @Test
+    fun failedRestorePreservesSuccessfulRecordAndDoesNotFallBackToOffline() = runTest {
+        val worker = ControlledWorker()
+        worker.closed.complete(Unit)
+        worker.rejectLogin = true
+        val saved = LastConnection(true, "https://matrix.example.org", "a".repeat(64))
+        var record: LastConnection? = saved
+        val session = Session(this, worker) { record = it }
+        session.restore(saved)
+        testScheduler.advanceUntilIdle()
+        assertEquals(Status.Failed, session.status.value)
+        assertEquals(saved, record)
+        assertEquals(0, worker.starts)
+        assertEquals(emptyList<MatrixAction>(), worker.selected)
+    }
+
+    @Test
+    fun offlineRestoreKeepsRoutingAndNeverEnablesRelayService() = runTest {
+        val worker = ControlledWorker()
+        worker.ready.complete(Status.Running("12345678", false))
+        worker.closed.complete(Unit)
+        val session = Session(this, worker)
+        session.restore(LastConnection(true, null, null))
+        testScheduler.runCurrent()
+        assertEquals(listOf(true), worker.routing)
+        assertEquals(null, worker.login)
+        assertEquals(Status.Running("12345678", false), session.status.value)
+        session.stop()
+        testScheduler.advanceUntilIdle()
+    }
+
+    @Test
     fun pickerReturnKeepsSessionButAbandonedPickerStopsWorker() = runTest {
         val worker = ControlledWorker()
         worker.ready.complete(Status.Running("12345678", false))
@@ -236,14 +316,19 @@ class SessionTest {
         override suspend fun matrixCommand(action: MatrixAction): MatrixView {
             commands += action
             if (action == MatrixAction.RefreshTimeline) return checkNotNull(timeline)
+            if (action is MatrixAction.RelayOnly && MatrixAction.GoOffline !in commands) {
+                return connected.copy(roomId = "!room:example.org")
+            }
             return connected.copy(userId = "", notice = "Offline")
         }
 
+        var login: MatrixAction.Connect? = null
         var rejectLogin = false
         private val connected = MatrixView("@alice:example.org", null, emptyList(), 0uL,
             emptyList(), 0uL, emptyList(), false, false, "", null)
 
         override suspend fun connectMatrix(relayOnly: Boolean, login: MatrixAction.Connect): MatrixView {
+            this.login = login
             check(!rejectLogin)
             return connected
         }
