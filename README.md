@@ -344,6 +344,8 @@ A single room with more than 16,384 eligible relay records receives HTTP 507 fro
 
 ## Development and tests
 
+To estimate swarm capacity locally with Node.js 20+, run `node tools/swarm-simulator/server.mjs` and open the loopback URL printed in the terminal. The [capacity simulator](tools/swarm-simulator/README.md) starts at 256 peers, projects the first 80% RAM or CPU crossing and writes `simulator.stats` alongside the server. The dashboard stays open for review. Validate the estimates separately with the live stress harness.
+
 Run `bash scripts/stress-core.sh` for the [native UniFFI version of the 60,000-user stress workload](docs/large-swarm-stress.md#stress-core-through-uniffi). It runs the focused tests and two eight-hour live stages with 256 peers each. For a short host check use the following command.
 
 ```sh

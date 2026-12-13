@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0a0d11">
+  <title>TheMatrix · Swarm capacity simulator</title>
+  <meta name="description" content="Explore modeled swarm topology, relay demand, listener sockets, bandwidth and memory. Compare scenarios and prepare TheMatrix stress commands.">
+  <link rel="icon" href="./logo.svg">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+<header><div class="wrap bar">
+  <div class="brand"><img src="logo.svg" alt="" width="33" height="33">TheMatrix</div>
+  <nav aria-label="Simulator tools">
+    <button id="model" class="quiet"><i data-i="book"></i><span><span class="wide">Model </span>assumptions</span></button>
+    <button id="commands" class="button"><i data-i="terminal"></i><span><span class="wide">Stress </span>commands</span></button>
+  </nav>
+</div></header>
+<main class="wrap">
+  <div class="heading">
+    <div class="titleline"><h1>Swarm capacity simulator</h1><button id="estimates" class="badge" title="See the model and assumptions"><i data-i="flask"></i>Modeled estimates</button></div>
+    <div class="actions"><button class="button" id="stats"><i data-i="save"></i>Export stats</button><button class="button" id="compare" aria-pressed="false"><i data-i="compare"></i>Compare</button><button class="button primary" id="start"><i data-i="play"></i>Run to 80%</button></div>
+  </div>
+  <div class="panel" id="runstate" hidden></div><div class="grid">
+    <aside class="panel" id="sidebar">
+      <div class="row configtitle"><h2><i data-i="sliders"></i>Configuration</h2><button id="reset" class="quiet small"><i data-i="reset"></i>Reset</button></div>
+      <div class="switch" id="tabs" role="group" aria-label="Edit configuration" hidden><button data-tab="0">Config A</button><button data-tab="1">Config B</button></div>
+      <div class="selectbox" id="presetbox"><i data-i="moon"></i><select aria-label="Configuration preset" id="preset">
+        <option value="overnight">Overnight baseline</option><option value="small">32-peer test</option>
+        <option value="ten">10,000 peers</option><option value="large">60,000 peers</option><option value="custom" disabled>Custom configuration</option>
+      </select><i data-i="down"></i></div>
+      <div id="controls"></div>
+      <div id="adjusted" role="status"></div>
+      <div id="groups"></div>
+    </aside>
+    <section class="results" aria-label="Modeled results">
+      <div id="comparison" class="panel" hidden></div>
+      <div id="notice" hidden></div>
+      <section class="panel" id="topology" aria-label="Interactive network topology">
+        <canvas id="space" tabindex="0" aria-label="Peer graph. Use arrow keys to rotate, Enter to inspect peer 0, plus and minus to zoom."></canvas>
+        <div class="toprow"><h2>Network topology</h2>
+          <div class="tools">
+            <button id="find" aria-label="Find peer" title="Find peer"><i data-i="zoom"></i></button>
+            <div class="toolgroup">
+              <button id="out" aria-label="Zoom out" title="Zoom out"><i data-i="minus"></i></button>
+              <button id="in" aria-label="Zoom in" title="Zoom in"><i data-i="plus"></i></button>
+            </div>
+            <button id="fit" aria-label="Reset view" title="Reset view"><i data-i="focus"></i></button>
+            <button id="expand" aria-label="Expand graph" title="Expand graph"><i data-i="expand"></i></button>
+          </div>
+        </div>
+        <div id="readouts"></div>
+        <div id="sampled" hidden></div>
+        <div class="graphfoot">
+          <div class="legend"><span>Peer</span><span>Relay</span><span>Transfer client</span></div>
+          <div class="hint"><i data-i="hand"></i><span>Drag to rotate · Click to inspect</span></div>
+        </div>
+        <form id="finder" hidden>
+          <label for="peerNumber" id="findlabel">Peer ID</label>
+          <div class="row"><input id="peerNumber" type="number" min="0" step="1" required><button class="button primary">Inspect</button></div>
+        </form>
+        <div id="peerinfo" hidden></div><div id="hover" hidden></div>
+      </section>
+      <section id="limit" class="panel"></section>
+      <div id="scopeline" class="row"><h2>Resource demand</h2><div id="scope" class="switch"><button data-scope="all">Whole swarm</button><button data-scope="node">One node</button></div></div>
+      <div id="nodebar" class="panel" hidden><div class="row"><label for="role">Node role</label><div class="selectbox"><select id="role"><option value="seedRelay">Seed + relay</option><option value="seed">Seed only</option><option value="relay">Relay only</option><option value="client">Transfer client</option><option value="peer">Ordinary peer</option></select><i data-i="down"></i></div></div><div id="nodefields"></div><div id="machine"></div></div>
+      <section id="cards" aria-label="Resource demand"></section>
+      <section class="panel" id="health"></section>
+      <section class="panel" id="projection">
+        <div class="row"><h2>Resource projection</h2><div class="selectbox">
+          <select id="range" aria-label="Projection range"></select><i data-i="down"></i>
+        </div></div>
+        <div class="chartlegend" id="chartlegend"></div>
+        <div id="chartbox"><canvas id="chart" tabindex="0" aria-label="Resource use as a percentage of budget by swarm size. Use left and right keys to explore."></canvas><div id="charttip" hidden></div></div>
+        <p class="caption">Budget usage by peer count, holding fanout, relay count and concurrency fixed where possible.</p>
+      </section>
+      <section class="panel" id="summary"></section>
+    </section>
+  </div>
+  <footer>All figures are modeled. No live tests run here. <button id="footmodel">Review assumptions</button></footer>
+</main>
+<dialog id="modal" aria-labelledby="dialogtitle">
+  <div class="row dialoghead"><h2 id="dialogtitle"></h2><button id="close" aria-label="Close"><i data-i="close"></i></button></div>
+  <div id="dialogbody"></div>
+</dialog>
+<div id="toast" hidden role="status"></div>
+<script type="module" src="./app.mjs"></script>
+</body>
+</html>
