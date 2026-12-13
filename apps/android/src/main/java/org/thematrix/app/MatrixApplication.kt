@@ -29,6 +29,7 @@ class MatrixApplication : Application() {
 
 private class NativeWorker(private val app: MatrixApplication) : Worker {
     private var engine: Engine? = null
+    private var enginePort = DEFAULT_LISTEN_PORT
 
     private suspend fun prepare(relayOnly: Boolean): Engine {
         app.access.checkAccess()
@@ -40,10 +41,12 @@ private class NativeWorker(private val app: MatrixApplication) : Worker {
         }
         val root = app.noBackupFilesDir
         val data = File(root, "data")
+        // Snapshot the preference once for this engine, including Matrix room selection.
+        enginePort = app.getSharedPreferences("matrix-ui", android.content.Context.MODE_PRIVATE).listenPort()
         val handle = Engine(
             data.absolutePath,
             File(root, "downloads").absolutePath,
-            4001u.toUShort()
+            enginePort.toUShort()
         )
         engine = handle
         // Engine construction holds the profile lease. Discard interrupted
@@ -87,9 +90,13 @@ private class NativeWorker(private val app: MatrixApplication) : Worker {
 
     private suspend fun resume(handle: Engine): Status.Running {
         app.access.checkAccess()
-        val snapshot = handle.resume()
+        val snapshot = try {
+            handle.resume()
+        } catch (_: EngineException.StartFailed) {
+            throw StartupFailure("Could not start P2P. Check your network and whether port $enginePort is available for TCP and UDP.")
+        }
         check(snapshot.peerId.isNotBlank())
-        return Status.Running(snapshot.peerId.takeLast(8), snapshot.relayServerEnabled)
+        return Status.Running(snapshot.peerId.takeLast(8), snapshot.relayServerEnabled, enginePort)
     }
 
     override suspend fun start(relayOnly: Boolean) = withContext(Dispatchers.IO) {

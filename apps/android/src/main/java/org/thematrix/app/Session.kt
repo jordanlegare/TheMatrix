@@ -30,7 +30,7 @@ internal fun startupGuidance(error: Exception, online: Boolean, choosingRoom: Bo
     is EngineException.MatrixSyncFailed -> "The session was saved but could not be verified or synced. Check connectivity and choose Restore saved Matrix session."
     is EngineException.StorageUnavailable -> "Private app storage is unavailable. Check free space and keep app data for recovery."
     is EngineException.Busy -> "The profile is busy. Wait for the previous connection to close and retry."
-    is EngineException.StartFailed -> "The P2P worker could not start. Check the network and local port 4001."
+    is EngineException.StartFailed -> "The P2P worker could not start. Check the network and selected P2P port."
     else -> when {
         choosingRoom -> "Could not open the encrypted room. Restore your session and check the room ID and membership."
         online -> "Matrix sign-in failed. Check the HTTPS address or restore an existing session."
@@ -44,7 +44,11 @@ sealed interface Status {
     data object Idle : Status
     data object Starting : Status
     data object RoomPicker : Status
-    data class Running(val peerSuffix: String, val servingRelay: Boolean) : Status
+    data class Running(
+        val peerSuffix: String,
+        val servingRelay: Boolean,
+        val listenPort: Int = DEFAULT_LISTEN_PORT
+    ) : Status
     data object Stopping : Status
     data object Failed : Status
     data object ShutdownFailed : Status

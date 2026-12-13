@@ -164,6 +164,7 @@ private fun Dashboard(session: Session) {
                 Switch(relayOnly, ::setRelay, Modifier.semantics { contentDescription = "Relay only" })
             }
             Text(if (relayOnly) "Peer traffic uses relay routes." else "Try direct routes first, then available relays.")
+            ListenPortSetting()
             OutlinedButton({ session.start(relayOnly) }, Modifier.fillMaxWidth()) { Text("Start offline P2P") }
             Text("Offline uses cached room access. Starting protects device keys with Android Keystore. Older builds cannot open upgraded profiles.",
                 style = MaterialTheme.typography.bodySmall)

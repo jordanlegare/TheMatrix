@@ -1,5 +1,9 @@
 # TheMatrix 2.0 migration tracker
 
+## M5 Android listening port
+
+The start screen and Network settings share one persistent P2P port preference, defaulting to 4001. Each engine takes the saved value at construction through the existing UniFFI port argument. Active listeners stay on their original port until reconnect. Unit tests cover input bounds. The Android network test changes the port during a session, checks the next TCP listener on loopback and resets the preference. Run `bash scripts/mobile/validate-android-app.sh` on a provisioned Android host. Verify Matrix and biometric reconnect, QUIC reachability and occupied-port handling on device. Native gates remain open without the local Android SDK.
+
 ## M5 Android release compilation follow-up
 
 The biometric lock persistence helper now has a distinct JVM name from the generated setter for `required`. The release launcher captures Gradle output in `target/mobile/assemble-release.*.log` and repeats Kotlin error locations after the stack trace on failure. Run `bash scripts/mobile/build-android.sh --build-only` on a provisioned host to verify release and debug compilation. Native verification remains open because this environment lacks the Android SDK.

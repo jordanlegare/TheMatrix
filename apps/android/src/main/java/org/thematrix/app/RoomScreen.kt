@@ -197,6 +197,7 @@ internal fun RoomScreen(
                     }
                     Page.NETWORK -> {
                         Text("Peer · ${running.peerSuffix}")
+                        ListenPortSetting(running.listenPort)
                         Toggle("Relay server", running.servingRelay, !busy) {
                             session.matrixCommand(MatrixAction.RelayServer(it))
                         }
