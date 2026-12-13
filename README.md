@@ -232,7 +232,7 @@ The generated `config.toml` is the authoritative reference for accepted values a
 
 On Android, **Settings → App security** controls biometric unlock and automatic reconnect. Enrolled strong face or fingerprint authentication is enabled by default. After one successful connection on this build, unlocking can restore the last working Matrix room or offline P2P session and routing preference. The app never saves a password or automatically joins a room. Without an enrolled strong biometric, first-time setup remains manual. [Setup and recovery](docs/mobile-sdk-local.md#android-biometric-unlock).
 
-On Android, **Settings → Session → Quit and leave room** explicitly ends membership. If you created the room and are its sole joined account, the app attempts to redact visible chat messages before leaving and forgetting the room. Keep the app open and check the result. Matrix cannot guarantee erasure on other devices, servers or backups. Disconnecting or backgrounding keeps membership.
+On Android, **Settings → Session → Quit and leave room** ends membership without reading or deleting past messages. If you created the room and are its last joined account, TheMatrix also asks the homeserver to forget it for your account. Other members keep their access. This does not erase encrypted history on devices, servers or backups. Disconnecting or backgrounding keeps membership.
 
 Android checks its public IPv4 address through api4.ipify.org and requests TCP and UDP port mappings on compatible UPnP routers, including in offline P2P sessions. When connected to Matrix, the app shares candidate addresses with room participants through [signed peer discovery](docs/matrix-peer-discovery.md). Kademlia server promotion works independently of the relay server switch.
 

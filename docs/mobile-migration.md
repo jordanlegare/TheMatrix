@@ -27,7 +27,7 @@ Android now gates profile access on the foreground biometric prompt when enabled
 
 ## M5 explicit Android room exit
 
-The Session page offers a confirmed quit alongside membership-preserving disconnect. The Android path follows desktop withdrawal before leave. It checks the creation event and fresh joined accounts before last-owner cleanup. Test a private throwaway encrypted room with a second account, including non-creator exit, owner exit with another member, final creator exit, redaction denial, timeout and background during ordinary chat. Verify no shared redaction outside the sole-creator case, no offline room reactivation after successful cleanup and accurate partial-failure notices. Live homeserver and device acceptance remain open.
+Android’s confirmed Quit and leave room action performs a membership leave and, for the sole joined creator, an account-scoped forget. It never walks the timeline. Test a private encrypted room with a long history and two accounts. Verify that the owner leaving first preserves the second account’s membership, a non-owner never requests forget, and the final creator leaving alone requests forget after leave. Check that the quit path makes no messages or redaction calls, a membership timeout still allows leave, and ordinary backgrounding preserves membership. Live homeserver and device checks remain open.
 
 ## M5 Android relay controls and launch screen
 
