@@ -4106,7 +4106,7 @@ async fn discover_upnp_port_mappings(
 async fn android_discovery(
     port: u16,
     updates: broadcast::Sender<String>,
-    routes: mpsc::Sender<Option<Ipv4Addr>>,
+    routes: mpsc::Sender<AndroidRoute>,
 ) {
     let mut mappings: Option<UpnpPortMappings> = None;
     let mut renewed = Instant::now();
@@ -4154,7 +4154,12 @@ async fn android_discovery(
             _ = routes.closed() => break,
             ip = probe => ip,
         };
-        if routes.send(ip).await.is_err() {
+        let route = AndroidRoute {
+            ip,
+            tcp_mapped: mappings.as_ref().is_some_and(|m| m.tcp != UpnpMappingState::Missing),
+            udp_mapped: mappings.as_ref().is_some_and(|m| m.udp != UpnpMappingState::Missing),
+        };
+        if routes.send(route).await.is_err() {
             break;
         }
         first = false;
@@ -4165,6 +4170,21 @@ async fn android_discovery(
     }
     if let Some(current) = mappings {
         current.remove_owned_mappings().await;
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct AndroidRoute {
+    ip: Option<Ipv4Addr>,
+    tcp_mapped: bool,
+    udp_mapped: bool,
+}
+
+impl AndroidRoute {
+    fn needs_probe_after(self, previous: Self) -> bool {
+        self.ip != previous.ip
+            || (self.tcp_mapped && !previous.tcp_mapped)
+            || (self.udp_mapped && !previous.udp_mapped)
     }
 }
 
@@ -5434,7 +5454,7 @@ async fn run_node(
         android_tasks.spawn(android_discovery(listen_port, download_updates.clone(), route_tx));
     }
     let mut android_candidates = Vec::new();
-    let mut android_ip = None;
+    let mut android_route = AndroidRoute::default();
     let mut upnp_mappings = if skip_desktop_setup {
         None
     } else {
@@ -5712,10 +5732,11 @@ async fn run_node(
                     );
                 }
             }
-            Some(ip) = route_rx.recv(), if android => {
-                if ip != android_ip {
-                    let changed_network = android_ip.is_some() && ip.is_some();
-                    android_ip = ip;
+            Some(route) = route_rx.recv(), if android => {
+                let previous = std::mem::replace(&mut android_route, route);
+                if route.needs_probe_after(previous) {
+                    let ip = route.ip;
+                    let changed_network = previous.ip.is_some() && ip != previous.ip;
                     android_candidates.clear();
                     if changed_network {
                         nat_is_public = false;
@@ -5759,7 +5780,7 @@ async fn run_node(
                     },
                     RelayTopologyState {
                         current_announcement_addresses: &mut current_announcement_addresses,
-                        android_candidates: &android_candidates,
+                        android_candidates: android.then_some(android_candidates.as_slice()),
                         last_public_direct_address: last_public_direct_address.as_ref(),
                         active_relay_peer: &mut active_relay_peer,
                         active_relay_address: &mut active_relay_address,
@@ -10446,7 +10467,7 @@ async fn run_node(
                                         },
                                         RelayTopologyState {
                                             current_announcement_addresses: &mut current_announcement_addresses,
-                                            android_candidates: &android_candidates,
+                                            android_candidates: android.then_some(android_candidates.as_slice()),
                                             last_public_direct_address: last_public_direct_address.as_ref(),
                                             active_relay_peer: &mut active_relay_peer,
                                             active_relay_address: &mut active_relay_address,
@@ -10522,7 +10543,7 @@ async fn run_node(
                                 },
                                 RelayTopologyState {
                                     current_announcement_addresses: &mut current_announcement_addresses,
-                                    android_candidates: &android_candidates,
+                                    android_candidates: android.then_some(android_candidates.as_slice()),
                                     last_public_direct_address: last_public_direct_address.as_ref(),
                                     active_relay_peer: &mut active_relay_peer,
                                     active_relay_address: &mut active_relay_address,
@@ -10567,7 +10588,7 @@ async fn run_node(
                                 },
                                 RelayTopologyState {
                                     current_announcement_addresses: &mut current_announcement_addresses,
-                                    android_candidates: &android_candidates,
+                                    android_candidates: android.then_some(android_candidates.as_slice()),
                                     last_public_direct_address: last_public_direct_address.as_ref(),
                                     active_relay_peer: &mut active_relay_peer,
                                     active_relay_address: &mut active_relay_address,
@@ -10625,7 +10646,7 @@ async fn run_node(
                                 },
                                 RelayTopologyState {
                                     current_announcement_addresses: &mut current_announcement_addresses,
-                                    android_candidates: &android_candidates,
+                                    android_candidates: android.then_some(android_candidates.as_slice()),
                                     last_public_direct_address: last_public_direct_address.as_ref(),
                                     active_relay_peer: &mut active_relay_peer,
                                     active_relay_address: &mut active_relay_address,
@@ -12294,7 +12315,7 @@ struct RelayTopologyContext<'a> {
 
 struct RelayTopologyState<'a> {
     current_announcement_addresses: &'a mut Vec<String>,
-    android_candidates: &'a [String],
+    android_candidates: Option<&'a [String]>,
     last_public_direct_address: Option<&'a (String, u64)>,
     active_relay_peer: &'a mut Option<libp2p::PeerId>,
     active_relay_address: &'a mut Option<Multiaddr>,
@@ -12356,7 +12377,7 @@ async fn refresh_relay_topology(
     if !nat_is_public {
         let next_announcement_addresses = announcement_addresses_with_direct_fallback(
             &circuit_addresses,
-            android_candidates,
+            android_candidates.unwrap_or_default(),
             last_public_direct_address,
             now,
         );
@@ -12377,13 +12398,16 @@ async fn refresh_relay_topology(
             *current_announcement_addresses = next_announcement_addresses;
             *announced_any_address = true;
             announcement_changed = true;
+        } else if matrix.is_none() && android_candidates.is_some() {
+            // AttachMatrix publishes the latest offline routes immediately.
+            *current_announcement_addresses = next_announcement_addresses;
         }
         let _ = bootstrap_address_tx.send(
             circuit_addresses.first().map(ToString::to_string)
                 .or_else(|| last_public_direct_address
                     .filter(|(_, expires_at)| now < *expires_at)
                     .map(|(address, _)| address.clone()))
-                .or_else(|| android_candidates.first().cloned()),
+                .or_else(|| android_candidates.and_then(|routes| routes.first().cloned())),
         );
     }
 
@@ -15074,6 +15098,21 @@ mod tests {
         }
         assert!(WorkerNetwork::Production.can_promote(false));
         assert!(!WorkerNetwork::Production.android_device(true));
+    }
+
+    #[test]
+    fn android_reprobes_new_leases_and_reconciles_lost_ips() {
+        let candidate = AndroidRoute {
+            ip: Some(Ipv4Addr::new(1, 1, 1, 1)),
+            ..Default::default()
+        };
+        let tcp = AndroidRoute { tcp_mapped: true, ..candidate };
+        let both = AndroidRoute { udp_mapped: true, ..tcp };
+        assert!(candidate.needs_probe_after(AndroidRoute::default()));
+        assert!(tcp.needs_probe_after(candidate));
+        assert!(both.needs_probe_after(tcp));
+        assert!(!both.needs_probe_after(both));
+        assert!(AndroidRoute::default().needs_probe_after(both));
     }
 
     #[test]
