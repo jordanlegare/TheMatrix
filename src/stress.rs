@@ -2974,7 +2974,8 @@ mod focused {
                 }
             }).await.context("suppressed pull did not reach the connection handler queue")??;
             nodes[0].handle.advertise_file(offer.clone(), snapshot).await?;
-            timeout(Duration::from_secs(120), async {
+            // Exercise the original one-minute incident window independently of the soak.
+            timeout(Duration::from_secs(60), async {
                 loop {
                     let exact = nodes[1].handle.room_seed_inventory().iter().any(|entry|
                         entry.offer.transfer_id == offer.transfer_id && entry.offer.sha256 == offer.sha256

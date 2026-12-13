@@ -1,5 +1,14 @@
 # TheMatrix 2.0 migration tracker
 
+## M7 shared engine inventory recovery — validation in progress
+
+Local Linux tests passed for request deduplication across terminal events,
+surviving connections, replacement dial penalties, blocked cached peers,
+forced TCP and QUIC relay recovery and the 60-second suppressed-pull case.
+The inventory filter passed 32 tests with swarm-stress and ignored cases enabled.
+See [stress diagnostics](stress-diagnostics.md). The 256-node TCP and QUIC
+soaks, SDK parity and mixed-device acceptance remain open.
+
 ## M5 Android network parity
 
 Android device workers now run asynchronous public IPv4 discovery and TCP/UDP UPnP mapping. They use desktop Kademlia promotion triggers. Rust regression tests cover platform isolation, address filtering and signed direct routes alongside relay circuits. Physical IGD, AutoNAT, network changes and Android builds remain unverified here because the Android toolchain and device are unavailable. See [local checks](mobile-sdk-local.md).
