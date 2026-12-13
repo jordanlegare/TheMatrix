@@ -341,7 +341,7 @@ private fun SessionPanel(session: Session, view: MatrixView?, busy: Boolean) {
         if (quitting) AlertDialog(
             onDismissRequest = { quitting = false },
             title = { Text("Leave this encrypted room?") },
-            text = { Text("If you created this room and are the last joined account, TheMatrix will try to redact visible chat history and forget the room. This cannot be undone. Copies on devices, servers and backups may remain. Keep the app open until cleanup finishes.") },
+            text = { Text("You’ll leave the room. If you created it and you’re the last joined account, TheMatrix will also forget it for your account. This won’t delete messages or remove other members.") },
             confirmButton = { Button({
                 quitting = false
                 session.quitRoom(roomId)
