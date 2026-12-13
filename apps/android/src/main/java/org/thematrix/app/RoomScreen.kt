@@ -332,5 +332,19 @@ private fun SessionPanel(session: Session, view: MatrixView?, busy: Boolean) {
                 enabled = !busy) { Text("Keep P2P") } },
             dismissButton = { TextButton({ confirm = false }) { Text("Cancel") } })
     }
+    view?.roomId?.let { roomId ->
+        var quitting by remember(roomId) { mutableStateOf(false) }
+        OutlinedButton({ quitting = true }, enabled = !busy) { Text("Quit and leave room") }
+        if (quitting) AlertDialog(
+            onDismissRequest = { quitting = false },
+            title = { Text("Leave this encrypted room?") },
+            text = { Text("If you created this room and are the last joined account, TheMatrix will try to redact visible chat history and forget the room. This cannot be undone. Copies on devices, servers and backups may remain. Keep the app open until cleanup finishes.") },
+            confirmButton = { Button({
+                quitting = false
+                session.quitRoom(roomId)
+            }, enabled = !busy) { Text("Quit and leave") } },
+            dismissButton = { TextButton({ quitting = false }) { Text("Cancel") } }
+        )
+    }
     Button(session::stop) { Text(if (view == null) "Stop networking" else "Disconnect (keep room membership)") }
 }

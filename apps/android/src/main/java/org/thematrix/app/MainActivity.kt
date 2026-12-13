@@ -123,6 +123,9 @@ private fun Dashboard(session: Session) {
         }
         Text(label, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color = matrixColors.primary)
         matrixError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        if (status == Status.Idle && matrixError == null && offlineNotice.isNotBlank()) {
+            Text(offlineNotice, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+        }
         if (status == Status.Idle || status == Status.Failed) {
             Text("Sign in for encrypted chat and P2P file sharing.")
             MatrixLogin(session, relayOnly, serverField, usernameField)

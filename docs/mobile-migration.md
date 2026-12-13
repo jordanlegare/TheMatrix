@@ -1,5 +1,9 @@
 # TheMatrix 2.0 migration tracker
 
+## M5 explicit Android room exit
+
+The Session page offers a confirmed quit alongside membership-preserving disconnect. The Android path follows desktop withdrawal before leave. It checks the creation event and fresh joined accounts before last-owner cleanup. Test a private throwaway encrypted room with a second account, including non-creator exit, owner exit with another member, final creator exit, redaction denial, timeout and background during ordinary chat. Verify no shared redaction outside the sole-creator case, no offline room reactivation after successful cleanup and accurate partial-failure notices. Live homeserver and device acceptance remain open.
+
 ## M5 Android relay controls and launch screen
 
 Settings → Network now controls Circuit Relay v2 on the running mobile worker. A fresh worker defaults to off. The app shows digital rain while loading preferences and starting the network. The existing foreground shutdown policy still applies.

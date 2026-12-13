@@ -90,6 +90,9 @@ async def smoke(root):
             await engine.unlock_identity(profile_key)
         network = await engine.network()
         assert network.snapshot().peer_id == first.peer_id
+        with raises(EngineError.MatrixRejected):
+            await engine.matrix_command(thematrix_ffi.MatrixAction.QUIT_ROOM("!wrong:example.org"))
+        assert engine.status().phase == EnginePhase.RUNNING
         assert network.blocked_peers(0) == []
         own = network.peer_state(first.peer_id)
         assert not own.blocked and not own.connected and not own.relayed

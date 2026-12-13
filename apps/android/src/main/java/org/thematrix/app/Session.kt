@@ -67,6 +67,7 @@ interface Worker {
 class Session(private val scope: CoroutineScope, private val worker: Worker) {
     private val current = MutableStateFlow<Status>(Status.Idle)
     val status = current.asStateFlow()
+    private var quitRoomId: String? = null
     private var stopSignal: CompletableDeferred<Unit>? = null
 
     private val view = MutableStateFlow<Inventory>(Inventory.Loading)
@@ -111,7 +112,7 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
     }
 
     fun matrixCommand(action: MatrixAction, onSuccess: () -> Unit = {}) {
-        if (action == MatrixAction.RefreshTimeline) return
+        if (action == MatrixAction.RefreshTimeline || action is MatrixAction.QuitRoom) return
         submit(action, onSuccess) { worker.matrixCommand(action) }
     }
 
@@ -383,9 +384,21 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
                 finishPicker()
                 current.value = Status.Stopping
                 roomChoice = null
+                val quitting = quitRoomId
+                quitRoomId = null
                 matrix.value = null
                 working.value = false
                 view.value = Inventory.Loading
+                networkNotice.value = ""
+                if (quitting != null) {
+                    try {
+                        networkNotice.value = worker.matrixCommand(MatrixAction.QuitRoom(quitting)).notice
+                    } catch (_: Exception) {
+                        failure.value = "Leave or cleanup unconfirmed. Restore your session to check membership."
+                    } catch (_: LinkageError) {
+                        failure.value = "Room quit unavailable. Rebuild the SDK and app together."
+                    }
+                }
                 try {
                     worker.shutdown()
                 } catch (error: CancellationException) {
@@ -399,6 +412,15 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
                 current.value = result
             }
         }
+    }
+
+    // Only the confirmed foreground action sets this. Background and
+    // ordinary disconnect must never turn into a membership change.
+    fun quitRoom(roomId: String) {
+        if (current.value !is Status.Running || working.value || matrix.value?.roomId != roomId) return
+        failure.value = null
+        quitRoomId = roomId
+        stop()
     }
 
     fun stop() {

@@ -95,6 +95,28 @@ class SessionTest {
     }
 
     @Test
+    fun onlyConfirmedQuitOfTheCurrentRoomChangesMembership() = runTest {
+        for (quit in listOf(false, true)) {
+            val worker = ControlledWorker()
+            worker.closed.complete(Unit)
+            val session = Session(this, worker)
+            session.startOnline(false, MatrixAction.Connect("https://matrix.example.org", "", "", true))
+            testScheduler.advanceUntilIdle()
+            session.selectRoom(MatrixAction.CreateRoom)
+            testScheduler.advanceUntilIdle()
+            session.quitRoom("!other:example.org")
+            assertEquals(Status.Running("12345678", false), session.status.value)
+            if (quit) session.quitRoom("!room:example.org")
+            session.background()
+            testScheduler.advanceUntilIdle()
+            val expected = if (quit) listOf(MatrixAction.QuitRoom("!room:example.org")) else emptyList()
+            assertEquals(expected, worker.commands)
+            assertEquals(1, worker.stops)
+            assertEquals(Status.Idle, session.status.value)
+        }
+    }
+
+    @Test
     fun explicitDetachKeepsWorkerAndRejectsSubsequentChat() = runTest {
         val worker = ControlledWorker()
         worker.closed.complete(Unit)
