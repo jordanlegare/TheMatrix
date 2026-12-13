@@ -234,6 +234,8 @@ On Android, **Settings → App security** controls biometric unlock and automati
 
 On Android, **Settings → Session → Quit and leave room** explicitly ends membership. If you created the room and are its sole joined account, the app attempts to redact visible chat messages before leaving and forgetting the room. Keep the app open and check the result. Matrix cannot guarantee erasure on other devices, servers or backups. Disconnecting or backgrounding keeps membership.
 
+Android checks its public IPv4 address through api4.ipify.org and requests TCP and UDP port mappings on compatible UPnP routers, including in offline P2P sessions. When connected to Matrix, the app shares candidate addresses with room participants through [signed peer discovery](docs/matrix-peer-discovery.md). Kademlia server promotion works independently of the relay server switch.
+
 Choose **P2P port** on the Android start screen or under **Settings → Network**. Enter a local port from 1024 to 65535 and tap **Save port**. The default is **4001**. TCP and QUIC (UDP) use the same number. Changes take effect next time networking starts, including automatic reconnect. The Matrix homeserver URL stays unchanged.
 
 On Android, open **Settings → Network → Relay server** during an online or offline P2P session. Serving uses battery and data and starts off each time networking starts. Turning it off blocks new reservations and circuits while existing circuits finish. Online peers receive updated signed availability through Matrix when a route is available. A reachable direct address is required for other peers to reserve. **Relay only** separately controls outbound routing.

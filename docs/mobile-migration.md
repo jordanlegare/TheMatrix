@@ -1,5 +1,9 @@
 # TheMatrix 2.0 migration tracker
 
+## M5 Android network parity
+
+Android device workers now run asynchronous public IPv4 discovery and TCP/UDP UPnP mapping. They use desktop Kademlia promotion triggers. Rust regression tests cover platform isolation, address filtering and signed direct routes alongside relay circuits. Physical IGD, AutoNAT, network changes and Android builds remain unverified here because the Android toolchain and device are unavailable. See [local checks](mobile-sdk-local.md).
+
 ## M5 Android listening port
 
 The start screen and Network settings share one persistent P2P port preference, defaulting to 4001. Each engine takes the saved value at construction through the existing UniFFI port argument. Active listeners stay on their original port until reconnect. Unit tests cover input bounds. The Android network test changes the port during a session, checks the next TCP listener on loopback and resets the preference. Run `bash scripts/mobile/validate-android-app.sh` on a provisioned Android host. Verify Matrix and biometric reconnect, QUIC reachability and occupied-port handling on device. Native gates remain open without the local Android SDK.
@@ -116,7 +120,7 @@ Regression locations: `session_restore_tests`, `atomic_file::create_tests`, and 
 | Audit finding | Implementation and check |
 | --- | --- |
 | Startup could return before required sockets bound | Shared engine waits for initialization. The public offline integration test occupies TCP and UDP in turn, then retries with the same identity. |
-| Desktop network policy leaked into the mobile role | Dedicated production client profile skips UPnP, public-IP lookup and server promotion. Relay client and transfer code stay shared. Physical network validation remains open. |
+| Desktop network policy leaked into the mobile role | Android now opts into UPnP, public-IP lookup and Kademlia promotion. iOS and isolated mobile workers retain client policy. Relay client and transfer code stay shared. Physical network validation remains open. |
 | Duplicate handles, silent worker death and overloaded lifecycle queue | Storage locks, bounded runtimes and cancellable status waits, terminal failure reporting and separate shutdown signal. Generated Python smoke exercises real binding failures, observer saturation, retries and concurrent close. |
 | SDK release archive and target graphs lacked direct checks | Standalone release AAR consumer, generated declaration checks, device/simulator XCFramework metadata verification and artifact checksums. Native tests remain local. |
 

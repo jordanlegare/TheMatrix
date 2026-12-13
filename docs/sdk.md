@@ -76,7 +76,7 @@ func connectionCount(data: String, downloads: String, port: UInt16) async throws
 | --- | --- |
 | `unlockIdentity(profileKey)` | Platform storage adapter only. While suspended, open or migrate the identity pair with a dedicated random 32-byte profile key. The Android extension handles this internally. Invalid length gives InvalidOptions, running gives Busy and storage or authentication failure gives StorageUnavailable. Never send keys to Compose, logs or saved UI state. |
 | `configureRelayOnly(enabled)` | Select mobile routing while suspended, before resume. Defaults to direct-first. A running worker returns Busy. The choice survives suspension on this engine. Reapply it when constructing a new engine. Direct upstream relay control remains permitted. |
-| `resume()` | Await startup. The snapshot includes `peerId` and `relayServerEnabled`. Mobile workers can use relays and remain Kademlia clients. Startup does not establish external reachability. |
+| `resume()` | Await startup. The snapshot includes `peerId` and `relayServerEnabled`. Android device workers discover public IPv4 and request UPnP mappings asynchronously. They can promote to Kademlia server independently of relay serving. iOS and isolated SDK workers remain clients. Startup does not establish external reachability. |
 | `network()` | Await a Network handle after resume. Calling it before startup succeeds raises `NotRunning`. |
 | `status()` | Read the current phase and revision synchronously. |
 | `waitForChange(revision)` | Await a newer snapshot. Pass the returned revision to the next wait. Intermediate changes can coalesce. Stop at `Closed` or `ShutdownFailed`. |

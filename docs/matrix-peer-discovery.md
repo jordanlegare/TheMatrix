@@ -19,6 +19,8 @@ The suffix is a JSON `SignedAnnouncement` containing a `payload` and a base64 Ed
 
 The signature is checked against the public key, and the peer ID must be derived from that key. The signed Matrix user ID must exactly match the actual Matrix event sender. Announcements with invalid signatures, unsupported versions, invalid addresses, excessive lifetimes, future timestamps, or expired timestamps are ignored. Current announcements expire after 15 minutes and are refreshed every five minutes.
 
+On Android, a live device worker checks api4.ipify.org over HTTPS and queries a discovered UPnP gateway as a fallback. The lookup service sees the source IP. The worker requests finite TCP and UDP leases on the selected listener port. A signed announce can include both `/ip4/<public-ip>/tcp/<port>/p2p/<peer-id>` and `/ip4/<public-ip>/udp/<port>/quic-v1/p2p/<peer-id>` alongside accepted relay circuits. These candidates survive routine relay reconciliation. AutoNAT confirmation replaces them with the verified route. A private result removes unverified candidates, with the usual grace period for a previously verified route. An empty announce is possible during startup or when no usable route remains. Carrier NAT can prevent inbound connections even when the lookup succeeds.
+
 Withdrawals are signed announcements with no addresses. Live withdrawals are forwarded to the DHT worker so it can remove that peer's advertised addresses from the Kademlia routing candidates. A crashed peer cannot publish a withdrawal; its announcement simply expires.
 
 ## Persistent peer identity

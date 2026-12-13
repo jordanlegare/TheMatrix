@@ -178,7 +178,7 @@ impl OfflineLifecycle {
     }
 
     /// Use the production transports and signed relay client with relay serving off
-    /// by default, without promoting to a DHT server or mapping router ports.
+    /// by default. Android also discovers routes, maps ports and can serve Kademlia.
     pub fn mobile(paths: StoragePaths, port: u16) -> Self {
         Self {
             options: OfflineOptions::with_paths(paths, port, false),

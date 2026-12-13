@@ -3037,7 +3037,7 @@ mod focused {
         settings.live_nodes = 3;
         settings.fanout = 2;
         settings.transfer_clients = 2;
-        // A mobile worker never promotes to a Kademlia server. Keep a
+        // A loopback mobile worker never promotes to a Kademlia server. Keep a
         // second routing peer so provider publication has a remote store.
         settings.relay_nodes = match harness {
             Harness::Swarm => 1,
