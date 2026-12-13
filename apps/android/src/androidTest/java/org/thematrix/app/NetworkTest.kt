@@ -30,9 +30,18 @@ class NetworkTest {
         ui.onNodeWithText("Stopped").assertExists()
         ui.onNodeWithContentDescription("Relay only").assertIsOff().performScrollTo().performClick()
         val first = start()
+        assertEquals(DEFAULT_LISTEN_PORT, first.listenPort)
+        val nextPort = java.net.ServerSocket(0).use { it.localPort }
         ui.onNodeWithText("Settings").performClick()
         ui.onNodeWithText("Network").performScrollTo().performClick()
         ui.onNodeWithText("Relay only").assertExists()
+        ui.onNodeWithText("P2P port · 4001").performScrollTo().performClick()
+        ui.onNodeWithTag("Port number").performTextReplacement("65536")
+        ui.onNodeWithText("Save port").assertIsNotEnabled()
+        ui.onNodeWithTag("Port number").performTextReplacement(nextPort.toString())
+        ui.onNodeWithText("Save port").performClick()
+        ui.onNodeWithText("Using port 4001 until you reconnect. Next port is $nextPort.").assertExists()
+        assertEquals(first, app.session.status.value)
         for (enabled in listOf(true, false, true)) {
             ui.onNodeWithContentDescription("Relay server").performScrollTo().performClick()
             ui.waitUntil(10_000) { app.session.status.value == first.copy(servingRelay = enabled) }
@@ -59,10 +68,18 @@ class NetworkTest {
         ui.onNodeWithText("Local transfers").assertDoesNotExist()
         ui.onNodeWithText("Stopped").assertExists()
         ui.onNodeWithContentDescription("Relay only").assertIsOn().performScrollTo().performClick()
-        assertEquals(first, start())
+        ui.onNodeWithText("P2P port · $nextPort").assertExists()
+        assertEquals(first.copy(listenPort = nextPort), start())
+        java.net.Socket().use {
+            it.connect(java.net.InetSocketAddress("127.0.0.1", nextPort), 3000)
+        }
         ui.onNodeWithText("Settings").performClick()
         ui.onNodeWithText("Network").performScrollTo().performClick()
         ui.onNodeWithText("Direct first").assertExists()
+        ui.onNodeWithText("P2P port · $nextPort").performScrollTo().performClick()
+        ui.onNodeWithText("Use default (4001)").performClick()
+        ui.onNodeWithText("Save port").performClick()
+        ui.onNodeWithText("P2P port · 4001").assertExists()
         ui.onNodeWithContentDescription("Back to Settings").performClick()
         ui.onNodeWithText("Session").performScrollTo().performClick()
         ui.onNodeWithText("Stop networking").performScrollTo().performClick()

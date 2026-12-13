@@ -12,6 +12,17 @@ import org.thematrix.engine.MatrixView
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class SessionTest {
     @Test
+    fun listenPortRejectsInvalidValuesBeforeUnsignedConversion() {
+        assertEquals(4001, DEFAULT_LISTEN_PORT)
+        for (port in listOf(1024, 4001, 65535)) {
+            assertEquals(port, parseListenPort(port.toString()))
+        }
+        for (input in listOf("", "0", "1023", "-1", "+4001", " 4001", "4.1", "abc", "65536", "4294967296")) {
+            assertEquals(null, parseListenPort(input))
+        }
+    }
+
+    @Test
     fun foregroundGrantCannotReconnectTwiceOrAfterLeaving() {
         val grant = ForegroundGrant()
         grant.enter()
