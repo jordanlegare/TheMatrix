@@ -1841,6 +1841,7 @@ fn relay_circuit_addresses(
 /// indefinitely, and relay circuits remain available as alternate routes.
 fn announcement_addresses_with_direct_fallback(
     circuit_addresses: &[Multiaddr],
+    candidates: &[String],
     direct_fallback: Option<&(String, u64)>,
     now: u64,
 ) -> Vec<String> {
@@ -1850,7 +1851,11 @@ fn announcement_addresses_with_direct_fallback(
     {
         addresses.push(direct_address.clone());
     }
+    if addresses.is_empty() {
+        addresses.extend_from_slice(candidates);
+    }
     addresses.extend(circuit_addresses.iter().map(ToString::to_string));
+    addresses.truncate(16); // signed discovery v1 address limit
     addresses
 }
 
@@ -2682,6 +2687,16 @@ enum WorkerNetwork {
     LoopbackTest,
 }
 
+impl WorkerNetwork {
+    fn can_promote(self, android: bool) -> bool {
+        !matches!(self, Self::Mobile { .. }) || self.android_device(android)
+    }
+
+    fn android_device(self, android: bool) -> bool {
+        android && matches!(self, Self::Mobile { loopback_only: false, .. })
+    }
+}
+
 // Keep the worker startup inputs explicit: the optional listener lease is only
 // used by the stress harness and the other arguments mirror production startup.
 #[allow(clippy::too_many_arguments)]
@@ -3128,7 +3143,7 @@ fn is_terminal_matrix_receive(update: &transfer::TransferProgress) -> bool {
         )
 }
 
-async fn discover_external_address(listen_port: u16) -> Result<Multiaddr> {
+async fn discover_external_ipv4() -> Result<Ipv4Addr> {
     let client = reqwest::Client::builder()
         .timeout(EXTERNAL_IP_DISCOVERY_TIMEOUT)
         .build()
@@ -3148,6 +3163,12 @@ async fn discover_external_address(listen_port: u16) -> Result<Multiaddr> {
         .parse()
         .context("external-IP discovery service returned an invalid IPv4 address")?;
 
+    anyhow::ensure!(public_candidate(&address), "discovery returned a non-public IPv4 address");
+    Ok(address)
+}
+
+async fn discover_external_address(listen_port: u16) -> Result<Multiaddr> {
+    let address = discover_external_ipv4().await?;
     format!("/ip4/{address}/tcp/{listen_port}")
         .parse()
         .context("could not construct a candidate libp2p multiaddress")
@@ -4080,6 +4101,87 @@ async fn discover_upnp_port_mappings(
     Some(mappings)
 }
 
+// Keep these probes off the swarm event loop. Slow routers must not delay
+// listener readiness, transfer responses or shutdown on the phone.
+async fn android_discovery(
+    port: u16,
+    updates: broadcast::Sender<String>,
+    routes: mpsc::Sender<Option<Ipv4Addr>>,
+) {
+    let mut mappings: Option<UpnpPortMappings> = None;
+    let mut renewed = Instant::now();
+    let mut first = true;
+    loop {
+        let refresh_gateway = async {
+            if let Some(current) = mappings.as_ref()
+                && local_ipv4_for_gateway(current.gateway.addr.ip()).ok().map(IpAddr::V4) != Some(current.local_addr.ip())
+            {
+                // Do not renew an old LAN's lease through a different interface.
+                mappings = None;
+            }
+            if let Some(current) = mappings.as_mut() {
+                if (current.tcp == UpnpMappingState::Missing
+                    || current.udp == UpnpMappingState::Missing
+                    || renewed.elapsed() >= UPNP_RENEW_INTERVAL)
+                    && current.refresh().await
+                {
+                    renewed = Instant::now();
+                }
+            } else {
+                mappings = discover_upnp_port_mappings(port, &updates, first).await;
+                renewed = Instant::now();
+            }
+            let current = mappings.as_ref()?;
+            match current.gateway.get_external_ip().await.ok()? {
+                IpAddr::V4(ip) => Some(ip),
+                IpAddr::V6(_) => None,
+            }
+        };
+        let probe = async {
+            let (external, gateway) = tokio::join!(
+                discover_external_ipv4(),
+                tokio::time::timeout(Duration::from_secs(15), refresh_gateway),
+            );
+            if let Err(error) = &external {
+                warn!(%error, "Android public IPv4 lookup failed; checking gateway and relay routes");
+            }
+            if gateway.is_err() {
+                warn!("Android gateway discovery or refresh timed out");
+            }
+            external.ok().or_else(|| gateway.ok().flatten().filter(public_candidate))
+        };
+        let ip = tokio::select! {
+            _ = routes.closed() => break,
+            ip = probe => ip,
+        };
+        if routes.send(ip).await.is_err() {
+            break;
+        }
+        first = false;
+        tokio::select! {
+            _ = routes.closed() => break,
+            _ = tokio::time::sleep(UPNP_RETRY_INTERVAL) => {}
+        }
+    }
+    if let Some(current) = mappings {
+        current.remove_owned_mappings().await;
+    }
+}
+
+fn public_candidate(ip: &Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    a != 0 && a < 224 && !ip.is_private() && !ip.is_loopback()
+        && !ip.is_link_local() && !ip.is_documentation()
+        && !matches!((a, b, c), (100, 64..=127, _) | (198, 18..=19, _) | (192, 0, 0))
+}
+
+fn android_direct_candidates(ip: Ipv4Addr, port: u16, peer: libp2p::PeerId) -> Vec<String> {
+    vec![
+        format!("/ip4/{ip}/tcp/{port}/p2p/{peer}"),
+        format!("/ip4/{ip}/udp/{port}/quic-v1/p2p/{peer}"),
+    ]
+}
+
 struct WorkerChannels {
     identity: Keypair,
     startup_tx: watch::Sender<bool>,
@@ -4905,20 +5007,22 @@ async fn run_node(
     // A discovered public address is only a candidate until AutoNAT verifies it.
     // Unit integration tests bypass this external lookup and inject a local
     // public-NAT assumption so they can exercise the real provider path offline.
-    // Mobile participates in the production swarm without router port mappings,
-    // external IP lookup or promotion to a Kademlia server.
+    // Only real Android workers opt into desktop reachability. Host bindings,
+    // iOS and isolated stress workers retain the mobile client policy.
+    let android = network.android_device(cfg!(target_os = "android"));
     let mobile_policy = match network {
         WorkerNetwork::Mobile { relay_only, .. } => Some(relay_only),
         _ => None,
     };
     let mobile = mobile_policy.is_some();
+    let can_promote = network.can_promote(cfg!(target_os = "android"));
     let live_mobile_policy = mobile_policy.map(std::sync::atomic::AtomicBool::new);
     let relay_only = || live_mobile_policy.as_ref().map_or_else(
         crate::config::relay_only_mode_enabled,
         |value| value.load(std::sync::atomic::Ordering::Relaxed),
     );
-    let skip_external_network_setup = network != WorkerNetwork::Production;
-    let candidate_address = if skip_external_network_setup {
+    let skip_desktop_setup = network != WorkerNetwork::Production;
+    let candidate_address = if skip_desktop_setup {
         None
     } else {
         match discover_external_address(listen_port).await {
@@ -5324,7 +5428,14 @@ async fn run_node(
         }
     }
 
-    let mut upnp_mappings = if skip_external_network_setup {
+    let mut android_tasks = tokio::task::JoinSet::new();
+    let (route_tx, mut route_rx) = mpsc::channel(1);
+    if android {
+        android_tasks.spawn(android_discovery(listen_port, download_updates.clone(), route_tx));
+    }
+    let mut android_candidates = Vec::new();
+    let mut android_ip = None;
+    let mut upnp_mappings = if skip_desktop_setup {
         None
     } else {
         discover_upnp_port_mappings(listen_port, &download_updates, true).await
@@ -5601,6 +5712,31 @@ async fn run_node(
                     );
                 }
             }
+            Some(ip) = route_rx.recv(), if android => {
+                if ip != android_ip {
+                    let changed_network = android_ip.is_some() && ip.is_some();
+                    android_ip = ip;
+                    android_candidates.clear();
+                    if changed_network {
+                        nat_is_public = false;
+                        public_address_announced = false;
+                        last_public_direct_address = None;
+                    }
+                    if !nat_is_public {
+                        if let Some(ip) = ip {
+                            android_candidates = android_direct_candidates(ip, listen_port, *swarm.local_peer_id());
+                            for candidate in &android_candidates {
+                                let (address, _) = split_peer_address(candidate)?;
+                                swarm.behaviour_mut().autonat.probe_address(address);
+                            }
+                        }
+                        candidate_address_announced = !android_candidates.is_empty();
+                        // Reconcile immediately, retaining accepted circuits and
+                        // using the normal sequenced, signed Matrix publisher.
+                        relay_reservation_timer.reset_immediately();
+                    }
+                }
+            }
             _ = relay_reservation_timer.tick() => {
                 // Re-rank accepted reservations as fresh ping RTT samples
                 // arrive, then reserve independent upstream relays to the cap.
@@ -5623,6 +5759,7 @@ async fn run_node(
                     },
                     RelayTopologyState {
                         current_announcement_addresses: &mut current_announcement_addresses,
+                        android_candidates: &android_candidates,
                         last_public_direct_address: last_public_direct_address.as_ref(),
                         active_relay_peer: &mut active_relay_peer,
                         active_relay_address: &mut active_relay_address,
@@ -6449,7 +6586,7 @@ async fn run_node(
                     Err(error) => warn!(%error, "could not refresh the signed Matrix peer announcement"),
                 }
             }
-            _ = upnp_timer.tick(), if !skip_external_network_setup => {
+            _ = upnp_timer.tick(), if !skip_desktop_setup => {
                 if let Some(mappings) = upnp_mappings.as_mut() {
                     let mapping_missing = mappings.tcp == UpnpMappingState::Missing
                         || mappings.udp == UpnpMappingState::Missing;
@@ -6463,7 +6600,7 @@ async fn run_node(
                     last_upnp_renewal = tokio::time::Instant::now();
                 }
             }
-            _ = &mut fallback_timer, if !mobile && !connected_to_bootstrap && !fallback_attempted && !server_mode => {
+            _ = &mut fallback_timer, if can_promote && !connected_to_bootstrap && !fallback_attempted && !server_mode => {
                 promote_to_server(&mut swarm);
                 server_mode = true;
                 publish_pending_providers(&mut swarm, &mut pending_providers, &mut pending_provider_queries, &mut provider_publications, provider_topology_generation);
@@ -9709,7 +9846,7 @@ async fn run_node(
                         }
                         if bootstrap_ids.contains(&peer_id) {
                             connected_to_bootstrap = true;
-                            if !mobile && !server_mode {
+                            if can_promote && !server_mode {
                                 promote_to_server(&mut swarm);
                                 server_mode = true;
                             }
@@ -10238,8 +10375,9 @@ async fn run_node(
                         match new {
                             autonat::NatStatus::Public(address) => {
                                 nat_is_public = true;
+                                android_candidates.clear();
                                 swarm.add_external_address(address.clone());
-                                if !mobile && !server_mode {
+                                if can_promote && !server_mode {
                                     promote_to_server(&mut swarm);
                                     server_mode = true;
                                 }
@@ -10278,7 +10416,11 @@ async fn run_node(
                             }
                             autonat::NatStatus::Private => {
                                 nat_is_public = false;
-                                if public_address_announced || candidate_address_announced {
+                                if public_address_announced || candidate_address_announced
+                                    || !android_candidates.is_empty()
+                                    || last_public_direct_address.as_ref().is_some_and(|(_, expiry)| *expiry == u64::MAX)
+                                {
+                                    android_candidates.clear();
                                     public_address_announced = false;
                                     candidate_address_announced = false;
                                     if let Some((_, expires_at)) = last_public_direct_address.as_mut() {
@@ -10304,6 +10446,7 @@ async fn run_node(
                                         },
                                         RelayTopologyState {
                                             current_announcement_addresses: &mut current_announcement_addresses,
+                                            android_candidates: &android_candidates,
                                             last_public_direct_address: last_public_direct_address.as_ref(),
                                             active_relay_peer: &mut active_relay_peer,
                                             active_relay_address: &mut active_relay_address,
@@ -10379,6 +10522,7 @@ async fn run_node(
                                 },
                                 RelayTopologyState {
                                     current_announcement_addresses: &mut current_announcement_addresses,
+                                    android_candidates: &android_candidates,
                                     last_public_direct_address: last_public_direct_address.as_ref(),
                                     active_relay_peer: &mut active_relay_peer,
                                     active_relay_address: &mut active_relay_address,
@@ -10389,7 +10533,7 @@ async fn run_node(
                                 warn!(%error, %relay_peer_id, "could not publish accepted distributed relay routes");
                             }
 
-                            if !mobile && !server_mode {
+                            if can_promote && !server_mode {
                                 promote_to_server(&mut swarm);
                                 server_mode = true;
                             }
@@ -10423,6 +10567,7 @@ async fn run_node(
                                 },
                                 RelayTopologyState {
                                     current_announcement_addresses: &mut current_announcement_addresses,
+                                    android_candidates: &android_candidates,
                                     last_public_direct_address: last_public_direct_address.as_ref(),
                                     active_relay_peer: &mut active_relay_peer,
                                     active_relay_address: &mut active_relay_address,
@@ -10480,6 +10625,7 @@ async fn run_node(
                                 },
                                 RelayTopologyState {
                                     current_announcement_addresses: &mut current_announcement_addresses,
+                                    android_candidates: &android_candidates,
                                     last_public_direct_address: last_public_direct_address.as_ref(),
                                     active_relay_peer: &mut active_relay_peer,
                                     active_relay_address: &mut active_relay_address,
@@ -11977,6 +12123,14 @@ async fn run_node(
     {
         warn!(%error, "could not flush peer directory during DHT worker shutdown");
     }
+    if android {
+        route_rx.close();
+        match tokio::time::timeout(Duration::from_secs(5), android_tasks.join_next()).await {
+            Ok(Some(Ok(()))) => {}
+            Ok(result) => warn!(?result, "Android discovery stopped unexpectedly"),
+            Err(_) => warn!("Android mapping cleanup timed out; finite leases will expire"),
+        }
+    }
     if let Some(mappings) = upnp_mappings.as_ref() {
         mappings.remove_owned_mappings().await;
     }
@@ -12140,6 +12294,7 @@ struct RelayTopologyContext<'a> {
 
 struct RelayTopologyState<'a> {
     current_announcement_addresses: &'a mut Vec<String>,
+    android_candidates: &'a [String],
     last_public_direct_address: Option<&'a (String, u64)>,
     active_relay_peer: &'a mut Option<libp2p::PeerId>,
     active_relay_address: &'a mut Option<Multiaddr>,
@@ -12172,6 +12327,7 @@ async fn refresh_relay_topology(
     } = context;
     let RelayTopologyState {
         current_announcement_addresses,
+        android_candidates,
         last_public_direct_address,
         active_relay_peer,
         active_relay_address,
@@ -12200,6 +12356,7 @@ async fn refresh_relay_topology(
     if !nat_is_public {
         let next_announcement_addresses = announcement_addresses_with_direct_fallback(
             &circuit_addresses,
+            android_candidates,
             last_public_direct_address,
             now,
         );
@@ -12225,7 +12382,8 @@ async fn refresh_relay_topology(
             circuit_addresses.first().map(ToString::to_string)
                 .or_else(|| last_public_direct_address
                     .filter(|(_, expires_at)| now < *expires_at)
-                    .map(|(address, _)| address.clone())),
+                    .map(|(address, _)| address.clone()))
+                .or_else(|| android_candidates.first().cloned()),
         );
     }
 
@@ -12291,8 +12449,8 @@ async fn publish_peer_announcement(
 }
 
 fn promote_to_server(swarm: &mut libp2p::Swarm<Behaviour>) {
-    // A node can serve Kademlia through a relay reservation even if it is not
-    // directly reachable. Publish an address only after AutoNAT or relay accepts it.
+    // Routing participation is independent of verified direct reachability.
+    info!(peer_id = %swarm.local_peer_id(), "promoting Kademlia to server mode");
     swarm.behaviour_mut().kademlia.set_mode(Some(kad::Mode::Server));
 }
 
@@ -14903,6 +15061,56 @@ mod tests {
     }
 
     #[test]
+    fn android_discovery_and_kademlia_are_scoped_to_device_workers() {
+        for relay_only in [false, true] {
+            let device = WorkerNetwork::Mobile { loopback_only: false, relay_only };
+            let isolated = WorkerNetwork::Mobile { loopback_only: true, relay_only };
+            assert!(device.android_device(true));
+            assert!(device.can_promote(true));
+            assert!(!device.android_device(false));
+            assert!(!device.can_promote(false));
+            assert!(!isolated.android_device(true));
+            assert!(!isolated.can_promote(true));
+        }
+        assert!(WorkerNetwork::Production.can_promote(false));
+        assert!(!WorkerNetwork::Production.android_device(true));
+    }
+
+    #[test]
+    fn android_rejects_unroutable_router_and_lookup_results() {
+        for ip in ["0.0.0.0", "10.0.0.2", "127.0.0.1", "100.64.1.2", "100.127.255.254",
+                   "169.254.1.1", "172.20.1.1", "192.168.1.1", "198.18.0.1", "203.0.113.9",
+                   "224.0.0.1", "255.255.255.255"] {
+            assert!(!public_candidate(&ip.parse().unwrap()), "{ip}");
+        }
+        assert!(public_candidate(&Ipv4Addr::new(1, 1, 1, 1)));
+    }
+
+    #[test]
+    fn android_direct_routes_survive_reconciliation_and_signed_round_trip() -> Result<()> {
+        let key = Keypair::generate_ed25519();
+        let peer = key.public().to_peer_id();
+        let user = "@android:example.org";
+        let candidates = android_direct_candidates(Ipv4Addr::new(203, 0, 113, 7), 43210, peer);
+        assert_eq!(candidates, vec![
+            format!("/ip4/203.0.113.7/tcp/43210/p2p/{peer}"),
+            format!("/ip4/203.0.113.7/udp/43210/quic-v1/p2p/{peer}"),
+        ]);
+        assert_eq!(announcement_addresses_with_direct_fallback(&[], &candidates, None, 30), candidates);
+        let relay = libp2p::PeerId::random();
+        let circuit: Multiaddr = format!("/ip4/203.0.113.9/tcp/4001/p2p/{relay}/p2p-circuit/p2p/{peer}").parse()?;
+        let circuits = std::slice::from_ref(&circuit);
+        let addresses = announcement_addresses_with_direct_fallback(circuits, &candidates, None, 60);
+        let body = discovery::create_announcement(&key, user, "announce", addresses, false)?;
+        let verified = discovery::verify_announcement_details(&body, user).unwrap();
+        assert_eq!(&verified.addresses[..2], candidates.as_slice());
+        assert_eq!(verified.addresses[2], circuit.to_string());
+        assert_eq!(announcement_addresses_with_direct_fallback(circuits, &[], None, 90), vec![circuit.to_string()]);
+        assert_eq!(announcement_addresses_with_direct_fallback(&vec![circuit; 16], &candidates, None, 60).len(), 16);
+        Ok(())
+    }
+
+    #[test]
     fn direct_announcement_fallback_survives_transient_private_nat_status() {
         let local_peer = libp2p::PeerId::random();
         let relay_peer = libp2p::PeerId::random();
@@ -14917,22 +15125,22 @@ mod tests {
         let direct_fallback = (direct.to_string(), 500);
 
         assert_eq!(
-            announcement_addresses_with_direct_fallback(&[], Some(&direct_fallback), 499),
+            announcement_addresses_with_direct_fallback(&[], &[], Some(&direct_fallback), 499),
             vec![direct.to_string()],
             "a transient relay outage must not erase a recently verified direct route",
         );
         assert_eq!(
-            announcement_addresses_with_direct_fallback(std::slice::from_ref(&relay), Some(&direct_fallback), 499),
+            announcement_addresses_with_direct_fallback(std::slice::from_ref(&relay), &[], Some(&direct_fallback), 499),
             vec![direct.to_string(), relay.to_string()],
             "direct and relay routes should both remain available during recovery",
         );
         assert_eq!(
-            announcement_addresses_with_direct_fallback(std::slice::from_ref(&relay), Some(&direct_fallback), 500),
+            announcement_addresses_with_direct_fallback(std::slice::from_ref(&relay), &[], Some(&direct_fallback), 500),
             vec![relay.to_string()],
             "the direct fallback must expire instead of being advertised forever",
         );
         assert_eq!(
-            announcement_addresses_with_direct_fallback(std::slice::from_ref(&relay), None, 499),
+            announcement_addresses_with_direct_fallback(std::slice::from_ref(&relay), &[], None, 499),
             vec![relay.to_string()],
             "relay-only peers must retain their normal route announcement",
         );
