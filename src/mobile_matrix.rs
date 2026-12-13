@@ -138,6 +138,7 @@ pub enum MobileMatrixAction {
     RelayOnly { enabled: bool },
     GoOffline,
     RefreshTimeline,
+    RelayServer { enabled: bool },
 }
 
 impl MobileMatrixAction {

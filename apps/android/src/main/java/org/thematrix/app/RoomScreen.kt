@@ -195,7 +195,13 @@ internal fun RoomScreen(
                     }
                     Page.NETWORK -> {
                         Text("Peer · ${running.peerSuffix}")
+                        Toggle("Relay server", running.servingRelay, !busy) {
+                            session.matrixCommand(MatrixAction.RelayServer(it))
+                        }
                         Text(if (running.servingRelay) "Relay server enabled" else "Relay server disabled")
+                        Text("Forward traffic for authorized peers until networking stops. This uses data and battery. Turning it off lets existing circuits finish.",
+                            style = MaterialTheme.typography.bodySmall)
+                        HorizontalDivider()
                         Text(if (relayOnly) "Relay only" else "Direct first")
                         link?.let { Text(it.label + if (it.metered) " · Metered" else "") }
                         RoutingPanel(session, busy, relayOnly, setRelay)

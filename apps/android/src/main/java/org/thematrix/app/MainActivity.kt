@@ -51,7 +51,14 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme(colorScheme = matrixColors) {
                 Surface(Modifier.fillMaxSize(), color = matrixColors.background) {
-                    Dashboard(session)
+                    // Show the launch artwork while Android loads UI preferences.
+                    val ready by produceState(false) {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            applicationContext.getSharedPreferences("matrix-ui", MODE_PRIVATE).all
+                        }
+                        value = true
+                    }
+                    if (ready) Dashboard(session) else MatrixSplash()
                 }
             }
         }
@@ -97,6 +104,10 @@ private fun Dashboard(session: Session) {
         RoomScreen(session, active, matrix, matrixBusy, inventory, link, relayOnly, ::setRelay, matrixError, offlineNotice)
         return
     }
+    if (status == Status.Starting) {
+        MatrixSplash(session::stop)
+        return
+    }
     val scroll = rememberScrollState()
     LaunchedEffect(status) { scroll.scrollTo(0) }
     Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding().verticalScroll(scroll).padding(20.dp),
@@ -126,7 +137,7 @@ private fun Dashboard(session: Session) {
                 style = MaterialTheme.typography.bodySmall)
         }
         if (status == Status.RoomPicker) matrix?.let { MatrixRoomPicker(session, it, matrixBusy) }
-        if (status == Status.Starting || status == Status.RoomPicker) {
+        if (status == Status.RoomPicker) {
             OutlinedButton(session::stop) { Text("Disconnect") }
         }
     }

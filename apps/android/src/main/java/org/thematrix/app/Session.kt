@@ -125,7 +125,8 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
     private fun submit(action: MatrixAction?, onSuccess: () -> Unit, execute: suspend () -> MatrixView) {
         val owner = runningScope ?: return
         if (working.value || matrixRead?.isCompleted == false) return
-        if (matrix.value == null && action !is MatrixAction.Bootstrap && action !is MatrixAction.RelayOnly) return
+        if (matrix.value == null && action !is MatrixAction.Bootstrap && action !is MatrixAction.RelayOnly
+            && action !is MatrixAction.RelayServer) return
         if (current.value == Status.RoomPicker && action != MatrixAction.Snapshot) return
         if (current.value !is Status.Running && current.value != Status.RoomPicker) return
         if (action is MatrixAction.Connect || action is MatrixAction.CreateRoom || action is MatrixAction.JoinRoom) return
@@ -135,6 +136,10 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
             try {
                 val next = execute()
                 if (current.value is Status.Running || current.value == Status.RoomPicker) {
+                    if (action is MatrixAction.RelayServer) {
+                        val running = current.value as? Status.Running ?: return@launch
+                        current.value = running.copy(servingRelay = action.enabled)
+                    }
                     val previous = matrix.value
                     if (action == MatrixAction.GoOffline || previous == null) {
                         matrix.value = null
@@ -155,7 +160,9 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
                     stop()
                     return@launch
                 }
-                failure.value = if (action == null)
+                failure.value = if (action is MatrixAction.RelayServer)
+                    "Relay change not confirmed. Check relay capacity or restart networking."
+                else if (action == null)
                     "Share not confirmed. Check storage, room membership and recipients’ signed peer keys. Refresh before retrying."
                 else "Matrix action not confirmed. Refresh before retrying."
             } catch (_: LinkageError) {

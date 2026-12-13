@@ -33,6 +33,12 @@ class NetworkTest {
         ui.onNodeWithText("Settings").performClick()
         ui.onNodeWithText("Network").performScrollTo().performClick()
         ui.onNodeWithText("Relay only").assertExists()
+        for (enabled in listOf(true, false, true)) {
+            ui.onNodeWithContentDescription("Relay server").performScrollTo().performClick()
+            ui.waitUntil(10_000) { app.session.status.value == first.copy(servingRelay = enabled) }
+            ui.onNodeWithText(if (enabled) "Relay server enabled" else "Relay server disabled").assertExists()
+            ui.onNodeWithText("Relay only").assertExists()
+        }
         ui.onNodeWithText("Files").performClick()
         ui.onNodeWithText("Local transfers").performScrollTo().performClick()
         ui.waitUntil(10_000) { app.session.inventory.value is Inventory.Local }

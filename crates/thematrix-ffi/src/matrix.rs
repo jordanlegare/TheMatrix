@@ -18,6 +18,7 @@ pub enum MatrixAction {
     RelayOnly { enabled: bool },
     GoOffline,
     RefreshTimeline,
+    RelayServer { enabled: bool },
 }
 
 impl From<MatrixAction> for MobileMatrixAction {
@@ -32,6 +33,7 @@ impl From<MatrixAction> for MobileMatrixAction {
             MatrixAction::InviteRoster { contents } => Self::InviteRoster { contents },
             MatrixAction::Bootstrap { address } => Self::Bootstrap { address },
             MatrixAction::RelayOnly { enabled } => Self::RelayOnly { enabled },
+            MatrixAction::RelayServer { enabled } => Self::RelayServer { enabled },
             MatrixAction::GoOffline => Self::GoOffline,
             MatrixAction::RefreshTimeline => Self::RefreshTimeline,
             MatrixAction::Snapshot => Self::Snapshot,

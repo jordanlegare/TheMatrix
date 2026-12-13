@@ -177,8 +177,8 @@ impl OfflineLifecycle {
         }
     }
 
-    /// Use the production transports and signed relay client without serving
-    /// relay reservations, promoting to a DHT server or mapping router ports.
+    /// Use the production transports and signed relay client with relay serving off
+    /// by default, without promoting to a DHT server or mapping router ports.
     pub fn mobile(paths: StoragePaths, port: u16) -> Self {
         Self {
             options: OfflineOptions::with_paths(paths, port, false),
@@ -245,7 +245,7 @@ impl OfflineLifecycle {
             self.matrix = Some(controller);
             return Ok(view);
         }
-        if matches!(action, A::GoOffline | A::RelayOnly { .. } | A::Bootstrap { .. }) {
+        if matches!(action, A::GoOffline | A::RelayOnly { .. } | A::RelayServer { .. } | A::Bootstrap { .. }) {
             let LifecycleState::Running(engine) = &self.state else {
                 anyhow::bail!("no running network");
             };
@@ -265,6 +265,11 @@ impl OfflineLifecycle {
                     anyhow::ensure!(address.len() <= 2048, "address too long");
                     engine.handle.add_bootstrap_address(address.trim().to_owned()).await?;
                     "Bootstrap address queued."
+                }
+                A::RelayServer { enabled } => {
+                    engine.handle.set_mobile_relay_server(enabled).await?;
+                    if enabled { "Relay server enabled for this session." }
+                    else { "Relay server disabled. Existing circuits can finish." }
                 }
                 A::RelayOnly { enabled } => {
                     engine.handle.set_relay_only_mode(enabled).await?;
@@ -342,7 +347,7 @@ impl OfflineLifecycle {
                     notice.push_str(" Peer announcement refresh not confirmed.");
                 }
             }
-            A::Bootstrap { .. } | A::RelayOnly { .. } | A::GoOffline => {
+            A::Bootstrap { .. } | A::RelayOnly { .. } | A::RelayServer { .. } | A::GoOffline => {
                 anyhow::bail!("network action already handled");
             }
             A::Send(body) => {

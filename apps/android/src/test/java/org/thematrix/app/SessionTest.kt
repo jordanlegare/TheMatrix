@@ -113,6 +113,13 @@ class SessionTest {
         session.matrixCommand(MatrixAction.RelayOnly(true))
         testScheduler.advanceUntilIdle()
         assertEquals(listOf(MatrixAction.GoOffline, MatrixAction.RelayOnly(true)), worker.commands)
+        for (enabled in listOf(true, false)) {
+            session.matrixCommand(MatrixAction.RelayServer(enabled))
+            testScheduler.advanceUntilIdle()
+            assertEquals(Status.Running("12345678", enabled), session.status.value)
+            assertEquals(MatrixAction.RelayServer(enabled), worker.commands.last())
+            assertEquals(null, session.matrixView.value)
+        }
         session.stop()
         testScheduler.advanceUntilIdle()
         assertEquals(1, worker.stops)

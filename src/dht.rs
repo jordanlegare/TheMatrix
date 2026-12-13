@@ -1999,6 +1999,7 @@ enum Command {
     CancelDownload { transfer_id: String, completed: oneshot::Sender<Result<bool>> },
     AddBootstrap(String),
     AddCachedBootstrap(String),
+    SetMobileRelayServer { enabled: bool, completed: oneshot::Sender<Result<()>> },
     SetRelayOnlyMode { enabled: bool, completed: oneshot::Sender<Result<()>> },
     RoomPeerUpdate(discovery::RoomPeerUpdate),
     SetPeerBlocked { peer_id: String, blocked: bool, completed: oneshot::Sender<Result<()>> },
@@ -2405,6 +2406,13 @@ impl DhtHandle {
         self.commands.send(Command::SetPeerBlocked { peer_id, blocked, completed }).await
             .context("DHT worker is not running while changing peer trust")?;
         result.await.context("DHT worker stopped before applying peer trust")?
+    }
+
+    pub(crate) async fn set_mobile_relay_server(&self, enabled: bool) -> Result<()> {
+        let (completed, result) = oneshot::channel();
+        self.commands.send(Command::SetMobileRelayServer { enabled, completed }).await
+            .context("DHT worker is not running while changing relay service")?;
+        result.await.context("DHT worker stopped before applying relay service")?
     }
 
     /// Apply the persisted relay-only routing policy to the running Swarm.
@@ -4834,7 +4842,7 @@ async fn run_node(
     );
     info!(count = restored_providers.len(), "restored persistent encrypted P2P provider snapshots");
     let _ = blocked_peer_ids_tx.send(peer_directory.blocked_peer_ids());
-    let relay_member_gate = relay_room_admission_required(relay_server_enabled);
+    let relay_member_gate = relay_room_admission_required(relay_server_enabled || matches!(network, WorkerNetwork::Mobile { .. }));
     let cached_room_id = if matrix.is_none() {
         peer_directory.active_room_id().map(str::to_owned)
     } else {
@@ -4898,7 +4906,7 @@ async fn run_node(
     // Unit integration tests bypass this external lookup and inject a local
     // public-NAT assumption so they can exercise the real provider path offline.
     // Mobile participates in the production swarm without router port mappings,
-    // external IP lookup or promotion to a routing/relay server.
+    // external IP lookup or promotion to a Kademlia server.
     let mobile_policy = match network {
         WorkerNetwork::Mobile { relay_only, .. } => Some(relay_only),
         _ => None,
@@ -4939,11 +4947,10 @@ async fn run_node(
         .with_quic()
         .with_relay_client(noise::Config::new, yamux::Config::default)?
         .with_behaviour(|key, relay_client| {
-            // Pre-arm the bounded relay server when offline mode is enabled.
-            // This allows a live Matrix -> offline transition without rebuilding
-            // the Swarm or dropping its established peer and relay connections.
-            let relay_capacity_enabled = relay_server_enabled
-                || (!mobile && crate::config::current().relay.offline_server_enabled);
+            // Mobile can opt in during a session. Both admission gates stay
+            // closed until then, without rebuilding the swarm on a change.
+            let relay_capacity_enabled = mobile || relay_server_enabled
+                || crate::config::current().relay.offline_server_enabled;
             let relay_config = relay_server_config(
                 relay_capacity_enabled,
                 relay_server_enabled_state.clone(),
@@ -5077,12 +5084,8 @@ async fn run_node(
     let mut current_announcement_addresses = Vec::<String>::new();
     // Relay operators refresh signed capacity snapshots once a minute; ordinary
     // peer announcements retain the longer five-minute cadence.
-    let announcement_interval = if relay_server_enabled {
-        Duration::from_secs(60)
-    } else {
-        Duration::from_secs(5 * 60)
-    };
-    let mut announcement_timer = tokio::time::interval(announcement_interval);
+    let announcement_interval = |serving: bool| Duration::from_secs(if serving { 60 } else { 300 });
+    let mut announcement_timer = tokio::time::interval(announcement_interval(relay_server_enabled));
     announcement_timer.tick().await;
 
     info!(peer_id = %swarm.local_peer_id(), port = listen_port, "DHT TCP and QUIC listeners started");
@@ -8959,6 +8962,27 @@ async fn run_node(
                             Ok(false) => {}
                             Err(error) => warn!(%error, address, "ignored invalid cached bootstrap address"),
                         }
+                    }
+                    Command::SetMobileRelayServer { enabled, completed } => {
+                        let limits = &crate::config::current().relay;
+                        let result = if !mobile {
+                            Err(anyhow::anyhow!("mobile worker required"))
+                        } else if enabled && (limits.max_reservations == 0
+                            || limits.max_circuits == 0 || limits.max_circuits_per_peer == 0)
+                        {
+                            Err(anyhow::anyhow!("relay capacity is disabled"))
+                        } else {
+                            if enabled != relay_server_enabled {
+                                relay_server_enabled_state.store(enabled, Ordering::Release);
+                                relay_server_enabled = enabled;
+                                // First tick is immediate. The existing signed refresh
+                                // path waits for Matrix and a route, then retries on
+                                // cadence. A failed send must never undo a local stop.
+                                announcement_timer = tokio::time::interval(announcement_interval(enabled));
+                            }
+                            Ok(())
+                        };
+                        let _ = completed.send(result);
                     }
                     Command::SetRelayOnlyMode { enabled, completed } => {
                         if let Some(value) = &live_mobile_policy {
@@ -17857,6 +17881,12 @@ mod tests {
                 .try_next(peer, &address, Instant::now()),
             "the same live behaviour should accept circuits after offline mode enables it"
         );
+
+        enabled.store(false, Ordering::Release);
+        assert!(!config.reservation_rate_limiters.last_mut().unwrap()
+            .try_next(peer, &address, Instant::now()));
+        assert!(!config.circuit_src_rate_limiters.last_mut().unwrap()
+            .try_next(peer, &address, Instant::now()));
     }
 
     #[test]

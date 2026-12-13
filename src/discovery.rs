@@ -755,6 +755,14 @@ mod tests {
             active_circuits: 11,
             sampled_at: super::unix_time().expect("current time"),
         };
+        let disabled = create_announcement_with_relay_load(
+            &identity, "@relay:example.org", "announce", vec![address.clone()], false, Some(load),
+        ).expect("refresh peer while disabling relay service");
+        let peer = verify_announcement_details(&disabled, "@relay:example.org").unwrap();
+        assert_eq!(peer.addresses, vec![address.clone()]);
+        assert!(!peer.capabilities.iter().any(|cap| cap == "relay"));
+        assert_eq!(peer.relay_load, None);
+
         let message = create_announcement_with_relay_load(
             &identity,
             "@relay:example.org",
