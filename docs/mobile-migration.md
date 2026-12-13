@@ -1,5 +1,9 @@
 # TheMatrix 2.0 migration tracker
 
+## M7 Desktop discovery and mobile compatibility
+
+Desktop retains its startup candidate across relay refreshes and waits for a route before publishing. Mobile route-less admission and v1 verification remain supported. Test a mixed room during startup, a Private classification, last-reservation loss and relay recovery. Check that Desktop sends no empty announce, republishes recovered routes and still withdraws on quit. Live mixed-device validation remains open.
+
 ## M7 shared engine inventory recovery — validation in progress
 
 Local Linux tests passed for request deduplication across terminal events,

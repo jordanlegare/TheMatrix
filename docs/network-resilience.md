@@ -191,6 +191,10 @@ Relay servers include an optional capacity snapshot as a versioned entry in the 
 
 Successful file-transfer responses received over a known relayed connection update a five-minute exponentially smoothed throughput sample for that relay path. This is end-to-end throughput observed by the client, not a relay server's global bandwidth or per-circuit byte counter. It supplements the relay's reservation/circuit pressure rather than replacing it. Peer health, RTT, and Peer ID continue to provide deterministic fallback ordering whenever a sample is unavailable.
 
+Desktop keeps the initial public IPv4 dial candidate during relay reconciliation until AutoNAT verifies a direct route or reports Private. The candidate is a possible route, not proof of reachability. When no candidate, unexpired direct fallback or accepted relay circuit remains, Desktop pauses signed discovery announcements, including periodic and invitation refreshes. Publication resumes when a route becomes available. Previous signed routes may remain cached until their lease expires. A private peer without a route may have to wait for a relay before other devices learn its identity and PQC key.
+
+An empty address list is still valid for a signed shutdown withdrawal. Temporary route loss does not withdraw room membership. Mobile peers can still send route-less discovery records for room admission, and receivers continue to verify these records.
+
 The worker refreshes this ordering periodically and immediately reconciles after a reservation is accepted, expires, closes, or AutoNAT changes the local reachability classification. Loss of the primary therefore promotes an already-reserved standby and republishes the new ordered route set without requiring a restart. Direct addresses remain preferred: peers attempt ordinary TCP/QUIC connectivity first, and DCUtR can upgrade an established relay circuit to a direct path. Relay routes are transport fallbacks, not file replicas.
 
 ## Process-level transport integration tests
