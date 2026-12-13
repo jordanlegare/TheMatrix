@@ -20,6 +20,7 @@ pub enum MatrixAction {
     RefreshTimeline,
     RelayServer { enabled: bool },
     QuitRoom { room_id: String },
+    RestoreRoom { hint: String },
 }
 
 impl From<MatrixAction> for MobileMatrixAction {
@@ -36,6 +37,7 @@ impl From<MatrixAction> for MobileMatrixAction {
             MatrixAction::RelayOnly { enabled } => Self::RelayOnly { enabled },
             MatrixAction::RelayServer { enabled } => Self::RelayServer { enabled },
             MatrixAction::QuitRoom { room_id } => Self::QuitRoom { room_id },
+            MatrixAction::RestoreRoom { hint } => Self::RestoreRoom(hint),
             MatrixAction::GoOffline => Self::GoOffline,
             MatrixAction::RefreshTimeline => Self::RefreshTimeline,
             MatrixAction::Snapshot => Self::Snapshot,

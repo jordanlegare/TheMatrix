@@ -184,6 +184,8 @@ internal fun RoomScreen(
                         Destination(Page.NETWORK, if (relayOnly) "Relay only" else "Direct first") { go(Page.NETWORK) }
                         Destination(Page.STORAGE, "File saving and automatic downloads") { go(Page.STORAGE) }
                         HorizontalDivider()
+                        LaunchSettings()
+                        HorizontalDivider()
                         Toggle("Refresh chat every 8 seconds", live) {
                             live = it
                             prefs.edit().putBoolean("live", it).apply()

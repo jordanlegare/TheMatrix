@@ -64,7 +64,17 @@ interface Worker {
 }
 
 // Main-thread confined. One pending stop covers every tap and onStop during startup.
-class Session(private val scope: CoroutineScope, private val worker: Worker) {
+class Session internal constructor(
+    private val scope: CoroutineScope,
+    private val worker: Worker,
+    private val saveConnection: (LastConnection?) -> Unit = {}
+) {
+    private var connectedWith: LastConnection? = null
+    private fun rememberConnection(value: LastConnection?) {
+        connectedWith = value
+        saveConnection(value)
+    }
+
     private val current = MutableStateFlow<Status>(Status.Idle)
     val status = current.asStateFlow()
     private var quitRoomId: String? = null
@@ -87,6 +97,7 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
 
     private var pickerTimeout: Job? = null
     private var picking = false
+    internal val inPicker get() = picking
 
     fun beginPicker() { picking = true }
 
@@ -96,11 +107,12 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
         pickerTimeout = null
     }
 
-    fun background() {
+    fun background(onPickerTimeout: () -> Unit = {}) {
         if (!picking) return stop()
         pickerTimeout?.cancel()
         pickerTimeout = scope.launch {
             kotlinx.coroutines.delay(120_000)
+            onPickerTimeout()
             stop()
         }
     }
@@ -112,7 +124,7 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
     }
 
     fun matrixCommand(action: MatrixAction, onSuccess: () -> Unit = {}) {
-        if (action == MatrixAction.RefreshTimeline || action is MatrixAction.QuitRoom) return
+        if (action == MatrixAction.RefreshTimeline || action is MatrixAction.QuitRoom || action is MatrixAction.RestoreRoom) return
         submit(action, onSuccess) { worker.matrixCommand(action) }
     }
 
@@ -137,6 +149,12 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
             try {
                 val next = execute()
                 if (current.value is Status.Running || current.value == Status.RoomPicker) {
+                    if (action is MatrixAction.RelayOnly) {
+                        connectedWith?.let { rememberConnection(it.copy(relayOnly = action.enabled)) }
+                    }
+                    if (action == MatrixAction.GoOffline) {
+                        connectedWith?.let { rememberConnection(LastConnection(it.relayOnly, null, null)) }
+                    }
                     if (action is MatrixAction.RelayServer) {
                         val running = current.value as? Status.Running ?: return@launch
                         current.value = running.copy(servingRelay = action.enabled)
@@ -304,7 +322,32 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
 
     fun startOnline(relayOnly: Boolean, login: MatrixAction.Connect) = begin(relayOnly, login)
 
-    private fun begin(relayOnly: Boolean, login: MatrixAction.Connect?) {
+    private suspend fun chooseRoom(signal: CompletableDeferred<Unit>): MatrixAction? = coroutineScope {
+        val choice = CompletableDeferred<MatrixAction>()
+        roomChoice = choice
+        runningScope = this
+        current.value = Status.RoomPicker
+        val exit = async { worker.awaitMatrixExit() }
+        try {
+            select<MatrixAction?> {
+                signal.onAwait { null }
+                choice.onAwait { it }
+                exit.onAwait { error("Matrix synchronization stopped") }
+            }
+        } finally {
+            exit.cancel()
+            runningScope = null
+            roomChoice = null
+            matrixRead?.cancelAndJoin()
+            matrixRead = null
+        }
+    }
+
+    internal fun restore(connection: LastConnection) {
+        if (connection.valid()) begin(connection.relayOnly, connection.login(), connection.hint)
+    }
+
+    private fun begin(relayOnly: Boolean, login: MatrixAction.Connect?, hint: String? = null) {
         if (current.value != Status.Idle && current.value != Status.Failed) return
         val signal = CompletableDeferred<Unit>()
         stopSignal = signal
@@ -312,6 +355,7 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
         networkNotice.value = ""
         matrix.value = null
         failure.value = null
+        val server = login?.homeserver
         val online = login != null
         var credentials = login
         scope.launch {
@@ -325,31 +369,19 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
                     }
                     if (signal.isCompleted) return@coroutineScope null
                     matrix.value = connected
-                    val choice = CompletableDeferred<MatrixAction>()
-                    roomChoice = choice
-                    runningScope = this
-                    current.value = Status.RoomPicker
-                    val exit = async { worker.awaitMatrixExit() }
-                    val selected = try {
-                        select<MatrixAction?> {
-                            signal.onAwait { null }
-                            choice.onAwait { it }
-                            exit.onAwait { error("Matrix synchronization stopped") }
-                        }
-                    } finally {
-                        exit.cancel()
-                        runningScope = null
-                        roomChoice = null
-                        matrixRead?.cancelAndJoin()
-                        matrixRead = null
-                    }
+                    val selected = if (hint != null) MatrixAction.RestoreRoom(hint) else chooseRoom(signal)
                     if (selected == null || signal.isCompleted) return@coroutineScope null
                     current.value = Status.Starting
                     val (running, room) = worker.selectMatrixRoom(selected)
                     if (!signal.isCompleted) matrix.value = room
                     running
                 }
-                if (!signal.isCompleted && snapshot != null) current.value = snapshot
+                if (!signal.isCompleted && snapshot != null) {
+                    val room = matrix.value
+                    val savedHint = room?.roomId?.let { roomHint(room.userId, it) }
+                    rememberConnection(LastConnection(relayOnly, server, savedHint))
+                    current.value = snapshot
+                }
                 if (!signal.isCompleted && snapshot != null) coroutineScope {
                     runningScope = this
                     inspect(Inspection.Page())
@@ -419,6 +451,7 @@ class Session(private val scope: CoroutineScope, private val worker: Worker) {
     fun quitRoom(roomId: String) {
         if (current.value !is Status.Running || working.value || matrix.value?.roomId != roomId) return
         failure.value = null
+        rememberConnection(null)
         quitRoomId = roomId
         stop()
     }

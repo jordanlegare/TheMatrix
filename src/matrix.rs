@@ -220,6 +220,12 @@ struct MobileConnect<'a> {
     restore: bool,
 }
 
+fn matches_room_hint(user: &str, room: &RoomId, hint: &str) -> bool {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(format!("{user}\0{room}"));
+    hex::encode(digest) == hint
+}
+
 impl MatrixController {
     pub async fn connect(
         homeserver: &str,
@@ -807,6 +813,23 @@ impl MatrixController {
         *self.room_id.write().map_err(|_| anyhow::anyhow!("room state lock poisoned"))? =
             Some(room_id.clone());
         Ok(room_id.to_string())
+    }
+
+    // Authentication can resume an existing membership, never accept an
+    // invitation or send a join based on a pre-shutdown room snapshot.
+    pub(crate) async fn restore_joined_room(&self, hint: &str) -> Result<()> {
+        use matrix_sdk::ruma::api::client::membership::joined_members;
+        anyhow::ensure!(hint.len() == 64, "invalid saved room hint");
+        let user = self.client.user_id().context("missing Matrix user")?;
+        let room = self.client.joined_rooms().into_iter()
+            .find(|room| matches_room_hint(user.as_str(), room.room_id(), hint))
+            .context("saved room is no longer joined")?;
+        let id = room.room_id().to_owned();
+        let live = self.client.send(joined_members::v3::Request::new(id.clone())).await?;
+        anyhow::ensure!(live.joined.contains_key(user) && room.latest_encryption_state().await?.is_encrypted()
+            && room.state() == matrix_sdk::RoomState::Joined, "saved room membership or encryption changed");
+        *self.room_id.write().map_err(|_| anyhow::anyhow!("room state lock poisoned"))? = Some(id);
+        Ok(())
     }
 
     pub async fn join_encrypted_room(&self, room_id: &str) -> Result<()> {
@@ -2896,6 +2919,15 @@ mod tests {
 
 #[cfg(test)]
 mod session_restore_tests {
+    #[test]
+    fn android_room_hints_are_account_and_room_bound() {
+        let room = super::RoomId::parse("!room:example.org").unwrap();
+        let hint = "adda2e559320e9c930067f20d9eefbbfd3734cbf86ea5696bb7e1e30738b7e04";
+        assert!(super::matches_room_hint("@alice:example.org", &room, hint));
+        assert!(!super::matches_room_hint("@bob:example.org", &room, hint));
+        assert!(!super::matches_room_hint("@alice:example.org", &room, ""));
+    }
+
     use super::read_saved_session;
 
     #[tokio::test]

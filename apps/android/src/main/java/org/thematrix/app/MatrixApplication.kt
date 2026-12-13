@@ -22,13 +22,16 @@ import org.thematrix.engine.networkApiVersion
 
 class MatrixApplication : Application() {
     // Survives Activity replacement so no second worker can race cleanup.
-    val session by lazy { Session(MainScope(), NativeWorker(this)) }
+    internal val access by lazy { LaunchAccess(this) }
+    internal val connections by lazy { ConnectionStore(this) }
+    val session by lazy { Session(MainScope(), NativeWorker(this)) { connections.save(it) } }
 }
 
-private class NativeWorker(private val app: Application) : Worker {
+private class NativeWorker(private val app: MatrixApplication) : Worker {
     private var engine: Engine? = null
 
     private suspend fun prepare(relayOnly: Boolean): Engine {
+        app.access.checkAccess()
         if (app.getSystemService(android.os.UserManager::class.java)?.isUserUnlocked != true) {
             throw StartupFailure("Unlock this Android user profile and try again.")
         }
@@ -51,7 +54,9 @@ private class NativeWorker(private val app: Application) : Worker {
             checkNotNull(staging.listFiles()).forEach { check(it.isFile && it.delete()) }
         }
         try {
+            app.access.checkAccess()
             handle.unlockAndroidIdentity(app, data)
+            app.access.checkAccess()
         } catch (error: CancellationException) {
             throw error
         } catch (_: android.security.keystore.UserNotAuthenticatedException) {
@@ -81,6 +86,7 @@ private class NativeWorker(private val app: Application) : Worker {
     }
 
     private suspend fun resume(handle: Engine): Status.Running {
+        app.access.checkAccess()
         val snapshot = handle.resume()
         check(snapshot.peerId.isNotBlank())
         return Status.Running(snapshot.peerId.takeLast(8), snapshot.relayServerEnabled)
@@ -99,11 +105,13 @@ private class NativeWorker(private val app: Application) : Worker {
         } catch (_: LinkageError) {
             throw StartupFailure("Android TLS support is missing. Rebuild both native libraries and the APK together.")
         }
+        app.access.checkAccess()
         handle.matrixCommand(login)
     }
 
     override suspend fun selectMatrixRoom(action: MatrixAction): Pair<Status.Running, MatrixView> = withContext(Dispatchers.IO) {
         val handle = checkNotNull(engine)
+        app.access.checkAccess()
         val selected = handle.matrixCommand(action)
         checkNotNull(selected.roomId)
         val running = resume(handle)

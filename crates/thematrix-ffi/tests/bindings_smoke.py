@@ -78,6 +78,7 @@ async def smoke(root):
             thematrix_ffi.MatrixAction.BOOTSTRAP("invalid"),
             thematrix_ffi.MatrixAction.RELAY_ONLY(True),
             thematrix_ffi.MatrixAction.RELAY_SERVER(True),
+            thematrix_ffi.MatrixAction.RESTORE_ROOM("a" * 64),
         ):
             with raises(EngineError.MatrixRejected):
                 await engine.matrix_command(action)
