@@ -59,6 +59,17 @@ class PackageTest(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "Unresolved DLL missing-runtime.dll"):
                 module.package(self.args)
 
+    def test_standalone_rejects_external_runtime(self):
+        exe = self.root / "TheMatrix-Qt.exe"
+        with patch.object(module.subprocess, "check_output", side_effect=self.output):
+            with self.assertRaisesRegex(SystemExit, "non-system DLLs"):
+                module.verify_standalone(exe, "objdump")
+
+    def test_standalone_accepts_system_imports_only(self):
+        self.imports["TheMatrix-Qt.exe"] = ["KERNEL32.dll", "api-ms-win-core-synch-l1-2-0.dll"]
+        with patch.object(module.subprocess, "check_output", side_effect=self.output):
+            module.verify_standalone(self.root / "TheMatrix-Qt.exe", "objdump")
+
     def test_reject_host_library(self):
         self.invalid.add("Qt6Core.dll")
         with patch.object(module.subprocess, "check_output", side_effect=self.output):
