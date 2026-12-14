@@ -363,14 +363,43 @@ internal fun InventoryPanel(session: Session, state: Inventory, metered: Boolean
             Button({ session.inspect(Inspection.Local(filter = prefs.transferFilter())) }, Modifier.fillMaxWidth()) { Text("Local transfers") }
             TextButton({ session.inspect(Inspection.Blocks()) }) { Text("Blocked peers") }
             Text("Connections: ${state.connections} · Inventory entries: ${state.entries}", color = matrixColors.secondary)
+            Text("Published discovery routes: ${state.publishedRoutes?.toString() ?: "Not confirmed"}")
+            Text("Publication history, not a reachability guarantee.", style = MaterialTheme.typography.bodySmall)
+            val peerOffset = state.peerOffset
+            OutlinedButton({ session.inspect(Inspection.Page(state.offset, peerOffset = if (peerOffset == null) 0u else null)) }) {
+                Text(if (peerOffset == null) "Live connected peers" else "Hide connected peers")
+            }
+            if (peerOffset != null) {
+                Text("Observed links · current worker", style = MaterialTheme.typography.titleMedium)
+                if (state.peers.isEmpty()) Text("No connected peers on this page.")
+                state.peers.forEach { peer ->
+                    key(peer.id) {
+                        OutlinedCard {
+                            Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                                Text(peer.id, fontFamily = FontFamily.Monospace)
+                                Text(peer.route, color = matrixColors.secondary)
+                                BlockControl(session, peer.id, !peer.blocked)
+                            }
+                        }
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (peerOffset > 0u) TextButton({
+                        session.inspect(Inspection.Page(state.offset, peerOffset = peerOffset - 64u))
+                    }) { Text("Previous peers") }
+                    if (state.peers.size == 64 && peerOffset <= UInt.MAX_VALUE - 64u) TextButton({
+                        session.inspect(Inspection.Page(state.offset, peerOffset = peerOffset + 64u))
+                    }) { Text("Next peers") }
+                }
+            }
             DiagnosticExport(session, state)
             if (state.requestedRefresh) Text("Refresh requested. Reload to see later replies.")
-            OutlinedButton(onClick = { session.inspect(Inspection.Page(refresh = true)) }) {
+            OutlinedButton(onClick = { session.inspect(Inspection.Page(state.offset, refresh = true, peerOffset = state.peerOffset)) }) {
                 Text("Request peer refresh")
             }
-            Button(onClick = { session.inspect(Inspection.Page(state.offset)) }) { Text("Reload inventory") }
+            Button(onClick = { session.inspect(Inspection.Page(state.offset, peerOffset = state.peerOffset)) }) { Text("Reload inventory") }
             if (state.offset > 0u) {
-                TextButton(onClick = { session.inspect(Inspection.Page(state.previous)) }) { Text("Previous page") }
+                TextButton(onClick = { session.inspect(Inspection.Page(state.previous, peerOffset = state.peerOffset)) }) { Text("Previous page") }
             }
             if (state.ids.isEmpty()) Text("No transfers on this page. A fresh profile has no trusted rooms.")
             var search by remember(state.offset) { mutableStateOf("") }
@@ -385,7 +414,7 @@ internal fun InventoryPanel(session: Session, state: Inventory, metered: Boolean
                 }
             }
             state.next?.let { offset ->
-                TextButton(onClick = { session.inspect(Inspection.Page(offset)) }) { Text("Next page") }
+                TextButton(onClick = { session.inspect(Inspection.Page(offset, peerOffset = state.peerOffset)) }) { Text("Next page") }
             }
         }
         is Inventory.Detail -> TransferPanel(state, session, metered)
@@ -406,6 +435,39 @@ private fun LocalTransfers(state: Inventory.Local, session: Session) {
     Button({ session.inspect(state.page) }) { Text("Refresh transfers") }
     if (state.page.after.isNotEmpty()) {
         TextButton({ session.inspect(state.page.copy(after = "")) }) { Text("First page") }
+    }
+    val recipientOffset = state.page.recipientOffset
+    OutlinedButton({
+        session.inspect(state.page.copy(recipientOffset = if (recipientOffset == null) 0u else null))
+    }) { Text(if (recipientOffset == null) "Remote recipient progress" else "Hide recipient reports") }
+    if (recipientOffset != null) {
+        Text("Recipient-reported progress", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+        Text("Reports are not local verified download receipts. They may be delayed or expire.")
+        if (state.recipients.isEmpty()) Text("No recipient reports on this page.")
+        state.recipients.forEach { report ->
+            key(report.transferId, report.recipientPeerId) {
+                OutlinedCard {
+                    Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(report.filename, style = MaterialTheme.typography.titleSmall)
+                        Text("Recipient · ${report.recipientPeerId}", fontFamily = FontFamily.Monospace)
+                        Text(if (report.complete) "Reported complete" else "Receiving")
+                        Text("${report.completedBytes} of ${report.totalBytes} bytes")
+                        if (report.totalBytes > 0uL) LinearProgressIndicator(
+                            progress = { (report.completedBytes.toDouble() / report.totalBytes.toDouble()).toFloat().coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (recipientOffset > 0u) TextButton({
+                session.inspect(state.page.copy(recipientOffset = recipientOffset - 64u))
+            }) { Text("Previous reports") }
+            if (state.recipients.size == 64 && recipientOffset <= UInt.MAX_VALUE - 64u) TextButton({
+                session.inspect(state.page.copy(recipientOffset = recipientOffset + 64u))
+            }) { Text("Next reports") }
+        }
     }
     Text("Filter this page", Modifier.semantics { heading() })
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

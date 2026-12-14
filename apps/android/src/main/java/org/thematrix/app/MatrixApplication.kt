@@ -160,7 +160,20 @@ private class NativeWorker(private val app: MatrixApplication) : Worker {
                     Inventory.Page(
                         state.connections, state.inventoryEntries, request.offset,
                         entries.map { it.transferId }, request.refresh,
-                        entries.associate { it.transferId to "${documentName(it.filename)} · ${it.size} bytes" }
+                        entries.associate { it.transferId to "${documentName(it.filename)} · ${it.size} bytes" },
+                        request.peerOffset,
+                        request.peerOffset?.let { offset ->
+                            network.connectedPeers(offset).map { peer ->
+                                val route = network.peerState(peer)
+                                Provider(peer, when {
+                                    route.blocked -> "Blocked"
+                                    !route.connected -> "Disconnected"
+                                    route.relayed -> "Via relay"
+                                    else -> "Direct"
+                                }, route.blocked)
+                            }
+                        }.orEmpty(),
+                        network.lastDiscoveryRouteCount()
                     )
                 }
                 is Inspection.Blocks -> Inventory.Blocks(request.offset, network.blockedPeers(request.offset))
@@ -175,7 +188,8 @@ private class NativeWorker(private val app: MatrixApplication) : Worker {
     }
 
     private fun org.thematrix.engine.Network.localPage(page: Inspection.Local, notice: String? = null) =
-        Inventory.Local(page, localTransfers(page.after).map { it.item() }, notice)
+        Inventory.Local(page, localTransfers(page.after).map { it.item() }, notice,
+            page.recipientOffset?.let { remoteRecipients(it) }.orEmpty())
 
     private suspend fun org.thematrix.engine.Network.offer(
         selection: Inspection.Detail,

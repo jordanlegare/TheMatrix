@@ -1,11 +1,14 @@
 package org.thematrix.app
 
 import org.thematrix.engine.LocalPhase
+import org.thematrix.engine.RemoteRecipient
 
 sealed interface Inspection {
-    data class Local(val after: String = "", val filter: TransferFilter = TransferFilter.ALL) : Inspection
+    data class Local(val after: String = "", val filter: TransferFilter = TransferFilter.ALL,
+        val recipientOffset: UInt? = null) : Inspection
     data class Control(val page: Local, val item: LocalItem, val operation: LocalOperation) : Inspection
-    data class Page(val offset: UInt = 0u, val refresh: Boolean = false) : Inspection
+    data class Page(val offset: UInt = 0u, val refresh: Boolean = false,
+        val peerOffset: UInt? = null) : Inspection
     data class Detail(
         val id: String,
         val offset: UInt,
@@ -102,7 +105,8 @@ sealed interface Inventory {
     data class Local(
         val page: Inspection.Local,
         val items: List<LocalItem>,
-        val notice: String? = null
+        val notice: String? = null,
+        val recipients: List<RemoteRecipient> = emptyList()
     ) : Inventory {
         val visible get() = items.filter(page.filter::matches)
         val next get() = if (items.size == 64) page.copy(after = items.last().id) else null
@@ -117,7 +121,10 @@ sealed interface Inventory {
         val offset: UInt,
         val ids: List<String>,
         val requestedRefresh: Boolean,
-        val labels: Map<String, String> = emptyMap()
+        val labels: Map<String, String> = emptyMap(),
+        val peerOffset: UInt? = null,
+        val peers: List<Provider> = emptyList(),
+        val publishedRoutes: UInt? = null
     ) : Inventory {
         val previous get() = offset.coerceAtLeast(64u) - 64u
         val next get() = if (ids.size == 64 && offset <= UInt.MAX_VALUE - 64u) offset + 64u else null

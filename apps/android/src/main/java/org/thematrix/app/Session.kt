@@ -223,7 +223,7 @@ class Session internal constructor(
         val before = view.value
         if (current.value !is Status.Running || read?.isCompleted == false) return
         val request = when (before) {
-            is Inventory.Page -> Inspection.Page(before.offset)
+            is Inventory.Page -> Inspection.Page(before.offset, peerOffset = before.peerOffset)
             is Inventory.Detail -> before.selection
             is Inventory.Local -> before.page
             else -> return
@@ -297,9 +297,11 @@ class Session internal constructor(
         if (request is Inspection.SetBlocked) {
             val state = view.value
             val allowed = if (request.blocked) {
-                state is Inventory.Detail && state.providers.any { it.id == request.peer && !it.blocked }
+                (state is Inventory.Detail && state.providers.any { it.id == request.peer && !it.blocked }) ||
+                    (state is Inventory.Page && state.peers.any { it.id == request.peer && !it.blocked })
             } else {
-                state is Inventory.Blocks && request.peer in state.peers
+                (state is Inventory.Blocks && request.peer in state.peers) ||
+                    (state is Inventory.Page && state.peers.any { it.id == request.peer && it.blocked })
             }
             if (!allowed) return
         }
