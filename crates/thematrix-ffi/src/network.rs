@@ -107,6 +107,16 @@ impl From<thematrix::LocalTransfer> for LocalTransfer {
     }
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct RemoteRecipient {
+    transfer_id: String,
+    filename: String,
+    recipient_peer_id: String,
+    completed_bytes: u64,
+    total_bytes: u64,
+    complete: bool,
+}
+
 #[derive(uniffi::Object)]
 pub struct Network {
     pub(crate) session: NetworkSession,
@@ -114,6 +124,13 @@ pub struct Network {
 }
 
 impl Network {
+    pub(crate) fn remote_recipients(&self, offset: u32) -> Result<Vec<RemoteRecipient>, NetworkError> {
+        Ok(self.session.remote_recipients(offset)?.into_iter().map(|row| RemoteRecipient {
+            transfer_id: row.transfer_id, filename: row.filename, recipient_peer_id: row.recipient_peer_id,
+            completed_bytes: row.completed_bytes, total_bytes: row.total_bytes, complete: row.complete,
+        }).collect())
+    }
+
     /// Native desktop extension; does not alter generated UniFFI bindings.
     pub(crate) fn connected_peers(&self, offset: u32) -> Result<Vec<String>, NetworkError> {
         Ok(self.session.connected_peers(offset)?)
