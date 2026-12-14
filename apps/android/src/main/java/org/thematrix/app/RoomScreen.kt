@@ -307,7 +307,7 @@ private fun Conversation(view: MatrixView, compact: Boolean, modifier: Modifier,
                         contentColor = colors.onSurface, modifier = Modifier.widthIn(max = 320.dp)) {
                         Column(Modifier.padding(horizontal = 13.dp, vertical = if (compact) 5.dp else 10.dp)) {
                             if (!mine) Text(message.sender, color = colors.secondary, style = MaterialTheme.typography.labelMedium)
-                            Text(message.body)
+                            if (message.file) Text(message.body) else LocationMessage(message.body)
                             if (message.file) TextButton(files) { Text("Browse P2P offers") }
                         }
                     }

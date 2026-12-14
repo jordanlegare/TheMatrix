@@ -17,7 +17,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.core.content.ContextCompat
 import androidx.core.location.LocationManagerCompat
-import java.util.Locale
 import kotlin.coroutines.resume
 import kotlinx.coroutines.*
 
@@ -39,22 +38,13 @@ internal fun FirstSharePermissions() {
     if (show) AlertDialog(
         onDismissRequest = ::close,
         title = { Text("Allow location sharing?") },
-        text = { Text("Use Location in the + menu to add your current coordinates to a draft. You can review them before sending.") },
+        text = { Text("Use Location in the + menu to add a Google Maps link to your draft. You can review them before sending.") },
         confirmButton = { TextButton({
             close()
             request.launch(locationPermissions)
         }) { Text("Continue") } },
         dismissButton = { TextButton(::close) { Text("Skip") } }
     )
-}
-
-internal fun appendCoordinates(draft: String, coordinates: String) =
-    if (draft.isEmpty()) coordinates else "$draft\n$coordinates"
-
-internal fun coordinateText(latitude: Double, longitude: Double, precise: Boolean): String {
-    require(latitude in -90.0..90.0 && longitude in -180.0..180.0)
-    return if (precise) String.format(Locale.ROOT, "Location: %.6f, %.6f", latitude, longitude)
-    else String.format(Locale.ROOT, "Approximate location: %.2f, %.2f", latitude, longitude)
 }
 
 private suspend fun Context.fix(provider: String, manager: LocationManager): Location? =

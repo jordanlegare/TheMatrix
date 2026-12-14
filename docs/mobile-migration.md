@@ -346,3 +346,11 @@ The maintainer reported apksigner exhausting the single-line password file after
 On `fix/android-remove-camera` (base `2ca4f55`), direct capture was removed after a reported crash. File keeps the document picker and encrypted confirmation for existing photos and files. Location still adds coordinates to the draft. First-run setup requests only foreground location access. Existing photos are untouched.
 
 Manifest and menu source checks passed. Gradle is unavailable here. Run `gradle -p apps/android connectedDebugAndroidTest` locally. Verify the two menu items on clean install and upgrade, skip or deny location, send an existing photo via File, and check precise and approximate location drafts before sending.
+
+### M5 — Android location links
+
+Branch `feat/android-map-links` from `9373e0a`. The Android composer sends a standard HTTPS Google Maps search URL in an ordinary encrypted message. Existing coordinate-only messages also open from the timeline. File attachments keep their own actions. No Maps SDK, API key, new permissions or Rust changes are required.
+
+Host verification with Kotlin 2.1.10 and JUnit 4.13.2 passed all seven ChatAttachmentsTest cases with a French Canadian locale. LocationLinks.kt and LocationMessage.kt compiled together using the Compose compiler, Compose UI 1.7.8, Material 3 1.3.1 and Android 15 android-all classes. This isolated check does not build the APK.
+
+Gradle and device testing remain open. Run `gradle -p apps/android testDebugUnitTest connectedDebugAndroidTest` locally. In a disposable room test sent and received locations, older coordinate messages and approximate permission. Verify Cancel stays in chat, Maps and Browser use the same pin, and disabled Maps goes to the browser. Repeat with no default browser, with Maps disabled after the prompt appears and with no compatible browser.
