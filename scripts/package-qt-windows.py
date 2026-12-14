@@ -22,6 +22,8 @@ oleaut32 opengl32 pdh powrprof propsys psapi rasapi32 rpcrt4 secur32 setupapi
 shcore shell32 shlwapi sspicli ucrtbase user32 userenv usp10 uxtheme version
 winhttp wininet winmm winspool wintrust wldap32 ws2_32 wtsapi32 dbghelp
 imagehlp avrt dsound dinput8 windowscodecs wlanapi winusb win32u
+msimg32 ntmarta urlmon shfolder oleacc activeds winsta winbio sxs msasn1
+mscms credui msi msctf d2d1 netutils winrnr nsi cldapi
 """.split())
 
 
