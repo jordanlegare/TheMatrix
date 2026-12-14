@@ -1,6 +1,9 @@
 #include <libsecret/secret.h>
 #include "thematrix.hpp"
 #include <QGuiApplication>
+#include <QAbstractListModel>
+#include <QQmlPropertyMap>
+#include <QElapsedTimer>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQmlError>
@@ -86,9 +89,12 @@ class Worker : public QObject {
     QVariantList history;
     QString selectedId, selectedDigest;
     QString selectedPeer;
-    unsigned ticks = 0;
+    bool shutdownUnconfirmed = false;
+    QElapsedTimer lastHistory, lastTimeline, lastRoomSnapshot;
+    int listenPort = 0;
 
     void ensureEngine(int port) {
+        require(!shutdownUnconfirmed, "Shutdown unconfirmed; restart TheMatrix before reconnecting");
         require(!engine, "Disconnect before opening another session");
         require(port > 0 && port <= 65535, "Invalid port");
         require(!root.isEmpty() && QDir::isAbsolutePath(root), "No private profile path available");
@@ -97,7 +103,8 @@ class Worker : public QObject {
         QByteArray key;
         try {
             engine = std::make_unique<Engine>((root + "/state").toUtf8().constData(),
-                (root + "/downloads").toUtf8().constData(), uint16_t(port));
+                (root + "/downloads").toUtf8().constData(), uint16_t(port), Engine::Profile::Desktop);
+            listenPort = port;
             key = profileKey(root);
             engine->unlock_identity(reinterpret_cast<const uint8_t *>(key.constData()), size_t(key.size()));
             engine->configure_relay_only(relayOnly);
@@ -106,11 +113,20 @@ class Worker : public QObject {
     }
     void clearSession() {
         net.reset();
-        if (engine) engine->shutdown();
+        bool clean = true;
+        if (engine) {
+            try { engine->shutdown(); } catch (...) { clean = false; }
+        }
         engine.reset();
         authenticated = running = online = false;
+        shutdownUnconfirmed = shutdownUnconfirmed || !clean;
         room.clear(); selectedId.clear(); selectedDigest.clear(); selectedPeer.clear();
-        history.clear(); state.clear(); ticks = 0;
+        history.clear(); state.clear();
+        lastHistory.invalidate(); lastTimeline.invalidate(); lastRoomSnapshot.invalidate();
+        if (shutdownUnconfirmed) {
+            state["phase"] = "ShutdownFailed";
+            throw std::runtime_error("Shutdown unconfirmed; restart TheMatrix before reconnecting");
+        }
     }
     void begin() {
         auto before = record(engine->status()).value("revision").toULongLong();
@@ -123,14 +139,23 @@ class Worker : public QObject {
     }
     void matrix(tm_matrix_action &a, bool timelineOnly = false) {
         auto v = record(engine->matrix_command(&a));
-        if (timelineOnly) {
-            for (auto k : {"timeline", "snapshot_available", "user_id", "room_id"})
-                state[k] = v.value(k);
-        } else {
-            for (auto k : {"user_id","room_id","rooms","rooms_total","members","members_total","timeline","snapshot_available","auto_download","notice","roster"})
+        // Failed reads must not replace visible history with an empty page.
+        const bool available = v.value("snapshot_available").toBool();
+        const auto newRoom = v.value("room_id").toString();
+        const bool sameRoom = newRoom == room && !room.isEmpty();
+        if (!timelineOnly) {
+            for (auto k : {"user_id","room_id","rooms","rooms_total","auto_download","notice","roster"})
                 state[k] = v.value(k);
         }
-        room = v.value("room_id").toString();
+        state["snapshot_available"] = available;
+        if (available || !sameRoom) {
+            state["timeline"] = v.value("timeline");
+            if (!timelineOnly) {
+                state["members"] = v.value("members");
+                state["members_total"] = v.value("members_total");
+            }
+        }
+        room = newRoom;
     }
     template<class Read> QVariantList pages(Read read, bool &limited) {
         QVariantList out;
@@ -140,20 +165,29 @@ class Worker : public QObject {
         }
         limited = true; return out;
     }
-    void poll(bool matrixRead) {
+    void poll(bool background, int tab, bool diagnostics = false) {
         if (!engine) return;
         state["phase"] = record(engine->status()).value("phase");
         if (state["phase"].toString() != "Running" && running) {
-            running = online = false; net.reset(); state["connections"] = 0;
-            state["peers"] = QVariantList{}; state["catalogue"] = QVariantList{}; state["local"] = QVariantList{}; state["recipients"] = QVariantList{};
-            state["providers"] = QVariantList{}; state["seed"] = QVariant(); state["selected"] = QVariant();
-            state["relay_server"] = false; state["inventory_entries"] = 0; state["routes"] = QVariant();
+            const auto phase = state.value("phase");
+            clearSession();
+            state["phase"] = phase;
+            state["notice"] = "Worker stopped. Restore the saved session to reconnect.";
         }
         if (!running || !net) return;
         auto snap = record(net->snapshot());
         for (auto k : {"peer_id","connections","inventory_entries","relay_server"}) state[k] = snap.value(k);
         state["routes"] = parse(net->last_discovery_route_count()).toVariant();
-        bool catLimited = false, blockLimited = false;
+        state["network_profile"] = "desktop";
+        state["listen_port"] = listenPort;
+        if (!lastHistory.isValid() || lastHistory.elapsed() >= 2500) {
+            history.append(snap.value("connections"));
+            while (history.size() > 60) history.removeFirst();
+            state["history"] = history;
+            lastHistory.start();
+        }
+        if (!background || tab == 2) {
+        bool catLimited = false;
         state["inventory_ids"] = list(net->transfer_ids(0));
         state["catalogue"] = pages([&](uint32_t offset){return net->catalogue(offset);}, catLimited);
         QVariantList local; QString cursor; bool localLimited = true;
@@ -178,12 +212,16 @@ class Worker : public QObject {
             state["localSelected"] = parse(net->local_transfer(id.constData())).toVariant();
             state["seeding"] = parse(net->seeding(id.constData())).toBool();
         }
+        state["transfer_limited"] = catLimited || localLimited || remoteLimited;
+        }
+        if (!background || tab == 1 || diagnostics) {
+        bool blockLimited = false;
         auto blocked = pages([&](uint32_t offset){return net->blocked_peers(offset);}, blockLimited);
         state["blocked"] = blocked;
-        state["limited"] = catLimited || blockLimited || localLimited || remoteLimited;
+        state["peer_limited"] = blockLimited;
         bool connectedLimited = false;
         auto connected = pages([&](uint32_t offset){return net->connected_peers(offset);}, connectedLimited);
-        state["limited"] = state["limited"].toBool() || connectedLimited || connected.size() > 32;
+        state["peer_limited"] = blockLimited || connectedLimited || connected.size() > 32;
         QSet<QString> ids;
         for (auto p : connected) if (ids.size() < 32) ids.insert(p.toString());
         for (auto p : blocked) if (ids.size() < 32) ids.insert(p.toString());
@@ -196,11 +234,27 @@ class Worker : public QObject {
             row["id"] = id; peers.append(row);
         }
         state["peers"] = peers;
-        history.append(snap.value("connections"));
-        while (history.size() > 60) history.removeFirst();
-        state["history"] = history;
-        if (online && matrixRead) {
-            tm_matrix_action a{}; a.kind = TM_MATRIX_SNAPSHOT; matrix(a);
+        int direct = 0, relayed = 0;
+        for (const auto &item : peers) {
+            auto row = item.toMap();
+            if (row.value("connected").toBool()) {
+                if (row.value("relayed").toBool()) ++relayed; else ++direct;
+            }
+        }
+        state["observed_direct"] = direct;
+        state["observed_relayed"] = relayed;
+        }
+        state["limited"] = state.value("peer_limited").toBool() || state.value("transfer_limited").toBool();
+        if (background && online && tab == 0) {
+            if (!lastRoomSnapshot.isValid() || lastRoomSnapshot.elapsed() >= 30000) {
+                tm_matrix_action a{}; a.kind = TM_MATRIX_SNAPSHOT;
+                auto notice = state.value("notice");
+                matrix(a); state["notice"] = notice;
+                lastRoomSnapshot.start(); lastTimeline.start();
+            } else if (!lastTimeline.isValid() || lastTimeline.elapsed() >= 8000) {
+                tm_matrix_action a{}; a.kind = TM_MATRIX_REFRESH_TIMELINE;
+                matrix(a, true); lastTimeline.start();
+            }
         }
     }
 public:
@@ -225,7 +279,7 @@ public:
                         pass.fill('\0'); authenticated = true;
                     }
                 } catch (...) { close(); throw; }
-            } else if (op == "disconnect") clearSession();
+            } else if (op == "disconnect") { clearSession(); state["notice"] = "Disconnected; room membership and protected session retained."; }
             else {
                 require(bool(engine), "Open a session first");
                 if (op == "suspend") {
@@ -259,7 +313,10 @@ public:
                     }
                 } else if (op == "diagnostics") {
                     auto url = args.value("url").toUrl(); require(url.isLocalFile(), "Choose a local file");
-                    QVariantMap safe; for (auto k : {"phase","connections","inventory_entries","relay_server","relayOnly","limited"}) safe[k] = state.value(k);
+                    poll(true, 1, true);
+                    QVariantMap safe; for (auto k : {"phase","connections","inventory_entries","relay_server","relayOnly","limited","network_profile","listen_port","routes","observed_direct","observed_relayed","authenticated","online"}) safe[k] = state.value(k);
+                    safe["room_selected"] = !room.isEmpty();
+                    safe["route_count_semantics"] = "Last successful Matrix publication; null means no confirmed publication. Observed links are a bounded sample.";
                     auto bytes = QJsonDocument::fromVariant(safe).toJson(); QSaveFile file(url.toLocalFile());
                     require(file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.commit(), "Cannot export diagnostics");
                 } else if (op == "join" || op == "create" || op == "restoreRoom") {
@@ -344,13 +401,14 @@ public:
             }
             if (engine) {
                 // Refresh snapshots without conflating a post-command read failure with a failed send.
-                try { poll(op == "poll" && (++ticks % 3 == 0)); }
-                catch (const std::exception &) { state["notice"] = "Snapshot unavailable; refresh before retrying"; }
+                try { poll(op == "poll", args.value("tab", 0).toInt()); state.remove("poll_error"); }
+                catch (const std::exception &) { state["poll_error"] = "Snapshot unavailable; refresh before retrying"; }
             }
         } catch (const Error &e) { error = QString("TheMatrix SDK error %1 — see C SDK error reference").arg(e.code); }
         catch (const std::exception &e) { error = QString::fromUtf8(e.what()); }
         state["opened"] = bool(engine); state["running"] = running; state["online"] = online;
         state["authenticated"] = authenticated; state["relayOnly"] = relayOnly;
+        state["shutdown_unconfirmed"] = shutdownUnconfirmed;
         state["room_id"] = room; state["profile"] = root;
         emit finished(op, state, error);
     }
