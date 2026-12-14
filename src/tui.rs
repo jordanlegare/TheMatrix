@@ -615,7 +615,11 @@ impl TuiApp {
                 }
             }
             Tab::Network => {
-                for (user, peer) in sorted_room_peers(&self.room_peers) {
+                let announced = sorted_room_peers(&self.room_peers);
+                for peer in additional_network_peers(&self.connected_peers, &self.blocked_peers, &announced) {
+                    items.push(item(format!("Peer: {peer} · observed or blocked"), Action::SelectPeer(peer)));
+                }
+                for (user, peer) in announced {
                     items.push(item(format!("Peer: {peer} · {user}"), Action::SelectPeer(peer)));
                 }
             }
@@ -1547,6 +1551,7 @@ impl TuiApp {
             self.provider_peers.clear();
             self.seed_inventory.clear();
             self.remote_recipient_updates = None;
+            self.remote_recipient_progress.clear();
             self.set_status(format!("P2P worker stopped: {error}"));
         }
         if self.screen == Screen::Chat
@@ -1884,7 +1889,7 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
             let mut lines = vec![
                 Line::from(format!("Room-shared offers: {}", app.room_offers.len())),
                 Line::from(format!("Selected transfer: {}", short_id(&app.selected_transfer))),
-                Line::from(format!("Recipient reports: {}", app.remote_recipient_progress.len())),
+                Line::from(format!("Recipient reports: {} (not local verified receipts)", app.remote_recipient_progress.len())),
                 Line::from("Room offers are not a list of active seeds. Use provider lookup, or Browse Swarm for live libp2p seeds."),
                 Line::from("Import .torrent from the action menu: BitTorrent download → tracker disconnect → encrypted room P2P seeding."),
                 Line::from(""),
@@ -1903,7 +1908,7 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
             }
             lines.push(Line::from(""));
             for update in app.remote_recipient_progress.iter().rev().take(40) {
-                lines.push(Line::from(format!("Recipient {} · {} · {} / {} · {}", short_id(&update.recipient_peer_id), update.filename, format_bytes(update.completed_bytes), format_bytes(update.total_bytes), if update.complete { "COMPLETE" } else { "RECEIVING" })));
+                lines.push(Line::from(format!("Recipient {} · {} · {} / {} · {}", short_id(&update.recipient_peer_id), update.filename, format_bytes(update.completed_bytes), format_bytes(update.total_bytes), if update.complete { "REPORTED COMPLETE" } else { "RECEIVING" })));
             }
             lines.push(Line::from(""));
             if let Some(dht) = app.dht.as_ref() {
@@ -1998,6 +2003,9 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
                 Line::from(format!("Bootstrap address to add: {}", app.bootstrap_address)),
                 Line::from(format!("Relay server: {}", app.dht.as_ref().map(DhtHandle::is_relay_server_enabled).map(|enabled| if enabled { "enabled" } else { "disabled" }).unwrap_or("not started"))),
                 Line::from(format!("Verified distributed relay directory: {} relay peer(s)", relay_directory_records.len())),
+                Line::from(format!("Published discovery routes: {} (history, not reachability)",
+                    app.dht.as_ref().and_then(|dht| dht.last_discovery_route_count())
+                        .map(|count| count.to_string()).unwrap_or_else(|| "not confirmed".into()))),
                 Line::from(format!("Selected peer: {}", app.selected_peer)),
                 Line::from(""),
             ];
@@ -2013,7 +2021,16 @@ fn draw_tab_content(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp) {
                     record.expires_at,
                 )));
             }
-            for (user, peer) in sorted_room_peers(&app.room_peers).into_iter().take(200) {
+            let announced = sorted_room_peers(&app.room_peers);
+            let additional = additional_network_peers(&app.connected_peers, &app.blocked_peers, &announced);
+            lines.push(Line::from("Observed or blocked peers without a room announcement:"));
+            for peer in additional.iter().take(200) {
+                lines.push(Line::from(format!("{} · {}", peer_status(app, peer), peer)));
+            }
+            if additional.len() > 200 {
+                lines.push(Line::from("Additional peers are available in the action menu."));
+            }
+            for (user, peer) in announced.into_iter().take(200) {
                 lines.push(Line::from(format!("{} · {} · {}", peer_status(app, &peer), peer, user)));
                 if let Some(caps) = app.capabilities.get(&peer)
                     && !caps.is_empty()
@@ -2190,7 +2207,7 @@ fn room_peer_owner_label(app: &TuiApp, peer_id: &str) -> String {
 
 fn peer_status(app: &TuiApp, peer_id: &str) -> String {
     if app.blocked_peers.contains(peer_id) { return "BLOCKED".to_owned(); }
-    if !app.connected_peers.contains(peer_id) { return "ANNOUNCED / NOT CONNECTED".to_owned(); }
+    if !app.connected_peers.contains(peer_id) { return "NOT CONNECTED".to_owned(); }
     let route = app.peer_connections.get(peer_id)
         .map(|(relayed, elapsed)| format!("{} · {} ms", if *relayed { "RELAY" } else { "DIRECT" }, elapsed))
         .unwrap_or_else(|| "route pending".to_owned());
@@ -2201,6 +2218,20 @@ fn peer_status(app: &TuiApp, peer_id: &str) -> String {
         _ => "CHECKING",
     };
     format!("CONNECTED · {route} · {health}")
+}
+
+// Both desktop SDK and TUI use the worker's actual connected peer snapshot.
+// Room announcements are metadata, not proof of a current connection.
+fn additional_network_peers(
+    connected: &HashSet<String>,
+    blocked: &HashSet<String>,
+    announced: &[(String, String)],
+) -> Vec<String> {
+    let known: HashSet<&str> = announced.iter().map(|(_, peer)| peer.as_str()).collect();
+    let mut peers: Vec<_> = connected.union(blocked)
+        .filter(|peer| !known.contains(peer.as_str())).cloned().collect();
+    peers.sort_unstable();
+    peers
 }
 
 fn sorted_room_peers(peers: &HashMap<String, HashSet<String>>) -> Vec<(String, String)> {
@@ -2481,5 +2512,17 @@ mod tests {
     #[test]
     fn transfer_ids_are_shortened_only_for_display() {
         assert_eq!(short_id("1234567890"), "12345678");
+    }
+}
+
+#[cfg(test)]
+mod cross_client_network_tests {
+    use super::*;
+    #[test]
+    fn observed_and_blocked_peers_do_not_require_room_announcements() {
+        let connected = HashSet::from(["c".to_owned(), "a".to_owned(), "b".to_owned()]);
+        let blocked = HashSet::from(["d".to_owned(), "c".to_owned()]);
+        let announced = vec![("user".to_owned(), "b".to_owned())];
+        assert_eq!(additional_network_peers(&connected, &blocked, &announced), vec!["a", "c", "d"]);
     }
 }
