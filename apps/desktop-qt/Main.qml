@@ -171,7 +171,7 @@ ApplicationWindow {
                             ListView {
                                 Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: 5
                                 model: win.s.rooms || []
-                                delegate: Button {
+                                delegate: Action {
                                     required property var modelData
                                     width: ListView.view.width
                                     enabled: win.ready && !win.s.running
@@ -263,7 +263,7 @@ ApplicationWindow {
                                 required property var modelData
                                 implicitHeight: 96
                                 Column { anchors.centerIn: parent; spacing: 6
-                                    Label { text: modelData.value; font.pixelSize: 26; color: win.accent }
+                                    Label { text: String(modelData.value); font.pixelSize: 26; color: win.accent }
                                     Sub { text: modelData.label }
                                 }
                             }
@@ -361,7 +361,7 @@ ApplicationWindow {
                             ListView {
                                 Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: 5
                                 model: win.filtered(win.s.catalogue,filesSearch.text,["filename","transfer_id"])
-                                delegate: Button {
+                                delegate: Action {
                                     required property var modelData
                                     width: ListView.view.width
                                     text: modelData.filename+" · "+win.amount(modelData.size)
@@ -424,9 +424,9 @@ ApplicationWindow {
                     }
                 }
                 ScrollView {
-                    clip: true
+                    id: settingsScroll; clip: true
                     ColumnLayout {
-                        width: Math.max(700,parent.width-20); spacing: 12
+                        width: Math.max(700,settingsScroll.availableWidth); spacing: 12
                         Card {
                             implicitHeight: account.implicitHeight+32
                             ColumnLayout {
@@ -443,7 +443,7 @@ ApplicationWindow {
                                 }
                                 RowLayout {
                                     Action { text: "Sign in"; primary: true; enabled: win.ready && !win.s.opened && server.text.length>0 && username.text.length>0 && password.text.length>0
-                                        onClicked: win.command("login",{server:server.text,user:username.text,password:password.text,port:port.value,relay:initialRelay.checked}) }
+                                        onClicked: if(win.command("login",{server:server.text,user:username.text,password:password.text,port:port.value,relay:initialRelay.checked})) password.clear() }
                                     Action { text: "Restore saved session"; enabled: win.ready && !win.s.opened && server.text.length>0
                                         onClicked: win.command("restore",{server:server.text,user:"",password:"",port:port.value,relay:initialRelay.checked}) }
                                     Action { text: "Offline P2P"; enabled: win.ready && !win.s.opened; onClicked: win.command("offline",{port:port.value,relay:initialRelay.checked}) }
