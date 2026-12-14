@@ -402,3 +402,11 @@ pub unsafe extern "C" fn tm_network_connected_peers(handle: *const TmNetwork, of
         value(h.0.connected_peers(offset)?)
     })
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tm_network_remote_recipients(handle: *const TmNetwork, offset: u32) -> TmResult {
+    ffi(|| unsafe {
+        let h = handle.as_ref().ok_or(Fault(1))?;
+        value(h.0.remote_recipients(offset)?)
+    })
+}
