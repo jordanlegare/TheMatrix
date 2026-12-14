@@ -50,6 +50,10 @@ ApplicationWindow {
         if(command("send",{text:body})) submittedDraft=body
     }
     function shareCurrentRoom() { if(ready && s.online) {fileRoom=s.room_id;shareFile.open()} }
+    function fileTitle(id) {
+        let known=(s.catalogue||[]).find(row=>row.transfer_id===id)
+        return known && known.filename ? known.filename : String(id||"")
+    }
     function labelPhase(p) { return p ? String(p).replace(/([a-z])([A-Z])/g,"$1 $2") : "Seed" }
     function canCancel(p) { return ["Preparing","Discovering","Transferring","FallbackPending","Offered"].indexOf(String(p))>=0 }
     function navigate(page) { tab=page }
@@ -63,7 +67,7 @@ ApplicationWindow {
     }
     component Heading: Label { font.pixelSize: 24; font.weight: Font.DemiBold; color: win.ink; elide: Text.ElideRight; Layout.fillWidth: true }
     component SectionTitle: Label { font.pixelSize: 16; font.weight: Font.DemiBold; color: win.ink; elide: Text.ElideRight; Layout.fillWidth: true }
-    component Field: TextField { Layout.fillWidth: true; implicitHeight: 38; selectByMouse: true; leftPadding: 12; rightPadding: 12; background: Rectangle { radius: 8; color: win.bg; border.color: parent.activeFocus ? win.accent : "#394859" } }
+    component Field: TextField { Layout.fillWidth: true; Layout.minimumWidth: 0; implicitHeight: 38; selectByMouse: true; leftPadding: 12; rightPadding: 12; background: Rectangle { radius: 8; color: win.bg; border.color: parent.activeFocus ? win.accent : "#394859" } }
     component Rule: Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: "#324052" }
     component EmptyHint: Item {
         id: emptyHint
@@ -504,12 +508,18 @@ ApplicationWindow {
                     objectName: "transfersPage"; spacing: 10
                     RowLayout {
                         Layout.fillWidth: true; spacing: 8
-                        TabBar {
-                            id: transferTabs; Layout.fillWidth: true; currentIndex: win.transferTab
-                            onCurrentIndexChanged: if(currentIndex>=0) win.transferTab=currentIndex
-                            TabButton { text: "Available files" }
-                            TabButton { text: "My transfers" }
-                            TabButton { text: "Recipients" }
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: 5
+                            Repeater {
+                                model: ["Available files","My transfers","Recipients"]
+                                delegate: Action {
+                                    required property string modelData
+                                    required property int index
+                                    text: modelData; Layout.fillWidth: true
+                                    primary: win.transferTab===index; enabled: true
+                                    onClicked: win.transferTab=index
+                                }
+                            }
                         }
                         Action { text: "Refresh offers"; visible: win.transferTab===0; enabled: win.ready && !!win.s.running; onClicked: win.command("refresh") }
                         Action { text: "+ Share file"; primary: true; enabled: win.ready && !!win.s.online; onClicked: win.shareCurrentRoom() }
@@ -575,7 +585,7 @@ ApplicationWindow {
                                             SectionTitle { text: "Provider" }
                                             Sub { Layout.fillWidth: true; text: "Choose an offered provider. Discovery can help locate current routes." }
                                             ComboBox {
-                                                id: providers; objectName: "providerSelector"; Layout.fillWidth: true
+                                                id: providers; objectName: "providerSelector"; Layout.fillWidth: true; Layout.minimumWidth: 0
                                                 property string chosenProvider: ""
                                                 property string offerId: win.s.selected || ""
                                                 model: win.s.providers || []
@@ -587,6 +597,7 @@ ApplicationWindow {
                                                 })
                                                 onActivated: chosenProvider=currentText
                                                 displayText: currentIndex<0 ? "Select a provider" : currentText
+                                                contentItem: Label { text: providers.displayText; color: win.ink; leftPadding: 10; rightPadding: 28; verticalAlignment: Text.AlignVCenter; elide: Text.ElideMiddle; textFormat: Text.PlainText }
                                                 ToolTip.visible: hovered && currentIndex>=0; ToolTip.text: currentText
                                             }
                                             Action { text: "Find providers"; Layout.fillWidth: true; enabled: win.ready && !!win.s.running && !!win.s.seed && !!win.s.selected; onClicked: win.command("discover",{id:win.s.selected}) }
@@ -613,8 +624,9 @@ ApplicationWindow {
                                         delegate: Button {
                                             id: localEntry; required property var rowData
                                             width: ListView.view.width-8; height: 91
-                                            text: rowData.transfer_id; enabled: win.ready && !!win.s.running
+                                            text: win.fileTitle(rowData.transfer_id); enabled: win.ready && !!win.s.running
                                             Accessible.name: "Inspect transfer "+text
+                                            ToolTip.visible: hovered; ToolTip.text: rowData.transfer_id; ToolTip.delay: 450
                                             background: Rectangle { radius: 9; color: localEntry.rowData.transfer_id===win.s.selected ? "#275045" : localEntry.hovered ? win.panel : win.bg; border.color: localEntry.activeFocus ? win.accent : "#324052" }
                                             contentItem: ColumnLayout {
                                                 spacing: 6
@@ -639,6 +651,7 @@ ApplicationWindow {
                                     EmptyHint { visible: !win.s.localSelected; heading: "Select a transfer"; explanation: "Available actions depend on the current Rust transfer state." }
                                     ColumnLayout {
                                         Layout.fillWidth: true; Layout.fillHeight: true; visible: !!win.s.localSelected; spacing: 10
+                                        Label { Layout.fillWidth: true; text: win.s.localSelected ? win.fileTitle(win.s.localSelected.transfer_id) : ""; textFormat: Text.PlainText; elide: Text.ElideMiddle; font.weight: Font.DemiBold }
                                         Sub { Layout.fillWidth: true; text: "TRANSFER ID" }
                                         CopyText { Layout.fillWidth: true; text: win.s.localSelected ? win.s.localSelected.transfer_id : ""; font.pixelSize: 12 }
                                         Label { text: win.s.localSelected ? win.labelPhase(win.s.localSelected.phase) : ""; font.pixelSize: 22; color: win.accent }
