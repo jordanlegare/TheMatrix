@@ -1,5 +1,9 @@
 # TheMatrix 2.0 migration tracker
 
+## Desktop · Qt 6 / C++20
+
+An additional [Qt desktop frontend](desktop-qt.md) uses the production C++ SDK with all 31 existing production calls and 18 Matrix variants referenced; additive connected-peer and recipient-progress reads fill two Iced parity gaps. Linux test commands: `bash scripts/test-c-sdk.sh` and `bash scripts/test-qt-desktop.sh`. The source implementation and CI steps are committed; local Qt/Cargo compilation, Debian 13 installation, visual review, online Qt/Iced interoperability, desktop-profile parity and resource benchmarks are not yet verified. Iced remains supported and mobile acceptance gates are unchanged.
+
 ## M3 · Native C/C++ SDK
 
 The [native SDK](C_sdk.md) exposes the 31 production UniFFI-exported Rust methods through a separate C ABI and C++17 RAII header. Linux host check: `bash scripts/test-c-sdk.sh` (C and C++ compilation/link, symbols, disposable engine lifecycle and typed rejections). Local Cargo and repository checkout were unavailable to the implementing agent; host CI verification is pending. Successful online C/C++ interoperability, non-Linux packaging and device acceptance gates remain open.

@@ -1,0 +1,59 @@
+# TheMatrix Qt Desktop
+
+An additional native Linux desktop frontend, written in C++20 and Qt 6 Quick/QML, using the production [C/C++ SDK](C_sdk.md). It does not replace Iced, Ratatui, Android, iOS or the relay binary. No independent networking or crypto is implemented in C++.
+
+## Install on Debian 13 (trixie)
+
+From a checked-out repository, as your normal desktop user:
+
+```bash
+bash script/compile_c_desktop.sh --check
+bash script/compile_c_desktop.sh
+```
+
+The first command is a read-only prerequisite check and returns nonzero if anything is missing. The second asks before using sudo to install missing APT packages and before provisioning the repository's minimum Rust version via the official rustup installer if needed. Use --yes for explicit noninteractive consent, or --build-only to compile without installing the app. The canonical script is scripts/compile_c_desktop.sh; the singular script path is a forwarding launcher. The installer builds the locked Rust workspace FFI library, compiles C++20 with CMake/Ninja, runs an offscreen UI smoke check, and installs the executable and its matching shared library under ~/.local/opt/thematrix-qt. It creates a launcher in ~/.local/share/applications and a symlink in ~/.local/bin. It never runs Cargo or CMake as root and does not alter existing Iced profiles. Set THEMATRIX_BUILD_JOBS=4 if the machine has sufficient RAM; default 2 to limit peak compilation resources.
+
+Launch from the desktop menu or run:
+
+```bash
+~/.local/bin/thematrix-qt
+```
+
+A graphical session and an available, unlocked Secret Service (such as GNOME Keyring or a compatible provider) are required for profile access. The installer installs the keyring packages but cannot unlock an end user's keyring. Do not delete the keyring entry, state directory or downloads when upgrading. Back up protected storage and the OS keyring through the OS-supported procedure. This is a separate profile, not an Iced identity migration. Passwords are not written to settings. Qt/SDK buffers may transiently contain credentials during sign-in; do not capture process dumps of authenticated sessions.
+
+Manual Linux build on another supported distribution (Qt >= 6.4 and libsecret development/runtime dependencies installed):
+
+```bash
+cargo build --locked --release -p thematrix-ffi --lib
+cmake -S apps/desktop-qt -B target/desktop-qt -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DTHEMATRIX_LIBRARY="$PWD/target/release/libthematrix_ffi.so"
+cmake --build target/desktop-qt --parallel 2
+./target/desktop-qt/thematrix-qt
+```
+
+The Qt modules include Quick, Controls, Layouts, Dialogs, Templates, Window and QML Workerscript/Models. Distribution and module licensing, including applicable Qt LGPL requirements, must be reviewed before shipping binary packages. Linux only in this PR; no claim of Windows/macOS packaging.
+
+## Workspace
+
+| Panel | Production behavior |
+| --- | --- |
+| Conversation | Protected Matrix login/restore, joined/invited room selector, explicit encrypted room creation/join/restore/leave, selectable plain-text messages, drafts cleared only on successful send, staged file sharing with room confirmation, members search, trust/invite and roster import/export. |
+| Live swarm | Current connected peer count, inventory, relay admission, last confirmed discovery route count, direct/relayed local links, peer ID inspection and block/unblock, bounded connection history. No fabricated remote links or implied internet reachability. |
+| Transfers | Searchable file catalogue, exact ID/digest/provider selection, discovery and retry, local progress, cancellation, stop seeding, verified export, recipient-reported progress distinct from local receipt verification. |
+| Settings | Protected profile, port, explicit offline mode, direct-first/relay-only selection, relay admission, auto-download, bootstrap, detach Matrix, offline suspend/resume and redacted diagnostic export. |
+
+All existing 31 production calls and 18 Matrix action variants are referenced by the frontend. Two additive native C ABI operations expose paged connected peer IDs and the existing remote recipient progress cache. They deliberately do not alter the generated mobile UniFFI contract. C++ RAII owns SDK handles; one worker thread serializes potentially blocking SDK commands. The main UI thread renders immutable snapshots, with at most one submitted command and bounded polling. Polling skips while file/confirmation dialogs are active. A command already submitted cannot be cancelled by simply closing its UI; closing the window waits for the worker to finish and release the engine. Do not force-kill the thread.
+
+## Parity and limitations
+
+Iced is retained. This is the first Qt frontend over the protected SDK lifecycle, not verified full desktop parity. Current SDK runs the mobile-style worker profile on Linux; Iced's full-node/discovery configuration and automatic desktop port mapping are not automatically inherited. Torrent intake (requires a separately managed tracker session and authorized teardown), desktop account/device verification, complete relay directory/health diagnostics, native notification and tray integration, comprehensive timeline/media previews, and Iced profile migration are not implemented. No data is synthesized to conceal these gaps. File messages show an offer marker and use the transfer catalogue rather than displaying unverified content. The star diagram displays up to 32 real connected/inspected peers; the SDK page size is 64 and the UI reads up to 256 records per view. Pages are live snapshots, not atomic inventories. Recipient progress is the bounded existing cache and may be stale; the receiving side still performs actual verification. No global network graph is inferred.
+
+## Verification
+
+```bash
+cargo build --locked -p thematrix-ffi --lib
+bash scripts/test-c-sdk.sh --no-build
+bash scripts/test-qt-desktop.sh
+```
+
+The native SDK test invokes production entry points on real disposable profiles, including the new paged reads and stale-handle rejection. The Qt test checks source-level coverage of the C++ methods and Matrix action variants, compiles against the same shared library, and visits all four pages offscreen, failing on QML warnings. Existing host binding/stress checks remain enabled. This does not replace real GUI interaction, online Matrix sign-in, file exchange across Iced and Qt, or hardware rendering tests. Those acceptance gates, Debian installer execution, visual inspection and resource benchmarks remain open until measured.

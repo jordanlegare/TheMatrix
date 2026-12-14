@@ -31,6 +31,15 @@ jobs:
           PYTHONPATH=target/bindings python3 crates/thematrix-ffi/tests/bindings_smoke.py
       - name: Exercise native C and C++ SDK against production library
         run: bash scripts/test-c-sdk.sh --no-build
+      - name: Install Qt desktop host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config libsecret-1-dev qt6-base-dev qt6-declarative-dev \
+            qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-layouts \
+            qml6-module-qtquick-dialogs qml6-module-qtquick-templates qml6-module-qtquick-window \
+            qml6-module-qtqml-workerscript qml6-module-qtqml-models qml6-module-qt-labs-folderlistmodel
+      - name: Build C++20 Qt desktop and smoke all panels
+        run: bash scripts/test-qt-desktop.sh
       - name: Verify stress-core through generated host ABI functions
         run: |
           bash -n scripts/stress-core.sh

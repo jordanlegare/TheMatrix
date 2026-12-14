@@ -1,0 +1,428 @@
+#include <libsecret/secret.h>
+#include "thematrix.hpp"
+#include <QGuiApplication>
+#include <QQmlApplicationEngine>
+#include <QQmlContext>
+#include <QQmlError>
+#include <QQuickStyle>
+#include <QThread>
+#include <QTimer>
+#include <QStandardPaths>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonArray>
+#include <QUrl>
+#include <QSet>
+#include <QDateTime>
+#include <QSaveFile>
+#include <QDebug>
+#include <sys/stat.h>
+#include <sys/random.h>
+#include <cerrno>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+
+using namespace thematrix;
+static QJsonValue parse(const std::string &s) {
+    // Qt's document parser accepts arrays/objects only; wrap scalar results.
+    QJsonParseError err;
+    auto doc = QJsonDocument::fromJson(QByteArray("[") + QByteArray::fromStdString(s) + "]", &err);
+    if (err.error != QJsonParseError::NoError || doc.array().size() != 1)
+        throw std::runtime_error("Invalid SDK response");
+    return doc.array().at(0);
+}
+static QVariantMap record(const std::string &s) { return parse(s).toObject().toVariantMap(); }
+static QVariantList list(const std::string &s) { return parse(s).toArray().toVariantList(); }
+static void require(bool yes, const char *message) { if (!yes) throw std::runtime_error(message); }
+static const SecretSchema schema = {
+    "org.thematrix.QtDesktop.Profile", SECRET_SCHEMA_NONE,
+    {{"profile", SECRET_SCHEMA_ATTRIBUTE_STRING}, {nullptr, SECRET_SCHEMA_ATTRIBUTE_STRING}}
+};
+static QByteArray profileKey(const QString &root) {
+    auto id = root.toUtf8();
+    GError *err = nullptr;
+    gchar *saved = secret_password_lookup_sync(&schema, nullptr, &err, "profile", id.constData(), nullptr);
+    if (err) { g_error_free(err); if (saved) secret_password_free(saved); throw std::runtime_error("Unlock the desktop Secret Service keyring"); }
+    if (saved) {
+        QByteArray encoded(saved);
+        secret_password_free(saved);
+        auto key = QByteArray::fromHex(encoded);
+        encoded.fill('\0');
+        require(key.size() == 32, "Invalid protected profile key");
+        return key;
+    }
+    require(!QFileInfo::exists(root + "/state/mobile-identity-v1.bin"), "Protected identity exists but its keyring entry is missing");
+    QByteArray key(32, '\0');
+    qsizetype done = 0;
+    while (done < key.size()) {
+        auto count = getrandom(key.data() + done, size_t(key.size() - done), 0);
+        if (count < 0 && errno == EINTR) continue;
+        require(count > 0, "OS randomness unavailable");
+        done += count;
+    }
+    auto encoded = key.toHex();
+    gboolean ok = secret_password_store_sync(&schema, SECRET_COLLECTION_DEFAULT,
+        "TheMatrix Qt Desktop profile", encoded.constData(), nullptr, &err,
+        "profile", id.constData(), nullptr);
+    encoded.fill('\0');
+    if (err) g_error_free(err);
+    if (!ok) { key.fill('\0'); throw std::runtime_error("Cannot save profile key in desktop keyring"); }
+    return key;
+}
+
+class Worker : public QObject {
+    Q_OBJECT
+    std::unique_ptr<Engine> engine;
+    std::optional<Network> net;
+    QString root;
+    QVariantMap state;
+    bool authenticated = false, running = false, online = false;
+    QString room;
+    bool relayOnly = false;
+    QVariantList history;
+    QString selectedId, selectedDigest;
+    QString selectedPeer;
+    unsigned ticks = 0;
+
+    void ensureEngine(int port) {
+        require(!engine, "Disconnect before opening another session");
+        require(port > 0 && port <= 65535, "Invalid port");
+        require(!root.isEmpty() && QDir::isAbsolutePath(root), "No private profile path available");
+        require(!QFileInfo(root).isSymLink() && QDir().mkpath(root), "Cannot create private profile");
+        require(QFile::setPermissions(root, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner), "Cannot secure profile");
+        QByteArray key;
+        try {
+            engine = std::make_unique<Engine>((root + "/state").toUtf8().constData(),
+                (root + "/downloads").toUtf8().constData(), uint16_t(port));
+            key = profileKey(root);
+            engine->unlock_identity(reinterpret_cast<const uint8_t *>(key.constData()), size_t(key.size()));
+            engine->configure_relay_only(relayOnly);
+        } catch (...) { key.fill('\0'); engine.reset(); throw; }
+        key.fill('\0');
+    }
+    void clearSession() {
+        net.reset();
+        if (engine) engine->shutdown();
+        engine.reset();
+        authenticated = running = online = false;
+        room.clear(); selectedId.clear(); selectedDigest.clear(); selectedPeer.clear();
+        history.clear(); state.clear(); ticks = 0;
+    }
+    void begin() {
+        auto before = record(engine->status()).value("revision").toULongLong();
+        engine->resume();
+        if (record(engine->status()).value("revision").toULongLong() != before)
+            engine->wait_for_change(before);
+        net.emplace(engine->network());
+        running = true;
+        online = authenticated;
+    }
+    void matrix(tm_matrix_action &a, bool timelineOnly = false) {
+        auto v = record(engine->matrix_command(&a));
+        if (timelineOnly) {
+            for (auto k : {"timeline", "snapshot_available", "user_id", "room_id"})
+                state[k] = v.value(k);
+        } else {
+            for (auto k : {"user_id","room_id","rooms","rooms_total","members","members_total","timeline","snapshot_available","auto_download","notice","roster"})
+                state[k] = v.value(k);
+        }
+        room = v.value("room_id").toString();
+    }
+    template<class Read> QVariantList pages(Read read, bool &limited) {
+        QVariantList out;
+        for (uint32_t offset = 0; offset < 256; offset += 64) {
+            auto page = list(read(offset)); out.append(page);
+            if (page.size() < 64) { limited = false; return out; }
+        }
+        limited = true; return out;
+    }
+    void poll(bool matrixRead) {
+        if (!engine) return;
+        state["phase"] = record(engine->status()).value("phase");
+        if (state["phase"].toString() != "Running" && running) {
+            running = online = false; net.reset(); state["connections"] = 0;
+            state["peers"] = QVariantList{}; state["catalogue"] = QVariantList{}; state["local"] = QVariantList{}; state["recipients"] = QVariantList{};
+            state["providers"] = QVariantList{}; state["seed"] = QVariant(); state["selected"] = QVariant();
+            state["relay_server"] = false; state["inventory_entries"] = 0; state["routes"] = QVariant();
+        }
+        if (!running || !net) return;
+        auto snap = record(net->snapshot());
+        for (auto k : {"peer_id","connections","inventory_entries","relay_server"}) state[k] = snap.value(k);
+        state["routes"] = parse(net->last_discovery_route_count()).toVariant();
+        bool catLimited = false, blockLimited = false;
+        state["inventory_ids"] = list(net->transfer_ids(0));
+        state["catalogue"] = pages([&](uint32_t offset){return net->catalogue(offset);}, catLimited);
+        QVariantList local; QString cursor; bool localLimited = true;
+        for (int i = 0; i < 4; ++i) {
+            auto page = list(net->local_transfers(cursor.toUtf8().constData()));
+            local.append(page);
+            if (page.size() < 64) {localLimited = false; break;}
+            auto next = page.last().toMap().value("transfer_id").toString();
+            if (next.isEmpty() || next <= cursor) break;
+            cursor = next;
+        }
+        state["local"] = local;
+        bool remoteLimited = false;
+        state["recipients"] = pages([&](uint32_t offset){return net->remote_recipients(offset);}, remoteLimited);
+        if (!selectedId.isEmpty()) {
+            auto id = selectedId.toUtf8();
+            auto discovered = list(net->providers(id.constData()));
+            auto offered = state.value("seed").toMap().value("providers").toList();
+            for (const auto &peer : offered) if (!discovered.contains(peer)) discovered.append(peer);
+            state["providers"] = discovered;
+            state["progress"] = parse(net->progress(id.constData())).toVariant();
+            state["localSelected"] = parse(net->local_transfer(id.constData())).toVariant();
+            state["seeding"] = parse(net->seeding(id.constData())).toBool();
+        }
+        auto blocked = pages([&](uint32_t offset){return net->blocked_peers(offset);}, blockLimited);
+        state["blocked"] = blocked;
+        state["limited"] = catLimited || blockLimited || localLimited || remoteLimited;
+        bool connectedLimited = false;
+        auto connected = pages([&](uint32_t offset){return net->connected_peers(offset);}, connectedLimited);
+        state["limited"] = state["limited"].toBool() || connectedLimited || connected.size() > 32;
+        QSet<QString> ids;
+        for (auto p : connected) if (ids.size() < 32) ids.insert(p.toString());
+        for (auto p : blocked) if (ids.size() < 32) ids.insert(p.toString());
+        for (auto p : state.value("providers").toList()) if (ids.size() < 32) ids.insert(p.toString());
+        if (!selectedPeer.isEmpty()) ids.insert(selectedPeer);
+        QVariantList peers;
+        auto sorted = ids.values(); sorted.sort();
+        for (auto &id : sorted) {
+            auto row = record(net->peer_state(id.toUtf8().constData()));
+            row["id"] = id; peers.append(row);
+        }
+        state["peers"] = peers;
+        history.append(snap.value("connections"));
+        while (history.size() > 60) history.removeFirst();
+        state["history"] = history;
+        if (online && matrixRead) {
+            tm_matrix_action a{}; a.kind = TM_MATRIX_SNAPSHOT; matrix(a);
+        }
+    }
+public:
+    explicit Worker(QString path) : root(std::move(path)) {}
+    void close() { try { clearSession(); } catch (...) { net.reset(); engine.reset(); } }
+    void run(QString op, QVariantMap args) {
+        QString error;
+        try {
+            auto str = [&](const char *key){return args.value(key).toString().toUtf8();};
+            auto id = str("id"), text = str("text"), provider = str("provider");
+            tm_matrix_action a{};
+            if (op == "offline" || op == "login" || op == "restore") {
+                relayOnly = args.value("relay").toBool();
+                ensureEngine(args.value("port",4001).toInt());
+                try {
+                    if (op == "offline") begin();
+                    else {
+                        auto server = str("server"), user = str("user"), pass = str("password");
+                        a.kind = TM_MATRIX_CONNECT; a.homeserver = server.constData();
+                        a.username = user.constData(); a.password = pass.constData(); a.flag = op == "restore";
+                        try { matrix(a); } catch (...) { pass.fill('\0'); throw; }
+                        pass.fill('\0'); authenticated = true;
+                    }
+                } catch (...) { close(); throw; }
+            } else if (op == "disconnect") clearSession();
+            else {
+                require(bool(engine), "Open a session first");
+                if (op == "suspend") {
+                    require(running && !online && !authenticated, "For online sessions disconnect and restore explicitly");
+                    auto before = record(engine->status()).value("revision").toULongLong();
+                    engine->suspend();
+                    if (record(engine->status()).value("revision").toULongLong() != before) engine->wait_for_change(before);
+                    running = false; net.reset();
+                    state.clear(); history.clear();
+                    selectedId.clear(); selectedDigest.clear(); selectedPeer.clear();
+                } else if (op == "resume") {
+                    require(!running && !authenticated, "Select an encrypted room first"); begin();
+                } else if (op == "timeline") {
+                    require(online, "Join an encrypted room first");
+                    a.kind = TM_MATRIX_REFRESH_TIMELINE; matrix(a, true);
+                } else if (op == "exportRoster" || op == "importRoster") {
+                    require(online && room == args.value("room").toString(), "Room changed; reselect the roster");
+                    auto url = args.value("url").toUrl(); require(url.isLocalFile(), "Choose a local file");
+                    if (op == "exportRoster") {
+                        a.kind = TM_MATRIX_EXPORT_ROSTER; matrix(a);
+                        auto contents = state.take("roster").toString().toUtf8();
+                        require(!contents.isEmpty(), "No roster returned");
+                        QSaveFile file(url.toLocalFile());
+                        require(file.open(QIODevice::WriteOnly) && file.write(contents) == contents.size() && file.commit(), "Cannot export roster");
+                    } else {
+                        QFile file(url.toLocalFile());
+                        require(QFileInfo(file).isFile() && file.open(QIODevice::ReadOnly), "Cannot read roster");
+                        auto contents = file.read(262145);
+                        require(contents.size() <= 262144 && !contents.contains('\0'), "Invalid roster text");
+                        a.kind = TM_MATRIX_INVITE_ROSTER; a.contents = contents.constData(); matrix(a);
+                    }
+                } else if (op == "diagnostics") {
+                    auto url = args.value("url").toUrl(); require(url.isLocalFile(), "Choose a local file");
+                    QVariantMap safe; for (auto k : {"phase","connections","inventory_entries","relay_server","relayOnly","limited"}) safe[k] = state.value(k);
+                    auto bytes = QJsonDocument::fromVariant(safe).toJson(); QSaveFile file(url.toLocalFile());
+                    require(file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.commit(), "Cannot export diagnostics");
+                } else if (op == "join" || op == "create" || op == "restoreRoom") {
+                    require(authenticated && !running, "Disconnect before changing an active room");
+                    a.kind = op == "join" ? TM_MATRIX_JOIN_ROOM : op == "create" ? TM_MATRIX_CREATE_ROOM : TM_MATRIX_RESTORE_ROOM;
+                    a.room_id = text.constData(); a.hint = text.constData();
+                    matrix(a); require(!room.isEmpty(), "No room selected"); begin();
+                } else if (op == "send") {
+                    require(online, "Join an encrypted room first");
+                    a.kind = TM_MATRIX_SEND; a.body = text.constData(); matrix(a);
+                } else if (op == "invite" || op == "authorize") {
+                    require(online, "Join an encrypted room first");
+                    a.kind = op == "invite" ? TM_MATRIX_INVITE : TM_MATRIX_AUTHORIZE;
+                    a.user_id = text.constData(); matrix(a);
+                } else if (op == "share") {
+                    require(online && !room.isEmpty() && room == args.value("room").toString(), "Room changed; reselect the file");
+                    auto url = args.value("url").toUrl();
+                    QFileInfo src(url.toLocalFile());
+                    require(url.isLocalFile() && src.isFile() && !src.isSymLink(), "Choose a regular local file");
+                    auto outgoing = root + "/state/outgoing";
+                    require(!QFileInfo(outgoing).isSymLink() && QDir().mkpath(outgoing), "Cannot stage file");
+                    auto staged = outgoing + "/" + src.fileName();
+                    require(QFile::copy(src.absoluteFilePath(), staged), "Cannot stage file (name may already exist)");
+                    auto leaf = src.fileName().toUtf8(), rid = room.toUtf8();
+                    a.kind = TM_MATRIX_SHARE; a.room_id = rid.constData(); a.filename = leaf.constData();
+                    a.size = uint64_t(QFileInfo(staged).size());
+                    try { matrix(a); } catch (...) { QFile::remove(staged); throw; }
+                    require(QFile::remove(staged), "Offer submitted; remove private staged copy manually");
+                } else if (op == "quitRoom") {
+                    require(online && room == args.value("text").toString(), "Room changed");
+                    a.kind = TM_MATRIX_QUIT_ROOM; a.room_id = text.constData();
+                    try { matrix(a); } catch (...) { close(); throw; }
+                    auto notice = state.value("notice"); clearSession(); state["notice"] = notice;
+                } else if (op == "goOffline") {
+                    require(online, "No online session");
+                    a.kind = TM_MATRIX_GO_OFFLINE;
+                    try { matrix(a); } catch (...) { close(); throw; }
+                    online = authenticated = false;
+                } else if (op == "relayOnly" || op == "relayServer" || op == "autoDownload" || op == "bootstrap") {
+                    require(running, "Start engine first");
+                    a.kind = op == "relayOnly" ? TM_MATRIX_RELAY_ONLY : op == "relayServer" ? TM_MATRIX_RELAY_SERVER :
+                        op == "autoDownload" ? TM_MATRIX_AUTO_DOWNLOAD : TM_MATRIX_BOOTSTRAP;
+                    a.flag = args.value("enabled").toBool(); a.address = text.constData(); matrix(a);
+                    if (op == "relayOnly") relayOnly = a.flag;
+                } else if (op != "poll") {
+                    require(bool(net) && running, "Start engine first");
+                    if (op == "refresh") net->refresh();
+                    else if (op == "localInspect") {
+                        selectedId = QString::fromUtf8(id); selectedDigest.clear(); state["selected"] = selectedId;
+                        state["seed"] = QVariant(); state["providers"] = QVariantList{};
+                        state["localSelected"] = parse(net->local_transfer(id.constData())).toVariant();
+                    }
+                    else if (op == "inspect" || op == "discover") {
+                        auto seed = record(net->seed(id.constData()));
+                        selectedId = QString::fromUtf8(id); selectedDigest = seed.value("sha256").toString();
+                        state["seed"] = seed; state["selected"] = selectedId; state["providers"] = seed.value("providers");
+                        if (op == "discover") net->discover(id.constData(), selectedDigest.toUtf8().constData());
+                    } else if (op == "download") {
+                        require(selectedId == QString::fromUtf8(id), "Inspect the selected offer first");
+                        auto seed = record(net->seed(id.constData()));
+                        require(seed.value("sha256").toString() == selectedDigest &&
+                            seed.value("providers").toList().contains(QString::fromUtf8(provider)), "Offer changed; inspect it again");
+                        net->download(id.constData(), selectedDigest.toUtf8().constData(), provider.constData());
+                    } else if (op == "cancel") {
+                        state["notice"] = parse(net->cancel(id.constData())).toBool() ? "Cancellation accepted" : "No active transfer cancelled";
+                    } else if (op == "stopSeed") {
+                        state["notice"] = parse(net->stop_seeding(id.constData())).toBool() ? "Seeding stopped" : "No seed removed";
+                    } else if (op == "peer") {
+                        selectedPeer = QString::fromUtf8(text);
+                        net->peer_state(text.constData());
+                    } else if (op == "block") {
+                        net->set_blocked(text.constData(), args.value("enabled").toBool());
+                        selectedPeer = QString::fromUtf8(text);
+                    } else if (op == "export") {
+                        auto leaf = parse(engine->verified_download(id.constData())).toString();
+                        require(!leaf.isEmpty() && leaf == QFileInfo(leaf).fileName() && leaf != "." && leaf != "..", "No verified installed file");
+                        auto dest = args.value("url").toUrl();
+                        require(dest.isLocalFile() && QFile::copy(root + "/downloads/" + leaf, dest.toLocalFile()), "Cannot export (destination must not exist)");
+                        state["notice"] = "Verified copy exported";
+                    } else throw std::runtime_error("Unknown desktop operation");
+                }
+            }
+            if (engine) {
+                // Refresh snapshots without conflating a post-command read failure with a failed send.
+                try { poll(op == "poll" && (++ticks % 3 == 0)); }
+                catch (const std::exception &) { state["notice"] = "Snapshot unavailable; refresh before retrying"; }
+            }
+        } catch (const Error &e) { error = QString("TheMatrix SDK error %1 — see C SDK error reference").arg(e.code); }
+        catch (const std::exception &e) { error = QString::fromUtf8(e.what()); }
+        state["opened"] = bool(engine); state["running"] = running; state["online"] = online;
+        state["authenticated"] = authenticated; state["relayOnly"] = relayOnly;
+        state["room_id"] = room; state["profile"] = root;
+        emit finished(op, state, error);
+    }
+signals:
+    void finished(QString op, QVariantMap state, QString error);
+};
+
+class Controller : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(QVariantMap state READ state NOTIFY stateChanged)
+    Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
+    Q_PROPERTY(QString error READ error NOTIFY errorChanged)
+    QThread thread;
+    Worker *worker;
+    QVariantMap data;
+    QString lastError;
+    bool pending = false;
+public:
+    explicit Controller(QString path) : worker(new Worker(std::move(path))) {
+        worker->moveToThread(&thread);
+        connect(&thread, &QThread::finished, worker, &QObject::deleteLater);
+        connect(worker, &Worker::finished, this, [this](QString op,QVariantMap next,QString err){
+            if (next != data) { data = std::move(next); emit stateChanged(); }
+            if (op != "poll" || !err.isEmpty()) { lastError = err; emit errorChanged(); }
+            pending = false; emit busyChanged(); emit completed(op, err.isEmpty());
+        });
+        thread.start();
+    }
+    ~Controller() override {
+        QMetaObject::invokeMethod(worker, [this]{worker->close();}, Qt::BlockingQueuedConnection);
+        thread.quit(); thread.wait();
+    }
+    QVariantMap state() const {return data;}
+    bool busy() const {return pending;}
+    QString error() const {return lastError;}
+    Q_INVOKABLE bool command(QString op, QVariantMap args) {
+        if (pending) return false;
+        pending = true; emit busyChanged();
+        QMetaObject::invokeMethod(worker, [w=worker,op=std::move(op),args=std::move(args)]() mutable {w->run(std::move(op),std::move(args));}, Qt::QueuedConnection);
+        return true;
+    }
+signals:
+    void stateChanged();
+    void busyChanged();
+    void errorChanged();
+    void completed(QString op, bool ok);
+};
+
+int main(int argc, char **argv) {
+    umask(0077);
+    QGuiApplication app(argc, argv);
+    QCoreApplication::setOrganizationName("TheMatrix");
+    QCoreApplication::setApplicationName("TheMatrixQt");
+    QQuickStyle::setStyle("Fusion");
+    if (tm_c_sdk_version()!=1 || tm_engine_api_version()!=2 || tm_network_api_version()!=1) {
+        qCritical("Incompatible TheMatrix SDK"); return 1;
+    }
+    Controller controller(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation));
+    bool smoke = app.arguments().contains("--smoke-ui");
+    bool qmlWarnings = false;
+    QQmlApplicationEngine qml;
+    if (smoke) QObject::connect(&qml, &QQmlApplicationEngine::warnings, &app,
+        [&qmlWarnings](const QList<QQmlError> &warnings){ if (!warnings.isEmpty()) qmlWarnings = true; });
+    qml.rootContext()->setContextProperty("backend", &controller);
+    qml.load(QUrl("qrc:/ui/Main.qml"));
+    if (qml.rootObjects().isEmpty()) return 1;
+    if (smoke) {
+        auto *window = qml.rootObjects().first();
+        for (int i = 0; i < 4; ++i)
+            QTimer::singleShot(150 * (i + 1), &app, [window,i]{ window->setProperty("tab", i); });
+        QTimer::singleShot(1000, &app, [&app,&qmlWarnings]{ app.exit(qmlWarnings ? 1 : 0); });
+    }
+    return app.exec();
+}
+#include "main.moc"

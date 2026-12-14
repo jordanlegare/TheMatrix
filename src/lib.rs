@@ -39,6 +39,7 @@ pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 mod network;
 pub use network::LocalTransfer;
+pub use dht::RemoteRecipientProgress;
 pub use transfer::TransferPhase;
 pub use network::{DownloadState, NetworkFailure, NetworkSession, NetworkState, SeedInfo};
 
