@@ -15,7 +15,7 @@ ApplicationWindow {
     property color ink: "#edf5fa"
     property int tab: 0
     property var s: backend.state
-    property bool ready: !backend.busy
+    property bool ready: !backend.busy && !s.shutdown_unconfirmed
     property string fileRoom: ""
     property string exportId: ""
     property string confirmOp: ""
@@ -69,11 +69,14 @@ ApplicationWindow {
         readOnly: true; selectByMouse: true; color: win.ink; textFormat: TextEdit.PlainText
         wrapMode: TextEdit.Wrap; selectionColor: win.accent; selectedTextColor: win.bg; font.pixelSize: 13
     }
-    Timer { interval: 2500; repeat: true; running: true; onTriggered: if(win.ready && win.s.opened && !confirmation.visible && !shareFile.visible && !importRoster.visible && !saveRoster.visible && !saveFile.visible && !saveDiagnostics.visible) win.command("poll") }
+    Timer { interval: 2500; repeat: true; running: true; onTriggered: if(win.ready && win.s.opened && !confirmation.visible && !shareFile.visible && !importRoster.visible && !saveRoster.visible && !saveFile.visible && !saveDiagnostics.visible) win.command("poll",{tab:win.tab}) }
     Connections {
         target: backend
         function onCompleted(op,ok) {
             if(op==="send" && ok) composer.clear()
+            if(op==="disconnect" || op==="quitRoom" || op==="goOffline") {
+                composer.clear(); win.fileRoom=""; win.exportId=""; providers.chosenProvider=""; providers.currentIndex=-1
+            }
             if(op==="login" || op==="restore") password.clear()
             if(ok && (op==="login" || op==="restore" || op==="join" || op==="create" || op==="restoreRoom")) win.tab=0
         }
@@ -128,7 +131,7 @@ ApplicationWindow {
                 Item { Layout.fillHeight: true }
                 Label { text: win.s.running ? "● Engine running" : "○ Engine idle"; color: win.s.running ? win.accent : win.muted }
                 Sub { text: win.s.online ? "Encrypted Matrix room" : win.s.running ? "Offline P2P" : "No active network" }
-                Action { text: "Disconnect"; Layout.fillWidth: true; enabled: win.ready && !!win.s.opened; onClicked: win.command("disconnect") }
+                Action { text: "Disconnect"; Layout.fillWidth: true; enabled: win.ready && !!win.s.opened; onClicked: win.confirm("disconnect",{},"Stop P2P and Matrix sync? The protected session and room membership are retained.") }
                 Sub { text: "Native Qt 6 · Rust core" }
             }
         }
@@ -148,8 +151,8 @@ ApplicationWindow {
             }
             Rectangle {
                 Layout.fillWidth: true; implicitHeight: banner.implicitHeight+18; radius: 8
-                color: backend.error ? "#482c38" : "#1e3d38"; visible: !!backend.error || !!win.s.notice
-                Label { id: banner; anchors.fill: parent; anchors.margins: 9; text: backend.error || win.s.notice || ""; textFormat: Text.PlainText; wrapMode: Text.Wrap }
+                color: backend.error ? "#482c38" : "#1e3d38"; visible: !!backend.error || !!win.s.poll_error || !!win.s.notice
+                Label { id: banner; anchors.fill: parent; anchors.margins: 9; text: backend.error || win.s.poll_error || win.s.notice || ""; textFormat: Text.PlainText; wrapMode: Text.Wrap }
             }
             StackLayout {
                 currentIndex: win.tab; Layout.fillWidth: true; Layout.fillHeight: true
@@ -170,13 +173,13 @@ ApplicationWindow {
                             Action { text: "Restore room"; enabled: win.ready && !!win.s.authenticated && !win.s.running && hint.text.length===64; onClicked: win.command("restoreRoom",{text:hint.text}) }
                             ListView {
                                 Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: 5
-                                model: win.s.rooms || []
+                                model: backend.roomsModel
                                 delegate: Action {
-                                    required property var modelData
+                                    required property var rowData
                                     width: ListView.view.width
                                     enabled: win.ready && !win.s.running
-                                    text: (modelData.invited?"Invite · ":"")+modelData.room_id
-                                    onClicked: win.confirm("join",{text:modelData.room_id},"Join "+modelData.room_id+"?")
+                                    text: (rowData.invited?"Invite · ":"")+rowData.room_id
+                                    onClicked: win.confirm("join",{text:rowData.room_id},"Join "+rowData.room_id+"?")
                                 }
                             }
                             Action { text: "Quit room"; enabled: win.ready && !!win.s.online; onClicked: win.confirm("quitRoom",{text:win.s.room_id},"Withdraw and leave this room?") }
@@ -198,19 +201,21 @@ ApplicationWindow {
                             }
                             ListView {
                                 id: messages; Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: 8
-                                model: win.s.timeline || []; ScrollBar.vertical: ScrollBar {}
+                                model: backend.timelineModel; ScrollBar.vertical: ScrollBar {}
                                 delegate: Rectangle {
-                                    required property var modelData
+                                    required property var rowData
                                     width: ListView.view.width-10; height: bubble.implicitHeight+20; radius: 10
-                                    color: modelData.sender===win.s.user_id ? "#25443e" : win.panel
+                                    color: rowData.sender===win.s.user_id ? "#25443e" : win.panel
                                     ColumnLayout {
                                         id: bubble; anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 10
-                                        Label { text: modelData.sender||""; color: win.accent; font.bold: true; textFormat: Text.PlainText; elide: Text.ElideRight; Layout.fillWidth: true }
-                                        CopyText { text: modelData.body||""; Layout.fillWidth: true }
-                                        Sub { visible: !!modelData.file; text: "File offer · inspect in Transfers" }
+                                        Label { text: rowData.sender||""; color: win.accent; font.bold: true; textFormat: Text.PlainText; elide: Text.ElideRight; Layout.fillWidth: true }
+                                        CopyText { text: rowData.body||""; Layout.fillWidth: true }
+                                        Sub { visible: !!rowData.file; text: "File offer · inspect in Transfers" }
                                     }
                                 }
-                                onCountChanged: if(count>0) positionViewAtEnd()
+                                property bool followTail: true
+                                onMovementEnded: followTail = atYEnd
+                                onCountChanged: if(count>0 && followTail) Qt.callLater(positionViewAtEnd)
                             }
                             Rectangle {
                                 Layout.fillWidth: true; implicitHeight: 96; radius: 8; color: win.panel
@@ -232,15 +237,15 @@ ApplicationWindow {
                         ColumnLayout {
                             anchors.fill: parent; anchors.margins: 12
                             Label { text: "Members"; font.bold: true }
-                            TextField { id: membersSearch; placeholderText: "Search members"; Layout.fillWidth: true }
+                            TextField { id: membersSearch; placeholderText: "Search members"; Layout.fillWidth: true ; onTextChanged: backend.setFilter("members",text) }
                             ListView {
                                 Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: 6
-                                model: win.filtered(win.s.members,membersSearch.text,["user_id","display_name","presence"])
+                                model: backend.membersModel
                                 delegate: ColumnLayout {
-                                    required property var modelData
+                                    required property var rowData
                                     width: ListView.view.width
-                                    Label { text: modelData.display_name || modelData.user_id; textFormat: Text.PlainText; elide: Text.ElideRight; Layout.fillWidth: true }
-                                    Sub { text: (modelData.trusted?"Trusted · ":"")+modelData.membership+" · "+modelData.presence; textFormat: Text.PlainText }
+                                    Label { text: rowData.display_name || rowData.user_id; textFormat: Text.PlainText; elide: Text.ElideRight; Layout.fillWidth: true }
+                                    Sub { text: (rowData.trusted?"Trusted · ":"")+rowData.membership+" · "+rowData.presence; textFormat: Text.PlainText }
                                 }
                             }
                             TextField { id: userId; placeholderText: "@user:server"; Layout.fillWidth: true }
@@ -258,13 +263,15 @@ ApplicationWindow {
                     spacing: 12
                     RowLayout {
                         Repeater {
-                            model: [{label:"Connections",value:win.s.connections||0},{label:"Inventory",value:win.s.inventory_entries||0},{label:"Relay admission",value:win.s.relay_server?"ON":"OFF"},{label:"Published routes",value:win.s.routes===null||win.s.routes===undefined?"—":win.s.routes}]
+                            model: ["Connections","Inventory","Relay admission","Published routes"]
                             delegate: Card {
-                                required property var modelData
+                                required property string modelData
+                                required property int index
+                                property string metricValue: String([win.s.connections||0,win.s.inventory_entries||0,win.s.relay_server?"ON":"OFF",win.s.routes===null||win.s.routes===undefined?"—":win.s.routes][index])
                                 implicitHeight: 96
                                 Column { anchors.centerIn: parent; spacing: 6
-                                    Label { text: String(modelData.value); font.pixelSize: 26; color: win.accent }
-                                    Sub { text: modelData.label }
+                                    Label { text: metricValue; font.pixelSize: 26; color: win.accent }
+                                    Sub { text: modelData }
                                 }
                             }
                         }
@@ -296,7 +303,9 @@ ApplicationWindow {
                                     }
                                 }
                                 Sub { text: "Teal = direct · amber = relayed. Local star only; no inferred remote links." }
-                            Sub { text: "Sampled from the Rust engine every 2.5 seconds while idle." }
+                                Sub { text: "Observed direct: "+(win.s.observed_direct||0)+" · relayed: "+(win.s.observed_relayed||0)+" (bounded sample)" }
+                                Sub { text: win.s.running && !(win.s.connections||0) ? (win.s.online ? "No connected peers yet. Verify signed room peers and reachable TCP/UDP port." : "Offline mode needs cached room peers or a trusted bootstrap.") : "" }
+                            Sub { text: "Network totals sampled every 2.5 seconds; detailed rows only when visible." }
                                 CopyText { Layout.fillWidth: true; text: win.s.peer_id||"Not running" }
                             }
                         }
@@ -305,19 +314,19 @@ ApplicationWindow {
                             ColumnLayout {
                                 anchors.fill: parent; anchors.margins: 14
                                 Label { text: "Peer inspector"; font.bold: true }
-                                TextField { id: peerSearch; placeholderText: "Search displayed peers"; Layout.fillWidth: true }
+                                TextField { id: peerSearch; placeholderText: "Search displayed peers"; Layout.fillWidth: true ; onTextChanged: backend.setFilter("peers",text) }
                                 ListView {
                                     Layout.fillWidth: true; Layout.fillHeight: true; clip: true
-                                    model: win.filtered(win.s.peers,peerSearch.text,["id"])
+                                    model: backend.peersModel
                                     delegate: RowLayout {
-                                        required property var modelData
+                                        required property var rowData
                                         width: ListView.view.width
                                         ColumnLayout {
                                             Layout.fillWidth: true
-                                            CopyText { text: modelData.id; Layout.fillWidth: true; font.pixelSize: 11 }
-                                            Sub { text: modelData.blocked?"Blocked":modelData.connected?(modelData.relayed?"Relayed":"Direct"):"Disconnected" }
+                                            CopyText { text: rowData.id; Layout.fillWidth: true; font.pixelSize: 11 }
+                                            Sub { text: rowData.blocked?"Blocked":rowData.connected?(rowData.relayed?"Relayed":"Direct"):"Disconnected" }
                                         }
-                                        Action { text: modelData.blocked?"Unblock":"Block"; enabled: win.ready && !!win.s.running; onClicked: win.confirm("block",{text:modelData.id,enabled:!modelData.blocked},"Change local block policy for this peer?") }
+                                        Action { text: rowData.blocked?"Unblock":"Block"; enabled: win.ready && !!win.s.running; onClicked: win.confirm("block",{text:rowData.id,enabled:!rowData.blocked},"Change local block policy for this peer?") }
                                     }
                                 }
                                 TextField { id: peerId; placeholderText: "Exact libp2p peer ID"; Layout.fillWidth: true }
@@ -357,25 +366,37 @@ ApplicationWindow {
                                 Item { Layout.fillWidth: true }
                                 Action { text: "Refresh"; enabled: win.ready && !!win.s.running; onClicked: win.command("refresh") }
                             }
-                            TextField { id: filesSearch; placeholderText: "Search filenames or IDs"; Layout.fillWidth: true }
+                            TextField { id: filesSearch; placeholderText: "Search filenames or IDs"; Layout.fillWidth: true ; onTextChanged: backend.setFilter("catalogue",text) }
                             ListView {
                                 Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: 5
-                                model: win.filtered(win.s.catalogue,filesSearch.text,["filename","transfer_id"])
+                                model: backend.catalogueModel
                                 delegate: Action {
-                                    required property var modelData
+                                    required property var rowData
                                     width: ListView.view.width
-                                    text: modelData.filename+" · "+win.amount(modelData.size)
+                                    text: rowData.filename+" · "+win.amount(rowData.size)
                                     enabled: win.ready && !!win.s.running
-                                    onClicked: win.command("inspect",{id:modelData.transfer_id})
+                                    onClicked: win.command("inspect",{id:rowData.transfer_id})
                                 }
                             }
                             CopyText { text: win.s.selected || "Select an offer"; Layout.fillWidth: true }
                             CopyText { text: win.s.seed ? "SHA-256: "+win.s.seed.sha256 : ""; Layout.fillWidth: true }
                             Action { text: "Discover / retry provider search"; enabled: win.ready && !!win.s.running && !!win.s.selected; onClicked: win.command("discover",{id:win.s.selected}) }
-                            ComboBox { id: providers; Layout.fillWidth: true; model: win.s.providers||[] }
+                            ComboBox {
+                                id: providers; Layout.fillWidth: true
+                                property string chosenProvider: ""
+                                property string offerId: win.s.selected || ""
+                                model: win.s.providers || []
+                                onOfferIdChanged: {chosenProvider="";currentIndex=-1}
+                                onModelChanged: {
+                                    let i=(win.s.providers||[]).indexOf(chosenProvider)
+                                    currentIndex=i
+                                    if(i<0) chosenProvider=""
+                                }
+                                onActivated: chosenProvider=currentText
+                            }
                             Action {
-                                text: "Download / retry"; primary: true; enabled: win.ready && !!win.s.running && !!win.s.seed && providers.currentIndex>=0
-                                onClicked: win.command("download",{id:win.s.selected,provider:providers.currentText})
+                                text: "Download / retry"; primary: true; enabled: win.ready && !!win.s.running && !!win.s.seed && providers.currentIndex>=0 && providers.chosenProvider===providers.currentText
+                                onClicked: win.command("download",{id:win.s.selected,provider:providers.chosenProvider})
                             }
                         }
                     }
@@ -386,20 +407,20 @@ ApplicationWindow {
                             Label { text: "Local transfers & seeds"; font.bold: true }
                             ListView {
                                 Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: 8
-                                model: win.s.local || []
+                                model: backend.localModel
                                 delegate: Rectangle {
-                                    required property var modelData
+                                    required property var rowData
                                     width: ListView.view.width-8; height: localRow.implicitHeight+20; color: win.panel; radius: 8
                                     ColumnLayout {
                                         id: localRow; anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 10
-                                        CopyText { text: modelData.transfer_id; Layout.fillWidth: true; font.pixelSize: 11 }
-                                        Label { text: (modelData.phase||"Seed")+" · "+win.amount(modelData.completed)+" / "+win.amount(modelData.total) }
-                                        ProgressBar { Layout.fillWidth: true; from: 0; to: 1; value: modelData.total>0?Math.min(1,modelData.completed/modelData.total):0 }
+                                        CopyText { text: rowData.transfer_id; Layout.fillWidth: true; font.pixelSize: 11 }
+                                        Label { text: (rowData.phase||"Seed")+" · "+win.amount(rowData.completed)+" / "+win.amount(rowData.total) }
+                                        ProgressBar { Layout.fillWidth: true; from: 0; to: 1; value: rowData.total>0?Math.min(1,rowData.completed/rowData.total):0 }
                                         RowLayout {
-                                            Action { text: "Inspect"; onClicked: win.command("localInspect",{id:modelData.transfer_id}) }
-                                            Action { text: "Cancel"; enabled: win.ready && modelData.phase!=="Complete"; onClicked: win.command("cancel",{id:modelData.transfer_id}) }
-                                            Action { text: "Stop seed"; enabled: win.ready && !!modelData.seeding; onClicked: win.confirm("stopSeed",{id:modelData.transfer_id},"Stop serving this file?") }
-                                            Action { text: "Save verified"; enabled: win.ready && modelData.phase==="Complete"; onClicked: {win.exportId=modelData.transfer_id;saveFile.open()} }
+                                            Action { text: "Inspect"; onClicked: win.command("localInspect",{id:rowData.transfer_id}) }
+                                            Action { text: "Cancel"; enabled: win.ready && rowData.phase!=="Complete"; onClicked: win.command("cancel",{id:rowData.transfer_id}) }
+                                            Action { text: "Stop seed"; enabled: win.ready && !!rowData.seeding; onClicked: win.confirm("stopSeed",{id:rowData.transfer_id},"Stop serving this file?") }
+                                            Action { text: "Save verified"; enabled: win.ready && rowData.phase==="Complete"; onClicked: {win.exportId=rowData.transfer_id;saveFile.open()} }
                                         }
                                     }
                                 }
@@ -410,14 +431,14 @@ ApplicationWindow {
                             Sub { text: "Recipient-reported status; not a local verified receipt." }
                             ListView {
                                 Layout.fillWidth: true; Layout.preferredHeight: 155; clip: true; spacing: 5
-                                model: win.s.recipients || []
+                                model: backend.recipientsModel
                                 delegate: ColumnLayout {
-                                    required property var modelData
+                                    required property var rowData
                                     width: ListView.view.width
-                                    Label { text: modelData.filename || modelData.transfer_id; textFormat: Text.PlainText; elide: Text.ElideRight; Layout.fillWidth: true }
-                                    Sub { text: modelData.recipient_peer_id + (modelData.complete ? " · Reported complete" : " · Receiving"); Layout.fillWidth: true; textFormat: Text.PlainText }
-                                    ProgressBar { Layout.fillWidth: true; from: 0; to: 1; value: modelData.total_bytes>0 ? Math.min(1,modelData.completed_bytes/modelData.total_bytes) : 0 }
-                                    Sub { text: win.amount(modelData.completed_bytes)+" / "+win.amount(modelData.total_bytes) }
+                                    Label { text: rowData.filename || rowData.transfer_id; textFormat: Text.PlainText; elide: Text.ElideRight; Layout.fillWidth: true }
+                                    Sub { text: rowData.recipient_peer_id + (rowData.complete ? " · Reported complete" : " · Receiving"); Layout.fillWidth: true; textFormat: Text.PlainText }
+                                    ProgressBar { Layout.fillWidth: true; from: 0; to: 1; value: rowData.total_bytes>0 ? Math.min(1,rowData.completed_bytes/rowData.total_bytes) : 0 }
+                                    Sub { text: win.amount(rowData.completed_bytes)+" / "+win.amount(rowData.total_bytes) }
                                 }
                             }
                         }
