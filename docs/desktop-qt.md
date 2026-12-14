@@ -35,36 +35,39 @@ The Qt modules include Quick, Controls, Layouts, Dialogs, Templates, Window and 
 
 ## Automatically cross-compile Windows x64 from Debian 13
 
-The standard command builds **both** Linux and Windows. It provisions the official Rust `x86_64-pc-windows-gnu` standard library and, after consent, builds a pinned MXE shared MinGW-w64 Qt 6 SDK (Qt 6.12.1 at the pinned recipe revision) including matching native host tools. No Windows virtual machine or installed Windows system is required for compilation. It never links the Linux Qt libraries into a Windows executable.
+The standard command builds **both** Linux and Windows. Windows defaults to a single statically linked EXE. It provisions the official Rust `x86_64-pc-windows-gnu` standard library and, after consent, builds the pinned MXE static MinGW-w64 Qt 6 SDK (Qt 6.12.1 at the pinned recipe revision) with matching native Qt host tools. No Windows VM is required for compilation. It never links Linux Qt libraries into the Windows executable.
 
 ```bash
 bash script/compile_c_desktop.sh --yes
 # Windows only (no Linux build or installation):
 bash script/compile_c_desktop.sh --windows-only --yes
-# Linux only, preserving the previous behavior:
+# Linux only:
 bash script/compile_c_desktop.sh --linux-only
-# Check Windows prerequisites without installing anything:
+# Read-only Windows prerequisite check:
 bash script/compile_c_desktop.sh --windows-only --check
+# Optional dynamically linked portable ZIP instead of the standalone EXE:
+bash script/compile_c_desktop.sh --windows-only --windows-shared --yes
 ```
 
-The first MXE build compiles its toolchain and Qt dependencies from source and can require substantial time and disk space. The pinned cache is retained under `${XDG_CACHE_HOME:-$HOME/.cache}/thematrix`; subsequent executions reuse it. Set `THEMATRIX_MXE_ROOT` to an already provisioned compatible MXE shared SDK to avoid building a new toolchain. The path must contain no whitespace. The default host is Debian 13 x86-64; other Linux hosts may manually provide the same build tools. `THEMATRIX_BUILD_JOBS` controls compilation concurrency. `--build-only` still builds and packages the selected targets but skips Linux installation.
+The initial MXE build compiles the toolchain and Qt dependencies from source and requires substantial disk space and resources. Separate static/shared caches are retained below `${XDG_CACHE_HOME:-$HOME/.cache}/thematrix`; later executions reuse the selected cache. Set `THEMATRIX_MXE_ROOT` to an already provisioned matching MXE SDK (static for the default mode, shared for the optional ZIP). The path must contain no whitespace. The default host is Debian 13 x86-64. `THEMATRIX_BUILD_JOBS` controls build concurrency. `--build-only` still builds the selected targets but skips Linux installation.
 
-Default output paths (relative to the repository; honor `CARGO_TARGET_DIR` if set):
+Default output (relative to the repository; honor `CARGO_TARGET_DIR` if set):
 
 ```text
-target/dist/TheMatrix-Qt-Windows-x86_64/TheMatrix-Qt.exe
-target/dist/TheMatrix-Qt-Windows-x86_64/thematrix_ffi.dll
-target/dist/TheMatrix-Qt-Windows-x86_64/plugins/platforms/qwindows.dll
-target/dist/TheMatrix-Qt-Windows-x86_64/qml/
-target/dist/TheMatrix-Qt-Windows-x86_64.zip
-target/dist/TheMatrix-Qt-Windows-x86_64.zip.sha256
+target/dist/TheMatrix-Qt-Windows-x86_64.exe
+target/dist/TheMatrix-Qt-Windows-x86_64.exe.sha256
+target/dist/TheMatrix-Qt-Windows-x86_64.exe.build-info.txt
 ```
 
-Extract the entire ZIP on Windows 10/11 x64, then launch `TheMatrix-Qt.exe`. This is a portable application directory, not a single statically linked executable or installer; the DLLs, QML modules and plugins must remain alongside the application. The Windows GUI executable is linked against the same production Rust C ABI. The packaging step verifies PE architecture and recursively resolves non-system DLL imports, including loadable QML modules. Missing dependencies are fatal. Build provenance and third-party license/source information are included; redistributors must review and satisfy applicable Qt and other license obligations. This is not an Authenticode-signed release.
+The EXE embeds the production Rust static library, Qt libraries, Windows platform plugin, QML modules, Fusion style and MinGW runtime. The Rust compiler supplies the native static library link list; Qt's CMake module/import scanner registers required static plugins. The PE check rejects non-x86-64 files, missing import tables and any imported DLL outside the Windows system allowlist. Windows 10/11 x64 system libraries, OS services, drivers, and network access remain external. No separately installed Qt or Rust runtime is intended. The PE check is not a substitute for launching the application on clean Windows, because dynamically loaded components may not appear in the import table.
+
+For the optional shared mode, extract `target/dist/TheMatrix-Qt-Windows-x86_64.zip` and run `TheMatrix-Qt.exe` with its bundled DLLs, plugins and QML directories intact. The shared-mode verifier recursively resolves imported DLLs including QML plugins.
+
+The executable is unsigned (no Authenticode signing or installer). **Static redistribution has additional licensing obligations.** Qt's LGPLv3 requires the recipient to be able to relink against modified Qt, and requires applicable notices, license texts and corresponding source/materials; GPL or a commercial license may apply instead. The repository's application license does not waive the Qt/runtime licenses. Keep the exact source/toolchain/build provenance and supply the required relinking materials and licenses before redistribution; see [Qt open-source obligations](https://www.qt.io/development/open-source-lgpl-obligations). The checksum/build-info are not a complete redistribution compliance bundle.
 
 On Windows, the identity key is generated using the operating system's BCrypt randomness and stored in the current user's Windows Credential Manager. The app uses the current user's LocalAppData, retains the same protected profile format, and refuses to create a new key when the existing identity's credential is missing. Linux Secret Service remains unchanged. Keep the Windows credential and profile together during backup/restore; copying a Linux profile does not migrate its credential. Default ACLs of the user's LocalAppData must be preserved.
 
-The existing Linux GUI CI also checks packaging regression fixtures, and a separate native Windows GNU/Qt CI job compiles and runs the real GUI smoke test. These are distinct from a full Debian MXE build and interactive Windows testing. Cross-compilation, package launch on a clean Windows system, Windows credential restoration and online interoperability are acceptance gates still requiring observed successful execution.
+The Linux GUI CI runs packaging regression fixtures (including rejection of external imports in standalone mode). The separate native Windows GNU/Qt workflow compiles and runs the shared GUI smoke test. Full static Debian MXE compilation, isolated Windows execution, credential restoration and online interoperability remain acceptance gates requiring observed successful execution.
 
 ## Workspace
 
