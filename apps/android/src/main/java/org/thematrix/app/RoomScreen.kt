@@ -294,7 +294,7 @@ private fun Conversation(view: MatrixView, compact: Boolean, modifier: Modifier,
             Column(Modifier.align(Alignment.Center).padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Icon(Icons.Default.Lock, null, tint = colors.primary)
                 Text("Encrypted conversation", style = MaterialTheme.typography.titleMedium)
-                Text("Send a message or tap + for files, photos or location.", style = MaterialTheme.typography.bodySmall)
+                Text("Send a message or tap + to share a file or location.", style = MaterialTheme.typography.bodySmall)
             }
         }
         LazyColumn(Modifier.fillMaxSize(), state = list, reverseLayout = true,

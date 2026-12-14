@@ -67,7 +67,10 @@ class RoomScreenTest {
         ui.onNodeWithText("Local transfers").assertExists()
         ui.onNodeWithText("Chat").performClick()
         ui.onNodeWithTag("Encrypted message").assertTextContains("unsent")
-        ui.onNodeWithContentDescription("Share a file via P2P").assertIsDisplayed()
         ui.onNodeWithContentDescription("Send encrypted message").assertIsEnabled()
+        ui.onNodeWithContentDescription("Add attachment").performClick()
+        ui.onNodeWithText("File").assertIsDisplayed().assertHasClickAction()
+        ui.onNodeWithText("Location").assertIsDisplayed().assertHasClickAction()
+        ui.onNodeWithText("Camera").assertDoesNotExist()
     }
 }
