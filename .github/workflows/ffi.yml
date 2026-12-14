@@ -29,6 +29,8 @@ jobs:
         run: |
           cp target/debug/libthematrix_ffi.so target/bindings/
           PYTHONPATH=target/bindings python3 crates/thematrix-ffi/tests/bindings_smoke.py
+      - name: Exercise native C and C++ SDK against production library
+        run: bash scripts/test-c-sdk.sh --no-build
       - name: Verify stress-core through generated host ABI functions
         run: |
           bash -n scripts/stress-core.sh

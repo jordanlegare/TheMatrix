@@ -1,5 +1,7 @@
 # Embed TheMatrix in another program
 
+For native C11 and C++17 integration without Python or manual UniFFI serialization, use the [high-level C/C++ SDK](C_sdk.md).
+
 Start with [a disposable Python worker](#python), [C](#c) or [C++](#c-host). For Kotlin and Swift see the [mobile SDK](sdk.md). The same Rust library owns the runtime, profile locks, Matrix client and P2P worker.
 
 | Task | Contract |

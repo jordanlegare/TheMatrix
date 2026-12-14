@@ -49,13 +49,13 @@ impl From<MatrixAction> for MobileMatrixAction {
     }
 }
 
-#[derive(uniffi::Record)]
+#[derive(uniffi::Record, serde::Serialize)]
 pub struct MatrixRoom {
     pub room_id: String,
     pub invited: bool,
 }
 
-#[derive(uniffi::Record)]
+#[derive(uniffi::Record, serde::Serialize)]
 pub struct MatrixMember {
     pub user_id: String,
     pub display_name: String,
@@ -64,7 +64,7 @@ pub struct MatrixMember {
     pub presence: String,
 }
 
-#[derive(uniffi::Record)]
+#[derive(uniffi::Record, serde::Serialize)]
 pub struct MatrixMessage {
     pub event_id: String,
     pub sender: String,
@@ -72,7 +72,7 @@ pub struct MatrixMessage {
     pub file: bool,
 }
 
-#[derive(uniffi::Record)]
+#[derive(uniffi::Record, serde::Serialize)]
 pub struct MatrixView {
     pub user_id: String,
     pub room_id: Option<String>,

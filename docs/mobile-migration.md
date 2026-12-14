@@ -1,5 +1,9 @@
 # TheMatrix 2.0 migration tracker
 
+## M3 · Native C/C++ SDK
+
+The [native SDK](C_sdk.md) exposes the 31 production UniFFI-exported Rust methods through a separate C ABI and C++17 RAII header. Linux host check: `bash scripts/test-c-sdk.sh` (C and C++ compilation/link, symbols, disposable engine lifecycle and typed rejections). Local Cargo and repository checkout were unavailable to the implementing agent; host CI verification is pending. Successful online C/C++ interoperability, non-Linux packaging and device acceptance gates remain open.
+
 ## M3 · Embedding reference
 
 The [UniFFI guide](uniffi.md) covers production and developer hooks. On Linux against base `0a0bcc6`, `python3 scripts/mobile/test_exports.py` passed five tests. Python snippets compiled and both CPython hosts linked. Cargo was unavailable locally. Running the examples against regenerated bindings and compiling the direct header probes remain outstanding. Native device gates are unchanged.

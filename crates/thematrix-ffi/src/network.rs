@@ -30,7 +30,7 @@ impl From<NetworkFailure> for NetworkError {
     }
 }
 
-#[derive(uniffi::Record)]
+#[derive(uniffi::Record, serde::Serialize)]
 pub struct NetworkSnapshot {
     pub peer_id: String,
     pub relay_server: bool,
@@ -38,21 +38,21 @@ pub struct NetworkSnapshot {
     pub inventory_entries: u64,
 }
 
-#[derive(uniffi::Record)]
+#[derive(uniffi::Record, serde::Serialize)]
 pub struct CatalogueEntry {
     pub transfer_id: String,
     pub filename: String,
     pub size: u64,
 }
 
-#[derive(uniffi::Record)]
+#[derive(uniffi::Record, serde::Serialize)]
 pub struct Seed {
     pub sha256: String,
     pub size: u64,
     pub providers: Vec<String>,
 }
 
-#[derive(uniffi::Record)]
+#[derive(uniffi::Record, serde::Serialize)]
 pub struct Progress {
     pub completed: u64,
     pub total: u64,
@@ -60,20 +60,20 @@ pub struct Progress {
     pub failed: bool,
 }
 
-#[derive(uniffi::Record)]
+#[derive(uniffi::Record, serde::Serialize)]
 pub struct PeerState {
     pub connected: bool,
     pub blocked: bool,
     pub relayed: bool,
 }
 
-#[derive(Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Debug, PartialEq, Eq, uniffi::Enum, serde::Serialize)]
 pub enum LocalPhase {
     Preparing, Discovering, DiscoveryFailed, Transferring, Available, Unavailable,
     FallbackPending, Offered, Complete, Failed, Cancelled,
 }
 
-#[derive(uniffi::Record)]
+#[derive(uniffi::Record, serde::Serialize)]
 pub struct LocalTransfer {
     pub transfer_id: String,
     pub phase: Option<LocalPhase>,
