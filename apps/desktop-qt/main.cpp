@@ -4,6 +4,7 @@
 #include <QAbstractListModel>
 #include <QQmlPropertyMap>
 #include <QElapsedTimer>
+#include <QPersistentModelIndex>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQmlError>
@@ -285,7 +286,7 @@ public:
                 if (op == "suspend") {
                     require(running && !online && !authenticated, "For online sessions disconnect and restore explicitly");
                     auto before = record(engine->status()).value("revision").toULongLong();
-                    engine->suspend();
+                    try { engine->suspend(); } catch (...) { shutdownUnconfirmed = true; close(); throw; }
                     if (record(engine->status()).value("revision").toULongLong() != before) engine->wait_for_change(before);
                     running = false; net.reset();
                     state.clear(); history.clear();
@@ -323,7 +324,8 @@ public:
                     require(authenticated && !running, "Disconnect before changing an active room");
                     a.kind = op == "join" ? TM_MATRIX_JOIN_ROOM : op == "create" ? TM_MATRIX_CREATE_ROOM : TM_MATRIX_RESTORE_ROOM;
                     a.room_id = text.constData(); a.hint = text.constData();
-                    matrix(a); require(!room.isEmpty(), "No room selected"); begin();
+                    matrix(a); require(!room.isEmpty(), "No room selected");
+                    try { begin(); } catch (...) { close(); throw; }
                 } else if (op == "send") {
                     require(online, "Join an encrypted room first");
                     a.kind = TM_MATRIX_SEND; a.body = text.constData(); matrix(a);
@@ -409,6 +411,7 @@ public:
         state["opened"] = bool(engine); state["running"] = running; state["online"] = online;
         state["authenticated"] = authenticated; state["relayOnly"] = relayOnly;
         state["shutdown_unconfirmed"] = shutdownUnconfirmed;
+        if (shutdownUnconfirmed) error = "Shutdown unconfirmed; restart TheMatrix before reconnecting";
         state["room_id"] = room; state["profile"] = root;
         emit finished(op, state, error);
     }
@@ -526,6 +529,7 @@ public:
                 pollPending = false;
                 // A queued foreground command will publish the current state.
                 // Don't expose an older poll after disconnect has been requested.
+                if (!err.isEmpty()) next["poll_error"] = err;
                 if (!pending) apply(next);
                 return;
             }
@@ -547,6 +551,8 @@ public:
     QAbstractItemModel *catalogueModel() {return &catalogue;}
     QAbstractItemModel *localModel() {return &local;}
     QAbstractItemModel *recipientsModel() {return &recipients;}
+    // Used only by the offscreen test; never submitted to the engine.
+    void smokeSnapshot(const QVariantMap &next) { apply(next); }
     Q_INVOKABLE void setFilter(const QString &name, const QString &query) {
         if (name=="members") members.setFilter(query);
         else if (name=="peers") peers.setFilter(query);
@@ -573,6 +579,26 @@ signals:
     void completed(QString op, bool ok);
 };
 
+static bool stableRowsSmoke() {
+    StableRows model({"event_id"});
+    int resets = 0, changes = 0;
+    QObject::connect(&model, &QAbstractItemModel::modelReset, [&]{++resets;});
+    QObject::connect(&model, &QAbstractItemModel::dataChanged, [&]{++changes;});
+    QVariantMap a{{"event_id","one"},{"body","first"}};
+    QVariantMap b{{"event_id","two"},{"body","second"}};
+    model.setRows({a,b});
+    QPersistentModelIndex keep(model.index(0));
+    model.setRows({a,b});
+    if (resets || changes || !keep.isValid()) return false;
+    b["body"]="updated";
+    model.setRows({a,b});
+    if (resets || changes!=1 || !keep.isValid()) return false;
+    model.setRows({b,a});
+    if (resets || changes!=1 || keep.row()!=1) return false;
+    model.setRows({a});
+    return !resets && keep.row()==0 && model.rowCount()==1;
+}
+
 int main(int argc, char **argv) {
     umask(0077);
     QGuiApplication app(argc, argv);
@@ -585,6 +611,7 @@ int main(int argc, char **argv) {
     Controller controller(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation));
     bool smoke = app.arguments().contains("--smoke-ui");
     bool qmlWarnings = false;
+    bool smokeFailure = smoke && !stableRowsSmoke();
     QQmlApplicationEngine qml;
     if (smoke) QObject::connect(&qml, &QQmlApplicationEngine::warnings, &app,
         [&qmlWarnings](const QList<QQmlError> &warnings){ if (!warnings.isEmpty()) qmlWarnings = true; });
@@ -593,9 +620,39 @@ int main(int argc, char **argv) {
     if (qml.rootObjects().isEmpty()) return 1;
     if (smoke) {
         auto *window = qml.rootObjects().first();
+        // Populate actual delegates and verify unrelated network changes
+        // preserve both the draft and the selected provider.
+        QVariantMap event{{"event_id","test-event"},{"sender","test"},{"body","test body"},{"file",false}};
+        QVariantMap fixture{{"timeline", QVariantList{event}}, {"selected","test-offer"},
+            {"providers",QVariantList{"peer-a","peer-b"}}, {"connections",0}, {"phase","Suspended"}};
+        controller.smokeSnapshot(fixture);
+        QTimer::singleShot(150, &app, [window,&smokeFailure]{
+            auto *draft=window->findChild<QObject*>("messageComposer");
+            auto *provider=window->findChild<QObject*>("providerSelector");
+            if (!draft || !provider) {smokeFailure=true;return;}
+            draft->setProperty("text","draft must survive");
+            provider->setProperty("chosenProvider","peer-b"); provider->setProperty("currentIndex",1);
+        });
+        QTimer::singleShot(300, &app, [fixture,&controller]() mutable {
+            fixture["connections"]=3;
+            fixture["history"]=QVariantList{0,3};
+            fixture["providers"]=QVariantList{"peer-b","peer-a"};
+            controller.smokeSnapshot(fixture);
+        });
+        QTimer::singleShot(450, &app, [window,&smokeFailure]{
+            auto *draft=window->findChild<QObject*>("messageComposer");
+            auto *provider=window->findChild<QObject*>("providerSelector");
+            if (!draft || !provider || draft->property("text").toString()!="draft must survive"
+                || provider->property("chosenProvider").toString()!="peer-b"
+                || provider->property("currentText").toString()!="peer-b")
+                smokeFailure=true;
+        });
         for (int i = 0; i < 4; ++i)
-            QTimer::singleShot(150 * (i + 1), &app, [window,i]{ window->setProperty("tab", i); });
-        QTimer::singleShot(1000, &app, [&app,&qmlWarnings]{ app.exit(qmlWarnings ? 1 : 0); });
+            QTimer::singleShot(500 + 150 * (i + 1), &app, [window,i]{ window->setProperty("tab", i); });
+        QTimer::singleShot(1400, &app, [&app,&qmlWarnings,&smokeFailure]{
+            if (smokeFailure) qCritical("Incremental model or control-state regression");
+            app.exit(qmlWarnings || smokeFailure ? 1 : 0);
+        });
     }
     return app.exec();
 }
