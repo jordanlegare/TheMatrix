@@ -343,6 +343,6 @@ The maintainer reported apksigner exhausting the single-line password file after
 
 ### M5 — Android chat attachments (partial)
 
-Branch `feat/android-chat-attachments` from `3ff49e7f13eb`. File and Camera use the existing encrypted offer confirmation. Location adds a one-time foreground reading to the draft. No protocol changes. XML parsing and static menu/resource checks passed. `gradle -p apps/android testDebugUnitTest assembleDebug` blocked here by missing Gradle and Android SDK. Run locally with the provisioned toolchain.
+On `fix/android-remove-camera` (base `2ca4f55`), direct capture was removed after a reported crash. File keeps the document picker and encrypted confirmation for existing photos and files. Location still adds coordinates to the draft. First-run setup requests only foreground location access. Existing photos are untouched.
 
-Device checks still open on API 26 and 35. Skip setup, deny and retry each permission, verify File still works, cancel the camera and verify cleanup, rotate during capture, verify saved image and encrypted desktop receipt, and check session timeout. Test approximate and precise fixes, disabled location, cancellation and room switches. Confirm no coordinates leave before Send and no fix overwrites existing text. Check TalkBack labels and biometric relock.
+Manifest and menu source checks passed. Gradle is unavailable here. Run `gradle -p apps/android connectedDebugAndroidTest` locally. Verify the two menu items on clean install and upgrade, skip or deny location, send an existing photo via File, and check precise and approximate location drafts before sending.

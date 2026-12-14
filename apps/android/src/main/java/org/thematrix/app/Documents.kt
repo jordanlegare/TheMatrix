@@ -109,9 +109,9 @@ internal fun ShareDocument(session: Session, view: MatrixView, busy: Boolean, ap
             catch (_: Exception) { error = "Cannot read this document. Choose another file." }
         }
     }
-    AttachmentMenu(session, room, busy, pickFile = {
+    AttachmentMenu(busy, pickFile = {
         session.pick({ error = "No document picker available." }) { picker.launch(arrayOf("*/*")) }
-    }, select = { selected = it }, append = append, fail = { error = it })
+    }, append = append, fail = { error = it })
     error?.let { message ->
         AlertDialog(onDismissRequest = { error = null }, title = { Text("Attachment unavailable") },
             text = { Text(message) }, confirmButton = { TextButton({ error = null }) { Text("OK") } })

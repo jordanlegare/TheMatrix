@@ -26,10 +26,9 @@ On Linux x86_64, run `bash scripts/prerequisite-install.sh --check` to inspect y
 
 Build the [Android AAR or iOS Swift package](docs/mobile-sdk-local.md) locally. The Android app now [upgrades device identity storage](docs/mobile-sdk-local.md#android-identity-migration) on startup. Older builds cannot reopen upgraded profiles. Android integrators should use `unlockAndroidIdentity` before `resume()`. After `resume()`, call `network()` to get a handle for the running worker. A fresh profile has no trusted room peers. The Android foreground app also exposes Matrix sign-in, protected session restore, encrypted room selection, chat, invitations and authorization through the shared Rust core; new profiles start manually. See the [local online workflow](docs/mobile-sdk-local.md#matrix-online-workflow).
 
-On first launch after unlocking, choose **Continue** to request camera and foreground location permissions or **Skip** to decide later. In an encrypted room, tap **Chat → +**.
+On first launch after unlocking, choose **Continue** to request foreground location access or **Skip** to decide later. In an encrypted room, tap **Chat → +**.
 
-- **File** opens the Android document picker.
-- **Camera** saves a photo to Pictures/TheMatrix on Android 10+ or private app storage on Android 8–9. Cancelling the subsequent share keeps the photo. Photos can contain location metadata.
+- **File** opens the Android document picker for existing photos and other files.
 - **Location** (Earth icon) adds a single coordinate pair to the draft. Review it and tap Send. Approximate permission gives rounded coordinates. For GPS, enable device location and grant precise access.
 
 For files and photos, confirm the destination before sharing. Keep Android open while Rust creates the encrypted P2P offer. In **Swarm → Local transfers**, use **Save verified copy as…** on completed downloads. **Members** can save and restore desktop-compatible participant lists. See [cross-client checks and limitations](docs/mobile-sdk-local.md#cross-client-file-and-room-checks).
