@@ -29,7 +29,9 @@ Build the [Android AAR or iOS Swift package](docs/mobile-sdk-local.md) locally. 
 On first launch after unlocking, choose **Continue** to request foreground location access or **Skip** to decide later. In an encrypted room, tap **Chat → +**.
 
 - **File** opens the Android document picker for existing photos and other files.
-- **Location** (Earth icon) adds a single coordinate pair to the draft. Review it and tap Send. Approximate permission gives rounded coordinates. For GPS, enable device location and grant precise access.
+- **Location** (Earth icon) adds a Google Maps link to the draft. Review it and tap Send. Approximate permission rounds the coordinates in the link. For GPS, enable device location and grant precise access.
+
+Tap a shared location in Android chat. If Google Maps is available, choose **Google Maps**, **Browser** or **Cancel**. Otherwise the link opens in your default browser, or Android asks you to choose a browser. Opening the link shares those coordinates with Google Maps. Reading the conversation does not load a map.
 
 For files and photos, confirm the destination before sharing. Keep Android open while Rust creates the encrypted P2P offer. In **Swarm → Local transfers**, use **Save verified copy as…** on completed downloads. **Members** can save and restore desktop-compatible participant lists. See [cross-client checks and limitations](docs/mobile-sdk-local.md#cross-client-file-and-room-checks).
 
