@@ -62,7 +62,9 @@ if ! sdk_ready; then
         mkdir -p "$mxe"
         git -C "$mxe" init
         git -C "$mxe" remote add origin https://github.com/mxe/mxe.git
-        git -C "$mxe" fetch --depth 1 origin "$revision"
+    fi
+    if ! git -C "$mxe" rev-parse --verify HEAD >/dev/null 2>&1; then
+        git -C "$mxe" fetch --depth 1 https://github.com/mxe/mxe.git "$revision"
         git -C "$mxe" checkout --detach FETCH_HEAD
     fi
     [[ "$(git -C "$mxe" rev-parse HEAD)" == "$revision" ]] || { echo "Unexpected MXE revision; refusing to build." >&2; exit 1; }
@@ -70,6 +72,9 @@ if ! sdk_ready; then
     make -C "$mxe" -j1 MXE_TARGETS="$cross" JOBS="$jobs" qt6-qtdeclarative
 fi
 sdk_ready || { echo "Windows Qt SDK incomplete" >&2; exit 1; }
+if [[ -z "${THEMATRIX_MXE_ROOT:-}" ]]; then
+    [[ "$(git -C "$mxe" rev-parse HEAD)" == "$revision" ]] || { echo "Unexpected cached MXE revision" >&2; exit 1; }
+fi
 export PATH="$mxe/usr/bin:$PATH"
 export CARGO_TARGET_DIR="$target"
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="$mxe/usr/bin/$cross-gcc"
@@ -121,8 +126,9 @@ python3 scripts/package-qt-windows.py --package "$package" --qt "$qt" --sysroot 
     --objdump "$mxe/usr/bin/$cross-objdump" --compiler "$mxe/usr/bin/$cross-gcc"
 cp LICENSE "$package/LICENSE-TheMatrix.txt"
 cp docs/desktop-qt.md "$package/README.md"
-printf 'MXE revision (default SDK): %s\nQt target: %s\nRust target: %s\nTheMatrix commit: %s\n' \
-    "$revision" "$cross" "$rust_target" "$(git rev-parse HEAD)" > "$package/BUILD-INFO.txt"
+actual_revision="$(git -C "$mxe" rev-parse HEAD 2>/dev/null || echo external-sdk)"
+printf 'MXE revision: %s\nQt target: %s\nRust target: %s\nTheMatrix commit: %s\n' \
+    "$actual_revision" "$cross" "$rust_target" "$(git rev-parse HEAD)" > "$package/BUILD-INFO.txt"
 # Include Qt upstream license files from the pinned, checksummed source archives
 # if provisioning used the default MXE cache. Record source locations regardless.
 mkdir -p "$package/licenses"
