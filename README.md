@@ -138,6 +138,12 @@ TheMatrix keeps **one active room selected at a time** for peer discovery and ro
 
 Incoming Matrix room invitations remain pending by default. Review the invite and join the room explicitly from the room picker; joining selects it as the active discovery room. Set `[matrix].auto_join_invites = true` in `config.toml` to restore automatic joining with retries. Joined members are added to this installation's local sender-authorization list.
 
+### Copy text from desktop chat
+
+Drag across text in a message or shared filename and press **Ctrl+C**. Double-click to select a word, or click inside a message and press **Ctrl+A** to select that message. Click the message box and press **Ctrl+V** to paste into your draft. On macOS, use Command instead of Ctrl.
+
+Selection stays within one message. Copying puts the selected text on the system clipboard, where clipboard history may retain it.
+
 ## Finding and downloading files
 
 TheMatrix has two related sources of downloadable files:

@@ -354,3 +354,9 @@ Branch `feat/android-map-links` from `9373e0a`. The Android composer sends a sta
 Host verification with Kotlin 2.1.10 and JUnit 4.13.2 passed all seven ChatAttachmentsTest cases with a French Canadian locale. LocationLinks.kt and LocationMessage.kt compiled together using the Compose compiler, Compose UI 1.7.8, Material 3 1.3.1 and Android 15 android-all classes. This isolated check does not build the APK.
 
 Gradle and device testing remain open. Run `gradle -p apps/android testDebugUnitTest connectedDebugAndroidTest` locally. In a disposable room test sent and received locations, older coordinate messages and approximate permission. Verify Cancel stays in chat, Maps and Browser use the same pin, and disabled Maps goes to the browser. Repeat with no default browser, with Maps disabled after the prompt appears and with no compatible browser.
+
+### Desktop compatibility · chat selection
+
+Branch `feat/desktop-chat-selection` from `69ba60c`. Read-only Iced selection is scoped to one message or shared filename and follows its row in the bounded timeline. The draft remains independently editable. No changes to Matrix events, mobile bindings or storage.
+
+An isolated Linux Iced 0.14 harness using Rust 1.96.0 passed three history tests and a simulated drag and Ctrl+C against an in-memory clipboard. Run `cargo test --locked --features process-test --lib app::history` for the repository tests. Native clipboard and window-focus validation remain open. Check copying part of a wrapped message, pasting in the composer and another application, incoming messages, scrolling and room changes.
