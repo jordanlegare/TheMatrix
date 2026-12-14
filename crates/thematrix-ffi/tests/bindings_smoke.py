@@ -95,6 +95,8 @@ async def smoke(root):
             await engine.matrix_command(thematrix_ffi.MatrixAction.QUIT_ROOM("!wrong:example.org"))
         assert engine.status().phase == EnginePhase.RUNNING
         assert network.blocked_peers(0) == []
+        assert network.connected_peers(0) == []
+        assert network.remote_recipients(0) == []
         own = network.peer_state(first.peer_id)
         assert not own.blocked and not own.connected and not own.relayed
         assert network.local_transfers("") == []
