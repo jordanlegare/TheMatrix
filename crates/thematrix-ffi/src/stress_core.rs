@@ -849,6 +849,11 @@ mod tests {
     }
 
     #[test]
+    fn mobile_discovery_transitions_through_uniffi() -> Result<()> {
+        focused(10)
+    }
+
+    #[test]
     fn rejects_unissued_soak_tokens() {
         assert!(checked("actor", |s| api::uniffi_thematrix_ffi_fn_func_stress_actor(0, s)).is_err());
         let reply = <Option<bool> as uniffi::Lower<UniFfiTag>>::lower(Some(true));

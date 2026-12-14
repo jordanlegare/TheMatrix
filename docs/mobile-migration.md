@@ -10,9 +10,11 @@ The simulator now separates virtual directory tiers, live worker settings and pr
 
 The [swarm simulator](../tools/swarm-simulator/README.md) separates single-node and whole-host estimates from the live workload. Linux with Node.js 24 passed `node --test tools/swarm-simulator/simulator.test.mjs` (8 tests). Browser checks covered peer navigation, 60,000 virtual peers, command generation, the 80% stop, stats export and review. Loopback service used the 8080 fallback because port 80 was restricted. These are simulator checks only. M7 still requires measured TCP and QUIC runs, resource calibration and recovery evidence.
 
-## M7 Desktop discovery and mobile compatibility
+## M7 · Signed route publication and mobile admission
 
-Desktop retains its startup candidate across relay refreshes and waits for a route before publishing. Mobile route-less admission and v1 verification remain supported. Test a mixed room during startup, a Private classification, last-reservation loss and relay recovery. Check that Desktop sends no empty announce, republishes recovered routes and still withdraws on quit. Live mixed-device validation remains open.
+Branch `fix/signed-discovery-admission` from `035a95adb0b9`. Desktop and TUI wait for a route. The mobile Rust worker, Android and Swift via UniFFI use [signed admission](matrix-peer-discovery.md#route-publication-and-mobile-admission) to exchange keys without a route. Rebuild matching SDK artifacts before testing. The old receiver accepts normal routes and withdrawals but ignores admissions until upgraded.
+
+Host checks include `cargo test --locked --no-default-features --features stress-core --lib discovery` and `cargo test --locked -p thematrix-ffi --features stress-core --bin stress-core mobile_discovery`. See the PR for results. [Mixed-room and device acceptance](mobile-sdk-local.md#mobile-discovery-diagnostics) remains open, including loss and recovery, older clients, native binding tests and orderly withdrawal. No mobile target builds on GitHub Actions.
 
 ## M7 shared engine inventory recovery — validation in progress
 
