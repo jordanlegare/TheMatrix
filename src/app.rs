@@ -1,3 +1,5 @@
+mod history;
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
@@ -21,7 +23,7 @@ use crate::{
     dht::{DhtHandle, PeerHealth, PeerHealthStatus, RemoteRecipientProgress, RoomSeededFile},
     matrix::{
         InviteBatchResult, InviteStatus, MatrixController, MemberPresence, RoomFileOffer,
-        RoomMemberInfo, RoomPeerInfo, RoomSnapshot, RoomTimelineContent, RoomTimelineEntry,
+        RoomMemberInfo, RoomPeerInfo, RoomSnapshot,
         RoomUpdate, parse_room_participant_list,
     },
     torrent::{TorrentJob, TorrentManager},
@@ -117,6 +119,7 @@ pub enum Message {
     UserIdChanged(String),
     FilePathChanged(String),
     BootstrapAddressCopyFieldChanged(String),
+    HistorySelection(uuid::Uuid, iced::widget::text_editor::Action),
     ChatDraftChanged(String),
     Connect,
     StartOfflineP2p,
@@ -176,7 +179,7 @@ pub struct App {
     connected_peer_ids: HashSet<String>,
     peer_connection_details: HashMap<String, (bool, u64)>,
     peer_health: HashMap<String, PeerHealth>,
-    room_timeline: Vec<RoomTimelineEntry>,
+    room_timeline: Vec<history::Entry>,
     peer_offers: Vec<RoomFileOffer>,
     provider_peers_by_transfer: HashMap<String, Vec<String>>,
     room_events: Option<broadcast::Receiver<RoomUpdate>>,
@@ -962,6 +965,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         Message::UserIdChanged(value) => state.user_id = value,
         Message::FilePathChanged(value) => state.file_path = value,
         Message::BootstrapAddressCopyFieldChanged(value) => state.bootstrap_address_copy_field = value,
+        Message::HistorySelection(key, action) => history::select(&mut state.room_timeline, key, action),
         Message::ChatDraftChanged(value) => state.chat_draft = value,
         Message::StartOfflineP2p => {
             if state.dht_starting || state.dht_attaching || state.busy {
@@ -1141,9 +1145,11 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
                 state.room_id_copy_field = state.room_id.clone();
                 state.room_members = snapshot.members;
                 let pending_updates = std::mem::take(&mut state.room_timeline);
-                state.room_timeline = snapshot.timeline;
+                for entry in snapshot.timeline {
+                    history::append(&mut state.room_timeline, entry.into());
+                }
                 for entry in pending_updates {
-                    append_timeline_entry(&mut state.room_timeline, entry);
+                    history::append(&mut state.room_timeline, entry);
                 }
                 // A live offer can arrive while the history snapshot is loading.
                 // Rebuild from the authoritative history first, then reapply those
@@ -1381,7 +1387,7 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
             for update in updates {
                 match update {
                     RoomUpdate::Timeline(entry) => {
-                        append_timeline_entry(&mut state.room_timeline, entry);
+                        history::append(&mut state.room_timeline, entry.into());
                     }
                     RoomUpdate::PeerOffer { sender, offer } => {
                         let item = RoomFileOffer { sender, offer };
@@ -1862,19 +1868,6 @@ fn restore_failed_chat_draft(current: &mut String, failed: String) {
     }
 }
 
-fn append_timeline_entry(timeline: &mut Vec<RoomTimelineEntry>, entry: RoomTimelineEntry) -> bool {
-    if timeline.iter().any(|existing| existing.event_id == entry.event_id) {
-        return false;
-    }
-    timeline.push(entry);
-    const MAX_VISIBLE_EVENTS: usize = 500;
-    if timeline.len() > MAX_VISIBLE_EVENTS {
-        let excess = timeline.len() - MAX_VISIBLE_EVENTS;
-        timeline.drain(0..excess);
-    }
-    true
-}
-
 pub fn view(state: &App, window_id: window::Id) -> Element<'_, Message> {
     let content = match state.windows.get(&window_id) {
         Some(WindowKind::Login) => login_view(state),
@@ -2072,42 +2065,7 @@ fn chat_view(state: &App) -> Element<'_, Message> {
         )
     });
 
-    let timeline = state.room_timeline.iter().fold(
-        column![text("Conversation").size(18)],
-        |list, entry| match &entry.content {
-            RoomTimelineContent::Chat { body } => list.push(
-                container(
-                    column![
-                        text(&entry.sender).size(12),
-                        text(body).size(14),
-                    ]
-                    .spacing(4),
-                )
-                .padding(10)
-                .width(Length::Fill)
-                .style(container::rounded_box),
-            ),
-            RoomTimelineContent::FileShared { filename, total_bytes, .. } => list.push(
-                container(
-                    column![
-                        text(format!("{} shared a file", entry.sender)).size(12),
-                        text(format!("📎 {filename}")).size(14),
-                        text(format!("{total_bytes} bytes · encrypted file share")).size(11),
-                    ]
-                    .spacing(4),
-                )
-                .padding(10)
-                .width(Length::Fill)
-                .style(container::rounded_box),
-            ),
-        },
-    );
-
-    let timeline = if state.room_timeline.is_empty() {
-        timeline.push(text("Send the first message or share a file with this room.").size(14))
-    } else {
-        timeline
-    }.spacing(8);
+    let timeline = history::view(&state.room_timeline);
 
     let file_popup: Element<'_, Message> = container(
         column![
@@ -3687,6 +3645,7 @@ fn room_participant_file_contents(room_id: &str, user_ids: &[String]) -> String 
 
 #[cfg(test)]
 mod downloads_tests {
+    use crate::matrix::{RoomTimelineContent, RoomTimelineEntry};
     use super::*;
 
     fn test_offer(id: &str) -> FileOffer {
@@ -3751,8 +3710,8 @@ mod downloads_tests {
             },
         };
 
-        assert!(append_timeline_entry(&mut timeline, entry.clone()));
-        assert!(!append_timeline_entry(&mut timeline, entry));
+        assert!(history::append(&mut timeline, entry.clone().into()));
+        assert!(!history::append(&mut timeline, entry.into()));
         assert_eq!(timeline.len(), 1);
     }
 
@@ -4031,7 +3990,7 @@ mod downloads_tests {
                 filename: "unapproved.bin".to_owned(),
                 total_bytes: 5_000,
             },
-        });
+        }.into());
 
         let offers = p2p_offers(&state);
         assert_eq!(offers.len(), 1);
