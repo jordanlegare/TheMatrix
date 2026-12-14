@@ -74,7 +74,10 @@ pub fn stress_close() -> Result<(), StressError> {
     let mut slot = SESSION.try_lock().map_err(|_| StressError::Busy)?;
     release_abandoned_actor();
     if let Some(mut session) = slot.take() {
-        session.runtime.block_on(session.suite.close()).map_err(|error| {
+        let result = session.runtime.block_on(session.suite.close());
+        drop(session);
+        CoreStress::record_runtime_drop();
+        result.map_err(|error| {
             eprintln!("stress-core cleanup failed: {error:#}");
             StressError::Failed
         })?;

@@ -95,6 +95,11 @@ pub struct Workload {
 }
 
 impl CoreStress {
+    /// Called by the SDK session owner after the Tokio runtime has been dropped.
+    pub fn record_runtime_drop() {
+        checkpoint("runtime_dropped", 0);
+    }
+
     pub fn network(&self, index: u32) -> Option<crate::NetworkSession> {
         self.nodes.get(index as usize)?.owner.as_ref()?.network()
     }
@@ -295,6 +300,7 @@ impl CoreStress {
             cleanup_fixture(&self.nodes, &seed).await;
         }
         let mut failure = None;
+        let had_workers = !self.nodes.is_empty();
         for mut node in self.nodes.drain(..) {
             if let Err(error) = node.stop().await {
                 failure.get_or_insert(error);
@@ -302,7 +308,9 @@ impl CoreStress {
         }
         self.graph.clear();
         self.probe = None;
-        checkpoint("workers_stopped", 0);
+        if had_workers {
+            observe_shutdown().await;
+        }
         match failure {
             Some(error) => Err(error.context("core shutdown failed")),
             None => Ok(()),

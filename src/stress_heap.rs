@@ -62,7 +62,9 @@ unsafe impl GlobalAlloc for Counters {
 }
 
 pub(crate) fn snapshot() -> (usize, usize) {
-    (HEAP.live.load(Relaxed), HEAP.peak.load(Relaxed))
+    let live = HEAP.live.load(Relaxed);
+    // An allocator thread may be between its live increment and peak update.
+    (live, HEAP.peak.fetch_max(live, Relaxed).max(live))
 }
 
 #[test]

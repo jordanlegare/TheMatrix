@@ -102,8 +102,10 @@ pub fn run_application() -> anyhow::Result<()> {
             .enable_all()
             .build()
             .context("create Tokio runtime for local large-swarm stress")?;
-        runtime.block_on(stress::run())?;
-        return Ok(());
+        let result = runtime.block_on(stress::run());
+        drop(runtime);
+        stress::checkpoint("runtime_dropped", 0);
+        return result;
     }
 
     if launch_offline_service {

@@ -35,9 +35,14 @@ jobs:
           bash scripts/test-stress-core-launcher.sh
           flags=(--locked --no-default-features -p thematrix-ffi --features stress-core,stress-heap --bin stress-core)
           cargo test "${flags[@]}" -- --include-ignored --test-threads=1 --nocapture
+          set -o pipefail
           for transport in tcp quic; do
+            log="$RUNNER_TEMP/core-$transport-shutdown.log"
             THEMATRIX_STRESS_DIR="$RUNNER_TEMP/core-$transport" THEMATRIX_STRESS_TRANSPORT="$transport" \
-              cargo run "${flags[@]}" -- --check
+              cargo run "${flags[@]}" -- --check | tee "$log"
+            for phase in workers_stopped three_seconds_after_stop runtime_dropped; do
+              test "$(grep -Fc "[STRESS MEMORY] phase=$phase " "$log")" -eq 1
+            done
           done
       - name: Check heap samples from both short SDK runs
         run: |

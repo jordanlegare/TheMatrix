@@ -51,15 +51,29 @@ fn heap_bytes() -> (String, String) {
     (String::new(), String::new())
 }
 
-fn checkpoint(phase: &str, cycle: usize) {
+pub(crate) fn checkpoint(phase: &str, cycle: usize) {
     #[cfg(feature = "stress-heap")]
     {
         let (live, peak) = heap::snapshot();
         let r = ResourceSnapshot::capture();
-        println!("[STRESS MEMORY] phase={phase} cycle={cycle} rust_live_bytes={live} rust_peak_bytes={peak} rss_mib={:?} anonymous_mib={:?}", r.rss_mib, r.anonymous_rss_mib);
+        let tasks = tokio::runtime::Handle::try_current().ok()
+            .map(|handle| handle.metrics().num_alive_tasks());
+        println!("[STRESS MEMORY] phase={phase} cycle={cycle} rust_live_bytes={live} rust_peak_bytes={peak} rss_mib={:?} anonymous_mib={:?} runtime_tasks={tasks:?}", r.rss_mib, r.anonymous_rss_mib);
     }
     #[cfg(not(feature = "stress-heap"))]
     let _ = (phase, cycle);
+}
+
+// The transport can still have tasks draining when the worker returns.
+// Observe that separately from dropping the runtime, without extending any
+// shutdown deadline or changing its result.
+async fn observe_shutdown() {
+    #[cfg(feature = "stress-heap")]
+    {
+        checkpoint("workers_stopped", 0);
+        sleep(Duration::from_secs(3)).await;
+        checkpoint("three_seconds_after_stop", 0);
+    }
 }
 
 const SCALE_MILESTONES: [usize; 4] = [10, 100, 1_000, 10_000];
@@ -1325,7 +1339,7 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
             failures.push(format!("peer {}: {error:#}", node.index));
         }
     }
-    checkpoint("workers_stopped", 0);
+    observe_shutdown().await;
     if !failures.is_empty() {
         let message = format!("worker shutdown failed: {}", failures.join(", "));
         if let Err(error) = result {
