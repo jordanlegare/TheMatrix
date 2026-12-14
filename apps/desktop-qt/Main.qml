@@ -46,9 +46,6 @@ ApplicationWindow {
         while(v>=1024 && i<units.length-1){v/=1024;++i}
         return v.toFixed(i===0?0:1)+" "+units[i]
     }
-    function filtered(rows,q,fields) {
-        return (rows||[]).filter(x=>fields.some(k=>String(x[k]||"").toLowerCase().includes(q.toLowerCase())))
-    }
     component Heading: Label { font.pixelSize: 25; font.weight: Font.DemiBold; color: win.ink }
     component Sub: Label { color: win.muted; font.pixelSize: 12; wrapMode: Text.Wrap }
     component Card: Rectangle {
@@ -229,7 +226,7 @@ ApplicationWindow {
                                 }
                                 property bool followTail: true
                                 onMovementEnded: followTail = atYEnd
-                                onCountChanged: if(count>0 && followTail) Qt.callLater(positionViewAtEnd)
+                                onCountChanged: if(count>0 && followTail) Qt.callLater(function(){messages.positionViewAtEnd()})
                             }
                             Rectangle {
                                 Layout.fillWidth: true; implicitHeight: 96; radius: 8; color: win.panel
