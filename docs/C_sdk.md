@@ -176,13 +176,13 @@ The stable numeric constants are in the C header. TM_INVALID_ARGUMENT (1) denote
 bash scripts/test-c-sdk.sh
 ```
 
-The Linux script builds the production shared library, compiles and links independent C11 and C++17 programs with strict warnings, verifies exported symbols, and runs the programs with disposable profiles and TCP/UDP ports under deadlines. It checks all 31 production entry points in C (including expected typed rejections), protected identity restoration, stale worker handles, relay mode, relay admission, shutdown and C++ ownership. Python 3 is only a test-tool dependency (symbol and port checks), not an SDK runtime requirement. Existing host UniFFI and stress-core tests remain unchanged.
+The Linux script builds the production shared library, compiles and links independent C11 and C++17 programs with strict warnings, verifies exported symbols, and runs the programs with disposable profiles and TCP/UDP ports under deadlines. It checks all 33 production entry points in C (including expected typed rejections), protected identity restoration, stale worker handles, relay mode, relay admission, shutdown and C++ ownership. Python 3 is only a test-tool dependency (symbol and port checks), not an SDK runtime requirement. Existing host UniFFI and stress-core tests remain unchanged.
 
 This is host smoke coverage, not proof of all successful Matrix actions, a real multi-peer encrypted transfer from C/C++, every error outcome, Windows/macOS packaging or long-duration soak. The existing UniFFI and production-path stress suites cover additional outcomes. Native C/C++ live online interoperability and non-Linux host validation remain open.
 
 ## Native desktop extensions
 
-The Qt frontend uses two additive native ABI calls (the mobile UniFFI generated interface is unchanged):
+The Qt frontend uses two additive native ABI calls that now also have typed UniFFI equivalents. Android and Swift use regenerated bindings for the same Rust methods:
 
 | Call | Parameters after Network | Result |
 | --- | --- | --- |
