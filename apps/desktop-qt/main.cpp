@@ -173,7 +173,11 @@ class Worker : public QObject {
         auto blocked = pages([&](uint32_t offset){return net->blocked_peers(offset);}, blockLimited);
         state["blocked"] = blocked;
         state["limited"] = catLimited || blockLimited || localLimited;
+        bool connectedLimited = false;
+        auto connected = pages([&](uint32_t offset){return net->connected_peers(offset);}, connectedLimited);
+        state["limited"] = state["limited"].toBool() || connectedLimited || connected.size() > 32;
         QSet<QString> ids;
+        for (auto p : connected) if (ids.size() < 32) ids.insert(p.toString());
         for (auto p : blocked) if (ids.size() < 32) ids.insert(p.toString());
         for (auto p : state.value("providers").toList()) if (ids.size() < 32) ids.insert(p.toString());
         if (!selectedPeer.isEmpty()) ids.insert(selectedPeer);
