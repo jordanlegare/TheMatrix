@@ -1,0 +1,73 @@
+name: Qt Windows desktop
+
+on:
+  pull_request:
+    paths:
+      - 'apps/desktop-qt/**'
+      - 'scripts/compile_c_desktop.sh'
+      - 'scripts/compile_qt_windows.sh'
+      - 'scripts/package-qt-windows.py'
+      - 'crates/thematrix-ffi/**'
+      - 'sdk/c/**'
+      - '.github/workflows/qt-windows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qt-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-native-smoke:
+    # Native Windows validation of the same GNU ABI and Qt client used by the
+    # Debian cross-build. MXE provisioning itself is exercised locally.
+    runs-on: windows-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          path-type: inherit
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-qt6-base
+            mingw-w64-x86_64-qt6-declarative
+            mingw-w64-x86_64-python
+            make
+            perl
+      - name: Build the Rust GNU Windows engine and native Qt client
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="$(cygpath -w /mingw64/bin/gcc.exe)"
+          export CC_x86_64_pc_windows_gnu="$CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER"
+          export CXX_x86_64_pc_windows_gnu="$(cygpath -w /mingw64/bin/g++.exe)"
+          export AR_x86_64_pc_windows_gnu="$(cygpath -w /mingw64/bin/ar.exe)"
+          cargo build --locked -p thematrix-ffi --lib --target x86_64-pc-windows-gnu --jobs 2
+          engine="$PWD/target/x86_64-pc-windows-gnu/debug/thematrix_ffi.dll"
+          test -f "$engine"
+          mkdir -p target/qt-windows-native
+          build="$PWD/target/qt-windows-native"
+          python - sdk/c/include/thematrix.h "$build/thematrix_ffi.def" <<'PY'
+          import re, sys
+          from pathlib import Path
+          symbols = sorted(set(re.findall(r"\b(tm_\w+)\s*\(", Path(sys.argv[1]).read_text())))
+          Path(sys.argv[2]).write_text("LIBRARY thematrix_ffi.dll\nEXPORTS\n" + "\n".join(symbols) + "\n")
+          PY
+          dlltool -d "$build/thematrix_ffi.def" -D thematrix_ffi.dll -l "$build/libthematrix_ffi.dll.a"
+          cmake -S apps/desktop-qt -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$(cygpath -w /mingw64)" \
+            -DTHEMATRIX_LIBRARY="$(cygpath -w "$engine")" \
+            -DTHEMATRIX_IMPORT_LIBRARY="$(cygpath -w "$build/libthematrix_ffi.dll.a")"
+          cmake --build "$build" --parallel 2
+          cp "$engine" "$build/"
+          QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software timeout 45s "$build/thematrix-qt.exe" --smoke-ui
