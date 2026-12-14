@@ -48,10 +48,20 @@ jobs:
         shell: msys2 {0}
         run: |
           set -euo pipefail
-          export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="$(cygpath -w /mingw64/bin/gcc.exe)"
+          # Native Rust build scripts need Windows paths, but OpenSSL writes
+          # CC into a Makefile whose recipes run through MSYS /bin/sh.
+          # Mixed-format paths (D:/...) work in both; backslashes disappear
+          # when the shell interprets the generated compiler command.
+          export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="$(cygpath -m /mingw64/bin/gcc.exe)"
           export CC_x86_64_pc_windows_gnu="$CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER"
-          export CXX_x86_64_pc_windows_gnu="$(cygpath -w /mingw64/bin/g++.exe)"
-          export AR_x86_64_pc_windows_gnu="$(cygpath -w /mingw64/bin/ar.exe)"
+          export CXX_x86_64_pc_windows_gnu="$(cygpath -m /mingw64/bin/g++.exe)"
+          export AR_x86_64_pc_windows_gnu="$(cygpath -m /mingw64/bin/ar.exe)"
+          export RANLIB_x86_64_pc_windows_gnu="$(cygpath -m /mingw64/bin/ranlib.exe)"
+          # Reproduce the shell execution boundary before starting Cargo.
+          for compiler in "$CC_x86_64_pc_windows_gnu" "$CXX_x86_64_pc_windows_gnu" "$AR_x86_64_pc_windows_gnu" "$RANLIB_x86_64_pc_windows_gnu"; do
+            [[ "$compiler" != *[[:space:]]* && "$compiler" != *\\* ]]
+            /bin/sh -c "$compiler --version"
+          done
           cargo build --locked -p thematrix-ffi --lib --target x86_64-pc-windows-gnu --jobs 2
           engine="$PWD/target/x86_64-pc-windows-gnu/debug/thematrix_ffi.dll"
           test -f "$engine"
@@ -65,9 +75,9 @@ jobs:
           PY
           dlltool -d "$build/thematrix_ffi.def" -D thematrix_ffi.dll -l "$build/libthematrix_ffi.dll.a"
           cmake -S apps/desktop-qt -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH="$(cygpath -w /mingw64)" \
-            -DTHEMATRIX_LIBRARY="$(cygpath -w "$engine")" \
-            -DTHEMATRIX_IMPORT_LIBRARY="$(cygpath -w "$build/libthematrix_ffi.dll.a")"
+            -DCMAKE_PREFIX_PATH="$(cygpath -m /mingw64)" \
+            -DTHEMATRIX_LIBRARY="$(cygpath -m "$engine")" \
+            -DTHEMATRIX_IMPORT_LIBRARY="$(cygpath -m "$build/libthematrix_ffi.dll.a")"
           cmake --build "$build" --parallel 2
           cp "$engine" "$build/"
           QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software timeout 45s "$build/thematrix-qt.exe" --smoke-ui
