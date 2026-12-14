@@ -4,6 +4,7 @@
 #include <QAbstractListModel>
 #include <QQmlPropertyMap>
 #include <QElapsedTimer>
+#include <QEventLoop>
 #include <QPersistentModelIndex>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
@@ -606,20 +607,71 @@ static bool stableRowsSmoke() {
 // All named workspace controls are actual QQuickItems. Check the layout at the
 // supported minimum and at a wide desktop size, excluding intentional scroll
 // contents and popups. Never start a network worker with fixture data.
-static bool fitsWorkspace(QObject *window, const char *name) {
-    auto *quick = qobject_cast<QQuickWindow*>(window);
-    auto *item = window->findChild<QQuickItem*>(QString::fromLatin1(name));
-    if (!quick || !item || !item->isVisible() || item->width()<24 || item->height()<20) {
-        qWarning("Missing or collapsed workspace item: %s", name);
-        return false;
-    }
-    const QRectF bounds = item->mapRectToItem(quick->contentItem(), QRectF(0,0,item->width(),item->height()));
+// Repeater delegates are visual siblings of the Repeater; QObject ownership
+// does not necessarily follow the visual tree. Inspect the actual scene.
+static QQuickItem *findVisualItem(QQuickItem *root, const QString &name) {
+    if (!root) return nullptr;
+    if (root->objectName()==name) return root;
+    for (auto *child : root->childItems())
+        if (auto *match=findVisualItem(child,name)) return match;
+    return nullptr;
+}
+
+static QQuickItem *workspaceItem(QObject *window, const char *name) {
+    auto *quick=qobject_cast<QQuickWindow*>(window);
+    return quick ? findVisualItem(quick->contentItem(),QString::fromLatin1(name)) : nullptr;
+}
+
+static QString workspaceProblem(QObject *window, const char *name) {
+    auto *quick=qobject_cast<QQuickWindow*>(window);
+    auto *item=workspaceItem(window,name);
+    if (!quick || !item) return QStringLiteral("Missing visual item: %1").arg(QString::fromLatin1(name));
+    const QRectF bounds=item->mapRectToItem(quick->contentItem(),QRectF(0,0,item->width(),item->height()));
     const QRectF viewport(-1,-1,quick->width()+2,quick->height()+2);
-    if (!viewport.contains(bounds)) {
-        qWarning("Workspace item outside window: %s", name);
-        return false;
-    }
-    return true;
+    if (!item->isVisible() || item->width()<24 || item->height()<20 || !viewport.contains(bounds))
+        return QStringLiteral("%1: visible=%2 rect=(%3,%4 %5x%6), viewport=%7x%8")
+            .arg(QString::fromLatin1(name)).arg(item->isVisible()).arg(bounds.x()).arg(bounds.y())
+            .arg(bounds.width()).arg(bounds.height()).arg(quick->width()).arg(quick->height());
+    return {};
+}
+
+static void settleWorkspace(int ms=120) {
+    QEventLoop events;
+    QTimer::singleShot(ms,&events,&QEventLoop::quit);
+    events.exec();
+}
+
+// Do not schedule every page transition against one wall-clock deadline:
+// Qt may coalesce overdue timers on loaded CI runners. Wait for one page,
+// check its actual geometry, then move to the next page. Persistent errors
+// still fail, and a page never passes based on the state of a later page.
+static bool checkWorkspace(QObject *window, int page, int sub, const QSize &size,
+                           const QStringList &names) {
+    window->setProperty("width",size.width());
+    window->setProperty("height",size.height());
+    window->setProperty("tab",page);
+    window->setProperty("showMembers",page==0);
+    window->setProperty("transferTab",sub);
+    QStringList problems;
+    QElapsedTimer deadline; deadline.start();
+    do {
+        settleWorkspace();
+        problems.clear();
+        if (window->property("width").toInt()!=size.width() || window->property("height").toInt()!=size.height()
+            || window->property("tab").toInt()!=page || window->property("transferTab").toInt()!=sub)
+            problems.append(QStringLiteral("Requested viewport or selected page was not applied"));
+        for (const auto &name : names) {
+            const auto problem=workspaceProblem(window,name.toUtf8().constData());
+            if (!problem.isEmpty()) problems.append(problem);
+        }
+        if (problems.isEmpty()) {
+            qInfo("PASS workspace %dx%d page=%d sub=%d",size.width(),size.height(),page,sub);
+            return true;
+        }
+    } while (deadline.elapsed()<900);
+    qWarning("FAIL workspace %dx%d page=%d sub=%d",size.width(),size.height(),page,sub);
+    for (const auto &problem : problems) qWarning().noquote()<<problem;
+    return false;
 }
 
 int main(int argc, char **argv) {
@@ -659,58 +711,54 @@ int main(int argc, char **argv) {
             {"connections",1},{"phase","Running"},{"running",true},{"online",true},{"authenticated",true},
             {"room_id","!test:example.org"},{"user_id","@local:example.org"},{"opened",false}};
         controller.smokeSnapshot(fixture);
-        QTimer::singleShot(150, &app, [window,&smokeFailure]{
-            auto *draft=window->findChild<QObject*>("messageComposer");
-            auto *provider=window->findChild<QObject*>("providerSelector");
-            if (!draft || !provider) {smokeFailure=true;return;}
-            draft->setProperty("text","draft must survive");
-            provider->setProperty("chosenProvider","peer-b"); provider->setProperty("currentIndex",1);
-        });
-        QTimer::singleShot(300, &app, [fixture,&controller]() mutable {
-            fixture["connections"]=3;
-            fixture["history"]=QVariantList{0,3};
-            fixture["providers"]=QVariantList{"peer-b","peer-a"};
-            controller.smokeSnapshot(fixture);
-        });
-        QTimer::singleShot(450, &app, [window,&smokeFailure]{
-            auto *draft=window->findChild<QObject*>("messageComposer");
-            auto *provider=window->findChild<QObject*>("providerSelector");
-            if (!draft || !provider || draft->property("text").toString()!="draft must survive"
-                || provider->property("chosenProvider").toString()!="peer-b"
-                || provider->property("currentText").toString()!="peer-b")
+        // Run the entire smoke scenario in a single event-loop task. Each
+        // transition is followed by its own event-loop settle and assertions.
+        QTimer::singleShot(0,&app,[window,fixture,&controller,&app,&qmlWarnings,&smokeFailure]() mutable {
+            settleWorkspace(180);
+            auto *draft=workspaceItem(window,"messageComposer");
+            auto *provider=workspaceItem(window,"providerSelector");
+            if (!draft || !provider) {
+                qWarning("Missing composer or provider selector");
                 smokeFailure=true;
-        });
-        int delay=550;
-        for (const auto &size : {QSize(960,660), QSize(1440,900), QSize(1920,1080)}) {
-            for (int page=0;page<4;++page) {
-                const int start=delay;
-                QTimer::singleShot(start,&app,[window,size,page]{
-                    window->setProperty("width",size.width()); window->setProperty("height",size.height());
-                    window->setProperty("tab",page); window->setProperty("showMembers",page==0);
-                    window->setProperty("transferTab",0);
-                });
-                QTimer::singleShot(start+110,&app,[window,page,&smokeFailure]{
-                    const char *pages[]={"conversationPage","swarmPage","transfersPage","settingsPage"};
-                    const char *controls[]={"messageComposer","peerInspector","providerSelector","accountSettings"};
-                    if (!fitsWorkspace(window,pages[page]) || !fitsWorkspace(window,controls[page])) smokeFailure=true;
-                    for (const char *name : {"nav0","nav1","nav2","nav3","sessionAction"})
-                        if (!fitsWorkspace(window,name)) smokeFailure=true;
-                });
-                delay+=240;
-                if(page==2) {
-                    for(int sub=1;sub<=2;++sub) {
-                        QTimer::singleShot(delay,&app,[window,sub]{window->setProperty("transferTab",sub);});
-                        QTimer::singleShot(delay+110,&app,[window,sub,&smokeFailure]{
-                            if(!fitsWorkspace(window,sub==1?"localTransferActions":"recipientReports")) smokeFailure=true;
-                        });
-                        delay+=240;
+            } else {
+                draft->setProperty("text","draft must survive");
+                provider->setProperty("chosenProvider","peer-b");
+                provider->setProperty("currentIndex",1);
+                fixture["connections"]=3;
+                fixture["history"]=QVariantList{0,3};
+                fixture["providers"]=QVariantList{"peer-b","peer-a"};
+                controller.smokeSnapshot(fixture);
+                settleWorkspace(180);
+                if (draft->property("text").toString()!="draft must survive"
+                    || provider->property("chosenProvider").toString()!="peer-b"
+                    || provider->property("currentText").toString()!="peer-b") {
+                    qWarning("Draft or provider identity changed during telemetry refresh");
+                    smokeFailure=true;
+                }
+            }
+            const QStringList navigation{"nav0","nav1","nav2","nav3","sessionAction"};
+            const char *pages[]={"conversationPage","swarmPage","transfersPage","settingsPage"};
+            const char *controls[]={"messageComposer","peerInspector","providerSelector","accountSettings"};
+            for (const auto &size : {QSize(960,660),QSize(1440,900),QSize(1920,1080)}) {
+                for (int page=0;page<4;++page) {
+                    QStringList names=navigation;
+                    names.append(QString::fromLatin1(pages[page]));
+                    names.append(QString::fromLatin1(controls[page]));
+                    if (!checkWorkspace(window,page,0,size,names)) smokeFailure=true;
+                    if (page==2) {
+                        for (int sub=1;sub<=2;++sub) {
+                            names=navigation;
+                            names.append("transfersPage");
+                            names.append(sub==1?"localTransferActions":"recipientReports");
+                            if (!checkWorkspace(window,page,sub,size,names)) smokeFailure=true;
+                        }
                     }
                 }
             }
-        }
-        QTimer::singleShot(delay,&app,[&controller]{controller.smokeSnapshot({});});
-        QTimer::singleShot(delay+200,&app,[window]{window->setProperty("tab",0);window->setProperty("showMembers",false);});
-        QTimer::singleShot(delay+450,&app,[&app,&qmlWarnings,&smokeFailure]{
+            controller.smokeSnapshot({});
+            window->setProperty("tab",0);
+            window->setProperty("showMembers",false);
+            settleWorkspace(180);
             if (smokeFailure) qCritical("Workspace layout or control-state regression");
             app.exit(qmlWarnings || smokeFailure ? 1 : 0);
         });
