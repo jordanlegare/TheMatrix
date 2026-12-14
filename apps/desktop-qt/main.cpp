@@ -144,7 +144,9 @@ class Worker : public QObject {
         state["phase"] = record(engine->status()).value("phase");
         if (state["phase"].toString() != "Running" && running) {
             running = online = false; net.reset(); state["connections"] = 0;
-            state["peers"] = QVariantList{}; state["catalogue"] = QVariantList{}; state["local"] = QVariantList{};
+            state["peers"] = QVariantList{}; state["catalogue"] = QVariantList{}; state["local"] = QVariantList{}; state["recipients"] = QVariantList{};
+            state["providers"] = QVariantList{}; state["seed"] = QVariant(); state["selected"] = QVariant();
+            state["relay_server"] = false; state["inventory_entries"] = 0; state["routes"] = QVariant();
         }
         if (!running || !net) return;
         auto snap = record(net->snapshot());
@@ -163,6 +165,8 @@ class Worker : public QObject {
             cursor = next;
         }
         state["local"] = local;
+        bool remoteLimited = false;
+        state["recipients"] = pages([&](uint32_t offset){return net->remote_recipients(offset);}, remoteLimited);
         if (!selectedId.isEmpty()) {
             auto id = selectedId.toUtf8();
             state["providers"] = list(net->providers(id.constData()));
@@ -172,7 +176,7 @@ class Worker : public QObject {
         }
         auto blocked = pages([&](uint32_t offset){return net->blocked_peers(offset);}, blockLimited);
         state["blocked"] = blocked;
-        state["limited"] = catLimited || blockLimited || localLimited;
+        state["limited"] = catLimited || blockLimited || localLimited || remoteLimited;
         bool connectedLimited = false;
         auto connected = pages([&](uint32_t offset){return net->connected_peers(offset);}, connectedLimited);
         state["limited"] = state["limited"].toBool() || connectedLimited || connected.size() > 32;
@@ -234,7 +238,7 @@ public:
                     require(online, "Join an encrypted room first");
                     a.kind = TM_MATRIX_REFRESH_TIMELINE; matrix(a, true);
                 } else if (op == "exportRoster" || op == "importRoster") {
-                    require(online, "Join an encrypted room first");
+                    require(online && room == args.value("room").toString(), "Room changed; reselect the roster");
                     auto url = args.value("url").toUrl(); require(url.isLocalFile(), "Choose a local file");
                     if (op == "exportRoster") {
                         a.kind = TM_MATRIX_EXPORT_ROSTER; matrix(a);
