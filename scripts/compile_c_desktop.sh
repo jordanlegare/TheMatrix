@@ -7,16 +7,18 @@ mode=install
 yes=0
 linux=1
 windows=1
+windows_link=static
 for arg in "$@"; do
     case "$arg" in
         --check) mode=check ;;
         --build-only) mode=build ;;
         --yes|-y) yes=1 ;;
+        --windows-shared) windows_link=shared ;;
         --linux-only) [[ "$linux" == 1 ]] || { echo "Conflicting platform options" >&2; exit 2; }; windows=0 ;;
         --windows-only) [[ "$windows" == 1 ]] || { echo "Conflicting platform options" >&2; exit 2; }; linux=0 ;;
         --help|-h)
-            echo "Usage: bash scripts/compile_c_desktop.sh [--check|--build-only] [--linux-only|--windows-only] [--yes]"
-            echo "Default: compile Linux and Windows x64, install Linux to ~/.local/opt/thematrix-qt, and create a Windows EXE/DLL ZIP in target/dist."
+            echo "Usage: bash scripts/compile_c_desktop.sh [--check|--build-only] [--linux-only|--windows-only] [--windows-shared] [--yes]"
+            echo "Default: compile Linux and Windows x64, install Linux to ~/.local/opt/thematrix-qt, and create a standalone Windows EXE in target/dist. Use --windows-shared for the optional DLL/ZIP build."
             exit 0 ;;
         *) echo "Unknown argument: $arg" >&2; exit 2 ;;
     esac
@@ -63,7 +65,7 @@ if [[ "$mode" == check ]]; then
     if rust_ok; then echo "Rust toolchain ready ($(rustc --version))."; else echo "Rust >= $rust_min and Cargo required."; fi
     result=0
     if (("${#missing[@]}")) || ! rust_ok; then result=1; fi
-    if ((windows)); then bash scripts/compile_qt_windows.sh --check || result=1; fi
+    if ((windows)); then bash scripts/compile_qt_windows.sh --check "$yes" "$windows_link" || result=1; fi
     exit "$result"
 fi
 approve() {
@@ -133,5 +135,5 @@ echo "A running, unlocked Secret Service keyring is required for profile access.
 fi
 fi
 if ((windows)); then
-    bash scripts/compile_qt_windows.sh --build "$yes"
+    bash scripts/compile_qt_windows.sh --build "$yes" "$windows_link"
 fi
