@@ -13,6 +13,7 @@
 <header><div class="wrap bar">
   <div class="brand"><img src="logo.svg" alt="" width="33" height="33">TheMatrix</div>
   <nav aria-label="Simulator tools">
+    <button id="inspect" class="quiet"><i data-i="chart"></i>Soak CSV</button>
     <button id="model" class="quiet"><i data-i="book"></i><span><span class="wide">Model </span>assumptions</span></button>
     <button id="commands" class="button"><i data-i="terminal"></i><span><span class="wide">Stress </span>commands</span></button>
   </nav>
@@ -28,8 +29,13 @@
       <div class="switch" id="tabs" role="group" aria-label="Edit configuration" hidden><button data-tab="0">Config A</button><button data-tab="1">Config B</button></div>
       <div class="selectbox" id="presetbox"><i data-i="moon"></i><select aria-label="Configuration preset" id="preset">
         <option value="overnight">Overnight baseline</option><option value="small">32-peer test</option>
-        <option value="ten">10,000 peers</option><option value="large">60,000 peers</option><option value="custom" disabled>Custom configuration</option>
+        <option value="ten">10,000 live (model)</option>
+        <option value="large">stress-60000.sh · TCP</option>
+        <option value="largeQuic">stress-60000.sh · QUIC</option>
+        <option value="core">stress-core.sh · TCP</option>
+        <option value="coreQuic">stress-core.sh · QUIC</option><option value="custom" disabled>Custom configuration</option>
       </select><i data-i="down"></i></div>
+      <div id="stages" class="subtle"></div>
       <div id="controls"></div>
       <div id="adjusted" role="status"></div>
       <div id="groups"></div>
@@ -63,7 +69,7 @@
         <div id="peerinfo" hidden></div><div id="hover" hidden></div>
       </section>
       <section id="limit" class="panel"></section>
-      <div id="scopeline" class="row"><h2>Resource demand</h2><div id="scope" class="switch"><button data-scope="all">Whole swarm</button><button data-scope="node">One node</button></div></div>
+      <div id="scopeline" class="row"><h2>Resource demand</h2><div id="scope" class="switch"><button data-scope="all">All workers</button><button data-scope="node">One node</button></div></div>
       <div id="nodebar" class="panel" hidden><div class="row"><label for="role">Node role</label><div class="selectbox"><select id="role"><option value="seedRelay">Seed + relay</option><option value="seed">Seed only</option><option value="relay">Relay only</option><option value="client">Transfer client</option><option value="peer">Ordinary peer</option></select><i data-i="down"></i></div></div><div id="nodefields"></div><div id="machine"></div></div>
       <section id="cards" aria-label="Resource demand"></section>
       <section class="panel" id="health"></section>
@@ -78,7 +84,7 @@
       <section class="panel" id="summary"></section>
     </section>
   </div>
-  <footer>All figures are modeled. No live tests run here. <button id="footmodel">Review assumptions</button></footer>
+  <footer>Capacity figures are estimates. Imported soak data stays local. <button id="footmodel">Review assumptions</button></footer>
 </main>
 <dialog id="modal" aria-labelledby="dialogtitle">
   <div class="row dialoghead"><h2 id="dialogtitle"></h2><button id="close" aria-label="Close"><i data-i="close"></i></button></div>

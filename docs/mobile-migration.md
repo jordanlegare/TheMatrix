@@ -2,6 +2,8 @@
 
 ## M7 · Local capacity planning
 
+The simulator now separates virtual directory tiers, live worker settings and projected host limits. Script presets cover both runners and both transports. Linux with Node.js 24 passed all 13 tests in `node --test tools/swarm-simulator/simulator.test.mjs`. Browser checks confirmed the TCP swarm and QUIC SDK commands. The local CSV inspector reports process RSS growth from sample 5, window minima and workload counters separately from model outputs. M7 remains open pending full transport traces, heap evidence for sustained growth and calibrated host costs.
+
 The [swarm simulator](../tools/swarm-simulator/README.md) separates single-node and whole-host estimates from the live workload. Linux with Node.js 24 passed `node --test tools/swarm-simulator/simulator.test.mjs` (8 tests). Browser checks covered peer navigation, 60,000 virtual peers, command generation, the 80% stop, stats export and review. Loopback service used the 8080 fallback because port 80 was restricted. These are simulator checks only. M7 still requires measured TCP and QUIC runs, resource calibration and recovery evidence.
 
 ## M7 Desktop discovery and mobile compatibility

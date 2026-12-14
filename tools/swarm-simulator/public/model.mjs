@@ -1,17 +1,40 @@
 // Pure planning model. Only the topology and CLI constraints are tied to the runner.
 export const baseline = Object.freeze({
-  nodes:256, fanout:8, transport:'tcp', clients:8, file:15,
+  nodes:256, users:0, runner:'swarm', cycles:5, interval:900, fanout:8, transport:'tcp', clients:8, file:15,
   hours:8, sample:30, restart:7200, relays:2, slots:128, share:25,
   sockets:2048, bandwidth:1000, ram:16, fds:65535, reserve:20, nodeLinks:64, nodeRam:512, nodeBw:250, nodeFds:1024, openFiles:32,
   cores:8,cpuLoad:0,usedMiB:0,cpuPeer:3,cpuLink:50,cpuMbps:1,baseMiB:16, recordKiB:4, known:10, endpointKiB:64, bufferMiB:2, window:10, overhead:10, idleKiB:1
 });
+// The launchers request the extra directory tier only on TCP. Each process
+// starts its live workers after completing all requested directory tiers.
+const tcp = {...baseline,users:60000,relays:16,cycles:32};
+const quic = {...tcp,users:0,transport:'quic'};
 export const presets = {
   overnight: baseline,
   small: {...baseline,nodes:32,fanout:4,clients:4,hours:1,restart:0,file:1},
   ten: {...baseline,nodes:10000},
-  large: {...baseline,nodes:60000}
+  large: tcp, largeQuic: quic,
+  core: {...tcp,runner:'core'}, coreQuic: {...quic,runner:'core'}
 };
+// Changing the workload must preserve the host probe and calibrated costs.
+const workloadKeys = ['nodes','users','runner','cycles','interval','fanout',
+  'transport','clients','file','hours','sample','restart','relays'];
+export function applyPreset(current,name){
+  const next={...current};
+  for(const key of workloadKeys)next[key]=presets[name][key];
+  return normalize(next);
+}
+export function presetName(config){
+  return Object.keys(presets).find(name=>workloadKeys.every(k=>presets[name][k]===config[k]))||'custom';
+}
+export function isRelay(c,id){
+  if(c.runner!=='core')return id<c.relays;
+  // See src/stress_core.rs::relay. Keep the first consumer a mobile client.
+  const first=Math.min(Math.max(c.fanout,2),c.nodes-c.relays+1);
+  return c.relays>0&&(id===0||(id>=first&&id<first+c.relays-1));
+}
 export const limits = {
+  users:[0,1e6],cycles:[1,1000],interval:[0,604800],
   nodes:[2,1e6],fanout:[1,256],clients:[1,1e6-1],file:[1,32],
   hours:[1,168],sample:[1,3600],restart:[0,604800],
   relays:[0,1e6-1],slots:[0,1e6],share:[0,100],
@@ -32,6 +55,8 @@ export function normalize(raw={}){
     config[key]=Math.min(hi,Math.max(lo,key==="ram"?Math.round(v*1024)/1024:
       ["cpuLoad","cores","cpuPeer","cpuMbps"].includes(key)?Math.round(v*100)/100:Math.round(v)));
   }
+  if(config.users===1)config.users=0;
+  config.runner=raw.runner==='core'?'core':'swarm';
   config.transport=raw.transport==='quic'?'quic':'tcp';
   return config;
 }
@@ -45,7 +70,7 @@ export function neighbors(config,id){
 }
 export function roles(c,id){
   const result=[];
-  if(id<c.relays)result.push('Relay');
+  if(isRelay(c,id))result.push('Relay');
   if(id===0)result.push('Seed');
   if(id>=1 && id<=c.clients)result.push('Transfer client');
   return result.length?result:['Peer'];
@@ -81,18 +106,22 @@ export function stressPlan(input){
   const clients=Math.min(c.clients,f);
   const relays=Math.min(c.relays,live-1);
   const changes=[];
-  if(c.nodes>live)changes.push(c.nodes.toLocaleString('en-US')+' virtual peers, '+live+' live nodes');
+  if(c.nodes>live)changes.push(c.nodes.toLocaleString('en-US')+' modeled nodes → '+live+' live workers');
   if(f!==c.fanout)changes.push('fanout '+c.fanout+' → '+f);
   if(clients!==c.clients)changes.push('transfer clients '+c.clients+' → '+clients);
   if(relays!==c.relays)changes.push('relay nodes '+c.relays+' → '+relays);
   const env={
-    ...(c.nodes>live?{USERS:c.nodes}:{}),
+    USERS:c.users,
     LIVE_NODES:live,FANOUT:f,TRANSPORT:c.transport,TRANSFER_CLIENTS:clients,
-    RELAY_NODES:relays,FILE_MIB:c.file,HOURS:c.hours,SAMPLE_SECS:c.sample,RESTART_EVERY_SECS:c.restart
+    RELAY_NODES:relays,FILE_MIB:c.file,TRANSFER_CYCLES:c.cycles,ACTIVITY_INTERVAL_SECS:c.interval,HOURS:c.hours,SAMPLE_SECS:c.sample,RESTART_EVERY_SECS:c.restart
   };
   const command=Object.entries(env).map(([k,v])=>'THEMATRIX_STRESS_'+k+'='+v+' '+String.fromCharCode(92)+'\n').join('')+
-    'cargo run --release --no-default-features --features swarm-stress -- --swarm-stress';
-  return {env,command,changes};
+    (c.runner==='core'
+      ?'cargo run --locked --release --no-default-features -p thematrix-ffi --features stress-core --bin stress-core'
+      :'cargo run --release --no-default-features --features swarm-stress -- --swarm-stress');
+  const directory=[10,100,1000,10000];
+  if(c.users&&!directory.includes(c.users))directory.push(c.users);
+  return {env,command,changes,directory};
 }
 
 // Each ratio has a named denominator. No OS values are inferred in the browser.

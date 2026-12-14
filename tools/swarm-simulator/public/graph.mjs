@@ -1,4 +1,4 @@
-import {neighbors,roles} from './model.mjs';
+import {neighbors,roles,isRelay} from './model.mjs';
 import {icon} from './icons.mjs';
 const $=id=>document.getElementById(id);
 const num=n=>n.toLocaleString('en-US');
@@ -123,7 +123,7 @@ export function setupGraph(){
     }
     const sizeFactor=(small?.84:1)*Math.min(1.45,Math.sqrt(zoom))*(pts.length>400?.82:1);
     for(const p of [...pts].sort((a,b)=>a.z-b.z)){
-      const relay=p.id<c.relays,client=p.id>0&&p.id<=c.clients;
+      const relay=isRelay(c,p.id),client=p.id>0&&p.id<=c.clients;
       const active=p.id===focus||adjacent.has(p.id);
       const color=relay?'#ffbd52':client?'#61b2ff':p.z<-.25?'#36c3a1':'#54f8c2';
       ctx.globalAlpha=hot&&!active?.23:active||relay||client?1:.8+.2*p.z;
@@ -233,7 +233,7 @@ export function setupGraph(){
   new ResizeObserver(resize).observe(canvas);
   return config=>{
     const rebuildNeeded=!c||c.nodes!==config.nodes||c.fanout!==config.fanout;
-    const roleChanged=!c||c.relays!==config.relays||c.clients!==config.clients||c.transport!==config.transport;
+    const roleChanged=!c||c.runner!==config.runner||c.relays!==config.relays||c.clients!==config.clients||c.transport!==config.transport;
     c={...config};
     $('peerNumber').max=c.nodes-1;$('findlabel').textContent='Peer ID (0–'+num(c.nodes-1)+')';
     if(rebuildNeeded){selected=null;hovered=null;info.hidden=true;tip.hidden=true;rebuild()}
