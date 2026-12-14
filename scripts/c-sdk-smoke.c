@@ -52,6 +52,7 @@ int main(int argc, char **argv) {
     peer[end-start] = '\0';
     tm_result_free(s);
     CHECK(tm_network_peer_state(n, peer), TM_OK, "\"blocked\":false");
+    CHECK(tm_network_connected_peers(n, 0), TM_OK, "[]");
     CHECK(tm_network_blocked_peers(n, 0), TM_OK, "[]");
     CHECK(tm_network_set_blocked(n, peer, 1), TM_NETWORK_REJECTED, NULL);
     CHECK(tm_network_last_discovery_route_count(n), TM_OK, "null");
