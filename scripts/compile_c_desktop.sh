@@ -31,7 +31,7 @@ packages=(build-essential cmake ninja-build pkg-config curl ca-certificates git
     qt6-base-dev qt6-declarative-dev qt6-wayland
     qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-layouts
     qml6-module-qtquick-dialogs qml6-module-qtquick-templates qml6-module-qtquick-window
-    qml6-module-qtqml-workerscript libsecret-1-dev gnome-keyring dbus-user-session)
+    qml6-module-qtqml-workerscript qml6-module-qtqml-models qml6-module-qt-labs-folderlistmodel libsecret-1-dev gnome-keyring dbus-user-session)
 missing=()
 for package in "${packages[@]}"; do
     if [[ "$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null || true)" != "install ok installed" ]]; then
@@ -74,7 +74,7 @@ if ! rust_ok; then
         rm -f "$tmp"
         trap - EXIT
     fi
-    rustup toolchain install "$rust_min" --profile minimal
+    "$HOME/.cargo/bin/rustup" toolchain install "$rust_min" --profile minimal
     export RUSTUP_TOOLCHAIN="$rust_min"
 fi
 rust_ok || { echo "Rust version check failed" >&2; exit 1; }
@@ -89,7 +89,7 @@ build="$target/desktop-qt"
 cmake -S apps/desktop-qt -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DTHEMATRIX_LIBRARY="$target/release/libthematrix_ffi.so"
 cmake --build "$build" --parallel "$jobs"
-QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software "$build/thematrix-qt" --smoke-ui
+QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software timeout 30s "$build/thematrix-qt" --smoke-ui
 if [[ "$mode" == build ]]; then echo "Built: $build/thematrix-qt"; exit 0; fi
 prefix="$HOME/.local/opt/thematrix-qt"
 cmake --install "$build" --prefix "$prefix"
