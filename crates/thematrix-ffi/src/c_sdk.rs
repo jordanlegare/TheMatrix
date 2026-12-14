@@ -167,6 +167,17 @@ pub unsafe extern "C" fn tm_engine_new(data_dir: *const c_char, downloads_dir: *
     })
 }
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn tm_engine_new_desktop(data_dir: *const c_char, downloads_dir: *const c_char, port: u16, out: *mut *mut TmEngine) -> TmResult {
+    ffi(|| unsafe {
+        let out = out.as_mut().ok_or(Fault(1))?;
+        if !out.is_null() { return Err(Fault(1)); }
+        let engine = Engine::new_profile(string(data_dir)?, string(downloads_dir)?, port, true)?;
+        *out = Box::into_raw(Box::new(TmEngine(engine)));
+        Ok(Value::Null)
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tm_engine_network(handle: *const TmEngine, out: *mut *mut TmNetwork) -> TmResult {
     ffi(|| unsafe {
         let out = out.as_mut().ok_or(Fault(1))?;

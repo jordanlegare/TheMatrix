@@ -116,24 +116,23 @@ pub struct Engine {
     observers: Semaphore,
 }
 
-#[uniffi::export]
 impl Engine {
-    #[uniffi::constructor]
-    pub fn new(
-        data_dir: String,
-        downloads_dir: String,
-        port: u16,
-    ) -> Result<Arc<Self>, EngineError> {
+    pub(crate) fn new_profile(data_dir: String, downloads_dir: String, port: u16, desktop: bool)
+        -> Result<Arc<Self>, EngineError> {
         if port == 0 {
             return Err(EngineError::InvalidOptions);
         }
         let slot = RUNTIMES.try_acquire().map_err(|_| EngineError::Busy)?;
         let (paths, locks) = storage::acquire(data_dir.into(), downloads_dir.into())?;
-        #[cfg(feature = "stress-core")]
-        let lifecycle = stress_api::take_probe(&paths, port)?
-            .unwrap_or_else(|| OfflineLifecycle::mobile(paths, port));
-        #[cfg(not(feature = "stress-core"))]
-        let lifecycle = OfflineLifecycle::mobile(paths, port);
+        let lifecycle = if desktop {
+            OfflineLifecycle::sdk_desktop(paths, port)
+        } else {
+            #[cfg(feature = "stress-core")]
+            { stress_api::take_probe(&paths, port)?
+                .unwrap_or_else(|| OfflineLifecycle::mobile(paths, port)) }
+            #[cfg(not(feature = "stress-core"))]
+            { OfflineLifecycle::mobile(paths, port) }
+        };
         let (closing, close) = watch::channel(false);
         let (updates, status) = watch::channel(EngineStatus {
             revision: 0,
@@ -180,6 +179,19 @@ impl Engine {
             status,
             observers: Semaphore::new(8),
         }))
+    }
+
+}
+
+#[uniffi::export]
+impl Engine {
+    #[uniffi::constructor]
+    pub fn new(
+        data_dir: String,
+        downloads_dir: String,
+        port: u16,
+    ) -> Result<Arc<Self>, EngineError> {
+        Self::new_profile(data_dir, downloads_dir, port, false)
     }
 
     /// Platform storage adapter only. Never return the profile key to the UI.

@@ -65,9 +65,10 @@ public:
 class Engine {
     std::unique_ptr<tm_engine, detail::EngineFree> handle_;
 public:
-    Engine(const char *data, const char *downloads, uint16_t port) {
+    enum class Profile { Mobile, Desktop };
+    Engine(const char *data, const char *downloads, uint16_t port, Profile profile = Profile::Mobile) {
         tm_engine *p = nullptr;
-        auto raw = tm_engine_new(data, downloads, port, &p);
+        auto raw = profile == Profile::Desktop ? tm_engine_new_desktop(data, downloads, port, &p) : tm_engine_new(data, downloads, port, &p);
         handle_.reset(p);
         detail::check(raw);
     }

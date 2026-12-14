@@ -79,6 +79,8 @@ uint32_t tm_network_api_version(void);
 void tm_result_free(tm_result result);
 void tm_engine_free(tm_engine *handle);
 void tm_network_free(tm_network *handle);
+/* Explicit desktop NAT discovery and protected profile. Unlock before resume. */
+tm_result tm_engine_new_desktop(const char *data_dir, const char *downloads_dir, uint16_t port, tm_engine **out);
 tm_result tm_engine_new(const char *data_dir, const char *downloads_dir, uint16_t port, tm_engine **out);
 tm_result tm_engine_network(const tm_engine *handle, tm_network **out);
 tm_result tm_engine_unlock_identity(const tm_engine *handle, const uint8_t *key, size_t length);
