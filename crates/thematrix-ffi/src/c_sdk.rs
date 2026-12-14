@@ -394,3 +394,11 @@ pub unsafe extern "C" fn tm_network_set_blocked(handle: *const TmNetwork, peer_i
     })
 }
 
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tm_network_connected_peers(handle: *const TmNetwork, offset: u32) -> TmResult {
+    ffi(|| unsafe {
+        let h = handle.as_ref().ok_or(Fault(1))?;
+        value(h.0.connected_peers(offset)?)
+    })
+}
