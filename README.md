@@ -18,9 +18,9 @@ Use the Iced desktop application for a graphical workspace, or start the Ratatui
 
 > **Production release notice:** v1.1.2 is a patch release following v1.1.1. It is not an independent security certification. The project has not received an external security audit, and automated network tests cannot establish compatibility with every home router, carrier-grade NAT, firewall, or ISP. Keep independent backups and do not use TheMatrix as the sole copy of important data.
 
-## Qt 6 Desktop (Linux)
+## Qt 6 Desktop (Linux and Windows x86-64)
 
-The additional C++20/Qt Quick frontend offers a modern conversation workspace, observed swarm links, transfer management and settings over the production SDK. On Debian 13, run `bash script/compile_c_desktop.sh` for guided dependency installation, compilation and a per-user launcher. See the [Qt desktop guide and parity limits](docs/desktop-qt.md). Iced and the other frontends remain available.
+The additional C++20/Qt Quick frontend offers a modern conversation workspace, observed swarm links, transfer management and settings over the production SDK. On Debian 13 x86-64, run `bash script/compile_c_desktop.sh` to build the Linux client and automatically cross-compile the Windows x64 client. The Windows executable and runtime ZIP are placed in `target/dist/TheMatrix-Qt-Windows-x86_64/` and `target/dist/TheMatrix-Qt-Windows-x86_64.zip`. Use `--linux-only` or `--windows-only` for a single target. The default installs a Linux per-user launcher; the first Windows SDK bootstrap requires consent and substantial build resources. See the [Qt desktop guide and parity limits](docs/desktop-qt.md). Iced and the other frontends remain available.
 
 ## Native C and C++ SDK
 
