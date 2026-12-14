@@ -169,7 +169,10 @@ class Worker : public QObject {
         state["recipients"] = pages([&](uint32_t offset){return net->remote_recipients(offset);}, remoteLimited);
         if (!selectedId.isEmpty()) {
             auto id = selectedId.toUtf8();
-            state["providers"] = list(net->providers(id.constData()));
+            auto discovered = list(net->providers(id.constData()));
+            auto offered = state.value("seed").toMap().value("providers").toList();
+            for (const auto &peer : offered) if (!discovered.contains(peer)) discovered.append(peer);
+            state["providers"] = discovered;
             state["progress"] = parse(net->progress(id.constData())).toVariant();
             state["localSelected"] = parse(net->local_transfer(id.constData())).toVariant();
             state["seeding"] = parse(net->seeding(id.constData())).toBool();
