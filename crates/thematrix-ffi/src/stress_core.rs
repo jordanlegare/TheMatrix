@@ -212,6 +212,7 @@ fn checkpoint() -> Result<()> {
             return Err("export exposed an unverified download".into());
         }
         let network = engine.network()?;
+        network.verify_offline_discovery()?;
         let state = network.snapshot()?;
         if state.peer_id != snapshot.peer_id || state.relay_server != snapshot.relay_server_enabled {
             return Err("Engine.network returned a different identity or relay role".into());
@@ -262,6 +263,19 @@ impl Network {
         checked("network_clone", |s| unsafe {
             net::uniffi_thematrix_ffi_fn_clone_network(self.0.clone(), s)
         })
+    }
+
+    // Stress room snapshots are injected locally. Even a connected worker
+    // must have no confirmed homeserver publication in this offline harness.
+    fn verify_offline_discovery(&self) -> Result<()> {
+        let h = self.reference()?;
+        let count: Option<u32> = decode(checked("network.last_discovery_route_count", |s| {
+            net::uniffi_thematrix_ffi_fn_method_network_last_discovery_route_count(h, s)
+        })?)?;
+        if count.is_some() {
+            return Err("offline worker reported a Matrix discovery publication".into());
+        }
+        Ok(())
     }
 
     fn snapshot(&self) -> Result<net::NetworkSnapshot> {
@@ -398,7 +412,9 @@ fn prepare() -> Result<api::Workload> {
     for (idx, id) in plan.peers.iter().enumerate() {
         let index = idx as u32;
         at(index, "snapshot", || {
-            let state = Network::open(index)?.snapshot()?;
+            let network = Network::open(index)?;
+            network.verify_offline_discovery()?;
+            let state = network.snapshot()?;
             if state.peer_id != *id || state.relay_server != plan.relays.contains(&index) || state.connections == 0 {
                 return Err("SDK identity, role or connected count disagrees with live overlay".into());
             }
