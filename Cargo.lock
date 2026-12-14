@@ -8753,6 +8753,8 @@ version = "0.1.0"
 dependencies = [
  "jni",
  "rustls-platform-verifier",
+ "serde",
+ "serde_json",
  "thematrix",
  "thiserror 2.0.21",
  "tokio",
