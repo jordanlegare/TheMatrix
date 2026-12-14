@@ -97,6 +97,8 @@ async def smoke(root):
         assert network.blocked_peers(0) == []
         assert network.connected_peers(0) == []
         assert network.remote_recipients(0) == []
+        assert network.connected_peers(2**32 - 1) == []
+        assert network.remote_recipients(2**32 - 1) == []
         own = network.peer_state(first.peer_id)
         assert not own.blocked and not own.connected and not own.relayed
         assert network.local_transfers("") == []
@@ -155,6 +157,10 @@ async def smoke(root):
             network.snapshot()
         with raises(thematrix_ffi.NetworkError.Stopped):
             network.last_discovery_route_count()
+        with raises(thematrix_ffi.NetworkError.Stopped):
+            network.connected_peers(0)
+        with raises(thematrix_ffi.NetworkError.Stopped):
+            network.remote_recipients(0)
         with raises(thematrix_ffi.NetworkError.Stopped):
             network.local_transfers("")
         with raises(thematrix_ffi.NetworkError.Stopped):
