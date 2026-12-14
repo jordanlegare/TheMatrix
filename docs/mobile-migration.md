@@ -1,5 +1,9 @@
 # TheMatrix 2.0 migration tracker
 
+## M3 · Embedding reference
+
+The [UniFFI guide](uniffi.md) covers production and developer hooks. On Linux against base `0a0bcc6`, `python3 scripts/mobile/test_exports.py` passed five tests. Python snippets compiled and both CPython hosts linked. Cargo was unavailable locally. Running the examples against regenerated bindings and compiling the direct header probes remain outstanding. Native device gates are unchanged.
+
 ## M7 · Soak memory audit
 
 The [memory audit](stress-diagnostics.md#memory-audit) covers transfer ownership, worker teardown, SDK request expiry, relay request age and workload accounting. The launchers can sample live Rust allocation bytes and record completed versus scheduled cycles. The local Linux checks passed 14 simulator tests on Node 24 and the mocked stress-core launcher sequence. Rust and SDK verification runs in the PR workflows. Full TCP and QUIC comparisons at constant workload, retained allocation profiles and a measured steady-state budget remain outstanding. M7 stays open.
