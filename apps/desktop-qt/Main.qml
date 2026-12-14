@@ -51,7 +51,7 @@ ApplicationWindow {
     }
     function shareCurrentRoom() { if(ready && s.online) {fileRoom=s.room_id;shareFile.open()} }
     function labelPhase(p) { return p ? String(p).replace(/([a-z])([A-Z])/g,"$1 $2") : "Seed" }
-    function canCancel(p) { return ["Queued","Discovering","Downloading","Receiving","Verifying"].indexOf(String(p))>=0 }
+    function canCancel(p) { return ["Preparing","Discovering","Transferring","FallbackPending","Offered"].indexOf(String(p))>=0 }
     function navigate(page) { tab=page }
     function confirm(op,args,message) {
         confirmOp=op; confirmArgs=args; confirmText=message; confirmation.open()
@@ -492,91 +492,185 @@ ApplicationWindow {
                         }
                     }
                 }
-                // Transfer catalogue and local verified state.
-                RowLayout {
-                    spacing: 12
-                    Card {
-                        Layout.fillHeight: true
-                        ColumnLayout {
-                            anchors.fill: parent; anchors.margins: 14
-                            RowLayout {
-                                Label { text: "Available files"; font.bold: true }
-                                Item { Layout.fillWidth: true }
-                                Action { text: "Refresh"; enabled: win.ready && !!win.s.running; onClicked: win.command("refresh") }
-                            }
-                            TextField { id: filesSearch; placeholderText: "Search filenames or IDs"; Layout.fillWidth: true ; onTextChanged: backend.setFilter("catalogue",text) }
-                            ListView {
-                                Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: 5
-                                model: backend.catalogueModel
-                                delegate: Action {
-                                    required property var rowData
-                                    width: ListView.view.width
-                                    text: rowData.filename+" · "+win.amount(rowData.size)
-                                    enabled: win.ready && !!win.s.running
-                                    onClicked: win.command("inspect",{id:rowData.transfer_id})
+                // Keep unrelated actions in their own transfer context.
+                ColumnLayout {
+                    objectName: "transfersPage"; spacing: 10
+                    RowLayout {
+                        Layout.fillWidth: true; spacing: 8
+                        TabBar {
+                            id: transferTabs; Layout.fillWidth: true; currentIndex: win.transferTab
+                            onCurrentIndexChanged: if(currentIndex>=0) win.transferTab=currentIndex
+                            TabButton { text: "Available files" }
+                            TabButton { text: "My transfers" }
+                            TabButton { text: "Recipients" }
+                        }
+                        Action { text: "Refresh offers"; visible: win.transferTab===0; enabled: win.ready && !!win.s.running; onClicked: win.command("refresh") }
+                        Action { text: "+ Share file"; primary: true; enabled: win.ready && !!win.s.online; onClicked: win.shareCurrentRoom() }
+                    }
+                    StackLayout {
+                        Layout.fillWidth: true; Layout.fillHeight: true; currentIndex: win.transferTab
+                        RowLayout {
+                            spacing: 10
+                            Card {
+                                Layout.fillHeight: true; Layout.minimumWidth: 290; Layout.preferredWidth: 520
+                                ColumnLayout {
+                                    anchors.fill: parent; anchors.margins: 14; spacing: 10
+                                    SectionTitle { text: "Room file catalogue" }
+                                    Sub { Layout.fillWidth: true; text: "Select an offer to inspect its digest and choose a provider." }
+                                    Field { id: filesSearch; placeholderText: "Search filename or transfer ID"; onTextChanged: backend.setFilter("catalogue",text) }
+                                    Rule {}
+                                    ListView {
+                                        id: offers; Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: 6
+                                        model: backend.catalogueModel; ScrollBar.vertical: ScrollBar {}
+                                        delegate: Button {
+                                            id: offer; required property var rowData
+                                            width: ListView.view.width-8; height: 66
+                                            enabled: win.ready && !!win.s.running
+                                            text: rowData.filename || rowData.transfer_id; Accessible.name: text
+                                            ToolTip.visible: hovered; ToolTip.text: text; ToolTip.delay: 500
+                                            background: Rectangle { radius: 8; color: offer.rowData.transfer_id===win.s.selected ? "#275045" : offer.hovered ? win.panel : win.bg; border.color: offer.activeFocus ? win.accent : "#324052" }
+                                            contentItem: RowLayout {
+                                                spacing: 10
+                                                Rectangle { implicitWidth: 36; implicitHeight: 36; radius: 7; color: win.panel; Label { anchors.centerIn: parent; text: "FILE"; font.pixelSize: 10; color: win.accent } }
+                                                ColumnLayout {
+                                                    Layout.fillWidth: true; spacing: 3
+                                                    Label { text: offer.text; textFormat: Text.PlainText; elide: Text.ElideRight; Layout.fillWidth: true; font.weight: Font.DemiBold }
+                                                    Sub { Layout.fillWidth: true; text: win.amount(offer.rowData.size)+" · "+String(offer.rowData.transfer_id).slice(0,12); elide: Text.ElideRight; maximumLineCount: 1 }
+                                                }
+                                                Label { text: "›"; color: win.muted; font.pixelSize: 20 }
+                                            }
+                                            onClicked: win.command("inspect",{id:rowData.transfer_id})
+                                        }
+                                        Label { anchors.centerIn: parent; width: parent.width-24; visible: offers.count===0; text: win.s.running ? "No matching offers. Refresh to request live inventory." : "Connect to a network to browse files."; wrapMode: Text.Wrap; horizontalAlignment: Text.AlignHCenter; color: win.muted }
+                                    }
+                                    Sub { Layout.fillWidth: true; visible: !!win.s.limited; text: "Bounded view · additional offers may exist." }
                                 }
                             }
-                            CopyText { text: win.s.selected || "Select an offer"; Layout.fillWidth: true }
-                            CopyText { text: win.s.seed ? "SHA-256: "+win.s.seed.sha256 : ""; Layout.fillWidth: true }
-                            Action { text: "Discover / retry provider search"; enabled: win.ready && !!win.s.running && !!win.s.selected; onClicked: win.command("discover",{id:win.s.selected}) }
-                            ComboBox {
-                                id: providers; objectName: "providerSelector"; Layout.fillWidth: true
-                                property string chosenProvider: ""
-                                property string offerId: win.s.selected || ""
-                                model: win.s.providers || []
-                                onOfferIdChanged: {chosenProvider="";currentIndex=-1}
-                                onModelChanged: Qt.callLater(function() {
-                                    let i=(win.s.providers||[]).indexOf(chosenProvider)
-                                    currentIndex=i
-                                    if(i<0) chosenProvider=""
-                                })
-                                onActivated: chosenProvider=currentText
-                            }
-                            Action {
-                                text: "Download / retry"; primary: true; enabled: win.ready && !!win.s.running && !!win.s.seed && providers.currentIndex>=0 && providers.chosenProvider===providers.currentText
-                                onClicked: win.command("download",{id:win.s.selected,provider:providers.chosenProvider})
+                            Card {
+                                Layout.fillHeight: true; Layout.minimumWidth: 295; Layout.preferredWidth: 380
+                                ColumnLayout {
+                                    anchors.fill: parent; anchors.margins: 16; spacing: 12
+                                    SectionTitle { text: "Download details" }
+                                    EmptyHint { visible: !win.s.seed; heading: "Choose a file"; explanation: "Select a live offer from the catalogue. Its details and provider controls will appear here." }
+                                    ScrollView {
+                                        Layout.fillWidth: true; Layout.fillHeight: true; clip: true; visible: !!win.s.seed
+                                        id: offerScroll; contentWidth: availableWidth
+                                        ColumnLayout {
+                                            width: offerScroll.availableWidth; spacing: 12
+                                            Sub { Layout.fillWidth: true; text: "TRANSFER ID" }
+                                            CopyText { Layout.fillWidth: true; text: win.s.seed ? win.s.selected||"" : "" }
+                                            Sub { Layout.fillWidth: true; text: "SIZE" }
+                                            Label { text: win.s.seed ? win.amount(win.s.seed.size) : "—"; font.pixelSize: 22; color: win.accent }
+                                            Rule {}
+                                            Sub { Layout.fillWidth: true; text: "SHA-256 · authenticated offer" }
+                                            CopyText { Layout.fillWidth: true; text: win.s.seed ? win.s.seed.sha256||"" : ""; font.pixelSize: 12 }
+                                            Rule {}
+                                            SectionTitle { text: "Provider" }
+                                            Sub { Layout.fillWidth: true; text: "Choose an offered provider. Discovery can help locate current routes." }
+                                            ComboBox {
+                                                id: providers; objectName: "providerSelector"; Layout.fillWidth: true
+                                                property string chosenProvider: ""
+                                                property string offerId: win.s.selected || ""
+                                                model: win.s.providers || []
+                                                onOfferIdChanged: {chosenProvider="";currentIndex=-1}
+                                                onModelChanged: Qt.callLater(function() {
+                                                    let i=(win.s.providers||[]).indexOf(chosenProvider)
+                                                    currentIndex=i
+                                                    if(i<0) chosenProvider=""
+                                                })
+                                                onActivated: chosenProvider=currentText
+                                                displayText: currentIndex<0 ? "Select a provider" : currentText
+                                                ToolTip.visible: hovered && currentIndex>=0; ToolTip.text: currentText
+                                            }
+                                            Action { text: "Find providers"; Layout.fillWidth: true; enabled: win.ready && !!win.s.running && !!win.s.seed && !!win.s.selected; onClicked: win.command("discover",{id:win.s.selected}) }
+                                            Sub { Layout.fillWidth: true; visible: !!providers.chosenProvider && !!win.s.seed && (win.s.seed.providers||[]).indexOf(providers.chosenProvider)<0; text: "This discovered peer is not in the current offer. Refresh and inspect the offer again before downloading." }
+                                        }
+                                    }
+                                    Action { text: "Download / retry"; primary: true; Layout.fillWidth: true; visible: !!win.s.seed
+                                        enabled: win.ready && !!win.s.running && !!win.s.seed && providers.currentIndex>=0 && providers.chosenProvider===providers.currentText && (win.s.seed.providers||[]).indexOf(providers.chosenProvider)>=0
+                                        onClicked: win.command("download",{id:win.s.selected,provider:providers.chosenProvider}) }
+                                }
                             }
                         }
-                    }
-                    Card {
-                        Layout.fillHeight: true
-                        ColumnLayout {
-                            anchors.fill: parent; anchors.margins: 14
-                            Label { text: "Local transfers & seeds"; font.bold: true }
-                            ListView {
-                                Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: 8
-                                model: backend.localModel
-                                delegate: Rectangle {
-                                    required property var rowData
-                                    width: ListView.view.width-8; height: localRow.implicitHeight+20; color: win.panel; radius: 8
-                                    ColumnLayout {
-                                        id: localRow; anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 10
-                                        CopyText { text: rowData.transfer_id; Layout.fillWidth: true; font.pixelSize: 11 }
-                                        Label { text: (rowData.phase||"Seed")+" · "+win.amount(rowData.completed)+" / "+win.amount(rowData.total) }
-                                        ProgressBar { Layout.fillWidth: true; from: 0; to: 1; value: rowData.total>0?Math.min(1,rowData.completed/rowData.total):0 }
-                                        RowLayout {
-                                            Action { text: "Inspect"; onClicked: win.command("localInspect",{id:rowData.transfer_id}) }
-                                            Action { text: "Cancel"; enabled: win.ready && rowData.phase!=="Complete"; onClicked: win.command("cancel",{id:rowData.transfer_id}) }
-                                            Action { text: "Stop seed"; enabled: win.ready && !!rowData.seeding; onClicked: win.confirm("stopSeed",{id:rowData.transfer_id},"Stop serving this file?") }
-                                            Action { text: "Save verified"; enabled: win.ready && rowData.phase==="Complete"; onClicked: {win.exportId=rowData.transfer_id;saveFile.open()} }
+                        RowLayout {
+                            spacing: 10
+                            Card {
+                                Layout.fillHeight: true; Layout.minimumWidth: 290; Layout.preferredWidth: 520
+                                ColumnLayout {
+                                    anchors.fill: parent; anchors.margins: 14; spacing: 10
+                                    SectionTitle { text: "Local downloads & seeds" }
+                                    Sub { Layout.fillWidth: true; text: "Choose a transfer to manage its lifecycle or save a verified copy." }
+                                    ListView {
+                                        id: localList; Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: 8
+                                        model: backend.localModel; ScrollBar.vertical: ScrollBar {}
+                                        delegate: Button {
+                                            id: localEntry; required property var rowData
+                                            width: ListView.view.width-8; height: 91
+                                            text: rowData.transfer_id; enabled: win.ready && !!win.s.running
+                                            Accessible.name: "Inspect transfer "+text
+                                            background: Rectangle { radius: 9; color: localEntry.rowData.transfer_id===win.s.selected ? "#275045" : localEntry.hovered ? win.panel : win.bg; border.color: localEntry.activeFocus ? win.accent : "#324052" }
+                                            contentItem: ColumnLayout {
+                                                spacing: 6
+                                                RowLayout {
+                                                    Label { text: localEntry.text; textFormat: Text.PlainText; elide: Text.ElideMiddle; Layout.fillWidth: true; font.weight: Font.DemiBold }
+                                                    Label { text: win.labelPhase(localEntry.rowData.phase); color: localEntry.rowData.phase==="Complete" ? win.accent : win.muted; font.pixelSize: 12 }
+                                                }
+                                                ProgressBar { Layout.fillWidth: true; from: 0; to: 1; value: localEntry.rowData.total>0?Math.min(1,localEntry.rowData.completed/localEntry.rowData.total):0 }
+                                                Sub { Layout.fillWidth: true; text: win.amount(localEntry.rowData.completed)+" / "+win.amount(localEntry.rowData.total)+(localEntry.rowData.seeding?" · Seeding":""); maximumLineCount: 1; elide: Text.ElideRight }
+                                            }
+                                            onClicked: win.command("localInspect",{id:rowData.transfer_id})
                                         }
+                                        Label { anchors.centerIn: parent; width: parent.width-24; visible: localList.count===0; text: "No local downloads or seeds"; wrapMode: Text.Wrap; horizontalAlignment: Text.AlignHCenter; color: win.muted }
                                     }
                                 }
                             }
-                            Sub { text: "Only Complete plus core receipt verification permits export. Byte counts alone are not completion." }
-                            Rectangle { Layout.fillWidth: true; height: 1; color: "#344456" }
-                            Label { text: "Remote recipient progress"; font.bold: true }
-                            Sub { text: "Recipient-reported status; not a local verified receipt." }
-                            ListView {
-                                Layout.fillWidth: true; Layout.preferredHeight: 155; clip: true; spacing: 5
-                                model: backend.recipientsModel
-                                delegate: ColumnLayout {
-                                    required property var rowData
-                                    width: ListView.view.width
-                                    Label { text: rowData.filename || rowData.transfer_id; textFormat: Text.PlainText; elide: Text.ElideRight; Layout.fillWidth: true }
-                                    Sub { text: rowData.recipient_peer_id + (rowData.complete ? " · Reported complete" : " · Receiving"); Layout.fillWidth: true; textFormat: Text.PlainText }
-                                    ProgressBar { Layout.fillWidth: true; from: 0; to: 1; value: rowData.total_bytes>0 ? Math.min(1,rowData.completed_bytes/rowData.total_bytes) : 0 }
-                                    Sub { text: win.amount(rowData.completed_bytes)+" / "+win.amount(rowData.total_bytes) }
+                            Card {
+                                Layout.fillHeight: true; Layout.minimumWidth: 295; Layout.preferredWidth: 380
+                                ColumnLayout {
+                                    anchors.fill: parent; anchors.margins: 16; spacing: 10
+                                    SectionTitle { text: "Manage transfer" }
+                                    EmptyHint { visible: !win.s.localSelected; heading: "Select a transfer"; explanation: "Available actions depend on the current Rust transfer state." }
+                                    ColumnLayout {
+                                        Layout.fillWidth: true; Layout.fillHeight: true; visible: !!win.s.localSelected; spacing: 10
+                                        Sub { Layout.fillWidth: true; text: "TRANSFER ID" }
+                                        CopyText { Layout.fillWidth: true; text: win.s.localSelected ? win.s.localSelected.transfer_id : ""; font.pixelSize: 12 }
+                                        Label { text: win.s.localSelected ? win.labelPhase(win.s.localSelected.phase) : ""; font.pixelSize: 22; color: win.accent }
+                                        ProgressBar { Layout.fillWidth: true; from: 0; to: 1; value: win.s.localSelected && win.s.localSelected.total>0 ? Math.min(1,win.s.localSelected.completed/win.s.localSelected.total) : 0 }
+                                        Sub { Layout.fillWidth: true; text: win.s.localSelected ? win.amount(win.s.localSelected.completed)+" / "+win.amount(win.s.localSelected.total) : "" }
+                                        Rule {}
+                                        Action { text: "Save verified copy"; primary: true; Layout.fillWidth: true; visible: !!win.s.localSelected && win.s.localSelected.phase==="Complete"; enabled: win.ready && !!win.s.running; onClicked: {win.exportId=win.s.localSelected.transfer_id;saveFile.open()} }
+                                        Action { text: "Cancel download"; danger: true; Layout.fillWidth: true; visible: !!win.s.localSelected && win.canCancel(win.s.localSelected.phase); enabled: win.ready && !!win.s.running; onClicked: win.confirm("cancel",{id:win.s.localSelected.transfer_id},"Cancel this download?") }
+                                        Action { text: "Stop seeding"; danger: true; Layout.fillWidth: true; visible: !!win.s.localSelected && !!win.s.localSelected.seeding; enabled: win.ready && !!win.s.running; onClicked: win.confirm("stopSeed",{id:win.s.localSelected.transfer_id},"Stop serving this file?") }
+                                        Sub { Layout.fillWidth: true; text: "Only a completed transfer with a verified core receipt can be exported. A recipient report alone is not a receipt." }
+                                        Item { Layout.fillHeight: true }
+                                    }
+                                }
+                            }
+                        }
+                        Card {
+                            Layout.fillHeight: true
+                            ColumnLayout {
+                                anchors.fill: parent; anchors.margins: 16; spacing: 10
+                                SectionTitle { text: "Recipient-reported progress" }
+                                Sub { Layout.fillWidth: true; text: "Reports from remote recipients, not local verified receipts. Reports can be delayed." }
+                                ListView {
+                                    id: recipientList; Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: 8
+                                    model: backend.recipientsModel; ScrollBar.vertical: ScrollBar {}
+                                    delegate: Rectangle {
+                                        id: recipient; required property var rowData
+                                        width: ListView.view.width-8; height: recipientInfo.implicitHeight+24; radius: 9; color: win.bg; border.color: "#324052"
+                                        ColumnLayout {
+                                            id: recipientInfo; anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 12; spacing: 7
+                                            RowLayout {
+                                                Label { text: recipient.rowData.filename || recipient.rowData.transfer_id; textFormat: Text.PlainText; Layout.fillWidth: true; elide: Text.ElideRight; font.weight: Font.DemiBold }
+                                                Label { text: recipient.rowData.complete ? "Reported complete" : "Receiving"; color: recipient.rowData.complete ? win.accent : win.muted }
+                                            }
+                                            CopyText { Layout.fillWidth: true; text: recipient.rowData.recipient_peer_id; font.pixelSize: 12 }
+                                            ProgressBar { Layout.fillWidth: true; from: 0; to: 1; value: recipient.rowData.total_bytes>0 ? Math.min(1,recipient.rowData.completed_bytes/recipient.rowData.total_bytes) : 0 }
+                                            Sub { Layout.fillWidth: true; text: win.amount(recipient.rowData.completed_bytes)+" / "+win.amount(recipient.rowData.total_bytes) }
+                                        }
+                                    }
+                                    Label { anchors.centerIn: parent; width: parent.width-24; visible: recipientList.count===0; text: "No recipient reports received"; wrapMode: Text.Wrap; horizontalAlignment: Text.AlignHCenter; color: win.muted }
                                 }
                             }
                         }
