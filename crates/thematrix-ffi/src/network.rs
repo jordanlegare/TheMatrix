@@ -114,6 +114,11 @@ pub struct Network {
 }
 
 impl Network {
+    /// Native desktop extension; does not alter generated UniFFI bindings.
+    pub(crate) fn connected_peers(&self, offset: u32) -> Result<Vec<String>, NetworkError> {
+        Ok(self.session.connected_peers(offset)?)
+    }
+
     pub(crate) fn wrap(session: NetworkSession) -> Arc<Self> {
         Arc::new(Self { session, commands: Semaphore::new(8) })
     }
