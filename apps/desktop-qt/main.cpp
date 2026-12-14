@@ -20,6 +20,7 @@
 #include <QJsonArray>
 #include <QUrl>
 #include <QSet>
+#include <QStringList>
 #include <QDateTime>
 #include <QSaveFile>
 #include <QDebug>
@@ -169,7 +170,7 @@ class Worker : public QObject {
     void poll(bool background, int tab, bool diagnostics = false) {
         if (!engine) return;
         state["phase"] = record(engine->status()).value("phase");
-        if (state["phase"].toString() != "Running" && running) {
+        if ((state["phase"].toString() != "Running" && running) || state["phase"].toString() == "Failed") {
             const auto phase = state.value("phase");
             clearSession();
             state["phase"] = phase;
@@ -280,7 +281,7 @@ public:
                         pass.fill('\0'); authenticated = true;
                     }
                 } catch (...) { close(); throw; }
-            } else if (op == "disconnect") { clearSession(); state["notice"] = "Disconnected; room membership and protected session retained."; }
+            } else if (op == "disconnect") { clearSession(); state["notice"] = "Disconnected locally; room membership and protected session retained. Remote withdrawal and gateway cleanup are best-effort."; }
             else {
                 require(bool(engine), "Open a session first");
                 if (op == "suspend") {
