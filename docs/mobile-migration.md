@@ -338,3 +338,9 @@ The local Android launcher assembles and verifies a non-debuggable signed releas
 ### M5 — Android release signing password EOF (partial)
 
 The maintainer reported apksigner exhausting the single-line password file after successful PKCS12 creation. The launcher now supplies the store password only and lets apksigner reuse it for the key, with stdin closed. The offline signing fixture models sequential password-file reads and tests reuse after a failed first signing attempt. Existing signing identity, certificate verification and exports are preserved. Actual Android signing and device validation remain local acceptance gates.
+
+### M5 — Android chat attachments (partial)
+
+Branch `feat/android-chat-attachments` from `3ff49e7f13eb`. File and Camera use the existing encrypted offer confirmation. Location adds a one-time foreground reading to the draft. No protocol changes. XML parsing and static menu/resource checks passed. `gradle -p apps/android testDebugUnitTest assembleDebug` blocked here by missing Gradle and Android SDK. Run locally with the provisioned toolchain.
+
+Device checks still open on API 26 and 35. Skip setup, deny and retry each permission, verify File still works, cancel the camera and verify cleanup, rotate during capture, verify saved image and encrypted desktop receipt, and check session timeout. Test approximate and precise fixes, disabled location, cancellation and room switches. Confirm no coordinates leave before Send and no fix overwrites existing text. Check TalkBack labels and biometric relock.
