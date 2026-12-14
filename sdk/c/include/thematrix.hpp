@@ -57,6 +57,7 @@ public:
     std::string local_transfer(const char *transfer_id) const { return detail::check(tm_network_local_transfer(handle_.get(), transfer_id)); }
     std::string progress(const char *transfer_id) const { return detail::check(tm_network_progress(handle_.get(), transfer_id)); }
     std::string peer_state(const char *peer_id) const { return detail::check(tm_network_peer_state(handle_.get(), peer_id)); }
+    std::string remote_recipients(uint32_t offset) const { return detail::check(tm_network_remote_recipients(handle_.get(), offset)); }
     std::string connected_peers(uint32_t offset) const { return detail::check(tm_network_connected_peers(handle_.get(), offset)); }
     std::string blocked_peers(uint32_t offset) const { return detail::check(tm_network_blocked_peers(handle_.get(), offset)); }
     std::string set_blocked(const char *peer_id, uint8_t blocked) const { return detail::check(tm_network_set_blocked(handle_.get(), peer_id, blocked)); }
