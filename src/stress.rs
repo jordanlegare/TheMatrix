@@ -22,6 +22,7 @@ use futures::future::join_all;
 use libp2p::PeerId;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::{sleep, timeout};
 
 use crate::{
@@ -35,6 +36,31 @@ use crate::{
 #[cfg(feature = "stress-core")]
 #[path = "stress_core.rs"]
 pub mod core;
+
+#[cfg(feature = "stress-heap")]
+#[path = "stress_heap.rs"]
+mod heap;
+
+fn heap_bytes() -> (String, String) {
+    #[cfg(feature = "stress-heap")]
+    {
+        let (live, peak) = heap::snapshot();
+        (live.to_string(), peak.to_string())
+    }
+    #[cfg(not(feature = "stress-heap"))]
+    (String::new(), String::new())
+}
+
+fn checkpoint(phase: &str, cycle: usize) {
+    #[cfg(feature = "stress-heap")]
+    {
+        let (live, peak) = heap::snapshot();
+        let r = ResourceSnapshot::capture();
+        println!("[STRESS MEMORY] phase={phase} cycle={cycle} rust_live_bytes={live} rust_peak_bytes={peak} rss_mib={:?} anonymous_mib={:?}", r.rss_mib, r.anonymous_rss_mib);
+    }
+    #[cfg(not(feature = "stress-heap"))]
+    let _ = (phase, cycle);
+}
 
 const SCALE_MILESTONES: [usize; 4] = [10, 100, 1_000, 10_000];
 const MAX_SIMULATED_USERS: usize = 1_000_000;
@@ -909,11 +935,14 @@ async fn live_seed_inventory_diagnostics(
 }
 
 fn build_offer(transfer_id: String, filename: String, bytes: &[u8]) -> Result<FileOffer> {
-    let digest = hex::encode(Sha256::digest(bytes));
+    offer_from_digest(transfer_id, filename, bytes.len() as u64, hex::encode(Sha256::digest(bytes)))
+}
+
+fn offer_from_digest(transfer_id: String, filename: String, size: u64, digest: String) -> Result<FileOffer> {
     let (key, nonce_prefix) = crypto::generate_transfer_material()?;
-    let chunks = (bytes.len() as u64).max(1).div_ceil(transfer::CHUNK_SIZE as u64);
+    let chunks = size.max(1).div_ceil(transfer::CHUNK_SIZE as u64);
     let total_chunks = u32::try_from(chunks).context("stress file has too many chunks")?;
-    let encrypted_bytes = (bytes.len() as u64)
+    let encrypted_bytes = size
         .checked_add(chunks.checked_mul(16).context("encrypted stress file length overflow")?)
         .context("encrypted stress file length overflow")?;
     let mut capability = [0_u8; 32];
@@ -924,7 +953,7 @@ fn build_offer(transfer_id: String, filename: String, bytes: &[u8]) -> Result<Fi
         transfer_id,
         origin_room_id: Some(STRESS_ROOM_ID.to_owned()),
         filename,
-        total_bytes: bytes.len() as u64,
+        total_bytes: size,
         encrypted_bytes,
         total_chunks,
         sha256: digest,
@@ -971,6 +1000,22 @@ async fn start_live_nodes(settings: &Settings, harness: Harness) -> Result<Vec<S
     fs::create_dir_all(&live_root)?;
     println!("[STRESS LIVE STATE] {} (reuse={reuse_state})", live_root.display());
     let mut nodes = Vec::with_capacity(settings.live_nodes);
+    if let Err(error) = start_batches(settings, harness, &live_root, &mut nodes).await {
+        // Includes reserve and cache-preparation errors before a later batch.
+        for node in &mut nodes {
+            if let Err(stop) = node.stop().await {
+                tracing::warn!(peer = node.index, %stop, "worker cleanup after startup error failed");
+            }
+        }
+        return Err(error);
+    }
+    checkpoint("workers_started", 0);
+    Ok(nodes)
+}
+
+async fn start_batches(
+    settings: &Settings, harness: Harness, live_root: &std::path::Path, nodes: &mut Vec<StressNode>,
+) -> Result<()> {
     for (batch_number, batch_start) in
         (0..settings.live_nodes).step_by(LIVE_NODE_START_BATCH_SIZE).enumerate()
     {
@@ -1032,29 +1077,42 @@ async fn start_live_nodes(settings: &Settings, harness: Harness) -> Result<Vec<S
                 }
             }
         }
+        let first = nodes.len();
+        nodes.extend(batch_nodes);
         if let Some(error) = batch_error {
-            for node in batch_nodes.iter_mut().chain(nodes.iter_mut()) {
-                let _ = node.stop().await;
-            }
             return Err(error);
         }
-        if let Err(error) = wait_for_listeners(&batch_nodes).await {
-            for node in batch_nodes.iter_mut().chain(nodes.iter_mut()) {
-                let _ = node.stop().await;
-            }
-            return Err(error).with_context(|| format!(
-                "live stress-node startup batch {batch_number} did not become ready"
-            ));
-        }
-        nodes.extend(batch_nodes);
+        wait_for_listeners(&nodes[first..]).await.with_context(|| format!(
+            "live stress-node startup batch {batch_number} did not become ready"
+        ))?;
     }
     nodes.sort_by_key(|node| node.index);
+    Ok(())
+}
 
-    Ok(nodes)
+// Compare every byte independently of the manifest digest, with constant
+// scratch space even if files differ in the last chunk or have a longer tail.
+async fn verify_bytes(source: &std::path::Path, installed: &std::path::Path) -> Result<()> {
+    let mut source = tokio::fs::File::open(source).await?;
+    let mut installed = tokio::fs::File::open(installed).await?;
+    let mut left = vec![0_u8; 64 * 1024];
+    let mut right = vec![0_u8; left.len()];
+    loop {
+        let n = source.read(&mut left).await?;
+        if n == 0 {
+            if installed.read(&mut right[..1]).await? != 0 {
+                bail!("download has trailing data");
+            }
+            return Ok(());
+        }
+        installed.read_exact(&mut right[..n]).await?;
+        if left[..n] != right[..n] {
+            bail!("download differs from source");
+        }
+    }
 }
 
 struct Fixture {
-    payload: Vec<u8>,
     offer: FileOffer,
     source: PathBuf,
     snapshot: PathBuf,
@@ -1072,13 +1130,14 @@ async fn seed_fixture(nodes: &[StressNode], settings: &Settings) -> Result<Fixtu
     let offer = build_offer(transfer_id.clone(), filename.clone(), &payload)?;
     let source = nodes[0].data_dir.join(&filename);
     tokio::fs::write(&source, &payload).await.context("write live stress source file")?;
+    drop(payload);
     let snapshot = transfer::create_downloaded_provider_snapshot(&nodes[0].data_dir, &offer, &source)
         .await.context("create encrypted live stress provider snapshot")?;
     nodes[0].handle.advertise_file(offer.clone(), snapshot.clone()).await
         .context("register live stress file provider")?;
 
     Ok(Fixture {
-        payload, offer, source, snapshot, provider: nodes[0].handle.local_peer_id().to_owned(),
+        offer, source, snapshot, provider: nodes[0].handle.local_peer_id().to_owned(),
     })
 }
 
@@ -1133,7 +1192,7 @@ async fn confirm_inventory(nodes: &[StressNode], settings: &Settings, fixture: &
     Ok(())
 }
 
-async fn verify_downloads(nodes: &[StressNode], settings: &Settings, fixture: &mut Fixture) -> Result<f64> {
+async fn verify_downloads(nodes: &[StressNode], settings: &Settings, fixture: &Fixture) -> Result<f64> {
     let offer = &fixture.offer;
     let provider_id = fixture.provider.clone();
     let consumers = (1..=settings.transfer_clients).collect::<Vec<_>>();
@@ -1148,14 +1207,13 @@ async fn verify_downloads(nodes: &[StressNode], settings: &Settings, fixture: &m
 }
 
 async fn verify_queued_downloads(
-    nodes: &[StressNode], settings: &Settings, fixture: &mut Fixture, download_started: Instant,
+    nodes: &[StressNode], settings: &Settings, fixture: &Fixture, download_started: Instant,
 ) -> Result<f64> {
     let offer = &fixture.offer;
     let transfer_id = offer.transfer_id.clone();
     let filename = offer.filename.clone();
     let provider_id = fixture.provider.clone();
-    let payload = std::mem::take(&mut fixture.payload);
-    let size = payload.len();
+    let size = offer.total_bytes as usize;
     let consumers = (1..=settings.transfer_clients).collect::<Vec<_>>();
     let mut finished = HashSet::new();
     let mut failed = HashSet::new();
@@ -1193,10 +1251,8 @@ async fn verify_queued_downloads(
             &nodes[*index].downloads_dir, &filename, offer.total_bytes, &offer.sha256,
         ).await.context("verify live stress download on consumer")?
             .with_context(|| format!("live stress download missing on peer {index}"))?;
-        let bytes = tokio::fs::read(installed).await.context("read verified live stress download")?;
-        if bytes != payload {
-            bail!("live stress download on peer {index} differs from source content");
-        }
+        verify_bytes(&fixture.source, &installed).await
+            .with_context(|| format!("verify live stress bytes on peer {index}"))?;
     }
     let transfer_seconds = download_started.elapsed().as_secs_f64().max(0.001);
     let aggregate_mib = (finished.len() * size) as f64 / (1024.0 * 1024.0);
@@ -1235,9 +1291,9 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
         let actual_connections: usize = nodes.iter()
             .map(|node| node.handle.connected_peer_ids().len()).sum();
 
-        let mut fixture = seed_fixture(&nodes, settings).await?;
+        let fixture = seed_fixture(&nodes, settings).await?;
         confirm_inventory(&nodes, settings, &fixture).await?;
-        let throughput = verify_downloads(&nodes, settings, &mut fixture).await?;
+        let throughput = verify_downloads(&nodes, settings, &fixture).await?;
         let (restart_index, recovered_connections, min_degree) =
             recover_peer(&mut nodes, &graph, settings, settings.live_nodes / 2).await?;
         let control_plane_summary = run_control_plane_scenarios(&mut nodes, &graph).await
@@ -1263,10 +1319,19 @@ async fn run_live_network_test(settings: &Settings) -> Result<String> {
         ))
     }.await;
 
-    for node in &nodes {
-        if let Err(error) = node.handle.shutdown().await {
-            tracing::warn!(peer = node.index, %error, "could not gracefully stop a live stress node");
+    let mut failures = Vec::new();
+    for mut node in nodes {
+        if let Err(error) = node.stop().await {
+            failures.push(format!("peer {}: {error:#}", node.index));
         }
+    }
+    checkpoint("workers_stopped", 0);
+    if !failures.is_empty() {
+        let message = format!("worker shutdown failed: {}", failures.join(", "));
+        if let Err(error) = result {
+            return Err(error.context(message));
+        }
+        bail!("{message}");
     }
     result
 }
@@ -1365,20 +1430,22 @@ async fn run_repeated_transfer_cycle(
     source_path: &PathBuf,
     cycle: usize,
 ) -> Result<()> {
-    let mut payload = tokio::fs::read(source_path).await
-        .with_context(|| format!("read reusable stress payload for cycle {cycle}"))?;
     // Cycle 1 (action 2) intentionally reuses the original digest. Cycle 2
     // (action 3) must publish genuinely new content, not a cached provider key.
     let unique_source = if cycle == 2 {
-        payload.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
         let path = nodes[0].data_dir.join(format!("thematrix-unique-{}.bin", uuid::Uuid::new_v4()));
-        tokio::fs::write(&path, &payload).await?;
+        tokio::fs::copy(source_path, &path).await?;
+        let mut file = tokio::fs::OpenOptions::new().append(true).open(&path).await?;
+        file.write_all(uuid::Uuid::new_v4().as_bytes()).await?;
+        file.flush().await?;
         Some(path)
     } else { None };
     let cycle_source = unique_source.as_ref().unwrap_or(source_path);
     let transfer_id = format!("thematrix-soak-{cycle}-{}", uuid::Uuid::new_v4());
     let filename = format!("thematrix-soak-{cycle:04}.bin");
-    let offer = build_offer(transfer_id.clone(), filename.clone(), &payload)
+    let size = tokio::fs::metadata(cycle_source).await?.len();
+    let digest = crate::download_store::hash_file(cycle_source).await?;
+    let offer = offer_from_digest(transfer_id.clone(), filename.clone(), size, digest)
         .with_context(|| format!("build encrypted repeated-transfer offer for cycle {cycle}"))?;
     let snapshot = transfer::create_downloaded_provider_snapshot(
         &nodes[0].data_dir,
@@ -1390,6 +1457,8 @@ async fn run_repeated_transfer_cycle(
     let provider_id = nodes[0].handle.local_peer_id().to_owned();
     let consumers = (1..=settings.transfer_clients).collect::<Vec<_>>();
 
+    let action = if settings.short_check { 1 } else { cycle + 1 };
+    checkpoint("advertised", action);
     // Do not start a repeat cycle against a seed that has not reached the
     // production worker's live seed registry, or clients that have lost their
     // sparse direct source route during the idle soak interval.
@@ -1655,13 +1724,11 @@ async fn run_repeated_transfer_cycle(
             &offer.sha256,
         ).await.context("verify repeated-cycle downloaded file")?
             .with_context(|| format!("cycle {cycle}: verified download missing on peer {index}"))?;
-        let downloaded = tokio::fs::read(&installed).await
-            .context("read repeated-cycle downloaded file for byte comparison")?;
-        if downloaded != payload {
-            bail!("cycle {cycle}: peer {index} received bytes that differ from the source");
-        }
+        verify_bytes(cycle_source, &installed).await
+            .with_context(|| format!("cycle {cycle}: verify bytes on peer {index}"))?;
     }
 
+    checkpoint("verified", action);
     // Completed transfers must not leave provider-discovery UI metadata behind.
     timeout(Duration::from_secs(5), async {
         loop {
@@ -1719,7 +1786,7 @@ async fn run_repeated_transfer_cycle(
     if tokio::fs::try_exists(&snapshot).await.unwrap_or(false) {
         tokio::fs::remove_file(&snapshot).await.context("remove repeated-cycle provider snapshot")?;
     }
-    drop(payload);
+    checkpoint("unseeded", action);
     Ok(())
 }
 
@@ -1859,7 +1926,36 @@ async fn run_control_plane_scenarios(
     Ok(format!("block/unblock + signed room-member removal/restoration exercised on client node {client_index}; omitted peer {omitted_peer_id} transitioned RoomTrusted -> absent -> RoomTrusted"))
 }
 
-const SOAK_CSV_COLUMN_COUNT: usize = 48;
+fn accumulate_worker(total: &mut dht::StressWorkerStateCounts, next: dht::StressWorkerStateCounts) {
+    total.local_seed_records = total.local_seed_records.saturating_add(next.local_seed_records);
+    total.active_downloads = total.active_downloads.saturating_add(next.active_downloads);
+    total.pending_file_requests = total.pending_file_requests.saturating_add(next.pending_file_requests);
+    total.pending_offer_queries = total.pending_offer_queries.saturating_add(next.pending_offer_queries);
+    total.pending_discovery_queries = total.pending_discovery_queries.saturating_add(next.pending_discovery_queries);
+    total.queued_download_offers = total.queued_download_offers.saturating_add(next.queued_download_offers);
+    total.pending_room_offers = total.pending_room_offers.saturating_add(next.pending_room_offers);
+    total.pending_room_discoveries = total.pending_room_discoveries.saturating_add(next.pending_room_discoveries);
+    total.completed_transfer_receipts = total.completed_transfer_receipts.saturating_add(next.completed_transfer_receipts);
+    total.pending_provider_queries = total.pending_provider_queries.saturating_add(next.pending_provider_queries);
+    total.published_provider_records = total.published_provider_records.saturating_add(next.published_provider_records);
+    total.pending_relay_directory_requests = total.pending_relay_directory_requests.saturating_add(next.pending_relay_directory_requests);
+    total.directory_oldest_secs = total.directory_oldest_secs.max(next.directory_oldest_secs);
+    total.directory_overdue = total.directory_overdue.saturating_add(next.directory_overdue);
+    total.directory_overdue_untracked = total.directory_overdue_untracked.saturating_add(next.directory_overdue_untracked);
+    total.inventory_outstanding = total.inventory_outstanding.saturating_add(next.inventory_outstanding);
+    total.seed_jobs = total.seed_jobs.saturating_add(next.seed_jobs);
+    total.finalizing_downloads = total.finalizing_downloads.saturating_add(next.finalizing_downloads);
+    total.retry_entries = total.retry_entries.saturating_add(next.retry_entries);
+    total.pending_seed_inventory_requests = total.pending_seed_inventory_requests.saturating_add(next.pending_seed_inventory_requests);
+    total.fallback_sends_inflight = total.fallback_sends_inflight.saturating_add(next.fallback_sends_inflight);
+    total.fallback_sends_queued = total.fallback_sends_queued.saturating_add(next.fallback_sends_queued);
+    total.relay_reservation_listeners = total.relay_reservation_listeners.saturating_add(next.relay_reservation_listeners);
+    total.accepted_client_relay_reservations = total.accepted_client_relay_reservations.saturating_add(next.accepted_client_relay_reservations);
+    total.dialing_peers = total.dialing_peers.saturating_add(next.dialing_peers);
+    total.active_room_members = total.active_room_members.saturating_add(next.active_room_members);
+}
+
+const SOAK_CSV_COLUMN_COUNT: usize = 65;
 
 fn write_soak_event_row(
     writer: &mut BufWriter<File>,
@@ -2352,6 +2448,24 @@ async fn run_forced_relay_circuit(
     ))
 }
 
+// An 8h / 900s run needs a time-zero action to actually fit 32 cycles.
+// Keep the initial idle interval when a smaller non-SDK workload fits.
+fn activity_plan(seconds: u64, interval: u64, cap: usize, sdk: bool) -> (Option<Duration>, usize) {
+    if interval == 0 || seconds == 0 {
+        return (None, 0);
+    }
+    let slots = seconds.div_ceil(interval) as usize;
+    let first = if sdk || cap >= slots { 0 } else { interval };
+    (Some(Duration::from_secs(first)), cap.min(slots))
+}
+
+fn verify_cycles(actual: usize, expected: usize) -> Result<()> {
+    if actual != expected {
+        bail!("incomplete soak: ran {actual}/{expected} scheduled cycles");
+    }
+    Ok(())
+}
+
 async fn run_live_soak(
     nodes: &mut [StressNode],
     graph: &[HashSet<usize>],
@@ -2379,12 +2493,12 @@ async fn run_live_soak(
         .with_context(|| format!("create per-worker stress CSV {}", settings.worker_csv_output.display()))?);
     writeln!(
         worker_csv,
-        "sample,elapsed_secs,node_index,peer_id,role,connected_peers,peer_health_records,healthy_peers,seeded_files,provider_transfer_entries,room_seed_inventory_entries,relay_directory_records,transfer_status_rows,relay_client_reservation_listeners,relay_client_accepted_reservations,relay_server_reservations,relay_server_circuits,local_seed_records,active_downloads,pending_file_requests,pending_offer_queries,pending_discovery_queries,queued_download_offers,pending_room_offers,pending_room_discoveries,completed_transfer_receipts,pending_provider_queries,published_provider_records,pending_relay_directory_requests,pending_seed_inventory_requests,fallback_sends_inflight,fallback_sends_queued,relay_reservation_listeners,dialing_peers,active_room_members"
+        "sample,elapsed_secs,node_index,peer_id,role,connected_peers,peer_health_records,healthy_peers,seeded_files,provider_transfer_entries,room_seed_inventory_entries,relay_directory_records,transfer_status_rows,relay_client_reservation_listeners,relay_client_accepted_reservations,relay_server_reservations,relay_server_circuits,local_seed_records,active_downloads,pending_file_requests,pending_offer_queries,pending_discovery_queries,queued_download_offers,pending_room_offers,pending_room_discoveries,completed_transfer_receipts,pending_provider_queries,published_provider_records,pending_relay_directory_requests,pending_seed_inventory_requests,fallback_sends_inflight,fallback_sends_queued,relay_reservation_listeners,dialing_peers,active_room_members,directory_oldest_secs,directory_overdue,directory_overdue_untracked,inventory_outstanding,seed_jobs,finalizing_downloads,retry_entries"
     )?;
     worker_csv.flush()?;
     writeln!(
         csv,
-        "sample,elapsed_secs,event,node_count,relay_role_nodes,total_connections,min_degree,average_degree,max_degree,inventory_entries,seeded_files,provider_transfer_entries,relay_directory_records,healthy_peers,transfer_status_rows,local_seed_records,active_downloads,pending_file_requests,pending_offer_queries,pending_discovery_queries,queued_download_offers,pending_room_offers,pending_room_discoveries,completed_transfer_receipts,pending_provider_queries,published_provider_records,pending_relay_directory_requests,pending_seed_inventory_requests,fallback_sends_inflight,fallback_sends_queued,relay_reservation_listeners,accepted_client_relay_reservations,dialing_peers,active_room_members,relay_client_reservations,relay_server_reservations,relay_server_circuits,rss_mib,rss_growth_mib,anonymous_rss_mib,anonymous_growth_mib,file_rss_mib,virtual_size_mib,cgroup_memory_mib,rss_high_water_mib,open_fds,threads,cpu_ticks"
+        "sample,elapsed_secs,event,node_count,relay_role_nodes,total_connections,min_degree,average_degree,max_degree,inventory_entries,seeded_files,provider_transfer_entries,relay_directory_records,healthy_peers,transfer_status_rows,local_seed_records,active_downloads,pending_file_requests,pending_offer_queries,pending_discovery_queries,queued_download_offers,pending_room_offers,pending_room_discoveries,completed_transfer_receipts,pending_provider_queries,published_provider_records,pending_relay_directory_requests,pending_seed_inventory_requests,fallback_sends_inflight,fallback_sends_queued,relay_reservation_listeners,accepted_client_relay_reservations,dialing_peers,active_room_members,relay_client_reservations,relay_server_reservations,relay_server_circuits,rss_mib,rss_growth_mib,anonymous_rss_mib,anonymous_growth_mib,file_rss_mib,virtual_size_mib,cgroup_memory_mib,rss_high_water_mib,open_fds,threads,cpu_ticks,directory_oldest_secs,directory_overdue,directory_overdue_untracked,inventory_outstanding,seed_jobs,finalizing_downloads,retry_entries,runner,transport,file_mib,transfer_clients,cycle_cap,activity_interval_secs,cycles_scheduled,cycles_completed,rust_live_bytes,rust_peak_bytes"
     )?;
     csv.flush()?;
 
@@ -2396,17 +2510,16 @@ async fn run_live_soak(
     } else {
         Some(Duration::from_secs(settings.restart_every_secs))
     };
-    let mut next_activity = (settings.activity_interval_secs > 0)
-        .then_some(Duration::from_secs(settings.activity_interval_secs));
-    // Start the first SDK cycle immediately. With the 8h/900s profile
-    // this leaves room for action 32 before the end of the soak.
     #[cfg(feature = "stress-core")]
     let sdk_soak = nodes[0].owner.is_some();
     #[cfg(not(feature = "stress-core"))]
     let sdk_soak = false;
-    if sdk_soak && next_activity.is_some() {
-        next_activity = Some(Duration::ZERO);
-    }
+    let (mut next_activity, expected_cycles) = activity_plan(
+        duration.as_secs(), settings.activity_interval_secs, settings.transfer_cycles, sdk_soak,
+    );
+    let runner = if sdk_soak { "stress-core" } else { "swarm-stress" };
+    println!("[OVERNIGHT SOAK] runner={runner} transport={} cycles_scheduled={expected_cycles} cycle_cap={} heap_tracking={}",
+        settings.transport, settings.transfer_cycles, cfg!(feature = "stress-heap"));
     let mut activity_cycles = 0usize;
     let mut sample = 0_u64;
     let mut restarts = 0_u64;
@@ -2429,6 +2542,8 @@ async fn run_live_soak(
         settings.activity_interval_secs,
     );
 
+    checkpoint("soak_start", 0);
+    let mut snapshots = Vec::with_capacity(nodes.len());
     while started.elapsed() < duration {
         if let Some(restart_at) = next_restart
             && started.elapsed() >= restart_at
@@ -2438,6 +2553,7 @@ async fn run_live_soak(
                 "[OVERNIGHT SOAK] restarting node {} after {} seconds",
                 index, started.elapsed().as_secs(),
             );
+            checkpoint("before_restart", activity_cycles);
             restart_node(&mut nodes[index], &settings.transport).await
                 .with_context(|| format!("restart soak peer {index}"))?;
             apply_signed_room_views(nodes, graph).await
@@ -2472,6 +2588,7 @@ async fn run_live_soak(
                     )
                 })?;
             }
+            checkpoint("recovered", activity_cycles);
             restarts = restarts.saturating_add(1);
             next_restart_index = next_restart_index.saturating_add(1);
             next_restart = Some(restart_at + Duration::from_secs(settings.restart_every_secs));
@@ -2488,22 +2605,26 @@ async fn run_live_soak(
 
         if let Some(activity_at) = next_activity
             && started.elapsed() >= activity_at
-            && activity_cycles < settings.transfer_cycles
+            && activity_cycles < expected_cycles
         {
             // Short host checks exercise the repeat path without requiring
             // an in-flight cancellation window on a tiny loopback fixture.
             let cycle = if settings.short_check { 3 } else { activity_cycles };
+            checkpoint("before_transfer", activity_cycles + 1);
             run_repeated_transfer_cycle(nodes, settings, reusable_source_path, cycle)
                 .await.with_context(|| format!("periodic transfer/seed lifecycle action {}", activity_cycles + 1))?;
             activity_cycles += 1;
-            next_activity = Some(activity_at + Duration::from_secs(settings.activity_interval_secs));
+            checkpoint("cycle_released", activity_cycles);
+            next_activity = activity_at.checked_add(Duration::from_secs(settings.activity_interval_secs));
         }
 
         #[cfg(feature = "stress-core")]
         if sdk_soak {
+            checkpoint("before_sdk_sample", activity_cycles);
             for node in nodes.iter() {
                 node.sdk("sample", node.handle.local_peer_id(), None, sample + 1).await?;
             }
+            checkpoint("after_sdk_sample", activity_cycles);
             println!("[stress-core] SDK sample={} checked={} restarts={} cycles={}",
                 sample + 1, nodes.len(), restarts, activity_cycles);
         }
@@ -2523,8 +2644,10 @@ async fn run_live_soak(
         client_reservations = 0;
         server_reservations = 0;
         server_circuits = 0;
+        snapshots.clear();
         for (index, node) in nodes.iter().enumerate() {
             let counts = node.handle.stress_resource_counts();
+            snapshots.push(counts);
             total_connections = total_connections.saturating_add(counts.connected_peers);
             min_degree = min_degree.min(counts.connected_peers);
             max_degree = max_degree.max(counts.connected_peers);
@@ -2534,25 +2657,7 @@ async fn run_live_soak(
             relay_records = relay_records.saturating_add(counts.relay_directory_records);
             healthy_peers = healthy_peers.saturating_add(counts.healthy_peers);
             transfer_rows = transfer_rows.saturating_add(counts.transfer_status_rows);
-            let state = counts.private_worker_state;
-            private_state.local_seed_records = private_state.local_seed_records.saturating_add(state.local_seed_records);
-            private_state.active_downloads = private_state.active_downloads.saturating_add(state.active_downloads);
-            private_state.pending_file_requests = private_state.pending_file_requests.saturating_add(state.pending_file_requests);
-            private_state.pending_offer_queries = private_state.pending_offer_queries.saturating_add(state.pending_offer_queries);
-            private_state.pending_discovery_queries = private_state.pending_discovery_queries.saturating_add(state.pending_discovery_queries);
-            private_state.queued_download_offers = private_state.queued_download_offers.saturating_add(state.queued_download_offers);
-            private_state.pending_room_offers = private_state.pending_room_offers.saturating_add(state.pending_room_offers);
-            private_state.pending_room_discoveries = private_state.pending_room_discoveries.saturating_add(state.pending_room_discoveries);
-            private_state.completed_transfer_receipts = private_state.completed_transfer_receipts.saturating_add(state.completed_transfer_receipts);
-            private_state.pending_provider_queries = private_state.pending_provider_queries.saturating_add(state.pending_provider_queries);
-            private_state.published_provider_records = private_state.published_provider_records.saturating_add(state.published_provider_records);
-            private_state.pending_relay_directory_requests = private_state.pending_relay_directory_requests.saturating_add(state.pending_relay_directory_requests);
-            private_state.pending_seed_inventory_requests = private_state.pending_seed_inventory_requests.saturating_add(state.pending_seed_inventory_requests);
-            private_state.fallback_sends_inflight = private_state.fallback_sends_inflight.saturating_add(state.fallback_sends_inflight);
-            private_state.fallback_sends_queued = private_state.fallback_sends_queued.saturating_add(state.fallback_sends_queued);
-            private_state.relay_reservation_listeners = private_state.relay_reservation_listeners.saturating_add(state.relay_reservation_listeners);
-            private_state.dialing_peers = private_state.dialing_peers.saturating_add(state.dialing_peers);
-            private_state.active_room_members = private_state.active_room_members.saturating_add(state.active_room_members);
+            accumulate_worker(&mut private_state, counts.private_worker_state);
             client_reservations = client_reservations.saturating_add(counts.relay_client_reservations);
             server_reservations = server_reservations.saturating_add(counts.relay_server_reservations);
             server_circuits = server_circuits.saturating_add(counts.relay_server_circuits);
@@ -2581,12 +2686,11 @@ async fn run_live_soak(
         sample = sample.saturating_add(1);
 
         let worker_elapsed = started.elapsed().as_secs();
-        for node in nodes.iter() {
-            let counts = node.handle.stress_resource_counts();
+        for (node, counts) in nodes.iter().zip(&snapshots) {
             let state = counts.private_worker_state;
             writeln!(
                 worker_csv,
-                "{sample},{worker_elapsed},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                "{sample},{worker_elapsed},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 node.index,
                 node.handle.local_peer_id(),
                 if node.relay_server { "relay-server" } else { "client" },
@@ -2620,10 +2724,18 @@ async fn run_live_soak(
                 state.relay_reservation_listeners,
                 state.dialing_peers,
                 state.active_room_members,
+                state.directory_oldest_secs,
+                state.directory_overdue,
+                state.directory_overdue_untracked,
+                state.inventory_outstanding,
+                state.seed_jobs,
+                state.finalizing_downloads,
+                state.retry_entries,
             )?;
         }
         worker_csv.flush()?;
 
+        let (live_bytes, peak_bytes) = heap_bytes();
         let resources = ResourceSnapshot::capture();
         if sample == 5 {
             // Ignore initial startup and cache warm-up; growth is compared against
@@ -2665,7 +2777,7 @@ async fn run_live_soak(
         let elapsed = started.elapsed().as_secs();
         writeln!(
             csv,
-            "{sample},{elapsed},sample,{},{},{total_connections},{min_degree},{:.3},{max_degree},{inventory_entries},{seeded_files},{provider_entries},{relay_records},{healthy_peers},{transfer_rows},{local_seed_records},{active_downloads},{pending_file_requests},{pending_offer_queries},{pending_discovery_queries},{queued_download_offers},{pending_room_offers},{pending_room_discoveries},{completed_transfer_receipts},{pending_provider_queries},{published_provider_records},{pending_relay_directory_requests},{pending_seed_inventory_requests},{fallback_sends_inflight},{fallback_sends_queued},{relay_reservation_listeners},{accepted_client_relay_reservations},{dialing_peers},{active_room_members},{client_reservations},{server_reservations},{server_circuits},{},{},{},{},{},{},{},{},{},{},{:?}",
+            "{sample},{elapsed},sample,{},{},{total_connections},{min_degree},{:.3},{max_degree},{inventory_entries},{seeded_files},{provider_entries},{relay_records},{healthy_peers},{transfer_rows},{local_seed_records},{active_downloads},{pending_file_requests},{pending_offer_queries},{pending_discovery_queries},{queued_download_offers},{pending_room_offers},{pending_room_discoveries},{completed_transfer_receipts},{pending_provider_queries},{published_provider_records},{pending_relay_directory_requests},{pending_seed_inventory_requests},{fallback_sends_inflight},{fallback_sends_queued},{relay_reservation_listeners},{accepted_client_relay_reservations},{dialing_peers},{active_room_members},{client_reservations},{server_reservations},{server_circuits},{},{},{},{},{},{},{},{},{},{},{:?},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             nodes.len(),
             settings.relay_nodes,
             total_connections as f64 / nodes.len() as f64,
@@ -2680,6 +2792,23 @@ async fn run_live_soak(
             resources.open_fds.map(|v| v.to_string()).unwrap_or_default(),
             resources.threads.map(|v| v.to_string()).unwrap_or_default(),
             resources.cpu_ticks,
+            private_state.directory_oldest_secs,
+            private_state.directory_overdue,
+            private_state.directory_overdue_untracked,
+            private_state.inventory_outstanding,
+            private_state.seed_jobs,
+            private_state.finalizing_downloads,
+            private_state.retry_entries,
+            runner,
+            settings.transport,
+            settings.file_mib,
+            settings.transfer_clients,
+            settings.transfer_cycles,
+            settings.activity_interval_secs,
+            expected_cycles,
+            activity_cycles,
+            live_bytes,
+            peak_bytes,
         )?;
         csv.flush()?;
 
@@ -2721,14 +2850,7 @@ async fn run_live_soak(
         sleep(sample_interval.min(remaining)).await;
     }
 
-    if sdk_soak && settings.activity_interval_secs > 0 {
-        let expected = settings.transfer_cycles.min(
-            duration.as_secs().div_ceil(settings.activity_interval_secs) as usize
-        );
-        if activity_cycles != expected {
-            bail!("incomplete SDK soak: ran {activity_cycles}/{expected} scheduled cycles");
-        }
-    }
+    verify_cycles(activity_cycles, expected_cycles)?;
     let average_degree = if degree_samples == 0 {
         0.0
     } else {
@@ -2844,7 +2966,7 @@ fn run_directory(settings: &Settings) -> Result<Vec<MilestoneMetrics>> {
         print_milestone(&metrics);
         csv_milestone(&mut csv, &metrics)?;
         milestones.push(metrics);
-
+        checkpoint("directory_released", 0);
     }
 
     println!("\n[STRESS MILESTONE: PASS] all configured virtual populations paginated and reconciled successfully.");
@@ -3070,13 +3192,13 @@ mod focused {
                 // Mirror the overnight precondition: all consumers still seed
                 // the initial content when a fresh transfer reuses its digest.
                 settings.file_mib = 1;
-                let mut initial = seed_fixture(&nodes, &settings).await?;
+                let initial = seed_fixture(&nodes, &settings).await?;
                 confirm_inventory(&nodes, &settings, &initial).await?;
                 let started = Instant::now();
                 for node in &nodes[1..] {
                     node.request_file(&initial.offer, &initial.provider, false).await?;
                 }
-                verify_queued_downloads(&nodes, &settings, &mut initial, started).await?;
+                verify_queued_downloads(&nodes, &settings, &initial, started).await?;
                 timeout(Duration::from_secs(45), async {
                     while !nodes.iter().all(|node| node.handle.seeded_files().iter()
                         .any(|seed| seed.transfer_id == initial.offer.transfer_id)) {
@@ -3186,6 +3308,53 @@ mod focused {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn streaming_comparison_checks_boundaries_and_both_lengths() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        let target = dir.path().join("target");
+        let mut bytes = vec![7u8; 65537];
+        tokio::fs::write(&source, &bytes).await?;
+        tokio::fs::write(&target, &bytes).await?;
+        verify_bytes(&source, &target).await?;
+        bytes[65536] = 8;
+        tokio::fs::write(&target, &bytes).await?;
+        assert!(verify_bytes(&source, &target).await.is_err());
+        tokio::fs::write(&target, &bytes[..65536]).await?;
+        assert!(verify_bytes(&source, &target).await.is_err());
+        assert!(verify_bytes(&target, &source).await.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cycles_fit_the_window_and_missing_work_fails_both_runners() {
+        for sdk in [false, true] {
+            assert_eq!(activity_plan(28800, 900, 32, sdk), (Some(Duration::ZERO), 32));
+            assert_eq!(activity_plan(28800, 0, 32, sdk), (None, 0));
+            assert_eq!(activity_plan(3600, 900, 32, sdk).1, 4);
+        }
+        assert_eq!(activity_plan(28800, 900, 8, false), (Some(Duration::from_secs(900)), 8));
+        assert_eq!(activity_plan(3600, 1, 1, true), (Some(Duration::ZERO), 1));
+        assert!(verify_cycles(31, 32).is_err());
+        assert!(verify_cycles(32, 32).is_ok());
+    }
+
+    #[test]
+    fn rollup_counts_acceptances_and_preserves_oldest_pending_request() {
+        let mut total = dht::StressWorkerStateCounts::default();
+        for age in [91, 21] {
+            accumulate_worker(&mut total, dht::StressWorkerStateCounts {
+                accepted_client_relay_reservations: 3, relay_reservation_listeners: 4,
+                directory_oldest_secs: age, directory_overdue: usize::from(age >= 60),
+                ..Default::default()
+            });
+        }
+        assert_eq!(total.accepted_client_relay_reservations, 6);
+        assert_eq!(total.relay_reservation_listeners, 8);
+        assert_eq!(total.directory_oldest_secs, 91);
+        assert_eq!(total.directory_overdue, 1);
+    }
 
     #[tokio::test]
     #[ignore = "uses an occupied local listener port; run explicitly with swarm-stress"]

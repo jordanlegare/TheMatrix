@@ -244,7 +244,7 @@ impl CoreStress {
             }
             Step::Download => {
                 let rate = verify_queued_downloads(
-                    nodes, settings, self.fixture.as_mut().context("missing seed")?,
+                    nodes, settings, self.fixture.as_ref().context("missing seed")?,
                     self.download_started.take().context("missing download timer")?,
                 ).await?;
                 self.summary.push(format!("{} verified transfers at {rate:.2} MiB/s", settings.transfer_clients));
@@ -300,6 +300,9 @@ impl CoreStress {
                 failure.get_or_insert(error);
             }
         }
+        self.graph.clear();
+        self.probe = None;
+        checkpoint("workers_stopped", 0);
         match failure {
             Some(error) => Err(error.context("core shutdown failed")),
             None => Ok(()),

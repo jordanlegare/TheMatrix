@@ -42,6 +42,11 @@ stop_on_failure() {
 }
 
 flags=(--locked --release --no-default-features -p thematrix-ffi --features stress-core --bin stress-core)
+case "${THEMATRIX_STRESS_HEAP:-0}" in
+    0) ;;
+    1) flags+=(--features stress-heap) ;;
+    *) echo "THEMATRIX_STRESS_HEAP must be 0 or 1" >&2; exit 2 ;;
+esac
 if cargo build "${flags[@]}" 2>&1 | tee "$out/build.log"; then
     record_result PASS build
 else

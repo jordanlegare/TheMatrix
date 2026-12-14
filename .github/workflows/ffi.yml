@@ -33,12 +33,33 @@ jobs:
         run: |
           bash -n scripts/stress-core.sh
           bash scripts/test-stress-core-launcher.sh
-          flags=(--locked --no-default-features -p thematrix-ffi --features stress-core --bin stress-core)
+          flags=(--locked --no-default-features -p thematrix-ffi --features stress-core,stress-heap --bin stress-core)
           cargo test "${flags[@]}" -- --include-ignored --test-threads=1 --nocapture
           for transport in tcp quic; do
             THEMATRIX_STRESS_DIR="$RUNNER_TEMP/core-$transport" THEMATRIX_STRESS_TRANSPORT="$transport" \
               cargo run "${flags[@]}" -- --check
           done
+      - name: Check heap samples from both short SDK runs
+        run: |
+          node --test tools/swarm-simulator/simulator.test.mjs
+          node --input-type=module - "$RUNNER_TEMP"/core-{tcp,quic}/check-*/live-soak.csv <<'JS'
+          import assert from 'node:assert/strict';
+          import {readFileSync} from 'node:fs';
+          import {analyzeSoak} from './tools/swarm-simulator/public/soak.mjs';
+          const paths = process.argv.slice(2);
+          assert.equal(paths.length, 2);
+          for (const [i, path] of paths.entries()) {
+            const s = analyzeSoak(readFileSync(path, 'utf8'));
+            assert.ok(s.complete);
+            assert.equal(s.profile.transport, ['tcp', 'quic'][i]);
+            assert.equal(s.profile.runner, 'stress-core');
+            assert.equal(s.metrics.cycles_completed.last, 1);
+            assert.equal(s.profile.scheduled, 1);
+            assert.ok(s.metrics.rust_live_bytes.last > 0);
+            assert.ok(s.metrics.rust_peak_bytes.last >= s.metrics.rust_live_bytes.last);
+            console.log(s.profile.transport, 'short check live Rust heap MiB', s.metrics.rust_live_bytes.last);
+          }
+          JS
 
   # Android/iOS target builds, SDK packaging and native smoke tests run locally.
   # See docs/mobile-sdk-local.md; host verification remains a CI gate.

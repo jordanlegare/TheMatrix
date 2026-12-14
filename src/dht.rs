@@ -1298,6 +1298,13 @@ pub struct StressWorkerStateCounts {
     pub pending_provider_queries: usize,
     pub published_provider_records: usize,
     pub pending_relay_directory_requests: usize,
+    pub directory_oldest_secs: u64,
+    pub directory_overdue: usize,
+    pub directory_overdue_untracked: usize,
+    pub inventory_outstanding: usize,
+    pub seed_jobs: usize,
+    pub finalizing_downloads: usize,
+    pub retry_entries: usize,
     pub pending_seed_inventory_requests: usize,
     pub fallback_sends_inflight: usize,
     pub fallback_sends_queued: usize,
@@ -1879,14 +1886,30 @@ fn order_peers_by_oldest_activity(
     ordered
 }
 
+struct PendingDirectoryPage {
+    peer: libp2p::PeerId,
+    #[cfg(feature = "swarm-stress")]
+    started: Instant,
+}
+
+impl PendingDirectoryPage {
+    fn new(peer: libp2p::PeerId) -> Self {
+        Self {
+            peer,
+            #[cfg(feature = "swarm-stress")]
+            started: Instant::now(),
+        }
+    }
+}
+
 fn request_relay_directory_sync(
     swarm: &mut libp2p::Swarm<Behaviour>,
     peer: libp2p::PeerId,
-    pending: &mut HashMap<request_response::OutboundRequestId, libp2p::PeerId>,
+    pending: &mut HashMap<request_response::OutboundRequestId, PendingDirectoryPage>,
     last_sync: &mut HashMap<libp2p::PeerId, Instant>,
 ) {
     if pending.len() >= crate::config::current().network.max_pending_relay_directory_requests
-        || pending.values().any(|candidate| *candidate == peer)
+        || pending.values().any(|candidate| candidate.peer == peer)
         || last_sync.get(&peer).is_some_and(|last| last.elapsed()
             < Duration::from_secs(crate::config::current().network.relay_directory_sync_interval_secs))
     {
@@ -1898,7 +1921,7 @@ fn request_relay_directory_sync(
         "",
     );
     let request_id = swarm.behaviour_mut().relay_directory.send_request(&peer, request);
-    pending.insert(request_id, peer);
+    pending.insert(request_id, PendingDirectoryPage::new(peer));
     last_sync.insert(peer, Instant::now());
 }
 
@@ -1993,7 +2016,7 @@ enum Command {
         completed: oneshot::Sender<StressRelayCircuitState>,
     },
     RoomOffer(crate::matrix::RoomFileOffer),
-    DownloadOffer { offer: FileOffer, attempt: u8, manual: bool },
+    DownloadOffer { offer: FileOffer, attempt: u8, manual: bool, room_hint: Option<RoomSeedHint> },
     DispatchDownloadRetry { transfer_id: String, due: Instant },
     DownloadOfferFromRoomPeers {
         offer: FileOffer,
@@ -2484,6 +2507,7 @@ impl DhtHandle {
             offer,
             attempt: 0,
             manual: true,
+            room_hint: None,
         }).await.context("DHT worker is not running while starting a download")
     }
 
@@ -3395,8 +3419,21 @@ struct SharedFile {
 #[derive(Debug, Clone, Copy, Default)]
 struct ProviderThroughput {
     last_verified_connection: Option<ConnectionId>,
+    // Lives exactly as long as this provider on this download, even on
+    // cancellation, failed retries, or a transfer that never becomes a seed.
+    last_progress_sent: Option<Instant>,
     ewma_bytes_per_second: f64,
     samples: u32,
+}
+
+impl ProviderThroughput {
+    fn progress_due(&mut self, now: Instant) -> bool {
+        if self.last_progress_sent.is_some_and(|last| now.saturating_duration_since(last) < RECIPIENT_PROGRESS_INTERVAL) {
+            return false;
+        }
+        self.last_progress_sent = Some(now);
+        true
+    }
 }
 
 struct DownloadState {
@@ -3435,16 +3472,23 @@ fn pending_provider_queue_is_deduplicated_and_bounded() {
     assert_eq!(pending.len(), MAX_PENDING_PROVIDER_PUBLICATIONS);
 }
 
+// Provider hints belong to a particular admission attempt. Keeping them in a
+// worker-wide map used to pin IDs and provider sets on every early return.
+type RoomSeedHint = (String, HashSet<libp2p::PeerId>);
+type QueuedDownload = (FileOffer, u8, bool, Option<RoomSeedHint>);
+
 fn queue_download_offer(
-    queue: &mut VecDeque<(FileOffer, u8, bool)>,
+    queue: &mut VecDeque<QueuedDownload>,
     offer: FileOffer,
     attempt: u8,
     manual: bool,
+    room_hint: Option<RoomSeedHint>,
 ) -> bool {
-    if let Some((_, queued_attempt, queued_manual)) = queue
+    if let Some((_, queued_attempt, queued_manual, queued_hint)) = queue
         .iter_mut()
-        .find(|(queued, _, _)| queued.transfer_id == offer.transfer_id)
+        .find(|(queued, _, _, _)| queued.transfer_id == offer.transfer_id)
     {
+        if room_hint.is_some() { *queued_hint = room_hint; }
         *queued_attempt = (*queued_attempt).min(attempt);
         *queued_manual |= manual;
         return true;
@@ -3452,7 +3496,7 @@ fn queue_download_offer(
     if queue.len() >= queued_p2p_download_limit() {
         return false;
     }
-    queue.push_back((offer, attempt, manual));
+    queue.push_back((offer, attempt, manual, room_hint));
     true
 }
 
@@ -5329,7 +5373,6 @@ async fn run_node(
     let mut standalone_discoveries = HashMap::<String, ProviderDiscoveryState>::new();
     let mut discovery_outcomes = VecDeque::<(String, String)>::new();
     // Live room seed providers are kept only for the active-room download attempt.
-    let mut room_seed_providers_by_transfer = HashMap::<String, (String, HashSet<libp2p::PeerId>)>::new();
     let mut downloads: HashMap<String, DownloadState> = HashMap::new();
     // Explicit cancellation suppresses automatic replay/retry of the same offer;
     // a user-initiated retry clears this marker.
@@ -5338,7 +5381,7 @@ async fn run_node(
     let mut cancelled_download_ids = VecDeque::<String>::new();
     // Keep excess room offers in a bounded FIFO instead of failing them merely
     // because all active download/discovery slots are occupied.
-    let mut queued_download_offers = VecDeque::<(FileOffer, u8, bool)>::new();
+    let mut queued_download_offers = VecDeque::<QueuedDownload>::new();
     let pending_download_seeds_path = data_dir.join("pending-download-seeds.json");
     let mut pending_download_seeds = match PendingDownloadSeeds::load(pending_download_seeds_path.clone()).await {
         Ok(journal) => journal,
@@ -5357,7 +5400,6 @@ async fn run_node(
     // an authenticated chunk request for the corresponding transfer.
     let mut authorized_recipients = HashMap::<String, HashSet<libp2p::PeerId>>::new();
     let mut latest_remote_progress = HashMap::<(String, libp2p::PeerId), (u64, bool)>::new();
-    let mut last_progress_sent = HashMap::<(String, libp2p::PeerId), Instant>::new();
     let completed_transfer_ids_path = data_dir.join("completed-p2p-transfers.json");
     let mut completed_transfer_ids = match load_completed_transfer_ids(&completed_transfer_ids_path).await {
         Ok(ids) => ids,
@@ -5519,7 +5561,7 @@ async fn run_node(
     let mut kademlia_refresh_timer = tokio::time::interval(KADEMLIA_REFRESH_INTERVAL);
     kademlia_refresh_timer.tick().await;
     let mut pending_relay_directory_requests =
-        HashMap::<request_response::OutboundRequestId, libp2p::PeerId>::new();
+        HashMap::<request_response::OutboundRequestId, PendingDirectoryPage>::new();
     let mut last_relay_directory_sync = HashMap::<libp2p::PeerId, Instant>::new();
     let mut last_seed_inventory_refresh = HashMap::<libp2p::PeerId, Instant>::new();
     let mut peer_directory_dirty = false;
@@ -5575,7 +5617,7 @@ async fn run_node(
                     let inventory_request_pending = pending_seed_inventory_requests.current.values()
                         .any(|(pending_peer, _)| *pending_peer == peer_id);
                     let relay_directory_request_pending =
-                        pending_relay_directory_requests.values().any(|pending_peer| *pending_peer == peer_id);
+                        pending_relay_directory_requests.values().any(|page| page.peer == peer_id);
                     if inventory_request_pending || relay_directory_request_pending
                         || inventory_recent_serving.contains_key(&peer_id)
                         || inventory_uploads.values().any(|owner| *owner == peer_id) {
@@ -5646,17 +5688,11 @@ async fn run_node(
                 );
                 let available = active_p2p_download_limit().saturating_sub(active + finalizing.len());
                 for _ in 0..available {
-                    let Some((offer, attempt, manual)) = queued_download_offers.pop_front() else {
+                    let Ok(permit) = command_sender.try_reserve() else { break; };
+                    let Some((offer, attempt, manual, room_hint)) = queued_download_offers.pop_front() else {
                         break;
                     };
-                    if command_sender.try_send(Command::DownloadOffer {
-                        offer: offer.clone(),
-                        attempt,
-                        manual,
-                    }).is_err() {
-                        queued_download_offers.push_front((offer, attempt, manual));
-                        break;
-                    }
+                    permit.send(Command::DownloadOffer { offer, attempt, manual, room_hint });
                 }
             }
             _ = download_dispatch_timer.tick(), if !downloads.is_empty() => {
@@ -5897,7 +5933,30 @@ async fn run_node(
             _ = peer_cache_timer.tick() => {
                 #[cfg(feature = "swarm-stress")]
                 {
+                    // A flat pending count cannot distinguish turnover from stuck
+                    // page IDs. Observe request age without cancelling live streams.
+                    let now = Instant::now();
+                    let mut directory_oldest_secs = 0;
+                    let mut directory_overdue = 0;
+                    let mut directory_overdue_untracked = 0;
+                    for (id, page) in &pending_relay_directory_requests {
+                        let age = now.saturating_duration_since(page.started).as_secs();
+                        directory_oldest_secs = directory_oldest_secs.max(age);
+                        if age >= 60 {
+                            directory_overdue += 1;
+                            if !swarm.behaviour().relay_directory.is_pending_outbound(&page.peer, id) {
+                                directory_overdue_untracked += 1;
+                            }
+                        }
+                    }
                     let _ = worker_state_counts_tx.send(StressWorkerStateCounts {
+                        directory_oldest_secs,
+                        directory_overdue,
+                        directory_overdue_untracked,
+                        inventory_outstanding: pending_seed_inventory_requests.outstanding.len(),
+                        seed_jobs: pending_download_seeds.active.len(),
+                        finalizing_downloads: finalizing.len(),
+                        retry_entries: retry_context.scheduled.lock().expect("download retry queue lock").len(),
                         local_seed_records: provided_files.len(),
                         active_downloads: downloads.len(),
                         pending_file_requests: pending_requests.len(),
@@ -6736,20 +6795,36 @@ async fn run_node(
                 let Some(command) = command? else { break; };
                 let mut room_sender = None;
                 let command = match command {
+                    Command::DownloadOfferFromRoomPeers { mut offer, room_id, provider_peer_ids, completed } => {
+                        let providers = match authorize_room_seed_providers(
+                            &room_id, active_room_id.as_deref(), &provider_peer_ids,
+                            &active_room_peer_ids, &peer_directory, matrix.is_none(),
+                        ) {
+                            Ok(providers) => providers,
+                            Err(error) => { let _ = completed.send(Err(error)); continue; }
+                        };
+                        offer.origin_room_id = Some(room_id.clone());
+                        // Handle this command inline. Sending to our own full queue
+                        // while waiting for space would stall the worker indefinitely.
+                        let _ = completed.send(Ok(()));
+                        Command::DownloadOffer {
+                            offer, attempt: 0, manual: true, room_hint: Some((room_id, providers)),
+                        }
+                    }
                     Command::RoomOffer(item) => {
                         room_sender = Some(item.sender);
-                        Command::DownloadOffer { offer: item.offer, attempt: 0, manual: false }
+                        Command::DownloadOffer { offer: item.offer, attempt: 0, manual: false, room_hint: None }
                     }
                     Command::DispatchDownloadRetry { transfer_id, due } => {
                         let Some(retry) = retry_context.take_dispatched_retry(&transfer_id, due) else {
                             continue;
                         };
-                        Command::DownloadOffer { offer: retry.offer, attempt: retry.attempt, manual: retry.manual }
+                        Command::DownloadOffer { offer: retry.offer, attempt: retry.attempt, manual: retry.manual, room_hint: None }
                     }
                     other => other,
                 };
                 match command {
-                    Command::RoomOffer(_) | Command::DispatchDownloadRetry { .. } => unreachable!("normalized above"),
+                    Command::RoomOffer(_) | Command::DownloadOfferFromRoomPeers { .. } | Command::DispatchDownloadRetry { .. } => unreachable!("normalized above"),
                     Command::ProvideFile { offer, path, download_path, ciphertext_sha256, completed } => {
                         let mut catalog = idle_catalog.take().context("missing idle provider catalog")?;
                         catalog_write = Some(tokio::spawn(async move {
@@ -6833,7 +6908,6 @@ async fn run_node(
                             inventory_push_revision = inventory_push_revision.saturating_add(1);
                             authorized_recipients.remove(&transfer_id);
                             latest_remote_progress.retain(|(id, _), _| id != &transfer_id);
-                            last_progress_sent.retain(|(id, _), _| id != &transfer_id);
                             let provider = (offer.sha256.clone(), offer.protocol_version);
                             let another_seed_uses_same_content = provider_key_has_local_seed(&provided_files, &provider);
                             if !another_seed_uses_same_content {
@@ -7335,10 +7409,9 @@ async fn run_node(
                         }
                         if cancelled_offer.is_none() {
                             cancelled_offer = queued_download_offers.iter()
-                                .find(|(offer, _, _)| offer.transfer_id == transfer_id)
-                                .map(|(offer, _, _)| offer.clone());
+                                .find(|(offer, _, _, _)| offer.transfer_id == transfer_id)
+                                .map(|(offer, _, _, _)| offer.clone());
                         }
-                        room_seed_providers_by_transfer.remove(&transfer_id);
                         let cancelled_queries: Vec<_> = pending_offer_queries.iter()
                             .filter(|(_, (offer, _, _))| offer.transfer_id == transfer_id)
                             .map(|(id, _)| *id).collect();
@@ -7350,7 +7423,7 @@ async fn run_node(
                         retire_standalone_discovery(&mut swarm, &transfer_id, &mut standalone_discoveries, &mut pending_discovery_queries);
                         pending_room_offers.retain(|(offer, _, _)| offer.transfer_id != transfer_id);
                         pending_room_discoveries.retain(|offer| offer.transfer_id != transfer_id);
-                        queued_download_offers.retain(|(offer, _, _)| offer.transfer_id != transfer_id);
+                        queued_download_offers.retain(|(offer, _, _, _)| offer.transfer_id != transfer_id);
                         // Late request-response completions no longer have a pending
                         // request entry and are ignored by the normal response path.
                         pending_requests.retain(|_, request| {
@@ -7877,37 +7950,7 @@ async fn run_node(
                         tracing::debug!(?query, transfer_id = %offer.transfer_id, digest = %offer.sha256, "started Kademlia availability lookup");
                         pending_discovery_queries.insert(query, (offer, HashSet::new()));
                     }
-                    Command::DownloadOfferFromRoomPeers {
-                        mut offer,
-                        room_id,
-                        provider_peer_ids,
-                        completed,
-                    } => {
-                        let result = authorize_room_seed_providers(
-                            &room_id,
-                            active_room_id.as_deref(),
-                            &provider_peer_ids,
-                            &active_room_peer_ids,
-                            &peer_directory,
-                            matrix.is_none(),
-                        ).map(|authorized_providers| {
-                            offer.origin_room_id = Some(room_id.clone());
-                            room_seed_providers_by_transfer.insert(
-                                offer.transfer_id.clone(),
-                                (room_id, authorized_providers),
-                            );
-                        });
-                        let result = match result {
-                            Ok(()) => command_sender.send(Command::DownloadOffer {
-                                offer,
-                                attempt: 0,
-                                manual: true,
-                            }).await.context("could not enqueue room-seed download"),
-                            Err(error) => Err(error),
-                        };
-                        let _ = completed.send(result);
-                    }
-                    Command::DownloadOffer { mut offer, attempt, manual } => {
+                    Command::DownloadOffer { mut offer, attempt, manual, room_hint: mut room_seed_hint } => {
                         if finalizing.contains(&offer.transfer_id) { continue; }
                         // A delayed rediscovery from a manual download is still an
                         // internal retry, not a fresh user action. A competing
@@ -8099,10 +8142,11 @@ async fn run_node(
                         {
                             warn!(%error, transfer_id = %offer.transfer_id, "could not persist manual P2P override");
                         }
-                        if let Some((_, queued_attempt, queued_manual)) = queued_download_offers
+                        if let Some((_, queued_attempt, queued_manual, hint)) = queued_download_offers
                             .iter_mut()
-                            .find(|(existing, _, _)| existing.transfer_id == offer.transfer_id)
+                            .find(|(existing, _, _, _)| existing.transfer_id == offer.transfer_id)
                         {
+                            if room_seed_hint.is_some() { *hint = room_seed_hint; }
                             *queued_attempt = (*queued_attempt).min(attempt);
                             *queued_manual |= manual;
                             continue;
@@ -8147,7 +8191,6 @@ async fn run_node(
                             || pending_offer_queries.values().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id)
                             || pending_room_offers.iter().any(|(existing, _, _)| existing.transfer_id == offer.transfer_id)
                         {
-                            room_seed_providers_by_transfer.remove(&offer.transfer_id);
                             continue;
                         }
                         if finalizing.len() + active_download_slots_used(&downloads, &pending_offer_queries, &pending_room_offers)
@@ -8158,6 +8201,7 @@ async fn run_node(
                                 offer.clone(),
                                 attempt,
                                 manual,
+                                room_seed_hint,
                             ) {
                                 let _ = transfer_updates.send(transfer::TransferProgress {
                                     transfer_id: offer.transfer_id.clone(),
@@ -8265,7 +8309,6 @@ async fn run_node(
                         // Prefer the exact live inventory over a DHT lookup even
                         // on the first automatic attempt. The room manifest may
                         // beat inventory propagation, so also try its signed sender.
-                        let mut room_seed_hint = room_seed_providers_by_transfer.remove(&offer.transfer_id);
                         if room_seed_hint.is_none() && (!manual || attempt > 0)
                             && let Some(room_id) = offer.origin_room_id.as_ref()
                             && active_room_id.as_ref() == Some(room_id)
@@ -8410,12 +8453,11 @@ async fn run_node(
                             }
                             discovery::RoomPeerUpdate::BeginSnapshot { room_id, completed } => {
                                 if active_room_id.as_deref() != Some(room_id.as_str()) {
-                                    room_seed_providers_by_transfer.clear();
                                     // Queued offers belong to the room whose history
                                     // produced them. Do not carry an unstarted transfer
                                     // across a room switch; the new snapshot will replay
                                     // that room's own offers.
-                                    for (offer, _, _) in queued_download_offers.drain(..) {
+                                    for (offer, _, _, _) in queued_download_offers.drain(..) {
                                         let _ = transfer_updates.send(transfer::TransferProgress {
                                             transfer_id: offer.transfer_id,
                                             origin_room_id: offer.origin_room_id,
@@ -8862,7 +8904,7 @@ async fn run_node(
                                     let searches = std::mem::take(&mut pending_room_discoveries);
                                     tokio::spawn(async move {
                                         for (offer, attempt, manual) in offers {
-                                            if sender.send(Command::DownloadOffer { offer, attempt, manual }).await.is_err() {
+                                            if sender.send(Command::DownloadOffer { offer, attempt, manual, room_hint: None }).await.is_err() {
                                                 return;
                                             }
                                         }
@@ -10105,7 +10147,7 @@ async fn run_node(
                             if endpoints.is_empty() { pending_seed_inventory_requests.endpoints.remove(&peer_id); }
                         }
                         relay_by_connection.remove(&(peer_id, connection_id));
-                        pending_relay_directory_requests.retain(|_, pending_peer| *pending_peer != peer_id);
+                        pending_relay_directory_requests.retain(|_, page| page.peer != peer_id);
                         last_relay_directory_sync.remove(&peer_id);
                         tracing::info!(
                             %peer_id,
@@ -11315,7 +11357,7 @@ async fn run_node(
                                 let _ = swarm.behaviour_mut().relay_directory.send_response(channel, response);
                             }
                             request_response::Message::Response { request_id, response } => {
-                                let expected_peer = pending_relay_directory_requests.remove(&request_id);
+                                let expected_peer = pending_relay_directory_requests.remove(&request_id).map(|page| page.peer);
                                 if expected_peer != Some(peer)
                                     || !peer_has_current_room_authorization(
                                         &peer,
@@ -11611,7 +11653,7 @@ async fn run_node(
                                         "",
                                     );
                                     let next_id = swarm.behaviour_mut().relay_directory.send_request(&peer, next_request);
-                                    pending_relay_directory_requests.insert(next_id, peer);
+                                    pending_relay_directory_requests.insert(next_id, PendingDirectoryPage::new(peer));
                                 }
                             }
                         }
@@ -12133,11 +12175,9 @@ async fn run_node(
                                                         );
                                                     }
                                                     let completed_bytes = completed_plaintext_bytes(&state.offer, &state.received_chunks);
-                                                    let progress_key = (state.offer.transfer_id.clone(), pending.provider);
-                                                    let should_report = last_progress_sent.get(&progress_key)
-                                                        .is_none_or(|last| last.elapsed() >= RECIPIENT_PROGRESS_INTERVAL);
-                                                    if should_report {
-                                                        last_progress_sent.insert(progress_key, Instant::now());
+                                                    if state.provider_throughput.entry(pending.provider).or_default()
+                                                        .progress_due(Instant::now())
+                                                    {
                                                         let _ = swarm.behaviour_mut().recipient_progress.send_request(
                                                             &pending.provider,
                                                             RecipientProgressRequest {
@@ -15929,7 +15969,7 @@ mod tests {
         };
         let offer = seed_offer("target", &"a".repeat(64));
         assert!(context.command_sender.try_send(Command::DownloadOffer {
-            offer: offer.clone(), attempt: 0, manual: true,
+            offer: offer.clone(), attempt: 0, manual: true, room_hint: None,
         }).is_ok());
         context.schedule_download_retry(offer.clone(), 1, true, 0);
         context.schedule_download_retry(offer, 2, true, 0);
@@ -16089,12 +16129,24 @@ mod tests {
     }
 
     #[test]
+    fn progress_throttle_is_scoped_to_one_provider_attempt() {
+        let now = Instant::now();
+        let mut provider = ProviderThroughput::default();
+        assert!(provider.progress_due(now));
+        assert!(!provider.progress_due(now));
+        assert!(provider.progress_due(now + RECIPIENT_PROGRESS_INTERVAL));
+        assert!(ProviderThroughput::default().progress_due(now));
+    }
+
+    #[test]
     fn queued_download_offers_are_bounded_deduplicated_and_manual_retry_wins() {
         let mut queue = VecDeque::new();
-        assert!(queue_download_offer(&mut queue, v2_offer("queued-first", 32), 4, false));
-        assert!(queue_download_offer(&mut queue, v2_offer("queued-first", 32), 1, true));
+        assert!(queue_download_offer(&mut queue, v2_offer("queued-first", 32), 4, false, None));
+        assert!(queue_download_offer(&mut queue, v2_offer("queued-first", 32), 1, true,
+            Some(("room".to_owned(), HashSet::from([libp2p::PeerId::random()])))));
+        assert_eq!(queue[0].3.as_ref().unwrap().1.len(), 1);
         assert_eq!(queue.len(), 1);
-        assert_eq!(queue.front().map(|(_, attempt, manual)| (*attempt, *manual)), Some((1, true)));
+        assert_eq!(queue.front().map(|(_, attempt, manual, _)| (*attempt, *manual)), Some((1, true)));
 
         for index in 0..(MAX_QUEUED_P2P_DOWNLOADS - 1) {
             assert!(queue_download_offer(
@@ -16102,6 +16154,7 @@ mod tests {
                 v2_offer(&format!("queued-{index}"), 32),
                 0,
                 false,
+                None,
             ));
         }
         assert_eq!(queue.len(), MAX_QUEUED_P2P_DOWNLOADS);
@@ -16110,6 +16163,7 @@ mod tests {
             v2_offer("queue-overflow", 32),
             0,
             false,
+            None,
         ));
         assert_eq!(queue.len(), MAX_QUEUED_P2P_DOWNLOADS);
     }

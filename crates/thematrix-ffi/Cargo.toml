@@ -15,6 +15,7 @@ required-features = ["bindgen"]
 
 [features]
 stress-core = ["thematrix/stress-core"]
+stress-heap = ["stress-core", "thematrix/stress-heap"]
 bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
 
 [dependencies]

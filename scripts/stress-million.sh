@@ -11,6 +11,11 @@ out=$(mktemp -d "$PWD/thematrix-stress-run/million-XXXXXXXX")
 printf 'Stress evidence: %s\n' "$out"
 export RUST_BACKTRACE=1
 flags=(--release --no-default-features --features swarm-stress)
+case "${THEMATRIX_STRESS_HEAP:-0}" in
+    0) ;;
+    1) flags+=(--features stress-heap) ;;
+    *) echo "THEMATRIX_STRESS_HEAP must be 0 or 1" >&2; exit 2 ;;
+esac
 cargo build "${flags[@]}" 2>&1 | tee "$out/build.log"
 # The first build creates or refreshes Cargo.lock. Pin all later stages to it.
 flags+=(--locked)

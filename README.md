@@ -344,6 +344,8 @@ A single room with more than 16,384 eligible relay records receives HTTP 507 fro
 
 ## Development and tests
 
+For a [memory audit](docs/stress-diagnostics.md#memory-audit), run `THEMATRIX_STRESS_HEAP=1 bash scripts/stress-60000.sh` or `THEMATRIX_STRESS_HEAP=1 bash scripts/stress-core.sh`. Each launcher runs TCP and QUIC sequentially for eight hours each. The opt-in counters add overhead.
+
 To estimate swarm capacity locally with Node.js 20+, run `node tools/swarm-simulator/server.mjs` and open the loopback URL printed in the terminal. The [capacity simulator](tools/swarm-simulator/README.md) starts at 256 peers, projects the first 80% RAM or CPU crossing and writes `simulator.stats` alongside the server. The dashboard stays open for review. Both stress scripts default to 256 live workers and run a separate 60,000-user virtual directory tier on TCP. Choose a script preset to compare the workloads or open **Soak CSV** to inspect measured memory growth.
 
 Run `bash scripts/stress-core.sh` for the [native UniFFI version of the 60,000-user stress workload](docs/large-swarm-stress.md#stress-core-through-uniffi). It runs the focused tests and two eight-hour live stages with 256 peers each. For a short host check use the following command.

@@ -82,7 +82,7 @@ fn installed_filename_matches(filename: &str, requested_filename: &str, digest: 
     uuid::Uuid::parse_str(unique_id).is_ok()
 }
 
-async fn hash_file(path: &Path) -> Result<String> {
+pub(crate) async fn hash_file(path: &Path) -> Result<String> {
     const HASH_BUFFER_SIZE: usize = 64 * 1024;
     let mut file = tokio::fs::File::open(path).await
         .with_context(|| format!("could not open {}", path.display()))?;

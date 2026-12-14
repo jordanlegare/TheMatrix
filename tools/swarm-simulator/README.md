@@ -41,7 +41,7 @@ Select a TCP or QUIC preset for [stress-60000.sh](../../scripts/stress-60000.sh)
 
 The [directory test](../../src/stress.rs) builds a sparse graph and exercises pagination. The extra 60,000-user tier processes 60 rooms of 1,000 in sequence. Both transports still run the built-in tiers of 10, 100, 1,000 and 10,000. The extra tier defaults to TCP only. It consumes CPU and memory separately from the live stage. The gauges exclude its costs.
 
-Both launchers request fanout 8, up to 32 transfer cycles and a 900-second activity interval. The SDK runner starts the first scheduled action immediately. The regular runner waits one interval. At 256 live workers the ideal ring has 2,048 links and 4,096 endpoints. Actual connection counts can vary.
+Both launchers request fanout 8, up to 32 transfer cycles and a 900-second activity interval. The 32-cycle script profiles start immediately on both runners so that the last action is scheduled before the eight-hour cutoff. At 256 live workers the ideal ring has 2,048 links and 4,096 endpoints. Actual connection counts can vary.
 
 If **DONE** shows thousands of modeled workers, check the stop reason and planning limit in `simulator.stats`. The sweep projects the first 80% RAM or CPU crossing under the assumed costs. An earlier planning limit can come from relay slots, listeners or another budget. Neither number sets a limit on virtual directory users. The live runner accepts at most 256 workers.
 
@@ -53,6 +53,8 @@ Choose **Soak CSV** and select one transport’s `live-soak.csv`. The browser an
 run=thematrix-stress-run/60000-XXXXXXXX
 node tools/swarm-simulator/inspect-soak.mjs "$run/tcp/live-soak.csv" "$run/quic/live-soak.csv"
 ```
+
+New logs identify the runner, transport, completed and scheduled cycles. The inspector reports elapsed time since the last recorded cycle increase. With older logs it uses changes in completed receipts as a proxy. Pass `THEMATRIX_STRESS_HEAP=1` to either launcher to add live and peak Rust allocations. Read the [memory audit](../../docs/stress-diagnostics.md#memory-audit) before interpreting a plateau.
 
 The report shows current process RSS, anonymous and file-backed memory where available, and workload counters. It checks for a completion row and compares the lowest RSS in four consecutive groups of samples starting at sample 5. These windows can cover different amounts of activity. Compare equivalent idle periods after transfers and restarts. A plateau is consistent with cache warm-up or allocator reuse. A persistent rise in anonymous memory at comparable load warrants a [heap profile](../../docs/stress-diagnostics.md#reproducing-a-memory-growth-issue-with-a-profiler). RSS by itself cannot diagnose a leak.
 

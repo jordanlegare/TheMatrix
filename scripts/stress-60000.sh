@@ -13,6 +13,11 @@ out=$(mktemp -d "$PWD/thematrix-stress-run/60000-XXXXXXXX")
 printf 'Stress evidence: %s\n' "$out"
 export RUST_BACKTRACE=1
 flags=(--release --no-default-features --features swarm-stress)
+case "${THEMATRIX_STRESS_HEAP:-0}" in
+    0) ;;
+    1) flags+=(--features stress-heap) ;;
+    *) echo "THEMATRIX_STRESS_HEAP must be 0 or 1" >&2; exit 2 ;;
+esac
 cargo build "${flags[@]}" 2>&1 | tee "$out/build.log"
 status=0
 if cargo test "${flags[@]}" --lib stress::tests:: -- --include-ignored --test-threads=1 \
