@@ -53,6 +53,7 @@ int main(int argc, char **argv) {
     tm_result_free(s);
     CHECK(tm_network_peer_state(n, peer), TM_OK, "\"blocked\":false");
     CHECK(tm_network_connected_peers(n, 0), TM_OK, "[]");
+    CHECK(tm_network_remote_recipients(n, 0), TM_OK, "[]");
     CHECK(tm_network_blocked_peers(n, 0), TM_OK, "[]");
     CHECK(tm_network_set_blocked(n, peer, 1), TM_NETWORK_REJECTED, NULL);
     CHECK(tm_network_last_discovery_route_count(n), TM_OK, "null");
@@ -79,6 +80,8 @@ int main(int argc, char **argv) {
     CHECK(tm_engine_matrix_command(e, &a), TM_OK, "notice");
     CHECK(tm_engine_suspend(e), TM_OK, "null");
     CHECK(tm_network_snapshot(n), TM_NETWORK_STOPPED, NULL);
+    CHECK(tm_network_connected_peers(n, 0), TM_NETWORK_STOPPED, NULL);
+    CHECK(tm_network_remote_recipients(n, 0), TM_NETWORK_STOPPED, NULL);
     tm_network_free(n); n = NULL;
     CHECK(tm_engine_resume(e), TM_OK, peer);
     CHECK(tm_engine_network(e, &n), TM_OK, "null");
