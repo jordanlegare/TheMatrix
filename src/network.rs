@@ -243,6 +243,13 @@ impl NetworkSession {
             worker.peer_connection_details().get(id).is_some_and(|(relayed, _)| *relayed)))
     }
 
+    /// Latest recipient-reported progress, bounded by the worker's existing 200-row cache.
+    pub fn remote_recipients(&self, offset: u32) -> Result<Vec<crate::dht::RemoteRecipientProgress>, NetworkFailure> {
+        let updates = self.running()?.subscribe_remote_recipient_progress();
+        let page = updates.borrow().iter().rev().skip(offset as usize).take(64).cloned().collect();
+        Ok(page)
+    }
+
     /// Snapshot page of actual connected libp2p peers, sorted by ID.
     pub fn connected_peers(&self, offset: u32) -> Result<Vec<String>, NetworkFailure> {
         let mut peers: Vec<_> = self.running()?.connected_peer_ids().into_iter().collect();
