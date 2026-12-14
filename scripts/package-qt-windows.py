@@ -31,6 +31,22 @@ def os_library(name):
     return name.removesuffix(".dll") in SYSTEM or name.startswith(("api-ms-win-", "ext-ms-win-"))
 
 
+def verify_standalone(exe, objdump):
+    if not exe.is_file():
+        raise SystemExit(f"Missing executable: {exe}")
+    header = subprocess.check_output([objdump, "-f", str(exe)], text=True)
+    if "pei-x86-64" not in header:
+        raise SystemExit(f"Not a Windows x86-64 PE image: {exe}")
+    data = subprocess.check_output([objdump, "-p", str(exe)], text=True)
+    imports = set(re.findall(r"DLL Name:\s*(\S+)", data, flags=re.I))
+    if not imports:
+        raise SystemExit("No PE import table found; cannot verify Windows runtime dependencies")
+    extra = sorted(dll for dll in imports if not os_library(dll.lower()))
+    if extra:
+        raise SystemExit("Standalone executable imports non-system DLLs: " + ", ".join(extra))
+    print("PASS Windows standalone PE imports only system DLLs: " + ", ".join(sorted(imports)))
+
+
 def package(args):
     root, qt, sysroot = args.package, args.qt, args.sysroot
     exe = root / "TheMatrix-Qt.exe"
@@ -96,8 +112,16 @@ def package(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    for option in ("package", "qt", "sysroot"):
-        parser.add_argument(f"--{option}", type=Path, required=True)
+    for option in ("package", "qt", "sysroot", "standalone"):
+        parser.add_argument(f"--{option}", type=Path)
     parser.add_argument("--objdump", required=True)
-    parser.add_argument("--compiler", required=True)
-    package(parser.parse_args())
+    parser.add_argument("--compiler")
+    args = parser.parse_args()
+    if args.standalone:
+        if any((args.package, args.qt, args.sysroot, args.compiler)):
+            parser.error("--standalone accepts only --objdump")
+        verify_standalone(args.standalone, args.objdump)
+    else:
+        if not all((args.package, args.qt, args.sysroot, args.compiler)):
+            parser.error("shared packaging requires --package, --qt, --sysroot and --compiler")
+        package(args)
