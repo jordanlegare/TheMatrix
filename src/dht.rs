@@ -2706,9 +2706,26 @@ pub(crate) async fn start_mobile(
     ).await
 }
 
+/// Protected desktop SDK profile uses the same gateway and AutoNAT path as Iced,
+/// while retaining per-engine routing and explicit relay admission controls.
+pub(crate) async fn start_sdk_desktop(
+    matrix: Option<MatrixController>,
+    protected: crate::mobile_identity::Identities,
+    relay_only: bool,
+    listen_port: u16,
+    data_dir: PathBuf,
+    downloads_dir: PathBuf,
+) -> Result<DhtHandle> {
+    start_worker(
+        listen_port, matrix, data_dir, downloads_dir, false, false,
+        WorkerNetwork::DesktopSdk { relay_only }, None, Some(protected),
+    ).await
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WorkerNetwork {
     Production,
+    DesktopSdk { relay_only: bool },
     Mobile { loopback_only: bool, relay_only: bool },
     #[cfg(feature = "swarm-stress")]
     LocalStress,
@@ -2721,10 +2738,21 @@ impl WorkerNetwork {
     fn discovery_kind(self, routes: &[String]) -> Option<&'static str> {
         if !routes.is_empty() {
             Some("announce")
-        } else if matches!(self, Self::Mobile { .. }) {
+        } else if matches!(self, Self::Mobile { .. } | Self::DesktopSdk { .. }) {
             Some("admission")
         } else {
             None
+        }
+    }
+
+    fn desktop_setup(self) -> bool {
+        matches!(self, Self::Production | Self::DesktopSdk { .. })
+    }
+
+    fn sdk_policy(self) -> Option<bool> {
+        match self {
+            Self::Mobile { relay_only, .. } | Self::DesktopSdk { relay_only } => Some(relay_only),
+            _ => None,
         }
     }
 
@@ -5033,7 +5061,7 @@ async fn run_node(
     );
     info!(count = restored_providers.len(), "restored persistent encrypted P2P provider snapshots");
     let _ = blocked_peer_ids_tx.send(peer_directory.blocked_peer_ids());
-    let relay_member_gate = relay_room_admission_required(relay_server_enabled || matches!(network, WorkerNetwork::Mobile { .. }));
+    let relay_member_gate = relay_room_admission_required(relay_server_enabled || network.sdk_policy().is_some());
     let cached_room_id = if matrix.is_none() {
         peer_directory.active_room_id().map(str::to_owned)
     } else {
@@ -5099,10 +5127,7 @@ async fn run_node(
     // Only real Android workers opt into desktop reachability. Host bindings,
     // iOS and isolated stress workers retain the mobile client policy.
     let android = network.android_device(cfg!(target_os = "android"));
-    let mobile_policy = match network {
-        WorkerNetwork::Mobile { relay_only, .. } => Some(relay_only),
-        _ => None,
-    };
+    let mobile_policy = network.sdk_policy();
     let mobile = mobile_policy.is_some();
     let can_promote = network.can_promote(cfg!(target_os = "android"));
     let live_mobile_policy = mobile_policy.map(std::sync::atomic::AtomicBool::new);
@@ -5110,7 +5135,7 @@ async fn run_node(
         crate::config::relay_only_mode_enabled,
         |value| value.load(std::sync::atomic::Ordering::Relaxed),
     );
-    let skip_desktop_setup = network != WorkerNetwork::Production;
+    let skip_desktop_setup = !network.desktop_setup();
     let candidate_address = if skip_desktop_setup {
         None
     } else {
@@ -5170,7 +5195,7 @@ async fn run_node(
         { false }
     };
     let loopback_only = !matches!(
-        network, WorkerNetwork::Production | WorkerNetwork::Mobile { loopback_only: false, .. }
+        network, WorkerNetwork::Production | WorkerNetwork::DesktopSdk { .. } | WorkerNetwork::Mobile { loopback_only: false, .. }
     );
     let listen_ip = if loopback_only { "127.0.0.1" } else { "0.0.0.0" };
     let listen_addresses = [
@@ -9251,7 +9276,7 @@ async fn run_node(
                     Command::SetMobileRelayServer { enabled, completed } => {
                         let limits = &crate::config::current().relay;
                         let result = if !mobile {
-                            Err(anyhow::anyhow!("mobile worker required"))
+                            Err(anyhow::anyhow!("SDK worker required"))
                         } else if enabled && (limits.max_reservations == 0
                             || limits.max_circuits == 0 || limits.max_circuits_per_peer == 0)
                         {
@@ -15476,6 +15501,16 @@ mod tests {
             assert!(!isolated.android_device(true));
             assert!(!isolated.can_promote(true));
         }
+        for relay_only in [false, true] {
+            let desktop = WorkerNetwork::DesktopSdk { relay_only };
+            assert!(desktop.desktop_setup());
+            assert!(desktop.can_promote(false));
+            assert!(!desktop.android_device(false));
+            assert_eq!(desktop.sdk_policy(), Some(relay_only));
+            assert_eq!(desktop.discovery_kind(&[]), Some("admission"));
+            assert!(!WorkerNetwork::Mobile { loopback_only: false, relay_only }.desktop_setup());
+        }
+        assert!(WorkerNetwork::Production.desktop_setup());
         assert!(WorkerNetwork::Production.can_promote(false));
         assert!(!WorkerNetwork::Production.android_device(true));
     }
