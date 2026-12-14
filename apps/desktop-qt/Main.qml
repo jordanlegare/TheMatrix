@@ -66,15 +66,16 @@ ApplicationWindow {
     component Field: TextField { Layout.fillWidth: true; implicitHeight: 38; selectByMouse: true; leftPadding: 12; rightPadding: 12; background: Rectangle { radius: 8; color: win.bg; border.color: parent.activeFocus ? win.accent : "#394859" } }
     component Rule: Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: "#324052" }
     component EmptyHint: Item {
+        id: emptyHint
         property string heading: ""
         property string explanation: ""
         Layout.fillWidth: true; Layout.fillHeight: true; implicitHeight: 100
         Column { anchors.centerIn: parent; width: Math.max(0,parent.width-24); spacing: 8
-            Label { width: parent.width; text: heading; font.pixelSize: 17; font.weight: Font.DemiBold; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap; color: win.ink }
-            Label { width: parent.width; text: explanation; color: win.muted; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap }
+            Label { width: parent.width; text: emptyHint.heading; font.pixelSize: 17; font.weight: Font.DemiBold; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap; color: win.ink }
+            Label { width: parent.width; text: emptyHint.explanation; color: win.muted; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap }
         }
     }
-    component Sub: Label { color: win.muted; font.pixelSize: 12; wrapMode: Text.Wrap }
+    component Sub: Label { textFormat: Text.PlainText; color: win.muted; font.pixelSize: 12; wrapMode: Text.Wrap }
     component Card: Rectangle {
         gradient: Gradient {
             GradientStop { position: 0; color: "#1b2939" }
@@ -226,7 +227,7 @@ ApplicationWindow {
                 BusyIndicator { running: backend.busy; visible: running; implicitWidth: 26; implicitHeight: 26 }
                 Rectangle { implicitWidth: 8; implicitHeight: 8; radius: 4; color: win.s.running ? win.accent : win.muted }
                 Label { text: win.s.running ? String(win.s.connections||0)+" peers" : win.s.authenticated ? "Select room" : win.s.opened ? "Paused" : "Offline"; color: win.muted }
-                Action { text: win.s.opened ? "Disconnect" : "Connect"; help: win.s.opened ? "Stop P2P and pause Matrix, retaining your room membership" : "Open connection settings"; primary: !win.s.opened
+                Action { objectName: "sessionAction"; text: win.s.opened ? "Disconnect" : "Connect"; help: win.s.opened ? "Stop P2P and pause Matrix, retaining your room membership" : "Open connection settings"; primary: !win.s.opened
                     enabled: win.ready; onClicked: win.s.opened ? win.confirm("disconnect",{},"Stop P2P and Matrix sync? Your protected session and membership will be retained.") : win.navigate(3) }
             }
         }
@@ -256,7 +257,7 @@ ApplicationWindow {
                     objectName: "conversationPage"
                     spacing: 10
                     Card {
-                        Layout.preferredWidth: win.compact ? 192 : 244; Layout.fillWidth: false; Layout.fillHeight: true
+                        Layout.preferredWidth: win.compact ? 192 : 244; Layout.minimumWidth: Layout.preferredWidth; Layout.maximumWidth: Layout.preferredWidth; Layout.fillWidth: false; Layout.fillHeight: true
                         ColumnLayout {
                             anchors.fill: parent; anchors.margins: 12; spacing: 10
                             RowLayout {
@@ -336,6 +337,7 @@ ApplicationWindow {
                                 }
                                 property bool followTail: true
                                 onMovementEnded: followTail = atYEnd
+                                onFlickEnded: followTail = atYEnd
                                 onCountChanged: if(count>0 && followTail) Qt.callLater(function(){messages.positionViewAtEnd()})
                             }
                             Action { Layout.alignment: Qt.AlignRight; text: "Jump to latest"; visible: !messages.followTail && messages.count>0; enabled: true; onClicked: {messages.followTail=true;messages.positionViewAtEnd()} }
@@ -365,7 +367,7 @@ ApplicationWindow {
                         }
                     }
                     Card {
-                        visible: win.showMembers; Layout.preferredWidth: win.compact ? 205 : 260; Layout.fillWidth: false; Layout.fillHeight: true
+                        visible: win.showMembers; Layout.preferredWidth: win.compact ? 205 : 260; Layout.minimumWidth: Layout.preferredWidth; Layout.maximumWidth: Layout.preferredWidth; Layout.fillWidth: false; Layout.fillHeight: true
                         ColumnLayout {
                             anchors.fill: parent; anchors.margins: 12; spacing: 10
                             RowLayout {
@@ -473,7 +475,7 @@ ApplicationWindow {
                                 }
                                 Rule {}
                                 Field { id: peerId; placeholderText: "Exact libp2p peer ID" }
-                                Action { text: "Inspect by ID"; Layout.fillWidth: true; enabled: win.ready && !!win.s.running && peerId.text.trim().length>0; onClicked: win.command("peer",{text:peerId.text.trim()}) }
+                                Action { objectName: "peerInspector"; text: "Inspect by ID"; Layout.fillWidth: true; enabled: win.ready && !!win.s.running && peerId.text.trim().length>0; onClicked: win.command("peer",{text:peerId.text.trim()}) }
                                 Sub { Layout.fillWidth: true; visible: !!win.s.limited; text: "Bounded display: additional records may exist." }
                             }
                         }
@@ -644,7 +646,7 @@ ApplicationWindow {
                                         Sub { Layout.fillWidth: true; text: win.s.localSelected ? win.amount(win.s.localSelected.completed)+" / "+win.amount(win.s.localSelected.total) : "" }
                                         Rule {}
                                         Action { text: "Save verified copy"; primary: true; Layout.fillWidth: true; visible: !!win.s.localSelected && win.s.localSelected.phase==="Complete"; enabled: win.ready && !!win.s.running; onClicked: {win.exportId=win.s.localSelected.transfer_id;saveFile.open()} }
-                                        Action { text: "Cancel download"; danger: true; Layout.fillWidth: true; visible: !!win.s.localSelected && win.canCancel(win.s.localSelected.phase); enabled: win.ready && !!win.s.running; onClicked: win.confirm("cancel",{id:win.s.localSelected.transfer_id},"Cancel this download?") }
+                                        Action { objectName: "localTransferActions"; text: "Cancel download"; danger: true; Layout.fillWidth: true; visible: !!win.s.localSelected && win.canCancel(win.s.localSelected.phase); enabled: win.ready && !!win.s.running; onClicked: win.confirm("cancel",{id:win.s.localSelected.transfer_id},"Cancel this download?") }
                                         Action { text: "Stop seeding"; danger: true; Layout.fillWidth: true; visible: !!win.s.localSelected && !!win.s.localSelected.seeding; enabled: win.ready && !!win.s.running; onClicked: win.confirm("stopSeed",{id:win.s.localSelected.transfer_id},"Stop serving this file?") }
                                         Sub { Layout.fillWidth: true; text: "Only a completed transfer with a verified core receipt can be exported. A recipient report alone is not a receipt." }
                                         Item { Layout.fillHeight: true }
@@ -659,7 +661,7 @@ ApplicationWindow {
                                 SectionTitle { text: "Recipient-reported progress" }
                                 Sub { Layout.fillWidth: true; text: "Reports from remote recipients, not local verified receipts. Reports can be delayed." }
                                 ListView {
-                                    id: recipientList; Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: 8
+                                    id: recipientList; objectName: "recipientReports"; Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: 8
                                     model: backend.recipientsModel; ScrollBar.vertical: ScrollBar {}
                                     delegate: Rectangle {
                                         id: recipient; required property var rowData
@@ -697,7 +699,7 @@ ApplicationWindow {
                                     SectionTitle { text: "Account & session" }
                                     Sub { Layout.fillWidth: true; text: win.s.opened ? "Disconnect before changing account or startup options." : "Connect to your Matrix homeserver, or restore a protected session." }
                                     Label { text: "Homeserver"; color: win.muted }
-                                    Field { id: server; placeholderText: "https://matrix.example.org"; enabled: !win.s.opened }
+                                    Field { id: server; objectName: "accountSettings"; placeholderText: "https://matrix.example.org"; enabled: !win.s.opened }
                                     Label { text: "Matrix account"; color: win.muted }
                                     Field { id: username; placeholderText: "@user:server"; enabled: !win.s.opened }
                                     Label { text: "Password"; color: win.muted }
