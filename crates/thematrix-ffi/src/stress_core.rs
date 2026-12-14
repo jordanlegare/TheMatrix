@@ -275,6 +275,20 @@ impl Network {
         if count.is_some() {
             return Err("offline worker reported a Matrix discovery publication".into());
         }
+        let h = self.reference()?;
+        let peers: Vec<String> = decode(checked("network.connected_peers", |s| {
+            net::uniffi_thematrix_ffi_fn_method_network_connected_peers(h, 0, s)
+        })?)?;
+        if peers.len() > 64 || peers.windows(2).any(|p| p[0] >= p[1]) {
+            return Err("connected peer page is oversized or unsorted".into());
+        }
+        let h = self.reference()?;
+        let recipients: Vec<net::RemoteRecipient> = decode(checked("network.remote_recipients", |s| {
+            net::uniffi_thematrix_ffi_fn_method_network_remote_recipients(h, 0, s)
+        })?)?;
+        if recipients.len() > 64 || recipients.iter().any(|row| row.completed_bytes > row.total_bytes) {
+            return Err("invalid recipient progress page".into());
+        }
         Ok(())
     }
 

@@ -1,5 +1,10 @@
 # TheMatrix 2.0 migration tracker
 
+## Cross-client telemetry parity
+
+The two Qt-native telemetry reads are now typed UniFFI calls: connected peers and remote recipient progress. Android presents independently paginated live peers and recipient reports; TUI lists connected and blocked peers even without a room announcement and distinguishes reported from verified completion. The existing Engine v2 / Network v1 contract is extended additively (33 public calls); wire protocols and transfer formats are unchanged. Rust pagination regression, generated Python, Kotlin and Swift smoke checks, stress-core and export contract coverage are updated. Source changes only; CI, native device builds and real Qt/Android/TUI interoperability remain pending verification. Merge after the Qt desktop parent PR.
+
+
 ## Desktop · Qt 6 / C++20
 
 An additional [Qt desktop frontend](desktop-qt.md) uses the production C++ SDK with all 31 existing production calls and 18 Matrix variants referenced; additive connected-peer and recipient-progress reads fill two Iced parity gaps. Linux test commands: `bash scripts/test-c-sdk.sh` and `bash scripts/test-qt-desktop.sh`. The source implementation and CI steps are committed; local Qt/Cargo compilation, Debian 13 installation, visual review, online Qt/Iced interoperability, desktop-profile parity and resource benchmarks are not yet verified. Iced remains supported and mobile acceptance gates are unchanged.

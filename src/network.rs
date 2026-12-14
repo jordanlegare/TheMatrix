@@ -53,6 +53,16 @@ pub(crate) fn local_page<'a>(
         .collect()
 }
 
+fn sorted_peer_page(peers: impl IntoIterator<Item = String>, offset: u32) -> Vec<String> {
+    let mut peers: Vec<_> = peers.into_iter().collect();
+    peers.sort_unstable();
+    peers.into_iter().skip(offset as usize).take(64).collect()
+}
+
+fn recipient_page(rows: &[crate::RemoteRecipientProgress], offset: u32) -> Vec<crate::RemoteRecipientProgress> {
+    rows.iter().rev().skip(offset as usize).take(64).cloned().collect()
+}
+
 pub struct NetworkSession(pub(crate) DhtHandle);
 
 pub struct NetworkState {
@@ -246,21 +256,17 @@ impl NetworkSession {
     /// Latest recipient-reported progress, bounded by the worker's existing 200-row cache.
     pub fn remote_recipients(&self, offset: u32) -> Result<Vec<crate::dht::RemoteRecipientProgress>, NetworkFailure> {
         let updates = self.running()?.subscribe_remote_recipient_progress();
-        let page = updates.borrow().iter().rev().skip(offset as usize).take(64).cloned().collect();
+        let page = recipient_page(&updates.borrow(), offset);
         Ok(page)
     }
 
     /// Snapshot page of actual connected libp2p peers, sorted by ID.
     pub fn connected_peers(&self, offset: u32) -> Result<Vec<String>, NetworkFailure> {
-        let mut peers: Vec<_> = self.running()?.connected_peer_ids().into_iter().collect();
-        peers.sort_unstable();
-        Ok(peers.into_iter().skip(offset as usize).take(64).collect())
+        Ok(sorted_peer_page(self.running()?.connected_peer_ids(), offset))
     }
 
     pub fn blocked_peers(&self, offset: u32) -> Result<Vec<String>, NetworkFailure> {
-        let mut peers: Vec<_> = self.running()?.blocked_peer_ids().into_iter().collect();
-        peers.sort_unstable();
-        Ok(peers.into_iter().skip(offset as usize).take(64).collect())
+        Ok(sorted_peer_page(self.running()?.blocked_peer_ids(), offset))
     }
 
     pub async fn set_blocked(&self, id: String, blocked: bool) -> Result<(), NetworkFailure> {
@@ -275,6 +281,28 @@ impl NetworkSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telemetry_pages_are_bounded_sorted_and_newest_first() {
+        let peers: Vec<_> = (0..130).rev().map(|i| format!("{i:03}")).collect();
+        let first = sorted_peer_page(peers.clone(), 0);
+        let second = sorted_peer_page(peers.clone(), 64);
+        assert_eq!(first.len(), 64);
+        assert_eq!(first[0], "000");
+        assert_eq!(second[0], "064");
+        assert_eq!(sorted_peer_page(peers.clone(), 128), vec!["128", "129"]);
+        assert!(sorted_peer_page(peers, u32::MAX).is_empty());
+        let reports: Vec<_> = (0..200).map(|i| crate::RemoteRecipientProgress {
+            transfer_id: i.to_string(), filename: "file".into(), recipient_peer_id: "peer".into(),
+            completed_bytes: i, total_bytes: 200, complete: false,
+        }).collect();
+        let first = recipient_page(&reports, 0);
+        assert_eq!(first.len(), 64);
+        assert_eq!(first[0].transfer_id, "199");
+        assert_eq!(recipient_page(&reports, 64)[0].transfer_id, "135");
+        assert_eq!(recipient_page(&reports, 192).len(), 8);
+        assert!(recipient_page(&reports, u32::MAX).is_empty());
+    }
 
     #[test]
     fn local_transfer_pages_preserve_receipts_without_remote_offers() {

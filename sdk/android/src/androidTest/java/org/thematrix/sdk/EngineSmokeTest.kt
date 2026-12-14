@@ -99,6 +99,10 @@ class EngineSmokeTest {
                         assertNull(network.lastDiscoveryRouteCount())
                         assertFalse(network.peerState(first.peerId).blocked)
                         assertTrue(network.blockedPeers(0u).isEmpty())
+                        assertTrue(network.connectedPeers(0u).isEmpty())
+                        assertTrue(network.remoteRecipients(0u).isEmpty())
+                        assertTrue(network.connectedPeers(UInt.MAX_VALUE).isEmpty())
+                        assertTrue(network.remoteRecipients(UInt.MAX_VALUE).isEmpty())
                         network.refresh()
                         assertTrue(network.catalogue(0u).isEmpty())
                         assertTrue(engine.verifiedDownload("absent") == null)
@@ -119,6 +123,8 @@ class EngineSmokeTest {
                         engine.suspend()
                         expectError<NetworkException.Stopped> { network.snapshot() }
                         expectError<NetworkException.Stopped> { network.lastDiscoveryRouteCount() }
+                        expectError<NetworkException.Stopped> { network.connectedPeers(0u) }
+                        expectError<NetworkException.Stopped> { network.remoteRecipients(0u) }
                     }
                     assertEquals(EnginePhase.SUSPENDED, engine.status().phase)
                     engine.configureRelayOnly(false)

@@ -210,7 +210,8 @@ For every offset page start at zero, advance by the number returned and stop bel
 
 | Call | Result | Input and effect |
 | --- | --- | --- |
-| `snapshot()` | NetworkSnapshot | Current local identity, relay admission, connections and inventory size. |
+| `snapshot()` | RemoteRecipient | `transfer_id: str`, `filename: str`, `recipient_peer_id: str`, `completed_bytes: u64`, `total_bytes: u64`, `complete: bool` (recipient report, not a local receipt) |
+| NetworkSnapshot | Current local identity, relay admission, connections and inventory size. |
 | `last_discovery_route_count()` | u32? | Absent before a confirmed Matrix announcement, zero for admission only, otherwise the last published route count. Does not measure current reachability. |
 | `refresh()` async | void | Request room inventory. Responses can arrive later. |
 | `catalogue(offset: u32)` | [CatalogueEntry] | Page remote offers with untrusted display names. |
@@ -227,6 +228,8 @@ For every offset page start at zero, advance by the number returned and stop bel
 | `local_transfer(transfer_id: str)` | LocalTransfer? | Absent when neither progress nor a local seed exists. |
 | `peer_state(peer_id: str)` | PeerState | Inspect connection, local block and relay path. |
 | `blocked_peers(offset: u32)` | [str] | Page sorted locally blocked IDs including peers without offers. |
+| `connected_peers(offset: u32)` | [str] | Up to 64 actual connected peer IDs, sorted, independent of room announcement metadata. |
+| `remote_recipients(offset: u32)` | [RemoteRecipient] | Up to 64 recipient reports, newest first; existing bounded 200-record cache. |
 | `set_blocked(peer_id: str, blocked: bool)` async | void | True blocks a remote peer. False removes the block. Self-block is rejected. Unblocking alone cannot establish trust. |
 
 After the user selects an offer, queue it and check for a verified file separately. Use a host deadline for polling. If it expires, decide whether to cancel explicitly.
@@ -323,3 +326,5 @@ Run membership, circuit, soak and focused scenarios on a separate thread while a
 | `stress_manual(network: Network, transfer: str, digest: str)` async | void | Pass actor and exact instruction offer ID and SHA-256 for manual download. Raises NetworkError. |
 | `stress_reply(token: u64, response: bool?)` | void | Reply exactly once with the action result. Absence signals failure. Discard token. |
 | `stress_focused(case: u8)` | void | Standalone regression selector. 0 bind conflict, 1 QUIC restart, 2 inventory recovery, 3 forced relay, 4 Kademlia lifecycle, 5 room edges, 6 partial progress, 7 consumer selection, 8 sparse inventory, 9 relay assignment, 10 mobile discovery. Other values fail. |
+
+The live telemetry extension is additive to Network v1. It preserves the existing protocol IDs and v2/v3/v4 transfer formats. Regenerate Kotlin, Swift and Python bindings with the matching library. Connected peer and recipient report pages are live, not atomic across page boundaries; both reads reject stale worker handles. A reported completion is not authorization to export an unverified local file.
