@@ -16,6 +16,7 @@
 #include <QUrl>
 #include <QSet>
 #include <QDateTime>
+#include <QSaveFile>
 #include <QDebug>
 #include <sys/stat.h>
 #include <sys/random.h>
@@ -92,10 +93,11 @@ class Worker : public QObject {
         require(!root.isEmpty() && QDir::isAbsolutePath(root), "No private profile path available");
         require(!QFileInfo(root).isSymLink() && QDir().mkpath(root), "Cannot create private profile");
         require(QFile::setPermissions(root, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner), "Cannot secure profile");
-        auto key = profileKey(root);
+        QByteArray key;
         try {
             engine = std::make_unique<Engine>((root + "/state").toUtf8().constData(),
                 (root + "/downloads").toUtf8().constData(), uint16_t(port));
+            key = profileKey(root);
             engine->unlock_identity(reinterpret_cast<const uint8_t *>(key.constData()), size_t(key.size()));
             engine->configure_relay_only(relayOnly);
         } catch (...) { key.fill('\0'); engine.reset(); throw; }
@@ -110,7 +112,10 @@ class Worker : public QObject {
         history.clear(); state.clear(); ticks = 0;
     }
     void begin() {
+        auto before = record(engine->status()).value("revision").toULongLong();
         engine->resume();
+        if (record(engine->status()).value("revision").toULongLong() != before)
+            engine->wait_for_change(before);
         net.emplace(engine->network());
         running = true;
         online = authenticated;
@@ -146,6 +151,7 @@ class Worker : public QObject {
         for (auto k : {"peer_id","connections","inventory_entries","relay_server"}) state[k] = snap.value(k);
         state["routes"] = parse(net->last_discovery_route_count()).toVariant();
         bool catLimited = false, blockLimited = false;
+        state["inventory_ids"] = list(net->transfer_ids(0));
         state["catalogue"] = pages([&](uint32_t offset){return net->catalogue(offset);}, catLimited);
         QVariantList local; QString cursor; bool localLimited = true;
         for (int i = 0; i < 4; ++i) {
@@ -157,6 +163,13 @@ class Worker : public QObject {
             cursor = next;
         }
         state["local"] = local;
+        if (!selectedId.isEmpty()) {
+            auto id = selectedId.toUtf8();
+            state["providers"] = list(net->providers(id.constData()));
+            state["progress"] = parse(net->progress(id.constData())).toVariant();
+            state["localSelected"] = parse(net->local_transfer(id.constData())).toVariant();
+            state["seeding"] = parse(net->seeding(id.constData())).toBool();
+        }
         auto blocked = pages([&](uint32_t offset){return net->blocked_peers(offset);}, blockLimited);
         state["blocked"] = blocked;
         state["limited"] = catLimited || blockLimited || localLimited;
@@ -203,7 +216,41 @@ public:
             } else if (op == "disconnect") clearSession();
             else {
                 require(bool(engine), "Open a session first");
-                if (op == "join" || op == "create" || op == "restoreRoom") {
+                if (op == "suspend") {
+                    require(running && !online && !authenticated, "For online sessions disconnect and restore explicitly");
+                    auto before = record(engine->status()).value("revision").toULongLong();
+                    engine->suspend();
+                    if (record(engine->status()).value("revision").toULongLong() != before) engine->wait_for_change(before);
+                    running = false; net.reset();
+                    state.clear(); history.clear();
+                    selectedId.clear(); selectedDigest.clear(); selectedPeer.clear();
+                } else if (op == "resume") {
+                    require(!running && !authenticated, "Select an encrypted room first"); begin();
+                } else if (op == "timeline") {
+                    require(online, "Join an encrypted room first");
+                    a.kind = TM_MATRIX_REFRESH_TIMELINE; matrix(a, true);
+                } else if (op == "exportRoster" || op == "importRoster") {
+                    require(online, "Join an encrypted room first");
+                    auto url = args.value("url").toUrl(); require(url.isLocalFile(), "Choose a local file");
+                    if (op == "exportRoster") {
+                        a.kind = TM_MATRIX_EXPORT_ROSTER; matrix(a);
+                        auto contents = state.take("roster").toString().toUtf8();
+                        require(!contents.isEmpty(), "No roster returned");
+                        QSaveFile file(url.toLocalFile());
+                        require(file.open(QIODevice::WriteOnly) && file.write(contents) == contents.size() && file.commit(), "Cannot export roster");
+                    } else {
+                        QFile file(url.toLocalFile());
+                        require(QFileInfo(file).isFile() && file.open(QIODevice::ReadOnly), "Cannot read roster");
+                        auto contents = file.read(262145);
+                        require(contents.size() <= 262144 && !contents.contains('\0'), "Invalid roster text");
+                        a.kind = TM_MATRIX_INVITE_ROSTER; a.contents = contents.constData(); matrix(a);
+                    }
+                } else if (op == "diagnostics") {
+                    auto url = args.value("url").toUrl(); require(url.isLocalFile(), "Choose a local file");
+                    QVariantMap safe; for (auto k : {"phase","connections","inventory_entries","relay_server","relayOnly","limited"}) safe[k] = state.value(k);
+                    auto bytes = QJsonDocument::fromVariant(safe).toJson(); QSaveFile file(url.toLocalFile());
+                    require(file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.commit(), "Cannot export diagnostics");
+                } else if (op == "join" || op == "create" || op == "restoreRoom") {
                     require(authenticated && !running, "Disconnect before changing an active room");
                     a.kind = op == "join" ? TM_MATRIX_JOIN_ROOM : op == "create" ? TM_MATRIX_CREATE_ROOM : TM_MATRIX_RESTORE_ROOM;
                     a.room_id = text.constData(); a.hint = text.constData();
@@ -245,6 +292,11 @@ public:
                 } else if (op != "poll") {
                     require(bool(net) && running, "Start engine first");
                     if (op == "refresh") net->refresh();
+                    else if (op == "localInspect") {
+                        selectedId = QString::fromUtf8(id); selectedDigest.clear(); state["selected"] = selectedId;
+                        state["seed"] = QVariant(); state["providers"] = QVariantList{};
+                        state["localSelected"] = parse(net->local_transfer(id.constData())).toVariant();
+                    }
                     else if (op == "inspect" || op == "discover") {
                         auto seed = record(net->seed(id.constData()));
                         selectedId = QString::fromUtf8(id); selectedDigest = seed.value("sha256").toString();
@@ -278,7 +330,7 @@ public:
             if (engine) {
                 // Refresh snapshots without conflating a post-command read failure with a failed send.
                 try { poll(op == "poll" && (++ticks % 3 == 0)); }
-                catch (const Error &e) { state["notice"] = QString("Snapshot unavailable (SDK %1); refresh before retrying").arg(e.code); }
+                catch (const std::exception &) { state["notice"] = "Snapshot unavailable; refresh before retrying"; }
             }
         } catch (const Error &e) { error = QString("TheMatrix SDK error %1 — see C SDK error reference").arg(e.code); }
         catch (const std::exception &e) { error = QString::fromUtf8(e.what()); }
@@ -319,7 +371,7 @@ public:
     QVariantMap state() const {return data;}
     bool busy() const {return pending;}
     QString error() const {return lastError;}
-    Q_INVOKABLE bool command(QString op, QVariantMap args = {}) {
+    Q_INVOKABLE bool command(QString op, QVariantMap args) {
         if (pending) return false;
         pending = true; emit busyChanged();
         QMetaObject::invokeMethod(worker, [w=worker,op=std::move(op),args=std::move(args)]() mutable {w->run(std::move(op),std::move(args));}, Qt::QueuedConnection);
