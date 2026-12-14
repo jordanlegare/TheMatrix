@@ -35,6 +35,13 @@ The Qt modules include Quick, Controls, Layouts, Dialogs, Templates, Window and 
 
 ## Workspace
 
+The desktop uses a compact horizontal navigation bar, context-specific action areas, and a conversation-first layout with optional People panel. Ctrl+1 through Ctrl+4 switch workspaces; Ctrl+Enter sends the current message. If a draft changes during a pending send, it is preserved. Room creation/join/restore and participant invitation/authorization are in focused dialogs; leaving the room remains explicit. Full identifiers remain available in detail views or tooltips instead of forcing rows to overflow.
+
+The Transfers workspace separates Available files, My transfers, and Recipients. Select a live offer before discovery/download; only a provider listed by the inspected offer is eligible for download. Select a local transfer to reveal state-appropriate Cancel, Stop seeding and Save verified copy actions. Remote progress is read-only. Known file names are shown from the current catalogue; otherwise a real transfer ID is displayed. No new provider, filename or transfer state is fabricated.
+
+Settings groups Account & session, Startup & connectivity, Files & privacy, and Advanced network & lifecycle. The settings cards flow into one column below 1300 pixels and scroll vertically rather than forcing horizontal overflow. Startup settings are locked while a profile is open, live network policy remains separate, and trusted bootstrap addition is confirmed. The minimum logical window size is 960 × 660. Existing protected profile, SDK, authorization, routing and shutdown behavior are unchanged.
+
+
 | Panel | Production behavior |
 | --- | --- |
 | Conversation | Protected Matrix login/restore, joined/invited room selector, explicit encrypted room creation/join/restore/leave, selectable plain-text messages, drafts cleared only on successful send, staged file sharing with room confirmation, members search, trust/invite and roster import/export. |
@@ -56,7 +63,7 @@ bash scripts/test-c-sdk.sh --no-build
 bash scripts/test-qt-desktop.sh
 ```
 
-The native SDK test invokes production entry points on real disposable profiles, including the new paged reads and stale-handle rejection. The Qt test checks source-level coverage of the C++ methods and Matrix action variants, compiles against the same shared library, and visits all four pages offscreen, failing on QML warnings. Existing host binding/stress checks remain enabled. This does not replace real GUI interaction, online Matrix sign-in, file exchange across Iced and Qt, or hardware rendering tests. Those acceptance gates, Debian installer execution, visual inspection and resource benchmarks remain open until measured.
+The native SDK test invokes production entry points on real disposable profiles, including the new paged reads and stale-handle rejection. The Qt test checks source-level coverage of the C++ methods and Matrix action variants, compiles against the same shared library, and visits all four pages and all three transfer contexts offscreen at 960×660, 1440×900 and 1920×1080, with representative populated fixtures and the optional People panel, checking named control bounds and failing on QML warnings. It also verifies persistent list rows, a draft and selected provider through telemetry changes. Fixture data never starts a real network session. Existing host binding/stress checks remain enabled. This does not replace real GUI interaction, online Matrix sign-in, file exchange across Iced and Qt, or hardware rendering tests. Those acceptance gates, Debian installer execution, visual inspection and resource benchmarks remain open until measured.
 
 ## Disconnect and direct-network troubleshooting
 
