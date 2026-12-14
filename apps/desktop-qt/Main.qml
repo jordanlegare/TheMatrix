@@ -16,6 +16,16 @@ ApplicationWindow {
     property int tab: 0
     property var s: backend.state
     property bool ready: !backend.busy && !s.shutdown_unconfirmed
+    property bool exitAfterDisconnect: false
+    onClosing: function(close) {
+        if (s.opened || backend.busy) {
+            close.accepted = false
+            if (ready && s.opened) {
+                exitAfterDisconnect = true
+                if (!command("disconnect")) exitAfterDisconnect = false
+            }
+        }
+    }
     property string fileRoom: ""
     property string exportId: ""
     property string confirmOp: ""
@@ -74,6 +84,10 @@ ApplicationWindow {
         target: backend
         function onCompleted(op,ok) {
             if(op==="send" && ok) composer.clear()
+            if(op==="disconnect" && win.exitAfterDisconnect) {
+                win.exitAfterDisconnect=false
+                if(ok) Qt.callLater(function(){win.close()})
+            }
             if(op==="disconnect" || op==="quitRoom" || op==="goOffline") {
                 composer.clear(); win.fileRoom=""; win.exportId=""; providers.chosenProvider=""; providers.currentIndex=-1
             }
@@ -132,7 +146,7 @@ ApplicationWindow {
                 Label { text: win.s.running ? "● Engine running" : "○ Engine idle"; color: win.s.running ? win.accent : win.muted }
                 Sub { text: win.s.online ? "Encrypted Matrix room" : win.s.running ? "Offline P2P" : "No active network" }
                 Action { text: "Disconnect"; Layout.fillWidth: true; enabled: win.ready && !!win.s.opened; onClicked: win.confirm("disconnect",{},"Stop P2P and Matrix sync? The protected session and room membership are retained.") }
-                Sub { text: "Native Qt 6 · Rust core" }
+                Sub { text: win.s.shutdown_unconfirmed ? "Restart required after failed shutdown" : "Native Qt 6 · Rust core" }
             }
         }
         ColumnLayout {
@@ -220,7 +234,7 @@ ApplicationWindow {
                             Rectangle {
                                 Layout.fillWidth: true; implicitHeight: 96; radius: 8; color: win.panel
                                 TextArea {
-                                    id: composer; anchors.fill: parent; anchors.margins: 6
+                                    id: composer; objectName: "messageComposer"; anchors.fill: parent; anchors.margins: 6
                                     placeholderText: "Write an encrypted message…"; wrapMode: TextEdit.Wrap
                                     selectByMouse: true; enabled: !!win.s.online
                                 }
@@ -382,16 +396,16 @@ ApplicationWindow {
                             CopyText { text: win.s.seed ? "SHA-256: "+win.s.seed.sha256 : ""; Layout.fillWidth: true }
                             Action { text: "Discover / retry provider search"; enabled: win.ready && !!win.s.running && !!win.s.selected; onClicked: win.command("discover",{id:win.s.selected}) }
                             ComboBox {
-                                id: providers; Layout.fillWidth: true
+                                id: providers; objectName: "providerSelector"; Layout.fillWidth: true
                                 property string chosenProvider: ""
                                 property string offerId: win.s.selected || ""
                                 model: win.s.providers || []
                                 onOfferIdChanged: {chosenProvider="";currentIndex=-1}
-                                onModelChanged: {
+                                onModelChanged: Qt.callLater(function() {
                                     let i=(win.s.providers||[]).indexOf(chosenProvider)
                                     currentIndex=i
                                     if(i<0) chosenProvider=""
-                                }
+                                })
                                 onActivated: chosenProvider=currentText
                             }
                             Action {
