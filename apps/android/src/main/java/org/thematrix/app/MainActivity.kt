@@ -86,7 +86,10 @@ class MainActivity : FragmentActivity() {
                             }
                             value = true
                         }
-                        if (ready) Dashboard(session) else MatrixSplash()
+                        if (ready) {
+                            Dashboard(session)
+                            FirstSharePermissions()
+                        } else MatrixSplash()
                     }
                 }
             }

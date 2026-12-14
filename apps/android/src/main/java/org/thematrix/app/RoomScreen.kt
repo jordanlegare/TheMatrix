@@ -145,7 +145,11 @@ internal fun RoomScreen(
             Surface(color = colors.surface) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    ShareDocument(session, view, busy)
+                    key(view.roomId) {
+                        ShareDocument(session, view, busy) { coordinates ->
+                            draft = appendCoordinates(draft, coordinates)
+                        }
+                    }
                     val canSend = !busy && draft.isNotBlank() && draft.toByteArray().size <= 16384
                     fun send() {
                         if (!canSend) return
@@ -290,7 +294,7 @@ private fun Conversation(view: MatrixView, compact: Boolean, modifier: Modifier,
             Column(Modifier.align(Alignment.Center).padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Icon(Icons.Default.Lock, null, tint = colors.primary)
                 Text("Encrypted conversation", style = MaterialTheme.typography.titleMedium)
-                Text("Send a message or tap + to share a file via P2P.", style = MaterialTheme.typography.bodySmall)
+                Text("Send a message or tap + for files, photos or location.", style = MaterialTheme.typography.bodySmall)
             }
         }
         LazyColumn(Modifier.fillMaxSize(), state = list, reverseLayout = true,

@@ -4,8 +4,6 @@ import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -83,7 +81,7 @@ private fun Session.pick(onFailure: () -> Unit, launch: () -> Unit) {
 }
 
 @Composable
-internal fun ShareDocument(session: Session, view: MatrixView, busy: Boolean) {
+internal fun ShareDocument(session: Session, view: MatrixView, busy: Boolean, append: (String) -> Unit) {
     val room = view.roomId ?: return
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -111,19 +109,18 @@ internal fun ShareDocument(session: Session, view: MatrixView, busy: Boolean) {
             catch (_: Exception) { error = "Cannot read this document. Choose another file." }
         }
     }
-    IconButton({
-        error = null
+    AttachmentMenu(session, room, busy, pickFile = {
         session.pick({ error = "No document picker available." }) { picker.launch(arrayOf("*/*")) }
-    }, enabled = !busy) { Icon(Icons.Default.Add, "Share a file via P2P") }
+    }, select = { selected = it }, append = append, fail = { error = it })
     error?.let { message ->
-        AlertDialog(onDismissRequest = { error = null }, title = { Text("File unavailable") },
+        AlertDialog(onDismissRequest = { error = null }, title = { Text("Attachment unavailable") },
             text = { Text(message) }, confirmButton = { TextButton({ error = null }) { Text("OK") } })
     }
     selected?.let { file ->
         AlertDialog(onDismissRequest = { selected = null },
             title = { Text("Share encrypted file?") },
             text = {
-                Text("${file.name} · ${file.bytes?.let { "$it bytes" } ?: "Size unknown"}\n\nTo $room\n\nKeep the app open while preparing the P2P offer. Mobile data may be used. The original stays on your device.")
+                Text("${file.name} · ${file.bytes?.let { "$it bytes" } ?: "Size unknown"}\n\nTo $room\n\nKeep the app open while preparing the P2P offer. Mobile data may be used. The original stays on your device. Photos may include GPS metadata.")
             },
             confirmButton = { Button({
                 selected = null
