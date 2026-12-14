@@ -147,6 +147,7 @@ pub struct OfflineLifecycle {
     options: OfflineOptions,
     state: LifecycleState,
     mobile: bool,
+    sdk_desktop: bool,
     mobile_relay_only: bool,
     identities: Option<crate::mobile_identity::Identities>,
     matrix_keys: Option<crate::mobile_matrix::MatrixSecrets>,
@@ -166,7 +167,7 @@ enum LifecycleState {
 impl OfflineLifecycle {
     pub fn new(options: OfflineOptions) -> Self {
         Self {
-            options, state: LifecycleState::Suspended, mobile: false, mobile_relay_only: false,
+            options, state: LifecycleState::Suspended, mobile: false, sdk_desktop: false, mobile_relay_only: false,
             identities: None,
             matrix_keys: None,
             matrix: None,
@@ -184,6 +185,7 @@ impl OfflineLifecycle {
             options: OfflineOptions::with_paths(paths, port, false),
             state: LifecycleState::Suspended,
             mobile: true,
+            sdk_desktop: false,
             mobile_relay_only: false,
             identities: None,
             matrix_keys: None,
@@ -193,6 +195,15 @@ impl OfflineLifecycle {
             #[cfg(feature = "stress-core")]
             stress_listener: None,
         }
+    }
+
+    /// Retain the protected SDK lifecycle but enable desktop NAT discovery and
+    /// port mapping. No plaintext identity fallback is permitted.
+    pub fn sdk_desktop(paths: StoragePaths, port: u16) -> Self {
+        let mut lifecycle = Self::mobile(paths, port);
+        lifecycle.sdk_desktop = true;
+        lifecycle.requires_unlock = true;
+        lifecycle
     }
 
     /// Bind the next resume to the harness's reserved loopback sockets.
@@ -476,8 +487,15 @@ impl OfflineLifecycle {
             if let Some(matrix) = &self.matrix {
                 matrix.authorize_selected_room().await.map_err(OfflineError::Start)?;
             }
-            let handle = dht::start_mobile(self.matrix.clone(), self.identities.clone(), self.mobile_relay_only, options.listen_port, reservation, options.data_dir, downloads)
-                .await.map_err(OfflineError::Start)?;
+            let handle = if self.sdk_desktop {
+                let protected = self.identities.clone().context("protected desktop identity required")
+                    .map_err(OfflineError::Start)?;
+                dht::start_sdk_desktop(self.matrix.clone(), protected, self.mobile_relay_only,
+                    options.listen_port, options.data_dir, downloads).await
+            } else {
+                dht::start_mobile(self.matrix.clone(), self.identities.clone(), self.mobile_relay_only,
+                    options.listen_port, reservation, options.data_dir, downloads).await
+            }.map_err(OfflineError::Start)?;
             let engine = OfflineEngine::from_worker(handle).await?;
             if let Some(matrix) = &self.matrix
                 && let Err(error) = matrix.ensure_dht_room_snapshot(&engine.handle).await
