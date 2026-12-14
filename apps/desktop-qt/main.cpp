@@ -3,6 +3,7 @@
 #include <QGuiApplication>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
+#include <QQmlError>
 #include <QQuickStyle>
 #include <QThread>
 #include <QTimer>
@@ -289,11 +290,14 @@ public:
                     require(QFile::remove(staged), "Offer submitted; remove private staged copy manually");
                 } else if (op == "quitRoom") {
                     require(online && room == args.value("text").toString(), "Room changed");
-                    a.kind = TM_MATRIX_QUIT_ROOM; a.room_id = text.constData(); matrix(a);
-                    clearSession();
+                    a.kind = TM_MATRIX_QUIT_ROOM; a.room_id = text.constData();
+                    try { matrix(a); } catch (...) { close(); throw; }
+                    auto notice = state.value("notice"); clearSession(); state["notice"] = notice;
                 } else if (op == "goOffline") {
                     require(online, "No online session");
-                    a.kind = TM_MATRIX_GO_OFFLINE; matrix(a); online = authenticated = false;
+                    a.kind = TM_MATRIX_GO_OFFLINE;
+                    try { matrix(a); } catch (...) { close(); throw; }
+                    online = authenticated = false;
                 } else if (op == "relayOnly" || op == "relayServer" || op == "autoDownload" || op == "bootstrap") {
                     require(running, "Start engine first");
                     a.kind = op == "relayOnly" ? TM_MATRIX_RELAY_ONLY : op == "relayServer" ? TM_MATRIX_RELAY_SERVER :
@@ -405,11 +409,20 @@ int main(int argc, char **argv) {
         qCritical("Incompatible TheMatrix SDK"); return 1;
     }
     Controller controller(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation));
+    bool smoke = app.arguments().contains("--smoke-ui");
+    bool qmlWarnings = false;
     QQmlApplicationEngine qml;
+    if (smoke) QObject::connect(&qml, &QQmlApplicationEngine::warnings, &app,
+        [&qmlWarnings](const QList<QQmlError> &warnings){ if (!warnings.isEmpty()) qmlWarnings = true; });
     qml.rootContext()->setContextProperty("backend", &controller);
     qml.load(QUrl("qrc:/ui/Main.qml"));
     if (qml.rootObjects().isEmpty()) return 1;
-    if (app.arguments().contains("--smoke-ui")) QTimer::singleShot(500, &app, &QCoreApplication::quit);
+    if (smoke) {
+        auto *window = qml.rootObjects().first();
+        for (int i = 0; i < 4; ++i)
+            QTimer::singleShot(150 * (i + 1), &app, [window,i]{ window->setProperty("tab", i); });
+        QTimer::singleShot(1000, &app, [&app,&qmlWarnings]{ app.exit(qmlWarnings ? 1 : 0); });
+    }
     return app.exec();
 }
 #include "main.moc"
