@@ -179,3 +179,14 @@ bash scripts/test-c-sdk.sh
 The Linux script builds the production shared library, compiles and links independent C11 and C++17 programs with strict warnings, verifies exported symbols, and runs the programs with disposable profiles and TCP/UDP ports under deadlines. It checks all 31 production entry points in C (including expected typed rejections), protected identity restoration, stale worker handles, relay mode, relay admission, shutdown and C++ ownership. Python 3 is only a test-tool dependency (symbol and port checks), not an SDK runtime requirement. Existing host UniFFI and stress-core tests remain unchanged.
 
 This is host smoke coverage, not proof of all successful Matrix actions, a real multi-peer encrypted transfer from C/C++, every error outcome, Windows/macOS packaging or long-duration soak. The existing UniFFI and production-path stress suites cover additional outcomes. Native C/C++ live online interoperability and non-Linux host validation remain open.
+
+## Native desktop extensions
+
+The Qt frontend uses two additive native ABI calls (the mobile UniFFI generated interface is unchanged):
+
+| Call | Parameters after Network | Result |
+| --- | --- | --- |
+| `tm_network_connected_peers` / C++ `connected_peers` | `offset: uint32_t` | Up to 64 connected libp2p peer IDs, sorted. |
+| `tm_network_remote_recipients` / C++ `remote_recipients` | `offset: uint32_t` | Up to 64 retained recipient progress records, newest first, from the existing 200-record cache. |
+
+Recipient records contain `transfer_id`, `filename`, `recipient_peer_id`, `completed_bytes`, `total_bytes`, and `complete`. They represent recipient-reported progress, not a local verification receipt. Both reads require a running worker, and live pages can change between requests. Regenerate/rebuild the native library and headers together. See [Qt Desktop](desktop-qt.md).
