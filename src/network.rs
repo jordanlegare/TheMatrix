@@ -243,6 +243,13 @@ impl NetworkSession {
             worker.peer_connection_details().get(id).is_some_and(|(relayed, _)| *relayed)))
     }
 
+    /// Snapshot page of actual connected libp2p peers, sorted by ID.
+    pub fn connected_peers(&self, offset: u32) -> Result<Vec<String>, NetworkFailure> {
+        let mut peers: Vec<_> = self.running()?.connected_peer_ids().into_iter().collect();
+        peers.sort_unstable();
+        Ok(peers.into_iter().skip(offset as usize).take(64).collect())
+    }
+
     pub fn blocked_peers(&self, offset: u32) -> Result<Vec<String>, NetworkFailure> {
         let mut peers: Vec<_> = self.running()?.blocked_peer_ids().into_iter().collect();
         peers.sort_unstable();
