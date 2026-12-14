@@ -106,6 +106,7 @@ tm_result tm_network_local_transfers(const tm_network *handle, const char *after
 tm_result tm_network_local_transfer(const tm_network *handle, const char *transfer_id);
 tm_result tm_network_progress(const tm_network *handle, const char *transfer_id);
 tm_result tm_network_peer_state(const tm_network *handle, const char *peer_id);
+tm_result tm_network_connected_peers(const tm_network *handle, uint32_t offset);
 tm_result tm_network_blocked_peers(const tm_network *handle, uint32_t offset);
 tm_result tm_network_set_blocked(const tm_network *handle, const char *peer_id, uint8_t blocked);
 #ifdef __cplusplus
