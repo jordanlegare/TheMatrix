@@ -7,9 +7,9 @@ ApplicationWindow {
     id: win
     width: 1400; height: 860; minimumWidth: 1080; minimumHeight: 700
     visible: true; title: "TheMatrix · Desktop"
-    property color bg: "#10151e"
-    property color surface: "#182230"
-    property color panel: "#233244"
+    property color bg: "#0b111b"
+    property color surface: "#141e2c"
+    property color panel: "#202f40"
     property color accent: "#4cdec5"
     property color muted: "#a3b3c7"
     property color ink: "#edf5fa"
@@ -22,6 +22,8 @@ ApplicationWindow {
     property var confirmArgs: ({})
     property string confirmText: ""
     color: bg
+    font.family: "Sans Serif"
+    font.pixelSize: 13
     palette.window: bg; palette.windowText: ink; palette.base: surface
     palette.text: ink; palette.button: panel; palette.buttonText: ink
     palette.highlight: accent; palette.highlightedText: bg
@@ -39,13 +41,35 @@ ApplicationWindow {
     }
     component Heading: Label { font.pixelSize: 25; font.weight: Font.DemiBold; color: win.ink }
     component Sub: Label { color: win.muted; font.pixelSize: 12; wrapMode: Text.Wrap }
-    component Card: Rectangle { color: win.surface; radius: 12; border.color: "#29394a"; Layout.fillWidth: true }
-    component Action: Button { enabled: win.ready; padding: 9 }
+    component Card: Rectangle {
+        gradient: Gradient {
+            GradientStop { position: 0; color: "#1b2939" }
+            GradientStop { position: 1; color: win.surface }
+        }
+        radius: 14; border.color: "#304256"; Layout.fillWidth: true
+    }
+    component Action: Button {
+        id: actionButton
+        enabled: win.ready; padding: 9
+        property bool primary: false
+        background: Rectangle {
+            radius: 7
+            color: !actionButton.enabled ? "#1a2430" : actionButton.down ? "#285c53" : actionButton.primary ? "#4cdec5" : actionButton.hovered ? "#344b5e" : "#27384b"
+            border.color: actionButton.activeFocus ? win.accent : "#3a4d60"
+            Behavior on color { ColorAnimation { duration: 120 } }
+        }
+        contentItem: Label {
+            text: actionButton.text; textFormat: Text.PlainText
+            color: !actionButton.enabled ? "#74869a" : actionButton.primary && !actionButton.down ? win.bg : win.ink
+            horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
+            font.weight: Font.DemiBold
+        }
+    }
     component CopyText: TextEdit {
         readOnly: true; selectByMouse: true; color: win.ink; textFormat: TextEdit.PlainText
         wrapMode: TextEdit.Wrap; selectionColor: win.accent; selectedTextColor: win.bg; font.pixelSize: 13
     }
-    Timer { interval: 2000; repeat: true; running: true; onTriggered: if(win.ready && win.s.opened) win.command("poll") }
+    Timer { interval: 2500; repeat: true; running: true; onTriggered: if(win.ready && win.s.opened && !confirmation.visible && !shareFile.visible && !importRoster.visible && !saveRoster.visible && !saveFile.visible && !saveDiagnostics.visible) win.command("poll") }
     Connections {
         target: backend
         function onCompleted(op,ok) {
@@ -87,10 +111,11 @@ ApplicationWindow {
             ColumnLayout {
                 anchors.fill: parent; anchors.margins: 16; spacing: 12
                 Label { text: "◈  TheMatrix"; color: win.accent; font.pixelSize: 24; font.bold: true }
-                Sub { text: "PRIVATE · DECENTRALIZED" }
+                Sub { text: "PRIVATE  /  DECENTRALIZED"; font.letterSpacing: 1.1 }
+                Label { text: "DESKTOP EDITION"; color: win.muted; font.pixelSize: 10; font.letterSpacing: 2 }
                 Rectangle { Layout.fillWidth: true; height: 1; color: "#344456" }
                 Repeater {
-                    model: ["Conversation","Live swarm","Transfers","Settings"]
+                    model: ["◈   Conversation","◎   Live swarm","⇅   Transfers","⚙   Settings"]
                     delegate: Button {
                         required property string modelData
                         required property int index
@@ -111,7 +136,11 @@ ApplicationWindow {
             Layout.fillWidth: true; Layout.fillHeight: true; spacing: 12
             RowLayout {
                 Layout.fillWidth: true
-                Heading { text: ["Conversation","Live swarm","File transfers","Settings & security"][win.tab] }
+                ColumnLayout {
+                    spacing: 3
+                    Heading { text: ["Conversation","Live swarm","File transfers","Settings & security"][win.tab] }
+                    Sub { text: ["Encrypted communication workspace","Observed network telemetry · current worker","Discovery, verified progress and room seeding","Profile, connectivity and privacy controls"][win.tab] }
+                }
                 Item { Layout.fillWidth: true }
                 BusyIndicator { running: backend.busy; visible: running; implicitWidth: 30; implicitHeight: 30 }
                 Label { text: win.s.phase || "Disconnected"; color: win.accent }
@@ -162,6 +191,11 @@ ApplicationWindow {
                                 Sub { text: "Recent timeline · select text to copy"; Layout.fillWidth: true }
                                 Action { text: "Refresh"; enabled: win.ready && !!win.s.online; onClicked: win.command("timeline") }
                             }
+                            Label {
+                                Layout.alignment: Qt.AlignHCenter; visible: !(win.s.timeline||[]).length
+                                text: win.s.online ? "No recent messages" : "Connect and select an encrypted room to begin."
+                                color: win.muted; wrapMode: Text.Wrap
+                            }
                             ListView {
                                 id: messages; Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: 8
                                 model: win.s.timeline || []; ScrollBar.vertical: ScrollBar {}
@@ -189,7 +223,7 @@ ApplicationWindow {
                             RowLayout {
                                 Action { text: "+ File"; enabled: win.ready && !!win.s.online; onClicked: {win.fileRoom=win.s.room_id; shareFile.open()} }
                                 Item { Layout.fillWidth: true }
-                                Action { text: "Send"; enabled: win.ready && !!win.s.online && composer.text.trim().length>0; onClicked: win.command("send",{text:composer.text}) }
+                                Action { text: "Send"; primary: true; enabled: win.ready && !!win.s.online && composer.text.trim().length>0; onClicked: win.command("send",{text:composer.text}) }
                             }
                         }
                     }
@@ -262,6 +296,7 @@ ApplicationWindow {
                                     }
                                 }
                                 Sub { text: "Teal = direct · amber = relayed. Local star only; no inferred remote links." }
+                            Sub { text: "Sampled from the Rust engine every 2.5 seconds while idle." }
                                 CopyText { Layout.fillWidth: true; text: win.s.peer_id||"Not running" }
                             }
                         }
@@ -339,7 +374,7 @@ ApplicationWindow {
                             Action { text: "Discover / retry provider search"; enabled: win.ready && !!win.s.running && !!win.s.selected; onClicked: win.command("discover",{id:win.s.selected}) }
                             ComboBox { id: providers; Layout.fillWidth: true; model: win.s.providers||[] }
                             Action {
-                                text: "Download / retry"; enabled: win.ready && !!win.s.running && !!win.s.seed && providers.currentIndex>=0
+                                text: "Download / retry"; primary: true; enabled: win.ready && !!win.s.running && !!win.s.seed && providers.currentIndex>=0
                                 onClicked: win.command("download",{id:win.s.selected,provider:providers.currentText})
                             }
                         }
@@ -370,6 +405,21 @@ ApplicationWindow {
                                 }
                             }
                             Sub { text: "Only Complete plus core receipt verification permits export. Byte counts alone are not completion." }
+                            Rectangle { Layout.fillWidth: true; height: 1; color: "#344456" }
+                            Label { text: "Remote recipient progress"; font.bold: true }
+                            Sub { text: "Recipient-reported status; not a local verified receipt." }
+                            ListView {
+                                Layout.fillWidth: true; Layout.preferredHeight: 155; clip: true; spacing: 5
+                                model: win.s.recipients || []
+                                delegate: ColumnLayout {
+                                    required property var modelData
+                                    width: ListView.view.width
+                                    Label { text: modelData.filename || modelData.transfer_id; textFormat: Text.PlainText; elide: Text.ElideRight; Layout.fillWidth: true }
+                                    Sub { text: modelData.recipient_peer_id + (modelData.complete ? " · Reported complete" : " · Receiving"); Layout.fillWidth: true; textFormat: Text.PlainText }
+                                    ProgressBar { Layout.fillWidth: true; from: 0; to: 1; value: modelData.total_bytes>0 ? Math.min(1,modelData.completed_bytes/modelData.total_bytes) : 0 }
+                                    Sub { text: win.amount(modelData.completed_bytes)+" / "+win.amount(modelData.total_bytes) }
+                                }
+                            }
                         }
                     }
                 }
@@ -392,7 +442,7 @@ ApplicationWindow {
                                     CheckBox { id: initialRelay; text: "Relay only on startup"; enabled: !win.s.opened }
                                 }
                                 RowLayout {
-                                    Action { text: "Sign in"; enabled: win.ready && !win.s.opened && server.text.length>0 && username.text.length>0 && password.text.length>0
+                                    Action { text: "Sign in"; primary: true; enabled: win.ready && !win.s.opened && server.text.length>0 && username.text.length>0 && password.text.length>0
                                         onClicked: win.command("login",{server:server.text,user:username.text,password:password.text,port:port.value,relay:initialRelay.checked}) }
                                     Action { text: "Restore saved session"; enabled: win.ready && !win.s.opened && server.text.length>0
                                         onClicked: win.command("restore",{server:server.text,user:"",password:"",port:port.value,relay:initialRelay.checked}) }
