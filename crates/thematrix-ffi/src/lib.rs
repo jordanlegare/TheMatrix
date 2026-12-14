@@ -3,6 +3,7 @@
 #[cfg(target_os = "android")]
 mod android_tls;
 mod storage;
+mod c_sdk;
 pub mod network;
 pub mod matrix;
 use network::Network;
@@ -60,13 +61,13 @@ pub enum EngineError {
     MatrixSyncFailed,
 }
 
-#[derive(uniffi::Record)]
+#[derive(uniffi::Record, serde::Serialize)]
 pub struct EngineSnapshot {
     pub peer_id: String,
     pub relay_server_enabled: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum, serde::Serialize)]
 pub enum EnginePhase {
     Suspended,
     Starting,
@@ -78,7 +79,7 @@ pub enum EnginePhase {
     ShutdownFailed,
 }
 
-#[derive(Clone, Copy, uniffi::Record)]
+#[derive(Clone, Copy, uniffi::Record, serde::Serialize)]
 pub struct EngineStatus {
     pub revision: u64,
     pub phase: EnginePhase,
