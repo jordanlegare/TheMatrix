@@ -90,6 +90,11 @@ impl NetworkSession {
         Ok(&self.0)
     }
 
+    /// Last confirmed Matrix discovery send in this worker generation.
+    pub fn last_discovery_route_count(&self) -> Result<Option<u32>, NetworkFailure> {
+        Ok(self.running()?.last_discovery_route_count())
+    }
+
     pub fn state(&self) -> Result<NetworkState, NetworkFailure> {
         let worker = self.running()?;
         let (connections, inventory_entries) = worker.network_counts();

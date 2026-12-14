@@ -144,6 +144,7 @@ impl CoreStress {
                 }
                 Ok(())
             }
+            10 => dht::check_mobile_discovery_transitions(),
             _ => bail!("unknown focused test {case}"),
         }
     }

@@ -11,15 +11,27 @@ New clients send ordinary encrypted Matrix room messages with this prefix:
 The suffix is a JSON `SignedAnnouncement` containing a `payload` and a base64 Ed25519 signature. The signed payload contains:
 
 - protocol name and version;
-- message kind (`announce` or `withdraw`);
+- message kind (`announce`, `admission` or `withdraw`);
 - libp2p peer ID and protobuf-encoded public key;
 - the Matrix user ID of the event sender;
 - advertised libp2p multiaddresses and capabilities;
 - issue and expiry timestamps.
 
-The signature is checked against the public key, and the peer ID must be derived from that key. The signed Matrix user ID must exactly match the actual Matrix event sender. Announcements with invalid signatures, unsupported versions, invalid addresses, excessive lifetimes, future timestamps, or expired timestamps are ignored. Current announcements expire after 15 minutes and are refreshed every five minutes.
+The signature is checked against the public key, and the peer ID must be derived from that key. The signed Matrix user ID must exactly match the actual Matrix event sender. Announcements with invalid signatures, unsupported versions, invalid addresses, excessive lifetimes, future timestamps, or expired timestamps are ignored. Current announcements expire after 15 minutes and are refreshed every five minutes, or every minute while serving as a relay.
 
-On Android, a live device worker checks api4.ipify.org over HTTPS and queries a discovered UPnP gateway as a fallback. The lookup service sees the source IP. The worker requests finite TCP and UDP leases on the selected listener port. A signed announce can include both `/ip4/<public-ip>/tcp/<port>/p2p/<peer-id>` and `/ip4/<public-ip>/udp/<port>/quic-v1/p2p/<peer-id>` alongside accepted relay circuits. These candidates survive routine relay reconciliation. AutoNAT confirmation replaces them with the verified route. A private result removes unverified candidates, with the usual grace period for a previously verified route. An empty announce is possible during startup or when no usable route remains. Carrier NAT can prevent inbound connections even when the lookup succeeds.
+On Android, a live device worker checks api4.ipify.org over HTTPS and queries a discovered UPnP gateway as a fallback. The lookup service sees the source IP. The worker requests finite TCP and UDP leases on the selected listener port. A signed announce can include both `/ip4/<public-ip>/tcp/<port>/p2p/<peer-id>` and `/ip4/<public-ip>/udp/<port>/quic-v1/p2p/<peer-id>` alongside accepted relay circuits. These candidates survive routine relay reconciliation. AutoNAT confirmation replaces them with the verified route. A private result removes unverified candidates, with the usual grace period for a previously verified route. Carrier NAT can prevent inbound connections even when the lookup succeeds.
+
+### Route publication and mobile admission
+
+| Signed kind | Wire representation | Effect |
+| --- | --- | --- |
+| `announce` | 1–16 addresses | Replace the peer's route set and refresh admission. |
+| `admission` | No `addresses` field | Keep a mobile peer admitted with its signed hybrid PQC bundle. Retire obsolete room routes without advertising relay service. |
+| `withdraw` | `"addresses": []` | End the lease and remove the room key mapping. |
+
+The mobile Rust worker used by Android, UniFFI and Swift sends admission during route loss or startup without a candidate. Desktop and TUI defer publication in that state. An accepted relay circuit or direct candidate triggers normal route publication. The same rule applies to invitation and periodic refreshes. Offline workers send nothing to Matrix.
+
+All three kinds share the existing sender check, signature, durable sequence and expiration rules. A delayed admission cannot supersede newer routes. Receivers still verify legacy signed empty announces for replay. Older v1 builds ignore the new admission kind, so they can retain an earlier route until its lease expires and cannot learn a new route-less peer's key until a normal announcement arrives. Upgrade both ends for admission before connectivity. Downgrading requires no storage conversion.
 
 Withdrawals are signed announcements with no addresses. Live withdrawals are forwarded to the DHT worker so it can remove that peer's advertised addresses from the Kademlia routing candidates. A crashed peer cannot publish a withdrawal; its announcement simply expires.
 

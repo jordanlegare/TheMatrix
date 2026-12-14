@@ -286,3 +286,13 @@ These native gates are local-only; do not treat host CI as an emulator result.
 ### Release signing password EOF
 
 If APK signing reports `Failed to read Key "thematrix" password ... end of file reached` immediately after creating the signing identity, keep the existing signing directory and rerun the corrected launcher. The PKCS12 store and key share one password; apksigner now reads the single-line password file once using `--ks-pass` and reuses it for the private key. Do not regenerate the certificate, add extra password lines, print the password or delete the profile. No Android data migration is required. Signing remains noninteractive and certificate/export verification stays enabled.
+
+## Mobile discovery diagnostics
+
+Rebuild the AAR and Swift package with their matching generated bindings. Both use the Rust [signed discovery policy](matrix-peer-discovery.md#route-publication-and-mobile-admission). No application-side Matrix announcement is needed.
+
+- Kotlin uses `network.lastDiscoveryRouteCount()` and Swift uses `try network.lastDiscoveryRouteCount()`.
+- A missing value means this worker has no confirmed publication. Zero means an admission without routes. Values 1–16 count routes in the last confirmed announcement. The count does not reveal IPs, imply reachability or track expiry. A failed send leaves the previous confirmed count intact.
+- Obtain a fresh network after resume. A stopped network throws the existing stopped error.
+
+For device acceptance, inspect decrypted discovery events in a disposable encrypted room from a second authorized device. Compare the signed peer ID and increasing sequence with the sending SDK's count. Start offline, connect without a direct candidate or accepted reservation, accept a relay, lose the last route, invite a user, then recover and quit. Check admission, a nonempty announcement, admission during loss and refresh, a recovered announcement and a withdrawal on orderly shutdown. Repeat with Android Wi-Fi/cellular handoff, iOS foreground resume, direct TCP/QUIC and relay-only operation. Check file-key exchange before route recovery, replay out of order and older-client behavior. Keep private event contents out of test reports.

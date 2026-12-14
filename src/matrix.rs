@@ -2803,6 +2803,40 @@ mod tests {
     }
 
     #[test]
+    fn mobile_discovery_replay_preserves_keys_until_withdrawal() {
+        let room = "!room:example.org";
+        let user = "@alice:example.org";
+        let key = libp2p::identity::Keypair::generate_ed25519();
+        let pqc = crate::pqc::PqcIdentity::generate().unwrap();
+        let peer = key.public().to_peer_id().to_string();
+        let tracker = Arc::new(RwLock::new(RoomPeerTracker {
+            room_id: Some(room.into()), joined_users: HashSet::from([user.into()]),
+            ..Default::default()
+        }));
+        let signed = |kind, routes, sequence| {
+            let body = crate::discovery::create_announcement_with_pqc_and_relay_load_sequence(
+                &key, user, kind, routes, false, None, Some(&pqc.announcement_capability()), sequence,
+            ).unwrap();
+            crate::discovery::verify_announcement_details(&body, user).unwrap()
+        };
+        let admission = signed("admission", vec![], 1);
+        let routes = vec![format!("/ip4/203.0.113.42/tcp/4001/p2p/{peer}")];
+        let direct = signed("announce", routes.clone(), 2);
+        let lost = signed("admission", vec![], 3);
+        let restored = signed("announce", routes, 4);
+        for event in [&admission, &direct, &lost, &restored] {
+            assert!(record_room_peer_announcement(&tracker, room, event));
+            let state = tracker.read().unwrap();
+            assert!(state.peer_ids_by_user[user].contains(&peer));
+            assert_eq!(state.pqc_public_keys_by_peer[&peer], pqc.public_bundle());
+        }
+        assert!(!record_room_peer_announcement(&tracker, room, &lost));
+        assert!(record_room_peer_announcement(&tracker, room, &signed("withdraw", vec![], 5)));
+        assert!(!record_room_peer_announcement(&tracker, room, &restored));
+        assert!(!tracker.read().unwrap().pqc_public_keys_by_peer.contains_key(&peer));
+    }
+
+    #[test]
     fn delayed_signed_withdrawal_cannot_evict_a_newer_peer_announcement() {
         let tracker = Arc::new(RwLock::new(RoomPeerTracker {
             room_id: Some("!room:example.org".to_owned()),

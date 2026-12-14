@@ -121,6 +121,13 @@ impl Network {
 
 #[uniffi::export]
 impl Network {
+    /// None until Matrix confirms a discovery send, zero for admission only,
+    /// otherwise the number of routes in the last confirmed announcement.
+    /// This is publication history, not a live reachability assessment.
+    pub fn last_discovery_route_count(&self) -> Result<Option<u32>, NetworkError> {
+        Ok(self.session.last_discovery_route_count()?)
+    }
+
     pub fn snapshot(&self) -> Result<NetworkSnapshot, NetworkError> {
         let state = self.session.state()?;
         Ok(NetworkSnapshot {

@@ -1241,6 +1241,7 @@ pub struct DhtHandle {
     relay_server_enabled: Arc<AtomicBool>,
     errors: watch::Receiver<Option<String>>,
     bootstrap_address: watch::Receiver<Option<String>>,
+    discovery_routes: watch::Receiver<Option<u32>>,
     network_available: watch::Receiver<bool>,
     connected_peer_ids: watch::Receiver<HashSet<String>>,
     blocked_peer_ids: watch::Receiver<HashSet<String>>,
@@ -2058,6 +2059,10 @@ enum Command {
 }
 
 impl DhtHandle {
+    pub(crate) fn last_discovery_route_count(&self) -> Option<u32> {
+        *self.discovery_routes.borrow()
+    }
+
     /// Both mandatory IPv4 transports must bind before the service reports startup.
     pub(crate) async fn wait_for_startup(&self) -> Result<()> {
         let mut startup = self.startup.clone();
@@ -2712,10 +2717,15 @@ enum WorkerNetwork {
 }
 
 impl WorkerNetwork {
-    // Desktop discovery publishes routes. Mobile also uses route-less v1
-    // announcements for room admission and PQC key exchange.
-    fn can_announce(self, routes: &[String]) -> bool {
-        self != Self::Production || !routes.is_empty()
+    // Admission carries the mobile identity and PQC bundle but no dial routes.
+    fn discovery_kind(self, routes: &[String]) -> Option<&'static str> {
+        if !routes.is_empty() {
+            Some("announce")
+        } else if matches!(self, Self::Mobile { .. }) {
+            Some("admission")
+        } else {
+            None
+        }
     }
 
     fn can_promote(self, android: bool) -> bool {
@@ -2760,6 +2770,7 @@ async fn start_worker(
     let relay_server_enabled_state = Arc::new(AtomicBool::new(relay_server_enabled));
     let (startup_tx, startup) = watch::channel(false);
     let (errors_tx, errors_rx) = watch::channel::<Option<String>>(None);
+    let (discovery_tx, discovery_routes) = watch::channel(None);
     let (bootstrap_tx, bootstrap_rx) = watch::channel::<Option<String>>(None);
     let (network_tx, network_rx) = watch::channel(false);
     let (peer_ids_tx, peer_ids_rx) = watch::channel(HashSet::<String>::new());
@@ -2832,6 +2843,7 @@ async fn start_worker(
                 pqc_identity: worker_pqc_identity,
                 command_sender: worker_command_sender,
                 bootstrap_address_tx: bootstrap_tx,
+                discovery_tx,
                 network_available_tx: network_tx,
                 connected_peer_ids_tx: peer_ids_tx,
                 blocked_peer_ids_tx,
@@ -2887,6 +2899,7 @@ async fn start_worker(
         relay_server_enabled: relay_server_enabled_state,
         errors: errors_rx,
         bootstrap_address: bootstrap_rx,
+        discovery_routes,
         network_available: network_rx,
         connected_peer_ids: peer_ids_rx,
         blocked_peer_ids: blocked_peer_ids_rx,
@@ -4263,6 +4276,7 @@ struct WorkerChannels {
     pqc_identity: Arc<PqcIdentity>,
     command_sender: mpsc::Sender<Command>,
     bootstrap_address_tx: watch::Sender<Option<String>>,
+    discovery_tx: watch::Sender<Option<u32>>,
     network_available_tx: watch::Sender<bool>,
     connected_peer_ids_tx: watch::Sender<HashSet<String>>,
     blocked_peer_ids_tx: watch::Sender<HashSet<String>>,
@@ -4962,6 +4976,7 @@ async fn run_node(
         startup_tx,
         command_sender,
         bootstrap_address_tx,
+        discovery_tx,
         network_available_tx,
         connected_peer_ids_tx,
         blocked_peer_ids_tx,
@@ -5254,7 +5269,7 @@ async fn run_node(
     let mut active_relay_address: Option<Multiaddr> = None;
     let mut public_address_announced = false;
     let mut candidate_address_announced = false;
-    let mut announced_any_address = false;
+    let mut publication = DiscoveryPublication { sent: discovery_tx, retry: false };
     // This address was previously verified by AutoNAT. Keep it as a short-lived
     // direct fallback if reconnecting causes a transient Private classification.
     let mut last_public_direct_address: Option<(String, u64)> = None;
@@ -5494,7 +5509,9 @@ async fn run_node(
  ).await {
             warn!(%error, "could not publish the candidate peer address");
         } else {
-            announced_any_address = matrix.is_some();
+            if matrix.is_some() {
+                publication.confirm(&current_announcement_addresses);
+            }
             candidate_address_announced = matrix.is_some();
             info!(%advertised, offline = matrix.is_none(), "prepared an unverified peer candidate");
         }
@@ -5835,7 +5852,7 @@ async fn run_node(
                         active_relay_peer: &mut active_relay_peer,
                         active_relay_address: &mut active_relay_address,
                         bootstrap_address_tx: &bootstrap_address_tx,
-                        announced_any_address: &mut announced_any_address,
+                        publication: &mut publication,
                     },
                 ).await {
                     warn!(%error, "could not reconcile distributed relay routes");
@@ -6700,19 +6717,22 @@ async fn run_node(
                 }
             }
             _ = announcement_timer.tick(), if matrix.is_some()
-                && network.can_announce(&current_announcement_addresses)
-                && (!current_announcement_addresses.is_empty() || announced_any_address) => {
+                && (!current_announcement_addresses.is_empty() || publication.has_sent()) => {
+                let Some(kind) = network.discovery_kind(&current_announcement_addresses) else {
+                    tracing::debug!("deferred discovery refresh: no current P2P route");
+                    continue;
+                };
                 match publish_peer_announcement_if_online(
-     matrix.as_ref(),
-     &identity,
-            pqc_identity.as_ref(),
-     "announce",
-     current_announcement_addresses.clone(),
-     relay_server_enabled,
-     relay_load_tracker.snapshot(relay_server_enabled),
- ).await {
+                    matrix.as_ref(),
+                    &identity,
+                    pqc_identity.as_ref(),
+                    kind,
+                    current_announcement_addresses.clone(),
+                    relay_server_enabled,
+                    relay_load_tracker.snapshot(relay_server_enabled),
+                ).await {
                     Ok(()) => {
-                        announced_any_address = true;
+                        publication.confirm(&current_announcement_addresses);
                         public_address_announced = nat_is_public;
                         candidate_address_announced = !nat_is_public
                             && active_relay_address.is_none()
@@ -9610,7 +9630,7 @@ async fn run_node(
                                     relay_server_enabled,
                                     relay_load_tracker.snapshot(relay_server_enabled),
                                 ).await?;
-                                announced_any_address = true;
+                                publication.confirm(&addresses);
                                 candidate_address_announced = !nat_is_public && active_relay_address.is_none();
                                 public_address_announced = nat_is_public;
                                 let _ = bootstrap_address_tx.send(addresses.first().cloned());
@@ -9716,20 +9736,19 @@ async fn run_node(
                         let result: Result<()> = async {
                             let controller = matrix.as_ref()
                                 .context("Matrix is not attached to the P2P worker")?;
-                            if !network.can_announce(&current_announcement_addresses)
-                                || (current_announcement_addresses.is_empty() && !announced_any_address)
-                            {
-                                bail!("no current P2P route is available for a peer announcement");
-                            }
+                            let kind = network.discovery_kind(&current_announcement_addresses)
+                                .context("no current P2P route is available for a peer announcement")?;
                             publish_peer_announcement(
                                 controller,
                                 &identity,
-            pqc_identity.as_ref(),
-                                "announce",
+                                pqc_identity.as_ref(),
+                                kind,
                                 current_announcement_addresses.clone(),
                                 relay_server_enabled,
                                 relay_load_tracker.snapshot(relay_server_enabled),
-                            ).await
+                            ).await?;
+                            publication.confirm(&current_announcement_addresses);
+                            Ok(())
                         }.await;
                         if let Err(error) = &result {
                             warn!(%error, "could not refresh the signed peer announcement after an invitation");
@@ -9739,11 +9758,11 @@ async fn run_node(
                     Command::Shutdown { completed } => {
                         info!(
                             local_peer_id = %swarm.local_peer_id(),
-                            announced_any_address,
+                            published_discovery = publication.has_sent(),
                             matrix_attached = matrix.is_some(),
                             "DHT worker received an explicit application shutdown command"
                         );
-                        if announced_any_address
+                        if publication.has_sent()
                             && let Err(error) = publish_peer_announcement_if_online(
      matrix.as_ref(),
      &identity,
@@ -10568,7 +10587,9 @@ async fn run_node(
                                     Ok(()) => {
                                         public_address_announced = true;
                                         candidate_address_announced = false;
-                                        announced_any_address = true;
+                                        if matrix.is_some() {
+                                            publication.confirm(&current_announcement_addresses);
+                                        }
                                         let _ = bootstrap_address_tx.send(Some(advertised.to_string()));
                                         info!(%advertised, "published AutoNAT-verified direct address");
                                     }
@@ -10613,7 +10634,7 @@ async fn run_node(
                                             active_relay_peer: &mut active_relay_peer,
                                             active_relay_address: &mut active_relay_address,
                                             bootstrap_address_tx: &bootstrap_address_tx,
-                                            announced_any_address: &mut announced_any_address,
+                                            publication: &mut publication,
                                         },
                                     ).await {
                                         Ok(_) => {
@@ -10689,7 +10710,7 @@ async fn run_node(
                                     active_relay_peer: &mut active_relay_peer,
                                     active_relay_address: &mut active_relay_address,
                                     bootstrap_address_tx: &bootstrap_address_tx,
-                                    announced_any_address: &mut announced_any_address,
+                                    publication: &mut publication,
                                 },
                             ).await {
                                 warn!(%error, %relay_peer_id, "could not publish accepted distributed relay routes");
@@ -10734,7 +10755,7 @@ async fn run_node(
                                     active_relay_peer: &mut active_relay_peer,
                                     active_relay_address: &mut active_relay_address,
                                     bootstrap_address_tx: &bootstrap_address_tx,
-                                    announced_any_address: &mut announced_any_address,
+                                    publication: &mut publication,
                                 },
                             ).await {
                                 warn!(%error, %relay_peer_id, "could not publish distributed relay routes after reservation expiry");
@@ -10792,7 +10813,7 @@ async fn run_node(
                                     active_relay_peer: &mut active_relay_peer,
                                     active_relay_address: &mut active_relay_address,
                                     bootstrap_address_tx: &bootstrap_address_tx,
-                                    announced_any_address: &mut announced_any_address,
+                                    publication: &mut publication,
                                 },
                             ).await {
                                 warn!(%error, %relay_peer_id, "could not publish distributed relay routes after listener close");
@@ -12388,6 +12409,50 @@ async fn next_persisted_announcement_sequence(data_dir: &Path) -> Result<u64> {
     Ok(sequence)
 }
 
+/// Exercise the real mobile selector, signer, receiver and SDK status without
+/// sending synthetic identities or addresses to a homeserver.
+#[cfg(any(test, feature = "stress-core"))]
+pub(crate) fn check_mobile_discovery_transitions() -> Result<()> {
+    let identity = Keypair::generate_ed25519();
+    let pqc = PqcIdentity::generate()?;
+    let peer = identity.public().to_peer_id();
+    let relay = libp2p::PeerId::random();
+    let user = "@mobile:example.org";
+    let direct = android_direct_candidates(Ipv4Addr::new(203, 0, 113, 7), 4001, peer);
+    let circuit = format!("/ip4/203.0.113.4/tcp/4001/p2p/{relay}/p2p-circuit/p2p/{peer}");
+    for relay_only in [false, true] {
+        let mobile = WorkerNetwork::Mobile { loopback_only: false, relay_only };
+        let (sent, observed) = watch::channel(None);
+        let mut publication = DiscoveryPublication { sent, retry: false };
+        let initial = if relay_only { vec![circuit.clone()] } else { direct.clone() };
+        for (index, routes) in [vec![], initial, vec![], vec![circuit.clone()]].into_iter().enumerate() {
+            let kind = mobile.discovery_kind(&routes).context("missing mobile discovery kind")?;
+            let body = discovery::create_announcement_with_pqc_and_relay_load_sequence(
+                &identity, user, kind, routes.clone(), true, None,
+                Some(&pqc.announcement_capability()), index as u64 + 1,
+            )?;
+            let verified = discovery::verify_announcement_details(&body, user)
+                .context("mobile discovery verification failed")?;
+            let envelope: serde_json::Value = serde_json::from_str(
+                body.strip_prefix(discovery::ANNOUNCEMENT_PREFIX).context("missing prefix")?,
+            )?;
+            let payload = &envelope["payload"];
+            if verified.addresses != routes
+                || verified.kind != discovery::AnnouncementKind::Announce
+                || (index % 2 == 0 && (payload["kind"] != "admission" || payload.get("addresses").is_some()))
+                || (index % 2 == 1 && (payload["kind"] != "announce" || routes.is_empty()))
+            {
+                bail!("invalid discovery event at mobile transition {index}");
+            }
+            publication.confirm(&routes);
+            if *observed.borrow() != Some(routes.len() as u32) {
+                bail!("SDK discovery count mismatch at mobile transition {index}");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Create and immediately verify a signed room announcement using the
 /// persistent identity of a stress node. This ensures the live-network
 /// harness exercises the exact origin signature parser used in production.
@@ -12410,8 +12475,12 @@ pub async fn stress_create_signed_room_announcement(
         None,
         sequence,
     ).context("create signed stress room announcement")?;
-    discovery::verify_announcement_details(&body, matrix_user_id)
-        .context("verify signed stress room announcement")
+    let verified = discovery::verify_announcement_details(&body, matrix_user_id)
+        .context("verify signed stress room announcement")?;
+    if verified.addresses.is_empty() {
+        bail!("signed stress route announcement has no addresses");
+    }
+    Ok(verified)
 }
 
 async fn load_or_create_identity(data_dir: &Path) -> Result<Keypair> {
@@ -12464,6 +12533,24 @@ struct RelayTopologyContext<'a> {
     relay_server_enabled: bool,
 }
 
+// Per worker generation. A failed send must not erase a previous successful
+// lease (needed for shutdown), nor defer retries until the five-minute refresh.
+struct DiscoveryPublication {
+    sent: watch::Sender<Option<u32>>,
+    retry: bool,
+}
+
+impl DiscoveryPublication {
+    fn has_sent(&self) -> bool {
+        self.sent.borrow().is_some()
+    }
+
+    fn confirm(&mut self, routes: &[String]) {
+        self.sent.send_replace(Some(routes.len() as u32));
+        self.retry = false;
+    }
+}
+
 struct RelayTopologyState<'a> {
     current_announcement_addresses: &'a mut Vec<String>,
     network: WorkerNetwork,
@@ -12472,7 +12559,7 @@ struct RelayTopologyState<'a> {
     active_relay_peer: &'a mut Option<libp2p::PeerId>,
     active_relay_address: &'a mut Option<Multiaddr>,
     bootstrap_address_tx: &'a watch::Sender<Option<String>>,
-    announced_any_address: &'a mut bool,
+    publication: &'a mut DiscoveryPublication,
 }
 
 /// Keep the local active relay and signed room announcement synchronized with
@@ -12506,7 +12593,7 @@ async fn refresh_relay_topology(
         active_relay_peer,
         active_relay_address,
         bootstrap_address_tx,
-        announced_any_address,
+        publication,
     } = state;
     let routes = select_relay_routes(
         accepted,
@@ -12534,29 +12621,29 @@ async fn refresh_relay_topology(
             last_public_direct_address,
             now,
         );
-        let should_publish = matrix.is_some()
-            && network.can_announce(&next_announcement_addresses)
-            && (*current_announcement_addresses != next_announcement_addresses
-                || !*announced_any_address);
-        if should_publish {
-            publish_peer_announcement_if_online(
-                matrix,
-                identity,
-                pqc_identity,
-                "announce",
-                next_announcement_addresses.clone(),
-                relay_server_enabled,
-                relay_load,
-            ).await.context("publish distributed relay route set")?;
-
-            *current_announcement_addresses = next_announcement_addresses;
-            *announced_any_address = true;
-            announcement_changed = true;
-        } else if matrix.is_none() || !network.can_announce(&next_announcement_addresses) {
-            // Never refresh stale routes after losing the last one. Keep the
-            // prior publication flag for shutdown withdrawal. A recovered
-            // route will differ from this empty set and publish immediately.
-            *current_announcement_addresses = next_announcement_addresses;
+        let changed = *current_announcement_addresses != next_announcement_addresses;
+        // Even if Matrix is unavailable, subsequent refreshes must use the
+        // current topology, never the last successfully published routes.
+        *current_announcement_addresses = next_announcement_addresses;
+        if let Some(controller) = matrix
+            && (changed || publication.retry || !publication.has_sent())
+        {
+            if let Some(kind) = network.discovery_kind(current_announcement_addresses) {
+                publication.retry = true;
+                publish_peer_announcement(
+                    controller,
+                    identity,
+                    pqc_identity,
+                    kind,
+                    current_announcement_addresses.clone(),
+                    relay_server_enabled,
+                    relay_load,
+                ).await.context("publish distributed relay route set")?;
+                publication.confirm(current_announcement_addresses);
+                announcement_changed = true;
+            } else if changed {
+                tracing::debug!("deferred discovery publication: last P2P route lost");
+            }
         }
         let _ = bootstrap_address_tx.send(
             circuit_addresses.first().map(ToString::to_string)
@@ -12613,7 +12700,11 @@ async fn publish_peer_announcement(
     relay_server_enabled: bool,
     relay_load: Option<discovery::RelayLoad>,
 ) -> Result<()> {
-    let pqc_capability = (kind == "announce").then(|| pqc_identity.announcement_capability());
+    if kind == "admission" {
+        tracing::debug!("no current P2P route: publishing signed admission only");
+    }
+    let pqc_capability = matches!(kind, "announce" | "admission")
+        .then(|| pqc_identity.announcement_capability());
     let sequence = next_persisted_announcement_sequence(&matrix.data_dir()).await?;
     let message = discovery::create_announcement_with_pqc_and_relay_load_sequence(
         identity,
@@ -15423,26 +15514,25 @@ mod tests {
             &[], std::slice::from_ref(&candidate), None, 1,
         );
         assert_eq!(startup, vec![candidate.clone()]);
-        assert!(network.can_announce(&startup));
-        assert!(!network.can_announce(&[]));
+        assert_eq!(network.discovery_kind(&startup), Some("announce"));
+        assert_eq!(network.discovery_kind(&[]), None);
 
         let fallback = (candidate, 30);
         let lost = announcement_addresses_with_direct_fallback(&[], &[], Some(&fallback), 30);
-        assert!(!network.can_announce(&lost));
+        assert_eq!(network.discovery_kind(&lost), None);
         let relay = libp2p::PeerId::random();
         let circuit: Multiaddr = format!("/ip4/203.0.113.9/tcp/4001/p2p/{relay}/p2p-circuit/p2p/{peer}").parse()?;
         let restored = announcement_addresses_with_direct_fallback(
             std::slice::from_ref(&circuit), &[], Some(&fallback), 31,
         );
-        assert!(network.can_announce(&restored));
+        assert_eq!(network.discovery_kind(&restored), Some("announce"));
         assert_eq!(restored, vec![circuit.to_string()]);
         Ok(())
     }
 
     #[test]
-    fn mobile_discovery_preserves_route_less_admission() {
-        let mobile = WorkerNetwork::Mobile { loopback_only: false, relay_only: false };
-        assert!(mobile.can_announce(&[]));
+    fn mobile_discovery_switches_between_admission_and_routes() -> Result<()> {
+        check_mobile_discovery_transitions()
     }
 
     #[test]

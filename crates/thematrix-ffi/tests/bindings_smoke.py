@@ -116,6 +116,7 @@ async def smoke(root):
             await engine.matrix_command(thematrix_ffi.MatrixAction.RELAY_SERVER(serving))
             state = network.snapshot()
             assert state.peer_id == first.peer_id and state.relay_server == serving
+            assert network.last_discovery_route_count() is None
         assert not network.catalogue(0)
         assert await engine.verified_download("absent") is None
         assert not network.seeding("absent")
@@ -150,6 +151,8 @@ async def smoke(root):
         await engine.suspend()
         with raises(thematrix_ffi.NetworkError.Stopped):
             network.snapshot()
+        with raises(thematrix_ffi.NetworkError.Stopped):
+            network.last_discovery_route_count()
         with raises(thematrix_ffi.NetworkError.Stopped):
             network.local_transfers("")
         with raises(thematrix_ffi.NetworkError.Stopped):

@@ -43,10 +43,17 @@ struct AnnouncementPayload {
     peer_id: String,
     public_key: String,
     matrix_user_id: String,
-    addresses: Vec<String>,
+    // Preserve the original signed field order for v1 routes and withdrawals.
+    // Only the admission extension omits the field. Reject explicit null.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_addresses")]
+    addresses: Option<Vec<String>>,
     capabilities: Vec<String>,
     issued_at: u64,
     expires_at: u64,
+}
+
+fn present_addresses<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::<String>::deserialize(input).map(Some)
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -214,6 +221,13 @@ pub fn create_announcement_with_pqc_and_relay_load_sequence(
     let now = unix_time()?;
     let public_key = identity.public();
     let peer_id = public_key.to_peer_id();
+    let addresses = match kind {
+        "announce" if !addresses.is_empty() && addresses.len() <= 16
+            && addresses.iter().all(|route| !route.trim().is_empty() && route.len() <= 512) => Some(addresses),
+        "withdraw" if addresses.is_empty() => Some(addresses),
+        "admission" if addresses.is_empty() && pqc_capability.is_some() => None,
+        _ => bail!("invalid discovery kind, route set or missing admission key"),
+    };
     if sequence == 0 {
         bail!("signed announcement sequence must be greater than zero");
     }
@@ -223,10 +237,10 @@ pub fn create_announcement_with_pqc_and_relay_load_sequence(
         "quic".to_owned(),
         format!("{ANNOUNCEMENT_SEQUENCE_CAPABILITY_PREFIX}{sequence}"),
     ];
-    if relay_server_enabled {
+    if relay_server_enabled && kind != "admission" {
         capabilities.push("relay".to_owned());
     }
-    if kind == "announce"
+    if matches!(kind, "announce" | "admission")
         && let Some(capability) = pqc_capability
     {
         if capability.len() > 4_096 || !capability.starts_with(crate::pqc::PQC_KEY_CAPABILITY_PREFIX) {
@@ -363,8 +377,8 @@ impl VerifiedAnnouncement {
 }
 
 /// Verify an announcement against the actual Matrix event sender. The entire
-/// address set must be well-formed and end in the signed Peer ID. An announce
-/// may contain no addresses when the peer is online but currently unreachable;
+/// address set must be well-formed and end in the signed Peer ID. Admission and legacy
+/// empty announces authenticate membership without advertising a route;
 /// a withdrawal with no addresses removes room admission. Expired signed
 /// announcements remain verifiable as historical state, but their leases are
 /// not active for routing.
@@ -375,22 +389,27 @@ pub fn verify_announcement_details(
     let json = body.strip_prefix(ANNOUNCEMENT_PREFIX)?;
     let envelope: SignedAnnouncement = serde_json::from_str(json).ok()?;
     let payload = envelope.payload;
+    let routes = payload.addresses.as_deref().unwrap_or_default();
     if payload.protocol != PROTOCOL
         || payload.version != VERSION
         || payload.matrix_user_id != matrix_sender
         || payload.peer_id.trim().is_empty()
         || !payload.capabilities.iter().any(|capability| capability == "kad")
-        || !matches!(payload.kind.as_str(), "announce" | "withdraw")
-        || payload.addresses.len() > 16
-        || payload.addresses.iter().any(|address| address.is_empty() || address.len() > 512)
+        || routes.len() > 16
+        || routes.iter().any(|address| address.is_empty() || address.len() > 512)
         || payload.capabilities.len() > 16
     {
         return None;
     }
 
     let kind = match payload.kind.as_str() {
-        "announce" => AnnouncementKind::Announce,
-        "withdraw" if payload.addresses.is_empty() => AnnouncementKind::Withdraw,
+        // Accept old signed empty announces on input only, including replay.
+        "announce" if payload.addresses.is_some() => AnnouncementKind::Announce,
+        "admission" if payload.addresses.is_none()
+            && !payload.capabilities.iter().any(|c| c == "relay" || c.starts_with(RELAY_LOAD_CAPABILITY_PREFIX))
+            && payload.capabilities.iter().any(|c| c.starts_with(crate::pqc::PQC_KEY_CAPABILITY_PREFIX))
+            => AnnouncementKind::Announce,
+        "withdraw" if payload.addresses.is_some() && routes.is_empty() => AnnouncementKind::Withdraw,
         _ => return None,
     };
 
@@ -414,8 +433,11 @@ pub fn verify_announcement_details(
         return None;
     }
 
-    let mut addresses = Vec::with_capacity(payload.addresses.len());
-    for candidate in payload.addresses {
+    if payload.kind == "admission" {
+        crate::pqc::PqcPublicBundle::from_announcement_capabilities(&payload.capabilities)?;
+    }
+    let mut addresses = Vec::with_capacity(routes.len());
+    for candidate in payload.addresses.unwrap_or_default() {
         let multiaddr = candidate.parse::<Multiaddr>().ok()?;
         if !matches!(multiaddr.iter().last(), Some(Protocol::P2p(id)) if id == peer_id) {
             return None;
@@ -646,23 +668,54 @@ mod tests {
     }
 
     #[test]
-    fn signed_announcement_without_addresses_keeps_peer_online() {
+    fn discovery_refuses_empty_routes_and_preserves_legacy_signatures() {
         let identity = Keypair::generate_ed25519();
-        let peer_id = identity.public().to_peer_id();
-        let message = create_announcement(
-            &identity,
-            "@alice:example.org",
-            "announce",
-            Vec::new(),
-            false,
-        )
-        .expect("create route-less signed announcement");
+        let user = "@alice:example.org";
+        assert!(create_announcement(&identity, user, "announce", vec![], false).is_err());
+        assert!(create_announcement(&identity, user, "announce", vec![" ".into()], false).is_err());
+        assert!(create_announcement(&identity, user, "admission", vec![], false).is_err());
 
-        let verified = verify_announcement_details(&message, "@alice:example.org")
-            .expect("verify route-less signed announcement");
-        assert_eq!(verified.peer_id, peer_id.to_string());
+        // Reproduce the pre-extension bytes without allowing the publisher to emit them.
+        let message = create_announcement(&identity, user, "withdraw", vec![], false).unwrap();
+        let mut legacy: SignedAnnouncement = serde_json::from_str(
+            message.strip_prefix(ANNOUNCEMENT_PREFIX).unwrap(),
+        ).unwrap();
+        legacy.payload.kind = "announce".into();
+        let bytes = serde_json::to_vec(&legacy.payload).unwrap();
+        legacy.signature = STANDARD.encode(identity.sign(&bytes).unwrap());
+        let body = format!("{ANNOUNCEMENT_PREFIX}{}", serde_json::to_string(&legacy).unwrap());
+        let verified = verify_announcement_details(&body, user).unwrap();
         assert_eq!(verified.kind, AnnouncementKind::Announce);
         assert!(verified.addresses.is_empty());
+    }
+
+    #[test]
+    fn discovery_admission_is_signed_sequenced_and_has_no_route_field() {
+        let identity = Keypair::generate_ed25519();
+        let user = "@alice:example.org";
+        let pqc = crate::pqc::PqcIdentity::generate().unwrap();
+        let body = create_announcement_with_pqc_and_relay_load_sequence(
+            &identity, user, "admission", vec![], true, None,
+            Some(&pqc.announcement_capability()), 42,
+        ).unwrap();
+        let mut envelope: serde_json::Value = serde_json::from_str(
+            body.strip_prefix(ANNOUNCEMENT_PREFIX).unwrap(),
+        ).unwrap();
+        assert_eq!(envelope["payload"]["kind"], "admission");
+        assert!(envelope["payload"].get("addresses").is_none());
+        assert_eq!(announcement_sequence(&body), Some(42));
+        let peer = verify_announcement_details(&body, user).unwrap();
+        assert_eq!(peer.kind, AnnouncementKind::Announce);
+        assert!(peer.addresses.is_empty());
+        assert!(!peer.capabilities.iter().any(|c| c == "relay"));
+        assert_eq!(crate::pqc::PqcPublicBundle::from_announcement_capabilities(
+            &peer.capabilities,
+        ).unwrap(), pqc.public_bundle());
+        assert!(verify_announcement_details(&body, "@mallory:example.org").is_none());
+        for invalid in [serde_json::json!([]), serde_json::Value::Null] {
+            envelope["payload"]["addresses"] = invalid;
+            assert!(verify_announcement_details(&format!("{ANNOUNCEMENT_PREFIX}{envelope}"), user).is_none());
+        }
     }
 
     #[test]

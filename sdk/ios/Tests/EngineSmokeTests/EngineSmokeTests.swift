@@ -30,6 +30,7 @@ final class EngineSmokeTests: XCTestCase {
             XCTAssertFalse(first.relayServerEnabled)
             let network = try await engine.network()
             XCTAssertEqual(try network.snapshot().peerId, first.peerId)
+            XCTAssertNil(try network.lastDiscoveryRouteCount())
             XCTAssertFalse(try network.peerState(peerId: first.peerId).blocked)
             XCTAssertTrue(try network.blockedPeers(offset: 0).isEmpty)
             try await network.refresh()
@@ -67,12 +68,17 @@ final class EngineSmokeTests: XCTestCase {
                 _ = try network.snapshot()
                 XCTFail("Accepted stale network")
             } catch NetworkError.Stopped {}
+            do {
+                _ = try network.lastDiscoveryRouteCount()
+                XCTFail("Accepted stale discovery state")
+            } catch NetworkError.Stopped {}
             XCTAssertEqual(engine.status().phase, .suspended)
             try await engine.configureRelayOnly(enabled: false)
             let second = try await engine.resume()
             XCTAssertEqual(first.peerId, second.peerId)
             let restored = try await engine.network()
             XCTAssertEqual(try restored.snapshot().peerId, first.peerId)
+            XCTAssertNil(try restored.lastDiscoveryRouteCount())
         } catch {
             try await engine.shutdown()
             throw error

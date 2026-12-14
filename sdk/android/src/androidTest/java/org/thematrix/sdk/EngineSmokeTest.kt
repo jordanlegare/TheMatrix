@@ -96,6 +96,7 @@ class EngineSmokeTest {
                     assertFalse(first.relayServerEnabled)
                     engine.network().use { network ->
                         assertEquals(first.peerId, network.snapshot().peerId)
+                        assertNull(network.lastDiscoveryRouteCount())
                         assertFalse(network.peerState(first.peerId).blocked)
                         assertTrue(network.blockedPeers(0u).isEmpty())
                         network.refresh()
@@ -117,6 +118,7 @@ class EngineSmokeTest {
                         expectError<NetworkException.Rejected> { network.setBlocked(first.peerId, true) }
                         engine.suspend()
                         expectError<NetworkException.Stopped> { network.snapshot() }
+                        expectError<NetworkException.Stopped> { network.lastDiscoveryRouteCount() }
                     }
                     assertEquals(EnginePhase.SUSPENDED, engine.status().phase)
                     engine.configureRelayOnly(false)
