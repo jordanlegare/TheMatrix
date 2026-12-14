@@ -14,7 +14,7 @@ The [swarm simulator](../tools/swarm-simulator/README.md) separates single-node 
 
 Branch `fix/signed-discovery-admission` from `035a95adb0b9`. Desktop and TUI wait for a route. The mobile Rust worker, Android and Swift via UniFFI use [signed admission](matrix-peer-discovery.md#route-publication-and-mobile-admission) to exchange keys without a route. Rebuild matching SDK artifacts before testing. The old receiver accepts normal routes and withdrawals but ignores admissions until upgraded.
 
-Host checks include `cargo test --locked --no-default-features --features stress-core --lib discovery` and `cargo test --locked -p thematrix-ffi --features stress-core --bin stress-core mobile_discovery`. See the PR for results. [Mixed-room and device acceptance](mobile-sdk-local.md#mobile-discovery-diagnostics) remains open, including loss and recovery, older clients, native binding tests and orderly withdrawal. No mobile target builds on GitHub Actions.
+On Linux x86_64 with Rust 1.96.0, `cargo test --locked --no-default-features --features stress-core --lib discovery` passed 23 tests at `52a93e9`. [PR #197](https://github.com/jordanlegare/TheMatrix/pull/197) adds the route-count method to the required SDK export list after the initial host binding check rejected it. All five `python3 -B -m unittest scripts/mobile/test_exports.py` checks passed locally. See the PR for the generated binding and stress-core ABI results. [Mixed-room and device acceptance](mobile-sdk-local.md#mobile-discovery-diagnostics) remains open, including loss and recovery, older clients, native binding tests and orderly withdrawal. No mobile target builds on GitHub Actions.
 
 ## M7 shared engine inventory recovery — validation in progress
 
