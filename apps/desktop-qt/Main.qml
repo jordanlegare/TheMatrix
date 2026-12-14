@@ -134,9 +134,9 @@ ApplicationWindow {
         }
     }
     Dialog {
-        id: confirmation; title: "Confirm action"; modal: true; anchors.centerIn: parent
+        id: confirmation; width: Math.min(480,win.width-48); title: "Confirm action"; modal: true; anchors.centerIn: parent
         standardButtons: Dialog.Ok | Dialog.Cancel
-        contentItem: Label { text: win.confirmText; wrapMode: Text.Wrap; textFormat: Text.PlainText; width: 420 }
+        contentItem: Label { text: win.confirmText; wrapMode: Text.Wrap; textFormat: Text.PlainText }
         onAccepted: win.command(win.confirmOp,win.confirmArgs)
     }
     FileDialog {
@@ -398,7 +398,7 @@ ApplicationWindow {
                 }
                 // Real connected peers, not invented topology.
                 ColumnLayout {
-                    spacing: 12
+                    objectName: "swarmPage"; spacing: 10
                     RowLayout {
                         Repeater {
                             model: ["Connections","Inventory","Relay admission","Published routes"]
@@ -406,9 +406,9 @@ ApplicationWindow {
                                 required property string modelData
                                 required property int index
                                 property string metricValue: String([win.s.connections||0,win.s.inventory_entries||0,win.s.relay_server?"ON":"OFF",win.s.routes===null||win.s.routes===undefined?"—":win.s.routes][index])
-                                implicitHeight: 96
+                                implicitHeight: 76
                                 Column { anchors.centerIn: parent; spacing: 6
-                                    Label { text: metricValue; font.pixelSize: 26; color: win.accent }
+                                    Label { text: metricValue; font.pixelSize: 24; color: win.accent; font.weight: Font.DemiBold }
                                     Sub { text: modelData }
                                 }
                             }
@@ -420,7 +420,7 @@ ApplicationWindow {
                             Layout.fillHeight: true
                             ColumnLayout {
                                 anchors.fill: parent; anchors.margins: 14
-                                Label { text: "Local peer · observed links"; font.bold: true }
+                                SectionTitle { text: "Live connection map" }
                                 Canvas {
                                     id: graph; Layout.fillWidth: true; Layout.fillHeight: true
                                     property var peers: win.s.peers || []
@@ -428,8 +428,10 @@ ApplicationWindow {
                                     onWidthChanged: requestPaint(); onHeightChanged: requestPaint()
                                     onPaint: {
                                         let c=getContext("2d"); c.clearRect(0,0,width,height)
-                                        let x=width/2,y=height/2,rad=Math.max(15,Math.min(x,y)-28)
-                                        c.fillStyle="#4cdec5"; c.beginPath(); c.arc(x,y,12,0,Math.PI*2); c.fill()
+                                        let x=width/2,y=height/2,rad=Math.max(15,Math.min(x,y)-24)
+                                        for(let ring=1;ring<=3;ring++) {c.strokeStyle="#344456";c.lineWidth=1;c.beginPath();c.arc(x,y,rad*ring/3,0,Math.PI*2);c.stroke()}
+                                        if(!win.s.running) {c.fillStyle=win.muted;c.font="13px sans-serif";c.textAlign="center";c.fillText("Connect to display live links",x,y+4);return}
+                                        c.fillStyle="#73e4ca"; c.beginPath(); c.arc(x,y,11,0,Math.PI*2); c.fill()
                                         let active=peers.filter(p=>p.connected)
                                         active.forEach((p,i)=>{
                                             let a=2*Math.PI*i/Math.max(1,active.length)-Math.PI/2
@@ -440,41 +442,44 @@ ApplicationWindow {
                                         })
                                     }
                                 }
-                                Sub { text: "Teal = direct · amber = relayed. Local star only; no inferred remote links." }
-                                Sub { text: "Observed direct: "+(win.s.observed_direct||0)+" · relayed: "+(win.s.observed_relayed||0)+" (bounded sample)" }
-                                Sub { text: win.s.running && !(win.s.connections||0) ? (win.s.online ? "No connected peers yet. Verify signed room peers and reachable TCP/UDP port." : "Offline mode needs cached room peers or a trusted bootstrap.") : "" }
-                            Sub { text: "Network totals sampled every 2.5 seconds; detailed rows only when visible." }
-                                CopyText { Layout.fillWidth: true; text: win.s.peer_id||"Not running" }
+                                RowLayout { Layout.fillWidth: true; Rectangle { implicitWidth: 9; implicitHeight: 9; radius: 5; color: win.accent } Sub { text: "Direct" } Rectangle { implicitWidth: 9; implicitHeight: 9; radius: 5; color: "#f0aa55" } Sub { text: "Relayed" } Item { Layout.fillWidth: true } Sub { text: "Local links only" } }
+                                Sub { Layout.fillWidth: true; text: "Observed direct: "+(win.s.observed_direct||0)+" · relayed: "+(win.s.observed_relayed||0)+" (bounded sample)" }
+                                Sub { Layout.fillWidth: true; text: win.s.running && !(win.s.connections||0) ? (win.s.online ? "No connected peers yet. Verify signed room peers and reachable TCP/UDP port." : "Offline mode needs cached room peers or a trusted bootstrap.") : "" }
+                            
+                                Sub { text: "LOCAL PEER ID" }
+                                CopyText { Layout.fillWidth: true; text: win.s.peer_id||"Not running"; font.pixelSize: 11 }
                             }
                         }
                         Card {
                             Layout.fillHeight: true
                             ColumnLayout {
                                 anchors.fill: parent; anchors.margins: 14
-                                Label { text: "Peer inspector"; font.bold: true }
-                                TextField { id: peerSearch; placeholderText: "Search displayed peers"; Layout.fillWidth: true ; onTextChanged: backend.setFilter("peers",text) }
+                                SectionTitle { text: "Peer inspector" }
+                                Field { id: peerSearch; placeholderText: "Search peer IDs"; onTextChanged: backend.setFilter("peers",text) }
                                 ListView {
                                     Layout.fillWidth: true; Layout.fillHeight: true; clip: true
                                     model: backend.peersModel
                                     delegate: RowLayout {
-                                        required property var rowData
+                                        id: peerEntry; required property var rowData
                                         width: ListView.view.width
                                         ColumnLayout {
                                             Layout.fillWidth: true
-                                            CopyText { text: rowData.id; Layout.fillWidth: true; font.pixelSize: 11 }
-                                            Sub { text: rowData.blocked?"Blocked":rowData.connected?(rowData.relayed?"Relayed":"Direct"):"Disconnected" }
+                                            Label { text: peerEntry.rowData.id; Layout.fillWidth: true; font.pixelSize: 12; elide: Text.ElideMiddle; textFormat: Text.PlainText; ToolTip.visible: peerHover.hovered; ToolTip.text: text; HoverHandler { id: peerHover } }
+                                            Sub { text: peerEntry.rowData.blocked?"Blocked":peerEntry.rowData.connected?(peerEntry.rowData.relayed?"Relayed":"Direct"):"Disconnected"; color: peerEntry.rowData.connected && !peerEntry.rowData.relayed ? win.accent : win.muted }
                                         }
-                                        Action { text: rowData.blocked?"Unblock":"Block"; enabled: win.ready && !!win.s.running; onClicked: win.confirm("block",{text:rowData.id,enabled:!rowData.blocked},"Change local block policy for this peer?") }
+                                        Action { text: "Inspect"; enabled: win.ready && !!win.s.running; onClicked: {peerId.text=peerEntry.rowData.id;win.command("peer",{text:peerEntry.rowData.id})} }
+                                        Action { danger: !rowData.blocked; text: rowData.blocked?"Unblock":"Block"; enabled: win.ready && !!win.s.running; onClicked: win.confirm("block",{text:rowData.id,enabled:!rowData.blocked},"Change local block policy for this peer?") }
                                     }
                                 }
-                                TextField { id: peerId; placeholderText: "Exact libp2p peer ID"; Layout.fillWidth: true }
-                                Action { text: "Inspect peer"; enabled: win.ready && !!win.s.running && peerId.text.length>0; onClicked: win.command("peer",{text:peerId.text}) }
-                                Sub { visible: !!win.s.limited; text: "Bounded display: additional records may exist." }
+                                Rule {}
+                                Field { id: peerId; placeholderText: "Exact libp2p peer ID" }
+                                Action { text: "Inspect by ID"; Layout.fillWidth: true; enabled: win.ready && !!win.s.running && peerId.text.trim().length>0; onClicked: win.command("peer",{text:peerId.text.trim()}) }
+                                Sub { Layout.fillWidth: true; visible: !!win.s.limited; text: "Bounded display: additional records may exist." }
                             }
                         }
                     }
                     Card {
-                        implicitHeight: 100
+                        implicitHeight: 86
                         ColumnLayout {
                             anchors.fill: parent; anchors.margins: 12
                             Sub { text: "Connection history · recent samples (not throughput)" }
@@ -484,7 +489,7 @@ ApplicationWindow {
                                 onSamplesChanged: requestPaint(); onWidthChanged: requestPaint(); onHeightChanged: requestPaint()
                                 onPaint: {
                                     let c=getContext("2d");c.clearRect(0,0,width,height)
-                                    let max=Math.max(1,...samples); c.strokeStyle="#4cdec5";c.lineWidth=2;c.beginPath()
+                                    let max=1; samples.forEach(v=>max=Math.max(max,v)); c.strokeStyle="#4cdec5";c.lineWidth=2;c.beginPath()
                                     samples.forEach((v,i)=>{let x=i*width/Math.max(1,samples.length-1),y=height-3-v*(height-6)/max;if(i===0)c.moveTo(x,y);else c.lineTo(x,y)})
                                     c.stroke()
                                 }
@@ -677,59 +682,85 @@ ApplicationWindow {
                     }
                 }
                 ScrollView {
-                    id: settingsScroll; clip: true
+                    objectName: "settingsPage"; id: settingsScroll; clip: true
+                    contentWidth: availableWidth
+                    ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
                     ColumnLayout {
-                        width: Math.max(700,settingsScroll.availableWidth); spacing: 12
-                        Card {
-                            implicitHeight: account.implicitHeight+32
-                            ColumnLayout {
-                                id: account; anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16
-                                Label { text: "Account & protected profile"; font.pixelSize: 18; font.bold: true }
-                                Sub { text: "The desktop Secret Service protects the profile key. Existing Iced profiles are not imported." }
-                                TextField { id: server; placeholderText: "https://matrix.example.org"; Layout.fillWidth: true; enabled: !win.s.opened }
-                                TextField { id: username; placeholderText: "Matrix account"; Layout.fillWidth: true; enabled: !win.s.opened }
-                                TextField { id: password; placeholderText: "Password"; echoMode: TextInput.Password; Layout.fillWidth: true; enabled: !win.s.opened }
-                                RowLayout {
-                                    Label { text: "TCP / UDP port" }
-                                    SpinBox { id: port; from: 1; to: 65535; value: 4001; editable: true; enabled: !win.s.opened }
-                                    CheckBox { id: initialRelay; text: "Relay only on startup"; enabled: !win.s.opened }
+                        width: settingsScroll.availableWidth; spacing: 12
+                        GridLayout {
+                            Layout.fillWidth: true; columns: win.width>=1300 ? 2 : 1; columnSpacing: 12; rowSpacing: 12
+                            Card {
+                                Layout.fillWidth: true; Layout.alignment: Qt.AlignTop
+                                implicitHeight: account.implicitHeight+32
+                                ColumnLayout {
+                                    id: account; anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 10
+                                    SectionTitle { text: "Account & session" }
+                                    Sub { Layout.fillWidth: true; text: win.s.opened ? "Disconnect before changing account or startup options." : "Connect to your Matrix homeserver, or restore a protected session." }
+                                    Label { text: "Homeserver"; color: win.muted }
+                                    Field { id: server; placeholderText: "https://matrix.example.org"; enabled: !win.s.opened }
+                                    Label { text: "Matrix account"; color: win.muted }
+                                    Field { id: username; placeholderText: "@user:server"; enabled: !win.s.opened }
+                                    Label { text: "Password"; color: win.muted }
+                                    Field { id: password; placeholderText: "Password"; echoMode: TextInput.Password; enabled: !win.s.opened }
+                                    Action { text: "Sign in"; primary: true; Layout.fillWidth: true; enabled: win.ready && !win.s.opened && server.text.trim().length>0 && username.text.trim().length>0 && password.text.length>0
+                                        onClicked: if(win.command("login",{server:server.text.trim(),user:username.text.trim(),password:password.text,port:port.value,relay:initialRelay.checked})) password.clear() }
+                                    Action { text: "Restore saved session"; Layout.fillWidth: true; enabled: win.ready && !win.s.opened && server.text.trim().length>0
+                                        onClicked: win.command("restore",{server:server.text.trim(),user:"",password:"",port:port.value,relay:initialRelay.checked}) }
+                                    Rule {}
+                                    Action { text: "Start offline P2P"; Layout.fillWidth: true; enabled: win.ready && !win.s.opened; onClicked: win.command("offline",{port:port.value,relay:initialRelay.checked}) }
+                                    Sub { Layout.fillWidth: true; text: "Offline mode uses cached authorization or explicitly trusted bootstrap peers." }
                                 }
-                                RowLayout {
-                                    Action { text: "Sign in"; primary: true; enabled: win.ready && !win.s.opened && server.text.length>0 && username.text.length>0 && password.text.length>0
-                                        onClicked: if(win.command("login",{server:server.text,user:username.text,password:password.text,port:port.value,relay:initialRelay.checked})) password.clear() }
-                                    Action { text: "Restore saved session"; enabled: win.ready && !win.s.opened && server.text.length>0
-                                        onClicked: win.command("restore",{server:server.text,user:"",password:"",port:port.value,relay:initialRelay.checked}) }
-                                    Action { text: "Offline P2P"; enabled: win.ready && !win.s.opened; onClicked: win.command("offline",{port:port.value,relay:initialRelay.checked}) }
-                                }
-                                CopyText { text: win.s.profile || "Separate desktop profile"; Layout.fillWidth: true }
                             }
-                        }
-                        Card {
-                            implicitHeight: routing.implicitHeight+32
-                            ColumnLayout {
-                                id: routing; anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16
-                                Label { text: "Network policy"; font.pixelSize: 18; font.bold: true }
-                                RowLayout {
-                                    Sub { text: "Relay only: "+(win.s.relayOnly?"enabled":"disabled"); Layout.fillWidth: true }
-                                    Action { text: win.s.relayOnly?"Direct first":"Relay only"; enabled: win.ready && !!win.s.running; onClicked: win.command("relayOnly",{enabled:!win.s.relayOnly}) }
+                            Card {
+                                Layout.fillWidth: true; Layout.alignment: Qt.AlignTop
+                                implicitHeight: startup.implicitHeight+32
+                                ColumnLayout {
+                                    id: startup; anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 10
+                                    SectionTitle { text: "Startup & connectivity" }
+                                    Sub { Layout.fillWidth: true; text: "Direct-first prefers TCP/QUIC and can fall back to a signed relay route. Port changes apply to the next session." }
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        Label { text: "TCP / UDP listen port"; Layout.fillWidth: true; wrapMode: Text.Wrap }
+                                        SpinBox { id: port; from: 1; to: 65535; value: 4001; editable: true; enabled: !win.s.opened }
+                                    }
+                                    CheckBox { id: initialRelay; text: "Relay-only on startup"; enabled: !win.s.opened }
+                                    Rule {}
+                                    SectionTitle { text: "Current session" }
+                                    Sub { Layout.fillWidth: true; text: "Engine: "+(win.s.phase||"Disconnected")+" · "+(win.s.connections||0)+" observed peers" }
+                                    Sub { Layout.fillWidth: true; text: "Routing: "+(win.s.relayOnly?"Relay only":"Direct first") }
+                                    Action { text: win.s.relayOnly?"Use direct-first routing":"Use relay-only routing"; Layout.fillWidth: true; enabled: win.ready && !!win.s.running; onClicked: win.command("relayOnly",{enabled:!win.s.relayOnly}) }
+                                    Sub { Layout.fillWidth: true; text: "Relay server admission: "+(win.s.relay_server?"Enabled":"Disabled")+" · local relay capacity is independent of routing." }
+                                    Action { text: win.s.relay_server?"Disable relay serving":"Enable relay serving"; Layout.fillWidth: true; enabled: win.ready && !!win.s.running; onClicked: win.confirm("relayServer",{enabled:!win.s.relay_server},"Change local relay admission?") }
                                 }
-                                RowLayout {
-                                    Sub { text: "Relay admission: "+(win.s.relay_server?"enabled":"disabled"); Layout.fillWidth: true }
-                                    Action { text: win.s.relay_server?"Disable":"Enable"; enabled: win.ready && !!win.s.running; onClicked: win.confirm("relayServer",{enabled:!win.s.relay_server},"Change local relay admission?") }
+                            }
+                            Card {
+                                Layout.fillWidth: true; Layout.alignment: Qt.AlignTop
+                                implicitHeight: transfersSettings.implicitHeight+32
+                                ColumnLayout {
+                                    id: transfersSettings; anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 10
+                                    SectionTitle { text: "Files & privacy" }
+                                    Sub { Layout.fillWidth: true; text: "Automatic downloads are "+(win.s.auto_download?"enabled":"disabled")+". Rust retains the room authorization and verification checks." }
+                                    Action { text: win.s.auto_download?"Disable automatic downloads":"Enable automatic downloads"; Layout.fillWidth: true; enabled: win.ready && !!win.s.online; onClicked: win.command("autoDownload",{enabled:!win.s.auto_download}) }
+                                    Rule {}
+                                    SectionTitle { text: "Protected desktop profile" }
+                                    Sub { Layout.fillWidth: true; text: "Your identity key is protected by Linux Secret Service. Keep the existing keyring and profile when upgrading." }
+                                    CopyText { text: win.s.profile || "Profile path available after opening a session"; Layout.fillWidth: true; font.pixelSize: 12 }
                                 }
-                                RowLayout {
-                                    Sub { text: "Auto-download: "+(win.s.auto_download?"enabled":"disabled"); Layout.fillWidth: true }
-                                    Action { text: win.s.auto_download?"Disable":"Enable"; enabled: win.ready && !!win.s.online; onClicked: win.command("autoDownload",{enabled:!win.s.auto_download}) }
-                                }
-                                RowLayout {
-                                    TextField { id: bootstrap; placeholderText: "libp2p bootstrap multiaddress"; Layout.fillWidth: true }
-                                    Action { text: "Bootstrap"; enabled: win.ready && !!win.s.running && bootstrap.text.length>0; onClicked: win.command("bootstrap",{text:bootstrap.text}) }
-                                }
-                                RowLayout {
-                                    Action { text: "Detach Matrix"; enabled: win.ready && !!win.s.online; onClicked: win.confirm("goOffline",{},"Detach Matrix while retaining cached P2P authorization?") }
-                                    Action { text: "Suspend offline"; enabled: win.ready && !!win.s.running && !win.s.online; onClicked: win.command("suspend") }
-                                    Action { text: "Resume offline"; enabled: win.ready && !!win.s.opened && !win.s.running && !win.s.authenticated; onClicked: win.command("resume") }
-                                    Action { text: "Export diagnostics"; enabled: win.ready && !!win.s.opened; onClicked: saveDiagnostics.open() }
+                            }
+                            Card {
+                                Layout.fillWidth: true; Layout.alignment: Qt.AlignTop
+                                implicitHeight: advanced.implicitHeight+32
+                                ColumnLayout {
+                                    id: advanced; anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 10
+                                    SectionTitle { text: "Advanced network & lifecycle" }
+                                    Sub { Layout.fillWidth: true; text: "Only add a bootstrap address you explicitly trust." }
+                                    Field { id: bootstrap; placeholderText: "/ip4/…/tcp/…/p2p/…" }
+                                    Action { text: "Add trusted bootstrap"; Layout.fillWidth: true; enabled: win.ready && !!win.s.running && bootstrap.text.trim().length>0; onClicked: win.confirm("bootstrap",{text:bootstrap.text.trim()},"Trust and dial this bootstrap peer?") }
+                                    Rule {}
+                                    Action { text: "Detach Matrix (keep P2P)"; Layout.fillWidth: true; enabled: win.ready && !!win.s.online; onClicked: win.confirm("goOffline",{},"Detach Matrix while retaining cached P2P authorization?") }
+                                    Action { text: "Suspend offline worker"; Layout.fillWidth: true; enabled: win.ready && !!win.s.running && !win.s.online; onClicked: win.command("suspend") }
+                                    Action { text: "Resume offline worker"; Layout.fillWidth: true; enabled: win.ready && !!win.s.opened && !win.s.running && !win.s.authenticated; onClicked: win.command("resume") }
+                                    Action { text: "Export redacted diagnostics"; Layout.fillWidth: true; enabled: win.ready && !!win.s.opened; onClicked: saveDiagnostics.open() }
                                 }
                             }
                         }
