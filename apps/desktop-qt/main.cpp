@@ -416,23 +416,121 @@ signals:
     void finished(QString op, QVariantMap state, QString error);
 };
 
+// Stable keyed rows: progress and presence changes update existing delegates
+// rather than resetting the model and destroying selections or text edits.
+class StableRows : public QAbstractListModel {
+    Q_OBJECT
+    QVariantList all, rows;
+    QStringList keys, fields;
+    QString filter;
+    QString key(const QVariant &value) const {
+        auto row = value.toMap(); QStringList parts;
+        for (auto &field : keys) parts.append(row.value(field).toString());
+        return parts.join(QChar(0x1f));
+    }
+    void reconcile() {
+        QVariantList next;
+        QSet<QString> seen;
+        for (const auto &value : all) {
+            auto row = value.toMap();
+            bool match = filter.isEmpty();
+            for (const auto &field : fields)
+                match = match || row.value(field).toString().contains(filter, Qt::CaseInsensitive);
+            if (match && !seen.contains(key(value))) {
+                next.append(value); seen.insert(key(value));
+            }
+        }
+        for (int i = rows.size()-1; i >= 0; --i) {
+            if (!seen.contains(key(rows[i]))) {
+                beginRemoveRows({}, i, i); rows.removeAt(i); endRemoveRows();
+            }
+        }
+        for (int i = 0; i < next.size(); ++i) {
+            int found = i;
+            while (found < rows.size() && key(rows[found]) != key(next[i])) ++found;
+            if (found == rows.size()) {
+                beginInsertRows({}, i, i); rows.insert(i, next[i]); endInsertRows();
+            } else {
+                if (found != i) {
+                    beginMoveRows({}, found, found, {}, i);
+                    rows.move(found, i); endMoveRows();
+                }
+                if (rows[i] != next[i]) {
+                    rows[i] = next[i]; emit dataChanged(index(i), index(i), {Qt::UserRole+1});
+                }
+            }
+        }
+    }
+public:
+    StableRows(QStringList keyFields, QStringList searchFields = {}, QObject *parent = nullptr)
+        : QAbstractListModel(parent), keys(std::move(keyFields)), fields(std::move(searchFields)) {}
+    int rowCount(const QModelIndex &parent = {}) const override { return parent.isValid() ? 0 : int(rows.size()); }
+    QVariant data(const QModelIndex &i, int role) const override {
+        if (!i.isValid() || i.row()<0 || i.row()>=rows.size() || role!=Qt::UserRole+1) return {};
+        return rows[i.row()];
+    }
+    QHash<int,QByteArray> roleNames() const override { return {{Qt::UserRole+1,"rowData"}}; }
+    void setRows(const QVariantList &next) { if (all != next) { all = next; reconcile(); } }
+    void setFilter(QString next) { if (next != filter) { filter = std::move(next); reconcile(); } }
+};
+
 class Controller : public QObject {
     Q_OBJECT
-    Q_PROPERTY(QVariantMap state READ state NOTIFY stateChanged)
+    Q_PROPERTY(QQmlPropertyMap* state READ state CONSTANT)
+    Q_PROPERTY(QAbstractItemModel* roomsModel READ roomsModel CONSTANT)
+    Q_PROPERTY(QAbstractItemModel* timelineModel READ timelineModel CONSTANT)
+    Q_PROPERTY(QAbstractItemModel* membersModel READ membersModel CONSTANT)
+    Q_PROPERTY(QAbstractItemModel* peersModel READ peersModel CONSTANT)
+    Q_PROPERTY(QAbstractItemModel* catalogueModel READ catalogueModel CONSTANT)
+    Q_PROPERTY(QAbstractItemModel* localModel READ localModel CONSTANT)
+    Q_PROPERTY(QAbstractItemModel* recipientsModel READ recipientsModel CONSTANT)
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
     Q_PROPERTY(QString error READ error NOTIFY errorChanged)
     QThread thread;
     Worker *worker;
     QVariantMap data;
+    QQmlPropertyMap properties;
+    StableRows rooms{{"room_id"}}, timeline{{"event_id"}}, members{{"user_id"},{"user_id","display_name","presence"}},
+        peers{{"id"},{"id"}}, catalogue{{"transfer_id"},{"filename","transfer_id"}}, local{{"transfer_id"}},
+        recipients{{"transfer_id","recipient_peer_id"}};
     QString lastError;
-    bool pending = false;
+    bool pending = false, pollPending = false;
+    void apply(const QVariantMap &next) {
+        const QVariantMap previous = data;
+        data = next;
+        // QQmlPropertyMap keeps object identity and notifies each changed
+        // property independently. Unrelated telemetry doesn't reset controls.
+        QSet<QString> changed;
+        for (auto it=previous.cbegin(); it!=previous.cend(); ++it)
+            if (!next.contains(it.key()) || next.value(it.key())!=it.value()) changed.insert(it.key());
+        for (auto it=next.cbegin(); it!=next.cend(); ++it)
+            if (!previous.contains(it.key()) || previous.value(it.key())!=it.value()) changed.insert(it.key());
+        for (const auto &k : changed) properties.insert(k, next.value(k));
+        rooms.setRows(next.value("rooms").toList()); timeline.setRows(next.value("timeline").toList());
+        members.setRows(next.value("members").toList()); peers.setRows(next.value("peers").toList());
+        catalogue.setRows(next.value("catalogue").toList()); local.setRows(next.value("local").toList());
+        recipients.setRows(next.value("recipients").toList());
+    }
 public:
     explicit Controller(QString path) : worker(new Worker(std::move(path))) {
+        // Predeclare properties so QML bindings subscribe before first login.
+        for (auto k : {"opened","running","online","authenticated","shutdown_unconfirmed","phase","connections","inventory_entries",
+                       "relay_server","relayOnly","limited","routes","peer_id","rooms","timeline","members","peers","catalogue",
+                       "local","recipients","history","providers","selected","seed","room_id","user_id","notice","poll_error",
+                       "snapshot_available","auto_download","profile","network_profile","listen_port","observed_direct","observed_relayed"})
+            properties.insert(QString::fromLatin1(k), QVariant());
         worker->moveToThread(&thread);
         connect(&thread, &QThread::finished, worker, &QObject::deleteLater);
         connect(worker, &Worker::finished, this, [this](QString op,QVariantMap next,QString err){
-            if (next != data) { data = std::move(next); emit stateChanged(); }
-            if (op != "poll" || !err.isEmpty()) { lastError = err; emit errorChanged(); }
+            if (op == "poll") {
+                pollPending = false;
+                // A queued foreground command will publish the current state.
+                // Don't expose an older poll after disconnect has been requested.
+                if (!pending) apply(next);
+                return;
+            }
+            apply(next);
+            if (lastError != err) { lastError = err; emit errorChanged(); }
             pending = false; emit busyChanged(); emit completed(op, err.isEmpty());
         });
         thread.start();
@@ -441,17 +539,35 @@ public:
         QMetaObject::invokeMethod(worker, [this]{worker->close();}, Qt::BlockingQueuedConnection);
         thread.quit(); thread.wait();
     }
-    QVariantMap state() const {return data;}
+    QQmlPropertyMap *state() {return &properties;}
+    QAbstractItemModel *roomsModel() {return &rooms;}
+    QAbstractItemModel *timelineModel() {return &timeline;}
+    QAbstractItemModel *membersModel() {return &members;}
+    QAbstractItemModel *peersModel() {return &peers;}
+    QAbstractItemModel *catalogueModel() {return &catalogue;}
+    QAbstractItemModel *localModel() {return &local;}
+    QAbstractItemModel *recipientsModel() {return &recipients;}
+    Q_INVOKABLE void setFilter(const QString &name, const QString &query) {
+        if (name=="members") members.setFilter(query);
+        else if (name=="peers") peers.setFilter(query);
+        else if (name=="catalogue") catalogue.setFilter(query);
+    }
     bool busy() const {return pending;}
     QString error() const {return lastError;}
     Q_INVOKABLE bool command(QString op, QVariantMap args) {
         if (pending) return false;
-        pending = true; emit busyChanged();
+        if (op == "poll") {
+            if (pollPending) return false;
+            pollPending = true;
+        } else {
+            // One foreground request may queue behind one bounded poll.
+            // Polling itself never toggles the UI busy flag.
+            pending = true; emit busyChanged();
+        }
         QMetaObject::invokeMethod(worker, [w=worker,op=std::move(op),args=std::move(args)]() mutable {w->run(std::move(op),std::move(args));}, Qt::QueuedConnection);
         return true;
     }
 signals:
-    void stateChanged();
     void busyChanged();
     void errorChanged();
     void completed(QString op, bool ok);
