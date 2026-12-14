@@ -4,7 +4,8 @@ import {mkdtempSync,readFileSync,rmSync,readdirSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {baseline as b,calculate,capacity,fits,neighbors,normalize,resources,roles,stressPlan,maxFit} from './public/model.mjs';
+import {analyzeSoak,formatSoak} from './public/soak.mjs';
+import {baseline as b,presets,applyPreset,calculate,capacity,fits,neighbors,normalize,resources,roles,stressPlan,maxFit} from './public/model.mjs';
 import {sweep,sweepReport} from './public/sweep.mjs';
 import {report} from './public/stats.mjs';
 import {makeServer} from './server.mjs';
@@ -39,14 +40,14 @@ test('ring formula matches explicit deduplication, including dense graphs',()=>{
 });
 test('runner mapping keeps virtual milestones distinct and bounds all live settings',()=>{
   const plan=stressPlan(b);
-  assert.deepEqual(plan.env,{LIVE_NODES:256,FANOUT:8,TRANSPORT:'tcp',TRANSFER_CLIENTS:8,RELAY_NODES:2,FILE_MIB:15,HOURS:8,SAMPLE_SECS:30,RESTART_EVERY_SECS:7200});
-  assert.equal(plan.command.split('\n').length,10);
-  const huge=stressPlan({...b,nodes:1e6,relays:1000,clients:500,fanout:42,transport:'quic'});
+  assert.deepEqual(plan.env,{USERS:0,TRANSFER_CYCLES:5,ACTIVITY_INTERVAL_SECS:900,LIVE_NODES:256,FANOUT:8,TRANSPORT:'tcp',TRANSFER_CLIENTS:8,RELAY_NODES:2,FILE_MIB:15,HOURS:8,SAMPLE_SECS:30,RESTART_EVERY_SECS:7200});
+  assert.equal(plan.command.split('\n').length,13);
+  const huge=stressPlan({...b,users:1e6,nodes:1e6,relays:1000,clients:500,fanout:42,transport:'quic'});
   assert.deepEqual(huge.env,{...plan.env,USERS:1e6,RELAY_NODES:255,TRANSPORT:'quic'});
   assert.equal(huge.changes.length,4);
   assert.equal(stressPlan({nodes:2}).env.FANOUT,1);
   assert.equal(stressPlan({...b,transport:'x; echo test'}).env.TRANSPORT,'tcp');
-  assert.equal(stressPlan({...b,nodes:10000}).env.USERS,10000);
+  assert.equal(stressPlan({...b,nodes:10000}).env.USERS,0);
 });
 test('zero relay slots, no demand, no-fit and ceiling cases',()=>{
   const none={...b,relays:0};
@@ -94,7 +95,7 @@ test('first RAM or CPU reading at 80%, including exact equality and start/ceilin
   }
 });
 test('large configurations and comparison export retain their own settings',()=>{
-  const c=normalize({...b,nodes:1e6,fanout:256,clients:999999,relays:80000});
+  const c=normalize({...b,users:1e6,nodes:1e6,fanout:256,clients:999999,relays:80000});
   assert.equal(calculate(c).links,256000000);
   const text=report([b,c],'all');
   assert.match(text,/CONFIG A/);assert.match(text,/CONFIG B/);
@@ -130,4 +131,87 @@ test('loopback server saves, stops, serves static files and preserves the final 
   assert.equal(data.run.last.peers,756);
   assert.deepEqual(readdirSync(dir),['simulator.stats']);
   assert.deepEqual(await (await request('/api/state')).json(),data);
+});
+
+test('script profiles separate the virtual population from the live workload',()=>{
+  for(const [name,core] of [['large',false],['core',true]]){
+    const c=applyPreset({...b,ram:96,usedMiB:72,cores:20,baseMiB:11},name);
+    assert.equal(c.ram,96);
+    assert.equal(c.usedMiB,72);
+    assert.equal(c.cores,20);
+    assert.equal(c.baseMiB,11);
+    const {env,command,changes}=stressPlan(c);
+    assert.equal(env.USERS,60000);
+    assert.equal(env.LIVE_NODES,256);
+    assert.equal(env.RELAY_NODES,16);
+    assert.equal(env.TRANSFER_CYCLES,32);
+    assert.equal(env.ACTIVITY_INTERVAL_SECS,900);
+    assert.equal(c.nodes,256);
+    assert.equal(calculate(c).sockets,512);
+    assert.equal(calculate(c).links,2048);
+    assert.equal(roles(c,1).includes('Relay'),!core);
+    assert.match(command,core?/--bin stress-core$/:/-- --swarm-stress$/);
+    assert.deepEqual(changes,[]);
+    const quic=applyPreset(b,name+'Quic');
+    assert.equal(stressPlan(quic).env.USERS,0);
+    assert.equal(stressPlan(quic).env.TRANSPORT,'quic');
+    assert.equal(quic.relays,16);
+    assert.equal(quic.runner,c.runner);
+    assert.equal(stressPlan(sweep(c).config).env.USERS,60000);
+  }
+});
+test('changing virtual users never multiplies live costs or shifts the cutoff',()=>{
+  const c=presets.large, million={...c,users:1000000};
+  assert.deepEqual(resources(c),resources(million));
+  assert.deepEqual(sweep(c).path,sweep(million).path);
+  assert.equal(capacity(c).limit,capacity(million).limit);
+  const projected={...c,nodes:3263};
+  assert.equal(stressPlan(projected).env.USERS,60000);
+  assert.equal(stressPlan(projected).env.LIVE_NODES,256);
+  assert.match(report([projected],'all'),/60000 virtual users/);
+  assert.match(report([projected],'all'),/256 live workers/);
+  assert.match(sweepReport(sweep(c)),/live workers/);
+  assert.equal(normalize({users:1}).users,0);
+});
+const header='sample,elapsed_secs,event,node_count,relay_role_nodes,rss_mib,anonymous_rss_mib,file_rss_mib,rss_high_water_mib,open_fds,active_downloads';
+const log=(values)=>[header,...values.map((v,i)=>[i+1,i*30,'sample',256,16,v,v-10,10,9999,100,0].join(','))].join('\r\n');
+test('soak summary uses actual current RSS, ignores restarts and reports sample 5 growth',()=>{
+  const csv=log(Array.from({length:21},(_,i)=>100+5*i)).replace('12,330,sample','11,320,restart,256,16,,,,,,\n12,330,sample');
+  const s=analyzeSoak(csv);
+  assert.equal(s.samples,21);
+  assert.equal(s.restarts,1);
+  assert.equal(s.elapsed,600);
+  assert.equal(s.metrics.rss_mib.max,200);
+  assert.equal(s.metrics.rss_mib.baseline,120);
+  assert.equal(s.metrics.rss_mib.last,200);
+  assert.equal(s.metrics.anonymous_rss_mib.growth,80);
+  assert.equal(s.metrics.open_fds.growth,0);
+  assert.equal(s.metrics.file_rss_mib.growth,0);
+  assert.deepEqual(s.floors,[120,140,160,180]);
+  assert.match(formatSoak(s),/2.00×/);
+  assert.match(formatSoak(s),/heap profile/i);
+});
+test('completed soak logs end with a summary row with no RSS observation',()=>{
+  const full=log([100,105,108,107,104,110])+'\n6,180,complete,256,16,,,,,,\n';
+  const s=analyzeSoak(full);
+  assert.equal(s.complete,true);
+  assert.equal(s.samples,6);
+  assert.equal(s.metrics.rss_mib.last,110);
+  assert.equal(s.metrics.rss_mib.growth,6);
+  assert.match(formatSoak(s),/Completion row present/);
+  assert.throws(()=>analyzeSoak(full+'7,210,sample,256,16,115,105,10,9999,100,0'));
+  assert.throws(()=>analyzeSoak(full.replace('6,180','1,180')));
+});
+test('short, missing, malformed and mixed-run soak data are handled explicitly',()=>{
+  const early=analyzeSoak(log([30,40,50]));
+  assert.equal(early.metrics.rss_mib.growth,null);
+  assert.equal(early.floors,null);
+  assert.equal(early.complete,false);
+  assert.throws(()=>analyzeSoak('milestone,passed\n60000,true'));
+  assert.throws(()=>analyzeSoak(log([100,130]).replace('130','')));
+  assert.throws(()=>analyzeSoak(log([100,130]).replace('2,30,sample','1,0,sample')));
+  assert.throws(()=>analyzeSoak(log([100,130]).replace('256,16','42,2')));
+  const flat=analyzeSoak(log([10,20,30,35,...Array(32).fill(40)]));
+  assert.deepEqual(flat.floors,[40,40,40,40]);
+  assert.equal(flat.metrics.rss_mib.growth,0);
 });

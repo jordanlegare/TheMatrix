@@ -47,7 +47,9 @@ export async function makeServer({file=new URL('./simulator.stats',import.meta.u
     const run=sweep(config,role),text=sweepReport(run,snapshot);
     writeStats(file,text);
     state={run,text,snapshot,saved:true};
-    console.log('DONE | '+run.last.peers+' peers | '+(run.reasons.join(' + ')||'model ceiling')+' | '+fileURLToPath(file));
+    const unit=role==='all'?'modeled live workers':'modeled network peers';
+    const reason=run.reasons.length?run.reasons.join(' + ')+' reached 80%':'model ceiling';
+    console.log('DONE | '+run.last.peers+' '+unit+' | '+reason+' | '+fileURLToPath(file));
     return state;
   };
   const server=createServer(async(req,res)=>{

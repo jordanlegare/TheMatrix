@@ -50,6 +50,12 @@ select,.field,#peerNumber{border:1px solid #2d3743;background:var(--field);borde
 select{padding:0 34px 0 13px;height:39px;width:100%;appearance:none;outline-offset:0}
 .selectbox>i,.selectbox>svg{color:var(--sub);position:absolute;right:12px;pointer-events:none;width:16px}
 #presetbox{margin:0 var(--pad)}
+#stages{margin:12px var(--pad) 0;line-height:1.55}
+#stages strong{font-weight:500;color:#d2dfef}
+#soakresult{white-space:pre;overflow:auto;color:#cdeadc;font-size:.82rem}
+#csv{max-width:100%;margin-bottom:15px}
+#dialogbody code{overflow-wrap:anywhere}
+#csv::file-selector-button{background:var(--mint);color:#061c17;border:none;border-radius:6px;padding:9px 12px;cursor:pointer;margin-right:10px}
 #presetbox select{padding-left:41px;height:42px;background:#191f29}
 #presetbox>svg:first-child{left:14px;color:#c3cedb;width:17px}
 #controls,.drawer{display:grid;padding:22px var(--pad) 24px;gap:19px}
@@ -233,7 +239,7 @@ pre{background:var(--bg);padding:16px;border:1px solid #273140;border-radius:8px
 @media(max-width:935px){
  .wrap{width:94%}.grid{grid-template-columns:minmax(0,1fr)}
  #sidebar{display:grid;grid-template-columns:1fr 1fr;align-items:center}.configtitle{padding:16px var(--pad)}#presetbox{margin:13px var(--pad)}
- #controls,#adjusted,#groups,#tabs{grid-column:1/-1}
+ #controls,#adjusted,#groups,#tabs,#stages{grid-column:1/-1}#stages{margin-top:0;margin-bottom:12px}
  #controls{grid-template-columns:repeat(2,minmax(0,1fr));border-top:1px solid var(--stroke);padding:15px var(--pad);gap:15px 28px}
  #controls>.line:nth-child(3){grid-row:3;grid-column:1;margin:0}
  #controls>.line:nth-child(4){grid-row:2;grid-column:1}#controls>.line:nth-child(5){grid-row:2;grid-column:2}
@@ -277,7 +283,7 @@ pre{background:var(--bg);padding:16px;border:1px solid #273140;border-radius:8px
  .wrap{width:calc(100% - 28px)}
  .badge{font-size:.77rem}.titleline{flex-direction:column;align-items:start;gap:6px}
  .brand{font-size:1.15rem}.brand img{width:26px;height:26px}nav{gap:12px}nav .button,nav .quiet{font-size:.795rem;padding:0}
- nav .button{border:0;background:none;gap:5px}nav .quiet svg{display:none}nav svg{width:16px}
+ nav .button{border:0;background:none;gap:5px}nav .quiet svg{display:none}#commands svg{display:none}nav{gap:8px}.brand{font-size:1rem}nav button.button,nav button.quiet{font-size:.76rem}nav svg{width:16px}
  #sidebar{display:block}#controls{display:grid;grid-template-columns:1fr 1fr;gap:16px 13px}
  #controls>.line:not(:nth-child(3)) .row{display:grid;gap:5px}
  #controls input[type=number]{width:100%;text-align:left;height:32px}
@@ -293,6 +299,7 @@ pre{background:var(--bg);padding:16px;border:1px solid #273140;border-radius:8px
  #runstate span{font-size:.8rem}#runstate .button{margin-left:0}
 }
 @media(max-width:395px){
+ .bar{height:auto;padding:11px 0;gap:9px;flex-wrap:wrap}nav{width:100%;justify-content:space-between}
  #fit{display:none}.gtitle svg{display:none}.actions .button svg{display:none}h1{font-size:1.4rem}
  #scopeline{flex-wrap:wrap}.line{font-size:.812rem}.legend{gap:10px}.graphfoot{font-size:.765rem}
 }
