@@ -190,3 +190,7 @@ The Qt frontend uses two additive native ABI calls that now also have typed UniF
 | `tm_network_remote_recipients` / C++ `remote_recipients` | `offset: uint32_t` | Up to 64 retained recipient progress records, newest first, from the existing 200-record cache. |
 
 Recipient records contain `transfer_id`, `filename`, `recipient_peer_id`, `completed_bytes`, `total_bytes`, and `complete`. They represent recipient-reported progress, not a local verification receipt. Both reads require a running worker, and live pages can change between requests. Regenerate/rebuild the native library and headers together. See [Qt Desktop](desktop-qt.md).
+
+### Explicit protected desktop constructor
+
+`tm_engine_new_desktop(data_dir, downloads_dir, port, out)` selects the protected desktop NAT/discovery lifecycle; unlock the identity before resume. C++ callers select `Engine::Profile::Desktop` as the optional fourth constructor argument. The existing `tm_engine_new` and generated UniFFI constructor retain their existing mobile behavior. The additive ABI symbol does not change the wire protocol or existing call signatures. Shutdown retains Matrix membership and the protected profile, while QuitRoom explicitly leaves. See [Qt desktop troubleshooting](desktop-qt.md#disconnect-and-direct-network-troubleshooting).
