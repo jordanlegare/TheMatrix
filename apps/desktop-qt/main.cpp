@@ -8,6 +8,8 @@
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQmlError>
+#include <QQuickItem>
+#include <QQuickWindow>
 #include <QQuickStyle>
 #include <QThread>
 #include <QTimer>
@@ -521,7 +523,8 @@ public:
         for (auto k : {"opened","running","online","authenticated","shutdown_unconfirmed","phase","connections","inventory_entries",
                        "relay_server","relayOnly","limited","routes","peer_id","rooms","timeline","members","peers","catalogue",
                        "local","recipients","history","providers","selected","seed","room_id","user_id","notice","poll_error",
-                       "snapshot_available","auto_download","profile","network_profile","listen_port","observed_direct","observed_relayed"})
+                       "snapshot_available","auto_download","profile","network_profile","listen_port","observed_direct","observed_relayed",
+                       "rooms_total","members_total","localSelected","progress","seeding"})
             properties.insert(QString::fromLatin1(k), QVariant());
         worker->moveToThread(&thread);
         connect(&thread, &QThread::finished, worker, &QObject::deleteLater);
@@ -600,6 +603,25 @@ static bool stableRowsSmoke() {
     return !resets && keep.row()==0 && model.rowCount()==1;
 }
 
+// All named workspace controls are actual QQuickItems. Check the layout at the
+// supported minimum and at a wide desktop size, excluding intentional scroll
+// contents and popups. Never start a network worker with fixture data.
+static bool fitsWorkspace(QObject *window, const char *name) {
+    auto *quick = qobject_cast<QQuickWindow*>(window);
+    auto *item = window->findChild<QQuickItem*>(QString::fromLatin1(name));
+    if (!quick || !item || !item->isVisible() || item->width()<24 || item->height()<20) {
+        qWarning("Missing or collapsed workspace item: %s", name);
+        return false;
+    }
+    const QRectF bounds = item->mapRectToItem(quick->contentItem(), QRectF(0,0,item->width(),item->height()));
+    const QRectF viewport(-1,-1,quick->width()+2,quick->height()+2);
+    if (!viewport.contains(bounds)) {
+        qWarning("Workspace item outside window: %s", name);
+        return false;
+    }
+    return true;
+}
+
 int main(int argc, char **argv) {
     umask(0077);
     QGuiApplication app(argc, argv);
@@ -621,11 +643,21 @@ int main(int argc, char **argv) {
     if (qml.rootObjects().isEmpty()) return 1;
     if (smoke) {
         auto *window = qml.rootObjects().first();
-        // Populate actual delegates and verify unrelated network changes
-        // preserve both the draft and the selected provider.
-        QVariantMap event{{"event_id","test-event"},{"sender","test"},{"body","test body"},{"file",false}};
-        QVariantMap fixture{{"timeline", QVariantList{event}}, {"selected","test-offer"},
-            {"providers",QVariantList{"peer-a","peer-b"}}, {"connections",0}, {"phase","Suspended"}};
+        // Exercise populated and empty states, not just an empty landing page.
+        QVariantMap event{{"event_id","test-event"},{"sender","@friend:example.org"},{"body","test body"},{"file",false}};
+        QVariantMap room{{"room_id","!test:example.org"},{"invited",false}};
+        QVariantMap member{{"user_id","@friend:example.org"},{"display_name","A participant with a long display name"},{"membership","Join"},{"presence","Online"},{"trusted",true}};
+        QVariantMap peer{{"id","test-peer-with-a-long-identifier"},{"connected",true},{"relayed",false},{"blocked",false}};
+        QVariantMap offer{{"transfer_id","test-offer"},{"filename","A long filename for the layout regression.txt"},{"size",4096}};
+        QVariantMap local{{"transfer_id","test-offer"},{"phase","Transferring"},{"completed",1024},{"total",4096},{"seeding",false}};
+        QVariantMap recipient{{"transfer_id","test-offer"},{"filename","example.txt"},{"recipient_peer_id","test-peer"},{"completed_bytes",1024},{"total_bytes",4096},{"complete",false}};
+        QVariantMap seed{{"sha256",QString(64,'a')},{"size",4096},{"providers",QVariantList{"peer-a","peer-b"}}};
+        QVariantMap fixture{{"timeline",QVariantList{event}},{"rooms",QVariantList{room}},{"rooms_total",1},
+            {"members",QVariantList{member}},{"members_total",1},{"peers",QVariantList{peer}},
+            {"catalogue",QVariantList{offer}},{"local",QVariantList{local}},{"recipients",QVariantList{recipient}},
+            {"localSelected",local},{"seed",seed},{"selected","test-offer"},{"providers",QVariantList{"peer-a","peer-b"}},
+            {"connections",1},{"phase","Running"},{"running",true},{"online",true},{"authenticated",true},
+            {"room_id","!test:example.org"},{"user_id","@local:example.org"},{"opened",false}};
         controller.smokeSnapshot(fixture);
         QTimer::singleShot(150, &app, [window,&smokeFailure]{
             auto *draft=window->findChild<QObject*>("messageComposer");
@@ -648,10 +680,38 @@ int main(int argc, char **argv) {
                 || provider->property("currentText").toString()!="peer-b")
                 smokeFailure=true;
         });
-        for (int i = 0; i < 4; ++i)
-            QTimer::singleShot(500 + 150 * (i + 1), &app, [window,i]{ window->setProperty("tab", i); });
-        QTimer::singleShot(1400, &app, [&app,&qmlWarnings,&smokeFailure]{
-            if (smokeFailure) qCritical("Incremental model or control-state regression");
+        int delay=550;
+        for (const auto &size : {QSize(960,660), QSize(1440,900), QSize(1920,1080)}) {
+            for (int page=0;page<4;++page) {
+                const int start=delay;
+                QTimer::singleShot(start,&app,[window,size,page]{
+                    window->setProperty("width",size.width()); window->setProperty("height",size.height());
+                    window->setProperty("tab",page); window->setProperty("showMembers",page==0);
+                    window->setProperty("transferTab",0);
+                });
+                QTimer::singleShot(start+110,&app,[window,page,&smokeFailure]{
+                    const char *pages[]={"conversationPage","swarmPage","transfersPage","settingsPage"};
+                    const char *controls[]={"messageComposer","peerInspector","providerSelector","accountSettings"};
+                    if (!fitsWorkspace(window,pages[page]) || !fitsWorkspace(window,controls[page])) smokeFailure=true;
+                    for (const char *name : {"nav0","nav1","nav2","nav3","sessionAction"})
+                        if (!fitsWorkspace(window,name)) smokeFailure=true;
+                });
+                delay+=240;
+                if(page==2) {
+                    for(int sub=1;sub<=2;++sub) {
+                        QTimer::singleShot(delay,&app,[window,sub]{window->setProperty("transferTab",sub);});
+                        QTimer::singleShot(delay+110,&app,[window,sub,&smokeFailure]{
+                            if(!fitsWorkspace(window,sub==1?"localTransferActions":"recipientReports")) smokeFailure=true;
+                        });
+                        delay+=240;
+                    }
+                }
+            }
+        }
+        QTimer::singleShot(delay,&app,[&controller]{controller.smokeSnapshot({});});
+        QTimer::singleShot(delay+200,&app,[window]{window->setProperty("tab",0);window->setProperty("showMembers",false);});
+        QTimer::singleShot(delay+450,&app,[&app,&qmlWarnings,&smokeFailure]{
+            if (smokeFailure) qCritical("Workspace layout or control-state regression");
             app.exit(qmlWarnings || smokeFailure ? 1 : 0);
         });
     }
