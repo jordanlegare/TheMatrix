@@ -81,6 +81,39 @@ However:
 - A server circuit count is evidence of relay circuit events, not an aggregate forwarded-byte counter.
 - The relay path remains loopback-only and does not simulate public NAT. Use the Docker NAT/process integration suite and external-host testing for public-path behavior.
 
+## Memory audit
+
+Use a dedicated host. Run one command at a time. Each script builds, runs focused regressions and starts a fresh process for each transport. Allow over 16 hours per command. Keep worker state and logs private.
+
+```sh
+THEMATRIX_STRESS_HEAP=1 bash scripts/stress-60000.sh
+THEMATRIX_STRESS_HEAP=1 bash scripts/stress-core.sh
+```
+
+The same switch works with `scripts/stress-million.sh`. For a direct Cargo invocation, add `--features stress-heap` to the chosen runner. The feature wraps Rust's system allocator with atomic counters in the stress build. Normal builds and uninstrumented runs have no counter overhead. Compare like builds because atomics can change timing. Record the commit, runner, transport, file size, fanout, live roles, concurrency, schedule, restarts and OS limits.
+
+### Read the evidence
+
+- Inspect each transport separately with `node tools/swarm-simulator/inspect-soak.mjs path/to/live-soak.csv`. Check for the completion row, configured cycle cap, scheduled cycles and completed cycles. A flat receipt count can mean scheduled activity ended. The journal can also reach its retention cap.
+- Compare current RSS and anonymous RSS against `rust_live_bytes` at equivalent points in multiple cycles. The gauge counts requested bytes still allocated through the Rust global allocator across all tasks in the process. It excludes direct native allocation, allocator slack, stacks, kernel buffers and mappings. `rust_peak_bytes` is a process lifetime high-water mark. Counters are concurrent observations. Missing values mean tracking was disabled.
+- Search `run.log` for `[STRESS MEMORY]`. Compare consecutive `before_transfer` measurements, then `advertised`, `verified`, `unseeded` and `cycle_released`. Check the restart and SDK sample boundaries separately. The short SDK check uses one simplified cycle. At shutdown compare `workers_stopped`, `three_seconds_after_stop` and `runtime_dropped`. Instrumented runs allow three seconds for transport tasks to drain after worker stop. The extra observation never changes a shutdown result. `runtime_tasks` counts alive tasks on the current Tokio runtime. It is unavailable after that runtime drops. Other runtimes and native threads can still hold memory.
+- Repeated growth of live bytes at equal workload warrants a retained allocation profile. Flat live bytes with higher RSS can reflect arena reuse, fragmentation or native allocations. A flat interval after activity stops cannot establish bounded memory during transfers. Check the optional RSS ceiling separately. It starts at sample 5 and is disabled by default.
+
+### Ownership and checks
+
+| Boundary | Lifetime and evidence |
+| --- | --- |
+| Virtual directory to live overlay | Each graph and its room pages drop after the milestone. Small summaries survive. Compare `directory_released` with `workers_started`. |
+| Admission, retries and cancellation | Provider hints travel with the admitted command or bounded queue entry. The provider progress timer belongs to a download attempt. Early exits used to leave these keys in worker maps. Inspect queue counts, retry entries and pending file requests. |
+| Transfer verification and automatic seeding | Initial fixture bytes are released after writing. Repeat hashing and exact comparisons stream bounded chunks. Completed progress and receipts retain bounded history. Compare active seed jobs, finalizations, local seeds and receipts after unseeding. |
+| Provider publication and inventory | Compare provider queries, published records, outstanding inventory streams and active requests. Repeated content can share a provider key until the last local seed stops. |
+| Relay directory, reservations and circuits | Compare the oldest page age and counts aged at least 60 seconds. `directory_overdue_untracked` means libp2p no longer reports the ID pending at observation time. A response may still be queued. Compare the same worker across samples before classifying it as stale. Observation never discards a response. Listener, acceptance and server circuit counts have separate meanings. |
+| Peer restart and shutdown | One worker restarts in place. The process retains the other workers. Batch preparation errors unwind prior starts. A failed shutdown fails the regular run. Use worker rows for attribution of counters, never as per-worker RSS. |
+| SDK and UniFFI | Scenario completion releases an abandoned actor whose reply receiver closed. Session shutdown releases workers and checkpoint state. Compare SDK sample boundaries and the direct runner under equivalent loads. |
+| External paths | Matrix login and fallback, torrent intake, native mobile UI, public NAT and OS kill are outside these loopback measurements. They require separate profiles. |
+
+Process and worker rows now use one snapshot per worker. Older process logs can show zero accepted client reservations even when the workers reported acceptances. Use the per-worker field `relay_client_accepted_reservations` for those historical logs. No single counter establishes a leak.
+
 ## Reproducing a memory-growth issue with a profiler
 
 Build the exact stress-enabled binary first:

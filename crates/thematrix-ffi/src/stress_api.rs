@@ -39,7 +39,9 @@ pub fn stress_open(check: bool) -> Result<String, StressError> {
 fn advance(step: CoreStep) -> Result<(), StressError> {
     let mut slot = SESSION.try_lock().map_err(|_| StressError::Busy)?;
     let Session { suite, runtime } = slot.as_mut().ok_or(StressError::Closed)?;
-    runtime.block_on(thematrix::drive_sdk(enqueue, suite.advance(step))).map_err(|error| {
+    let result = runtime.block_on(thematrix::drive_sdk(enqueue, suite.advance(step)));
+    release_abandoned_actor();
+    result.map_err(|error| {
         eprintln!("stress-core {step:?} failed: {error:#}");
         StressError::Failed
     })
@@ -70,8 +72,12 @@ operation!(stress_finish, Finish);
 #[uniffi::export]
 pub fn stress_close() -> Result<(), StressError> {
     let mut slot = SESSION.try_lock().map_err(|_| StressError::Busy)?;
+    release_abandoned_actor();
     if let Some(mut session) = slot.take() {
-        session.runtime.block_on(session.suite.close()).map_err(|error| {
+        let result = session.runtime.block_on(session.suite.close());
+        drop(session);
+        CoreStress::record_runtime_drop();
+        result.map_err(|error| {
             eprintln!("stress-core cleanup failed: {error:#}");
             StressError::Failed
         })?;
@@ -118,7 +124,9 @@ pub(super) fn take_probe(
 #[uniffi::export]
 pub fn stress_focused(case: u8) -> Result<(), StressError> {
     let runtime = Runtime::new().map_err(|_| StressError::Failed)?;
-    runtime.block_on(thematrix::drive_sdk(enqueue, CoreStress::focused(case))).map_err(|error| {
+    let result = runtime.block_on(thematrix::drive_sdk(enqueue, CoreStress::focused(case)));
+    release_abandoned_actor();
+    result.map_err(|error| {
         eprintln!("stress-core focused case {case}: {error:#}");
         StressError::Failed
     })
@@ -162,6 +170,16 @@ struct Pending {
 
 static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 static READY: std::sync::Condvar = std::sync::Condvar::new();
+
+// If the scenario times out, there may never be a next poll or reply.
+// Drop the abandoned network handle without disturbing a live caller.
+fn release_abandoned_actor() {
+    if let Ok(mut slot) = PENDING.lock() {
+        let abandoned = slot.take_if(|p| p.reply.is_closed());
+        drop(slot);
+        drop(abandoned);
+    }
+}
 
 #[derive(uniffi::Record)]
 pub struct Instruction {
@@ -210,7 +228,7 @@ pub fn stress_next() -> Result<Option<Instruction>, StressError> {
 #[uniffi::export]
 pub fn stress_actor(token: u64) -> Result<std::sync::Arc<crate::network::Network>, StressError> {
     let slot = PENDING.lock().map_err(|_| StressError::Busy)?;
-    slot.as_ref().filter(|p| p.token == token && p.command.is_none())
+    slot.as_ref().filter(|p| p.token == token && p.command.is_none() && !p.reply.is_closed())
         .map(|p| p.network.clone()).ok_or(StressError::Closed)
 }
 

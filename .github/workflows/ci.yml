@@ -34,7 +34,7 @@ jobs:
       - name: Compile opt-in local stress runner (no load test)
         run: cargo check --locked --no-default-features --features swarm-stress --all-targets
       - name: Focused swarm regression tests
-        run: cargo test --locked --no-default-features --features swarm-stress --lib stress::tests
+        run: cargo test --locked --no-default-features --features swarm-stress,stress-heap --lib "stress::"
       - name: Unit tests
         run: cargo test --locked --features process-test --lib --bins
       - name: Exercise the public offline engine

@@ -1,5 +1,9 @@
 # TheMatrix 2.0 migration tracker
 
+## M7 · Soak memory audit
+
+The [memory audit](stress-diagnostics.md#memory-audit) covers transfer ownership, worker teardown, SDK request expiry, relay request age and workload accounting. The launchers can sample live Rust allocation bytes and record completed versus scheduled cycles. The local Linux checks passed 14 simulator tests on Node 24 and the mocked stress-core launcher sequence. Rust and SDK verification runs in the PR workflows. Full TCP and QUIC comparisons at constant workload, retained allocation profiles and a measured steady-state budget remain outstanding. M7 stays open.
+
 ## M7 · Local capacity planning
 
 The simulator now separates virtual directory tiers, live worker settings and projected host limits. Script presets cover both runners and both transports. Linux with Node.js 24 passed all 13 tests in `node --test tools/swarm-simulator/simulator.test.mjs`. Browser checks confirmed the TCP swarm and QUIC SDK commands. The local CSV inspector reports process RSS growth from sample 5, window minima and workload counters separately from model outputs. M7 remains open pending full transport traces, heap evidence for sustained growth and calibrated host costs.

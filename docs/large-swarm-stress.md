@@ -67,9 +67,11 @@ The scenario thread requests one SDK operation at a time. The native client obta
 - Every resource sample reads every live worker through the SDK, checks identity and prints the number of successful checks. Restarted workers must provide fresh handles.
 - Each repeated transfer checks live inventory, queues a download, compares receipts with independently verified bytes, checks automatic seeding and stops the consumer and provider seeds. Cycle 1 tests partial cancellation and manual retry. The developer-only fixture holds later batch requests for one consumer and exact transfer ID while the first batch and all other consumers run normally. The worker reports transfer-specific verified bytes and outstanding requests before the SDK cancellation; the actual cancelled receipt must retain partial bytes. Held channels are dropped before retry. No production transfer limits, chunk size or timeouts are changed. Cycles 2 and 3 check Kademlia discovery and provider results through the SDK before exercising the generic manual download fixture.
 - The forced circuit checks the SDK's relayed flag on both endpoints before the receiver requests the payload. Core-side checks independently require a real circuit and verify installed plaintext.
-- The first SDK cycle starts immediately. A 900-second interval therefore schedules all 32 actions inside eight hours. Missing a scheduled cycle fails the run. The original swarm launcher keeps its timing.
+- Both launchers start immediately for 32 cycles in eight hours at 900-second intervals. Smaller regular workloads retain the initial idle interval when the requested cycles still fit. The SDK always starts immediately when activity is enabled. Both runners fail on missed scheduled cycles. Check the cap and scheduled count when the requested workload exceeds the available time.
 
 Synthetic room authority, listener reservations, encrypted source fixtures, generic manual Kademlia downloads, circuit forcing, worker replacement, resource counters and independent disk checks remain developer-only operations. No synthetic trust injection is exposed in the mobile SDK. A failed comparison narrows the investigation without proving root cause.
+
+To compare Rust heap use with process memory, set `THEMATRIX_STRESS_HEAP=1` before invoking either launcher. See the [memory audit](stress-diagnostics.md#memory-audit) for scope, overhead and interpretation.
 
 ## Million-user protocol stress run
 

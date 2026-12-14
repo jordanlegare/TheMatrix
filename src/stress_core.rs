@@ -95,6 +95,11 @@ pub struct Workload {
 }
 
 impl CoreStress {
+    /// Called by the SDK session owner after the Tokio runtime has been dropped.
+    pub fn record_runtime_drop() {
+        checkpoint("runtime_dropped", 0);
+    }
+
     pub fn network(&self, index: u32) -> Option<crate::NetworkSession> {
         self.nodes.get(index as usize)?.owner.as_ref()?.network()
     }
@@ -244,7 +249,7 @@ impl CoreStress {
             }
             Step::Download => {
                 let rate = verify_queued_downloads(
-                    nodes, settings, self.fixture.as_mut().context("missing seed")?,
+                    nodes, settings, self.fixture.as_ref().context("missing seed")?,
                     self.download_started.take().context("missing download timer")?,
                 ).await?;
                 self.summary.push(format!("{} verified transfers at {rate:.2} MiB/s", settings.transfer_clients));
@@ -295,10 +300,16 @@ impl CoreStress {
             cleanup_fixture(&self.nodes, &seed).await;
         }
         let mut failure = None;
+        let had_workers = !self.nodes.is_empty();
         for mut node in self.nodes.drain(..) {
             if let Err(error) = node.stop().await {
                 failure.get_or_insert(error);
             }
+        }
+        self.graph.clear();
+        self.probe = None;
+        if had_workers {
+            observe_shutdown().await;
         }
         match failure {
             Some(error) => Err(error.context("core shutdown failed")),

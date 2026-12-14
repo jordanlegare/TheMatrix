@@ -215,3 +215,19 @@ test('short, missing, malformed and mixed-run soak data are handled explicitly',
   assert.deepEqual(flat.floors,[40,40,40,40]);
   assert.equal(flat.metrics.rss_mib.growth,0);
 });
+
+test('modern logs separate requested heap, cycle schedule and time since last cycle',()=>{
+  const input=log(Array.from({length:24},(_,i)=>100+i)).split('\r\n').map((line,i)=>
+    line+','+(i===0?'runner,transport,file_mib,transfer_clients,cycle_cap,activity_interval_secs,cycles_scheduled,cycles_completed,rust_live_bytes,rust_peak_bytes,directory_overdue':
+    'swarm-stress,tcp,15,8,32,900,32,'+(i<8?1:2)+',1048576,3145728,1')).join('\n');
+  const s=analyzeSoak(input);
+  assert.equal(s.metrics.rust_live_bytes.last,1);
+  assert.equal(s.metrics.rust_peak_bytes.max,3);
+  assert.equal(s.profile.scheduled,32);
+  assert.equal(s.tail.seconds,480);
+  assert.deepEqual(s.heapFloors,[1,1,1,1]);
+  assert.match(formatSoak(s),/2\/32 scheduled/);
+  assert.match(formatSoak(s),/live-workers.csv/);
+  assert.throws(()=>analyzeSoak(input.replace('tcp','quic')));
+  assert.throws(()=>analyzeSoak(input.replace('900,32,1','900,32,33')));
+});
