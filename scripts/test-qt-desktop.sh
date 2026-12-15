@@ -3,6 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 bash -n scripts/compile_c_desktop.sh
 bash -n script/compile_c_desktop.sh
+python3 scripts/test-qt-windows-icon.py
 bash -n scripts/download-qt-windows.sh
 bash scripts/compile_c_desktop.sh --help
 if bash scripts/compile_c_desktop.sh --linux-only --windows-only; then
