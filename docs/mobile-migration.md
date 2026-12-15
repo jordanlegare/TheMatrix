@@ -416,3 +416,17 @@ Recipient and progress pairs are aggregate transfer/peer counts, progress capaci
 and runtime tasks cover the sampling runtime. These counters do not measure transport buffer bytes.
 Compare post-warm-up growth and shutdown checkpoints, then verify retained old handles across
 repeated suspend/resume on developer-owned mobile devices. No soak or device gate is closed by this change.
+
+### M5 Android call interruption recovery — device verification pending
+
+Foreground grants restart the Compose restoration effect even after a quick background/return.
+After confirmed cleanup the user can explicitly resume an interrupted online session.
+Known joined rooms use the account-bound RestoreRoom action. A rejected pre-selection restore
+returns to the signed-in picker for manual refresh. Invitations, new joins, post-selection
+failures and unconfirmed shutdown retain their separate handling.
+
+Added SessionTest cases for delayed shutdown, room verification retry and invitation acceptance.
+Run the Android unit and instrumentation suites locally. On a phone test short and long calls,
+Wi-Fi to cellular transitions, automatic reconnect enabled and disabled, and process replacement.
+Confirm the same account, peer identity and room, delivery of a new encrypted message, and no
+automatic join after membership withdrawal. No physical-device pass has been recorded.
