@@ -7,6 +7,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.thematrix.engine.LocalPhase
 import org.thematrix.engine.MatrixAction
+import org.thematrix.engine.MatrixRoom
 import org.thematrix.engine.MatrixView
 
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
@@ -98,6 +99,78 @@ class SessionTest {
         assertEquals(listOf(true), worker.routing)
         assertEquals(null, worker.login)
         assertEquals(Status.Running("12345678", false), session.status.value)
+        session.stop()
+        testScheduler.advanceUntilIdle()
+    }
+
+    @Test
+    fun interruptedRoomWaitsForShutdownAndResumesWithoutJoining() = runTest {
+        val worker = ControlledWorker()
+        val saved = LastConnection(true, "https://matrix.example.org",
+            roomHint("@alice:example.org", "!room:example.org"))
+        val session = Session(this, worker)
+        session.restore(saved)
+        testScheduler.runCurrent()
+        session.background()
+        testScheduler.runCurrent()
+        assertEquals(Status.Stopping, session.status.value)
+        session.resumeInterruptedRoom()
+        assertEquals(1, worker.selected.size)
+        worker.closed.complete(Unit)
+        testScheduler.runCurrent()
+        assertEquals(true, session.canResumeRoom)
+        session.resumeInterruptedRoom()
+        session.resumeInterruptedRoom()
+        testScheduler.runCurrent()
+        assertEquals(Status.Running("12345678", false), session.status.value)
+        assertEquals(false, session.canResumeRoom)
+        assertEquals(List(2) { MatrixAction.RestoreRoom(checkNotNull(saved.hint)) }, worker.selected)
+        assertEquals(emptyList<MatrixAction>(), worker.commands)
+        session.stop()
+        testScheduler.advanceUntilIdle()
+        assertEquals(false, session.canResumeRoom)
+    }
+
+    @Test
+    fun rejectedRoomRestoreKeepsSessionForExplicitRetry() = runTest {
+        val worker = ControlledWorker()
+        worker.closed.complete(Unit)
+        val id = "!room:example.org"
+        val hint = roomHint("@alice:example.org", id)
+        worker.connected = worker.connected.copy(rooms = listOf(MatrixRoom(id, false)), roomsTotal = 1uL)
+        worker.rejectRestore = true
+        val session = Session(this, worker)
+        session.restore(LastConnection(false, "https://matrix.example.org", hint))
+        testScheduler.advanceUntilIdle()
+        assertEquals(Status.RoomPicker, session.status.value)
+        assertEquals(0, worker.stops)
+        assertEquals(listOf(MatrixAction.RestoreRoom(hint)), worker.selected)
+        assertEquals(true, session.matrixError.value?.contains("verify"))
+        worker.rejectRestore = false
+        session.selectRoom(MatrixAction.JoinRoom(id))
+        testScheduler.runCurrent()
+        assertEquals(List(2) { MatrixAction.RestoreRoom(hint) }, worker.selected)
+        assertEquals(Status.Running("12345678", false), session.status.value)
+        assertEquals(null, session.matrixError.value)
+        session.stop()
+        testScheduler.advanceUntilIdle()
+    }
+
+    @Test
+    fun existingInvitationStillRequiresExplicitJoinAfterFailedRestore() = runTest {
+        val worker = ControlledWorker()
+        worker.closed.complete(Unit)
+        val id = "!room:example.org"
+        worker.connected = worker.connected.copy(rooms = listOf(MatrixRoom(id, true)), roomsTotal = 1uL)
+        worker.rejectRestore = true
+        val session = Session(this, worker)
+        session.restore(LastConnection(false, "https://matrix.example.org", "a".repeat(64)))
+        testScheduler.advanceUntilIdle()
+        assertEquals(Status.RoomPicker, session.status.value)
+        assertEquals(1, worker.selected.size)
+        session.selectRoom(MatrixAction.JoinRoom(id))
+        testScheduler.runCurrent()
+        assertEquals(MatrixAction.JoinRoom(id), worker.selected.last())
         session.stop()
         testScheduler.advanceUntilIdle()
     }
@@ -335,7 +408,8 @@ class SessionTest {
 
         var login: MatrixAction.Connect? = null
         var rejectLogin = false
-        private val connected = MatrixView("@alice:example.org", null, emptyList(), 0uL,
+        var rejectRestore = false
+        var connected = MatrixView("@alice:example.org", null, emptyList(), 0uL,
             emptyList(), 0uL, emptyList(), false, false, "", null)
 
         override suspend fun connectMatrix(relayOnly: Boolean, login: MatrixAction.Connect): MatrixView {
@@ -346,6 +420,7 @@ class SessionTest {
 
         override suspend fun selectMatrixRoom(action: MatrixAction): Pair<Status.Running, MatrixView> {
             selected += action
+            if (rejectRestore && action is MatrixAction.RestoreRoom) throw RoomRestoreRejected()
             return Status.Running("12345678", false) to connected.copy(roomId = "!room:example.org", snapshotAvailable = true)
         }
 

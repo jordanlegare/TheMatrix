@@ -17,6 +17,10 @@ import kotlinx.coroutines.launch
 
 // Only fixed, user-facing messages cross this boundary. Never display a raw
 // native exception, provider response, file path or submitted credentials.
+// Raised only before the native room selection commits. Never catch a
+// post-selection P2P startup or snapshot failure as a recoverable choice.
+internal class RoomRestoreRejected : Exception()
+
 internal class StartupFailure(val guidance: String) : Exception()
 
 internal fun startupGuidance(error: Exception, online: Boolean, choosingRoom: Boolean): String = when (error) {
@@ -74,6 +78,13 @@ class Session internal constructor(
     private val saveConnection: (LastConnection?) -> Unit = {}
 ) {
     private var connectedWith: LastConnection? = null
+    private var interrupted: LastConnection? = null
+    internal val canResumeRoom get() = interrupted != null
+
+    internal fun resumeInterruptedRoom() {
+        val saved = interrupted ?: return
+        if (current.value == Status.Idle || current.value == Status.Failed) restore(saved)
+    }
     private fun rememberConnection(value: LastConnection?) {
         connectedWith = value
         saveConnection(value)
@@ -112,7 +123,12 @@ class Session internal constructor(
     }
 
     fun background(onPickerTimeout: () -> Unit = {}) {
-        if (!picking) return stop()
+        if (!picking) {
+            if (current.value is Status.Running && matrix.value?.roomId != null && quitRoomId == null) {
+                interrupted = connectedWith?.takeIf { it.server != null && it.valid() }
+            }
+            return stop()
+        }
         pickerTimeout?.cancel()
         pickerTimeout = scope.launch {
             kotlinx.coroutines.delay(120_000)
@@ -124,7 +140,15 @@ class Session internal constructor(
     fun selectRoom(action: MatrixAction) {
         if (current.value != Status.RoomPicker || working.value) return
         if (action !is MatrixAction.CreateRoom && action !is MatrixAction.JoinRoom) return
-        roomChoice?.complete(action)
+        // Known joined rooms must not send another join or enable encryption.
+        // Invitations, aliases and new rooms still require explicit user action.
+        val view = matrix.value ?: return
+        val joined = if (action is MatrixAction.JoinRoom) {
+            view.rooms.firstOrNull { !it.invited && it.roomId == action.roomId.trim() }
+        } else null
+        roomChoice?.complete(if (joined != null) {
+            MatrixAction.RestoreRoom(roomHint(view.userId, joined.roomId))
+        } else action)
     }
 
     fun matrixCommand(action: MatrixAction, onSuccess: () -> Unit = {}) {
@@ -349,12 +373,36 @@ class Session internal constructor(
         }
     }
 
+    private suspend fun openRoom(signal: CompletableDeferred<Unit>, hint: String?): Status.Running? {
+        // Attempt a saved hint once. After rejection only an explicit choice
+        // can retry, so a stale membership cannot create a reconnect loop.
+        var pending = hint?.let { MatrixAction.RestoreRoom(it) }
+        while (!signal.isCompleted) {
+            val selected = pending ?: chooseRoom(signal) ?: return null
+            pending = null
+            if (signal.isCompleted) return null
+            current.value = Status.Starting
+            failure.value = null
+            try {
+                val (running, room) = worker.selectMatrixRoom(selected)
+                if (!signal.isCompleted) matrix.value = room
+                return running
+            } catch (_: RoomRestoreRejected) {
+                if (signal.isCompleted) return null
+                interrupted = null
+                failure.value = "Could not verify the encrypted room. Check your connection, refresh rooms and try again. Keep your app data."
+            }
+        }
+        return null
+    }
+
     internal fun restore(connection: LastConnection) {
         if (connection.valid()) begin(connection.relayOnly, connection.login(), connection.hint)
     }
 
     private fun begin(relayOnly: Boolean, login: MatrixAction.Connect?, hint: String? = null) {
         if (current.value != Status.Idle && current.value != Status.Failed) return
+        if (hint == null) interrupted = null
         val signal = CompletableDeferred<Unit>()
         stopSignal = signal
         current.value = Status.Starting
@@ -375,16 +423,12 @@ class Session internal constructor(
                     }
                     if (signal.isCompleted) return@coroutineScope null
                     matrix.value = connected
-                    val selected = if (hint != null) MatrixAction.RestoreRoom(hint) else chooseRoom(signal)
-                    if (selected == null || signal.isCompleted) return@coroutineScope null
-                    current.value = Status.Starting
-                    val (running, room) = worker.selectMatrixRoom(selected)
-                    if (!signal.isCompleted) matrix.value = room
-                    running
+                    openRoom(signal, hint)
                 }
                 if (!signal.isCompleted && snapshot != null) {
                     val room = matrix.value
                     val savedHint = room?.roomId?.let { roomHint(room.userId, it) }
+                    interrupted = null
                     rememberConnection(LastConnection(relayOnly, server, savedHint))
                     current.value = snapshot
                 }
@@ -457,6 +501,7 @@ class Session internal constructor(
     fun quitRoom(roomId: String) {
         if (current.value !is Status.Running || working.value || matrix.value?.roomId != roomId) return
         failure.value = null
+        interrupted = null
         rememberConnection(null)
         quitRoomId = roomId
         stop()

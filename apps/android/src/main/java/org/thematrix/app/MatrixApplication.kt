@@ -93,7 +93,7 @@ private class NativeWorker(private val app: MatrixApplication) : Worker {
         val snapshot = try {
             handle.resume()
         } catch (_: EngineException.StartFailed) {
-            throw StartupFailure("Could not start P2P. Check your network and whether port $enginePort is available for TCP and UDP.")
+            throw StartupFailure("Could not start P2P. Check the network and TCP/UDP port $enginePort. For Matrix, restore the saved session and check room authorization. Keep app data.")
         }
         check(snapshot.peerId.isNotBlank())
         return Status.Running(snapshot.peerId.takeLast(8), snapshot.relayServerEnabled, enginePort)
@@ -119,7 +119,12 @@ private class NativeWorker(private val app: MatrixApplication) : Worker {
     override suspend fun selectMatrixRoom(action: MatrixAction): Pair<Status.Running, MatrixView> = withContext(Dispatchers.IO) {
         val handle = checkNotNull(engine)
         app.access.checkAccess()
-        val selected = handle.matrixCommand(action)
+        val selected = try {
+            handle.matrixCommand(action)
+        } catch (error: EngineException.MatrixRejected) {
+            if (action is MatrixAction.RestoreRoom) throw RoomRestoreRejected()
+            throw error
+        }
         checkNotNull(selected.roomId)
         val running = resume(handle)
         running to handle.matrixCommand(MatrixAction.Snapshot)

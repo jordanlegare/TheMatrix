@@ -70,7 +70,7 @@ class MainActivity : FragmentActivity() {
                 Surface(Modifier.fillMaxSize(), color = matrixColors.background) {
                     if (!access.open) {
                         LockedScreen(access) { access.request(prompt, Challenge.UNLOCK) }
-                    } else {
+                    } else key(access.visit) {
                         val ready by produceState(false) {
                             session.status.first { it != Status.Stopping }
                             val saved = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
@@ -149,7 +149,7 @@ private fun Dashboard(session: Session) {
             Status.Idle -> "Stopped"
             Status.Failed -> "Connection stopped"
             Status.RoomPicker -> "Choose an encrypted room"
-            Status.ShutdownFailed -> "Shutdown unconfirmed. Restart the app process."
+            Status.ShutdownFailed -> "Shutdown unconfirmed. Force stop TheMatrix in Android settings, reopen it and restore your saved session. Keep app data."
             Status.Stopping -> "Stopping…"
             else -> "Connecting…"
         }
@@ -159,6 +159,11 @@ private fun Dashboard(session: Session) {
             Text(offlineNotice, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
         }
         if (status == Status.Idle || status == Status.Failed) {
+            if (session.canResumeRoom) {
+                Button(session::resumeInterruptedRoom, Modifier.fillMaxWidth()) {
+                    Text("Resume interrupted room")
+                }
+            }
             Text("Sign in for encrypted chat and P2P file sharing.")
             MatrixLogin(session, relayOnly, serverField, usernameField)
             HorizontalDivider()

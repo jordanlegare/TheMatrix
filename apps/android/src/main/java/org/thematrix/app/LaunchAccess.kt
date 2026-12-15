@@ -61,6 +61,10 @@ internal class LaunchAccess(context: Context) {
         private set
     var reconnect by mutableStateOf(prefs.getBoolean("reconnect", true))
         private set
+    // Compose can coalesce the locked and unlocked frames during a short
+    // interruption. Give each foreground grant its own restoration effect.
+    var visit by mutableStateOf(0L)
+        private set
     var open by mutableStateOf(false)
         private set
     var pending by mutableStateOf<Challenge?>(null)
@@ -95,7 +99,9 @@ internal class LaunchAccess(context: Context) {
     }
 
     private fun allow(restore: Boolean) {
-        open = grant.allow(restore && reconnect)
+        val allowed = grant.allow(restore && reconnect)
+        if (allowed && !open) visit++
+        open = allowed
     }
 
     private fun persistLockRequirement(value: Boolean) {
