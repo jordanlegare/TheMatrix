@@ -148,6 +148,9 @@ jobs:
 
   qt-windows:
     name: Build Qt Windows installer
+    # The dedicated Qt workflow already builds open PRs; avoid duplicate
+    # native builds while still requiring the installer for tagged releases.
+    if: github.event_name != 'pull_request' || github.event.action == 'closed'
     needs: release-metadata
     uses: ./.github/workflows/qt-windows.yml
 
