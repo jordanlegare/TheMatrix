@@ -50,6 +50,7 @@ if (-not (Test-Path $exe)) { throw 'Missing desktop executable' }
 # Deploy only modules discovered from the actual QML source and binary.
 # Keep rendering fallbacks and compiler runtime for a clean Windows install.
 Invoke-Checked $deploy @('--release','--qmldir',(Join-Path $root 'apps/desktop-qt'),'--no-translations','--compiler-runtime',$exe)
+@('[Paths]','Prefix=.','Plugins=.','QmlImports=qml') | Set-Content -Encoding ascii (Join-Path $stage 'qt.conf')
 $offscreen = Join-Path $qt 'plugins/platforms/qoffscreen.dll'
 if (-not (Test-Path $offscreen)) { throw 'Missing Qt offscreen smoke plugin' }
 Copy-Item $offscreen (Join-Path $stage 'platforms/qoffscreen.dll') -Force
