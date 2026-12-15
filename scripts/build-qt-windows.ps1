@@ -30,11 +30,62 @@ New-Item -ItemType Directory -Force $build | Out-Null
 $symbols = [regex]::Matches((Get-Content sdk/c/include/thematrix.h -Raw), '\b(tm_\w+)\s*\(') |
     ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
 if (-not $symbols) { throw 'No C SDK exports' }
+# Preserve the raw PE export table for CI diagnostics, but never infer the
+# availability of an exported function from dumpbin's formatted text.
+# MSVC may append aliases, forwarders or other annotations after a name.
 $exports = (& dumpbin.exe /exports $engine | Out-String)
-if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect Rust DLL exports' }
-foreach ($symbol in $symbols) {
-    if ($exports -notmatch "(?m)\b$([regex]::Escape($symbol))\s*$") { throw "Missing Rust C ABI export: $symbol" }
+$dumpExit = $LASTEXITCODE
+$exports | Set-Content -Encoding utf8 (Join-Path $build 'sdk-exports.log')
+if ($dumpExit -ne 0) { throw "Cannot inspect Rust DLL exports ($dumpExit)" }
+# Verify the exact DLL and every header declaration using the same Windows
+# loader/export lookup that native consumers use. Also execute the three
+# side-effect-free version functions before generating the import library.
+if (-not ('TheMatrix.WindowsSdkProbe' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+namespace TheMatrix {
+    public static class WindowsSdkProbe {
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate uint VersionFn();
+
+        public static void Verify(string path, string[] symbols) {
+            IntPtr library = NativeLibrary.Load(path);
+            try {
+                foreach (string name in symbols) {
+                    if (!NativeLibrary.TryGetExport(library, name, out IntPtr address)
+                        || address == IntPtr.Zero) {
+                        throw new EntryPointNotFoundException("Missing Rust C ABI export: " + name);
+                    }
+                }
+                CheckVersion(library, "tm_c_sdk_version", 1);
+                CheckVersion(library, "tm_engine_api_version", 2);
+                CheckVersion(library, "tm_network_api_version", 1);
+            } finally {
+                NativeLibrary.Free(library);
+            }
+        }
+
+        private static void CheckVersion(IntPtr library, string name, uint expected) {
+            var function = Marshal.GetDelegateForFunctionPointer<VersionFn>(
+                NativeLibrary.GetExport(library, name));
+            uint actual = function();
+            if (actual != expected)
+                throw new InvalidOperationException(name + " returned " + actual
+                    + "; expected " + expected);
+        }
+    }
 }
+'@
+}
+try {
+    [TheMatrix.WindowsSdkProbe]::Verify($engine, [string[]]$symbols)
+} catch {
+    Write-Host $exports
+    throw
+}
+Write-Host "PASS native Rust DLL: $(@($symbols).Count) exact C ABI exports and all three API versions"
 $def = Join-Path $build 'thematrix_ffi.def'
 $implib = Join-Path $build 'thematrix_ffi.lib'
 @('LIBRARY thematrix_ffi.dll','EXPORTS') + @($symbols) | Set-Content -Encoding ascii $def
