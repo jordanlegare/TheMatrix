@@ -1,0 +1,79 @@
+name: Qt Windows desktop release
+
+on:
+  pull_request:
+    paths:
+      - 'apps/desktop-qt/**'
+      - 'src/**'
+      - 'vendor/**'
+      - 'crates/thematrix-ffi/**'
+      - 'sdk/c/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'scripts/build-qt-windows.ps1'
+      - 'scripts/compile_c_desktop.sh'
+      - 'scripts/download-qt-windows.sh'
+      - '.github/workflows/qt-windows.yml'
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: Optional unique local build request identifier
+        type: string
+        required: false
+  workflow_call:
+
+run-name: Qt Windows desktop ${{ inputs.request_id || github.sha }}
+
+permissions:
+  contents: read
+
+jobs:
+  windows-release:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: qt-windows-msvc-release
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Install precompiled Qt 6 MSVC SDK
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+          cache: true
+      - name: Ensure Inno Setup is available
+        shell: pwsh
+        run: |
+          $iscc = Join-Path "${env:ProgramFiles(x86)}" 'Inno Setup 6/ISCC.exe'
+          if (-not (Test-Path $iscc) -and -not (Get-Command ISCC.exe -ErrorAction SilentlyContinue)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed' }
+          }
+      - name: Compile, deploy, smoke test and compress the Windows release
+        shell: pwsh
+        run: ./scripts/build-qt-windows.ps1
+      - name: Upload Windows installer and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-qt-x86_64
+          path: |
+            dist/thematrix-qt-*-windows-x86_64-setup.exe
+            dist/thematrix-qt-*-windows-x86_64-setup.exe.sha256
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload Windows GUI diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qt-windows-smoke-diagnostics
+          path: target/desktop-qt-windows/smoke.*.log
+          if-no-files-found: ignore
