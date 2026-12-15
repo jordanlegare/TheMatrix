@@ -18,9 +18,9 @@ Use the Iced desktop application for a graphical workspace, or start the Ratatui
 
 > **Production release notice:** v1.1.2 is a patch release following v1.1.1. It is not an independent security certification. The project has not received an external security audit, and automated network tests cannot establish compatibility with every home router, carrier-grade NAT, firewall, or ISP. Keep independent backups and do not use TheMatrix as the sole copy of important data.
 
-## Qt 6 Desktop (Linux)
+## Qt 6 Desktop (Linux and Windows x64)
 
-The additional C++20/Qt Quick frontend offers a modern conversation workspace, observed swarm links, transfer management and settings over the production SDK. On Debian 13, run `bash script/compile_c_desktop.sh` for guided dependency installation, compilation and a per-user launcher. See the [Qt desktop guide and parity limits](docs/desktop-qt.md). Iced and the other frontends remain available.
+The additional C++20/Qt Quick frontend offers a modern conversation workspace, observed swarm links, transfer management and settings over the production SDK. On Debian 13, run `bash script/compile_c_desktop.sh --linux-only` for guided local compilation and a per-user launcher. The default command also requests a native Windows GitHub Actions build and retrieves its compressed installer; `--windows-only` requests just the Windows build. Windows uses the precompiled shared Qt 6 MSVC SDK and the production Rust DLL, with no MXE or local cross-toolchain. The Windows installer is included in tagged releases after validation. See the [Qt desktop guide and parity limits](docs/desktop-qt.md). Iced and the other frontends remain available.
 
 ## Native C and C++ SDK
 
