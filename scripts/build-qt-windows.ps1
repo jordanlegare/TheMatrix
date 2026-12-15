@@ -136,7 +136,11 @@ function Invoke-QtSmoke {
     }
     # Qt 6.8's offscreen backend otherwise advertises an 800x800 display.
     # Leave the application's tested window sizes and assertions unchanged.
-    $config = Join-Path $build 'offscreen-screen.json'
+    # QPA splits platform options on ':', so an absolute Windows drive path
+    # would corrupt configfile=. Resolve a unique relative filename from
+    # the process working directory and delete it before packaging.
+    $configName = ".thematrix-smoke-$([guid]::NewGuid()).json"
+    $config = Join-Path $Directory $configName
     @{
         screens = @(@{
             name = 'TheMatrix smoke display'; x = 0; y = 0
@@ -156,7 +160,7 @@ function Invoke-QtSmoke {
     try {
         # No SDK or build-tree plugin paths; this is an installed-image test.
         $env:PATH = "$Directory;$env:SystemRoot\System32;$env:SystemRoot"
-        $env:QT_QPA_PLATFORM = "offscreen:configfile=$config"
+        $env:QT_QPA_PLATFORM = "offscreen:configfile=$configName"
         $env:QT_QUICK_BACKEND = 'software'
         $env:QT_QPA_FONTDIR = $fontDir
         $env:QT_FORCE_STDERR_LOGGING = '1'
@@ -186,6 +190,7 @@ function Invoke-QtSmoke {
         foreach ($name in $names) {
             [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process')
         }
+        Remove-Item -LiteralPath $config -Force -ErrorAction SilentlyContinue
     }
 }
 Invoke-QtSmoke -Directory $stage -LogPrefix 'smoke'
