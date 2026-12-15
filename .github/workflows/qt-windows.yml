@@ -14,6 +14,7 @@ on:
       - 'scripts/compile_c_desktop.sh'
       - 'scripts/download-qt-windows.sh'
       - '.github/workflows/qt-windows.yml'
+      - '.github/workflows/release.yml'
   workflow_dispatch:
     inputs:
       request_id:
