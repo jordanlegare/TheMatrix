@@ -1,18 +1,22 @@
 #!/usr/bin/env bash
-# Debian 13 (trixie) native desktop build and per-user installation.
+# Debian 13 native Linux build; Windows release built natively by GitHub Actions.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 mode=install
 yes=0
+linux=1
+windows=1
 for arg in "$@"; do
     case "$arg" in
         --check) mode=check ;;
         --build-only) mode=build ;;
         --yes|-y) yes=1 ;;
+        --linux-only) [[ "$linux" == 1 ]] || { echo "Conflicting platform options" >&2; exit 2; }; windows=0 ;;
+        --windows-only) [[ "$windows" == 1 ]] || { echo "Conflicting platform options" >&2; exit 2; }; linux=0 ;;
         --help|-h)
-            echo "Usage: bash scripts/compile_c_desktop.sh [--check|--build-only] [--yes]"
-            echo "Default: check/install dependencies, compile, install to ~/.local/opt/thematrix-qt and create launcher."
+            echo "Usage: bash scripts/compile_c_desktop.sh [--check|--build-only] [--linux-only|--windows-only] [--yes]"
+            echo "Default: build/install Linux locally and request a native Windows installer from GitHub Actions."
             exit 0 ;;
         *) echo "Unknown argument: $arg" >&2; exit 2 ;;
     esac
@@ -26,12 +30,16 @@ if [[ "$ID" != debian || "${VERSION_ID:-}" != 13 ]]; then
     echo "This automated dependency installer targets Debian 13. See docs/desktop-qt.md for manual builds." >&2
     exit 1
 fi
-packages=(build-essential cmake ninja-build pkg-config curl ca-certificates git
+packages=()
+if ((linux)); then
+    packages+=(build-essential cmake ninja-build pkg-config curl ca-certificates git
     clang libclang-dev perl make libssl-dev libsqlite3-dev
     qt6-base-dev qt6-declarative-dev qt6-wayland
     qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-layouts
     qml6-module-qtquick-dialogs qml6-module-qtquick-templates qml6-module-qtquick-window
     qml6-module-qtqml-workerscript qml6-module-qtqml-models qml6-module-qt-labs-folderlistmodel libsecret-1-dev gnome-keyring dbus-user-session)
+fi
+if ((windows)); then packages+=(gh git ca-certificates coreutils); fi
 missing=()
 for package in "${packages[@]}"; do
     if [[ "$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null || true)" != "install ok installed" ]]; then
@@ -42,14 +50,19 @@ rust_min="$(sed -n 's/^rust-version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)
 [[ -n "$rust_min" ]] || { echo "Cannot determine minimum Rust version" >&2; exit 1; }
 export PATH="$HOME/.cargo/bin:$PATH"
 rust_ok() {
+    if ((!linux)); then return 0; fi
     command -v cargo >/dev/null && command -v rustc >/dev/null &&
         dpkg --compare-versions "$(rustc --version | awk '{print $2}')" ge "$rust_min"
 }
 if [[ "$mode" == check ]]; then
     if (("${#missing[@]}")); then printf 'Missing APT package: %s\n' "${missing[@]}"; else echo "APT prerequisites installed."; fi
-    if rust_ok; then echo "Rust toolchain ready ($(rustc --version))."; else echo "Rust >= $rust_min and Cargo required."; fi
-    if (("${#missing[@]}")) || ! rust_ok; then exit 1; fi
-    exit 0
+    if ((linux)); then
+        if rust_ok; then echo "Rust toolchain ready ($(rustc --version))."; else echo "Rust >= $rust_min and Cargo required."; fi
+    fi
+    result=0
+    if (("${#missing[@]}")) || ! rust_ok; then result=1; fi
+    if ((windows)); then bash scripts/download-qt-windows.sh --check || result=1; fi
+    exit "$result"
 fi
 approve() {
     if ((yes)); then return 0; fi
@@ -64,7 +77,14 @@ if (("${#missing[@]}")); then
     sudo apt-get update
     sudo apt-get install -y "${missing[@]}"
 fi
-if ! rust_ok; then
+if ((windows)); then
+    if ! gh auth status --hostname github.com; then
+        echo "Authenticate GitHub CLI with gh auth login --hostname github.com, then rerun." >&2
+        exit 1
+    fi
+    bash scripts/download-qt-windows.sh --check
+fi
+if ((linux)) && ! rust_ok; then
     approve "Install/update the official Rust toolchain for this user (Rust $rust_min)?" || exit 1
     if ! command -v rustup >/dev/null; then
         tmp="$(mktemp)"
@@ -78,6 +98,7 @@ if ! rust_ok; then
     export RUSTUP_TOOLCHAIN="$rust_min"
 fi
 rust_ok || { echo "Rust version check failed" >&2; exit 1; }
+if ((linux)); then
 pkg-config --exists 'Qt6Core >= 6.4' libsecret-1
 target="$(realpath -m "${CARGO_TARGET_DIR:-$root/target}")"
 export CARGO_TARGET_DIR="$target"
@@ -90,7 +111,9 @@ cmake -S apps/desktop-qt -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DTHEMATRIX_LIBRARY="$target/release/libthematrix_ffi.so"
 cmake --build "$build" --parallel "$jobs"
 QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software timeout 30s "$build/thematrix-qt" --smoke-ui
-if [[ "$mode" == build ]]; then echo "Built: $build/thematrix-qt"; exit 0; fi
+if [[ "$mode" == build ]]; then
+    echo "Built: $build/thematrix-qt"
+else
 prefix="$HOME/.local/opt/thematrix-qt"
 cmake --install "$build" --prefix "$prefix"
 mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications"
@@ -112,3 +135,9 @@ fi
 echo "Installed: $prefix/bin/thematrix-qt"
 echo "Launch from your application menu or ~/.local/bin/thematrix-qt."
 echo "A running, unlocked Secret Service keyring is required for profile access."
+fi
+fi
+if ((windows)); then
+    approve "Dispatch a native Windows GitHub Actions build and download its installer?" || exit 1
+    bash scripts/download-qt-windows.sh --build
+fi
