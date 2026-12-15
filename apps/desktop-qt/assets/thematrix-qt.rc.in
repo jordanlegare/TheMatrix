@@ -1,0 +1,2 @@
+// Native application icon, embedded in the Windows PE executable.
+101 ICON "@CMAKE_CURRENT_SOURCE_DIR@/assets/thematrix-qt-panda.ico"

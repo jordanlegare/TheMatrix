@@ -26,7 +26,15 @@ qt_add_resources(thematrix-qt "desktop_ui" PREFIX "/ui" FILES Main.qml)
 target_include_directories(thematrix-qt PRIVATE ../../sdk/c/include)
 target_link_libraries(thematrix-qt PRIVATE matrix_sdk Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2)
 if(WIN32)
-    target_link_libraries(thematrix-qt PRIVATE advapi32 bcrypt)
+    enable_language(RC)
+    configure_file(assets/thematrix-qt.rc.in
+        "${CMAKE_CURRENT_BINARY_DIR}/thematrix-qt.rc" @ONLY)
+    set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/thematrix-qt.rc"
+        PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/thematrix-qt-panda.ico")
+    target_sources(thematrix-qt PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/thematrix-qt.rc")
+    qt_add_resources(thematrix-qt "windows_branding" PREFIX "/branding"
+        BASE "${CMAKE_CURRENT_SOURCE_DIR}/assets" FILES assets/thematrix-qt-panda.png)
+    target_link_libraries(thematrix-qt PRIVATE advapi32 bcrypt user32)
     set_target_properties(thematrix-qt PROPERTIES WIN32_EXECUTABLE TRUE)
     install(TARGETS thematrix-qt RUNTIME DESTINATION .)
     install(FILES "${THEMATRIX_LIBRARY}" DESTINATION .)

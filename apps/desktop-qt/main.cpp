@@ -13,6 +13,7 @@
 #include <QCryptographicHash>
 #include "thematrix.hpp"
 #include <QGuiApplication>
+#include <QIcon>
 #include <QAbstractListModel>
 #include <QQmlPropertyMap>
 #include <QElapsedTimer>
@@ -746,6 +747,13 @@ int main(int argc, char **argv) {
     QCoreApplication::setOrganizationName("TheMatrix");
     QCoreApplication::setApplicationName("TheMatrixQt");
     QQuickStyle::setStyle("Fusion");
+#ifdef _WIN32
+    const QIcon desktopIcon(QStringLiteral(":/branding/thematrix-qt-panda.png"));
+    if (desktopIcon.isNull()) {
+        qCritical("Windows panda icon resource missing"); return 1;
+    }
+    app.setWindowIcon(desktopIcon);
+#endif
     if (tm_c_sdk_version()!=1 || tm_engine_api_version()!=2 || tm_network_api_version()!=1) {
         qCritical("Incompatible TheMatrix SDK"); return 1;
     }
@@ -753,6 +761,22 @@ int main(int argc, char **argv) {
     bool smoke = app.arguments().contains("--smoke-ui");
     bool qmlWarnings = false;
     bool smokeFailure = smoke && !stableRowsSmoke();
+#ifdef _WIN32
+    if (smoke) {
+        // Verify the real executable resource, not just the Qt PNG.
+        for (int pixels : {16, 32, 48, 256}) {
+            auto icon = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr),
+                MAKEINTRESOURCEW(101), IMAGE_ICON, pixels, pixels, LR_DEFAULTCOLOR));
+            if (!icon) {
+                qCritical("Windows executable icon resource missing at %d px", pixels);
+                smokeFailure = true;
+            } else {
+                DestroyIcon(icon);
+            }
+        }
+        if (!smokeFailure) qInfo("PASS Windows executable and Qt panda icons");
+    }
+#endif
     QQmlApplicationEngine qml;
     if (smoke) QObject::connect(&qml, &QQmlApplicationEngine::warnings, &app,
         [&qmlWarnings](const QList<QQmlError> &warnings){ if (!warnings.isEmpty()) qmlWarnings = true; });
@@ -764,6 +788,13 @@ int main(int argc, char **argv) {
 #endif
     qml.load(QUrl("qrc:/ui/Main.qml"));
     if (qml.rootObjects().isEmpty()) return 1;
+#ifdef _WIN32
+    if (auto *window = qobject_cast<QQuickWindow *>(qml.rootObjects().first()))
+        window->setIcon(desktopIcon);
+    else {
+        qCritical("Cannot assign the Windows application icon"); return 1;
+    }
+#endif
     if (smoke) {
         auto *window = qml.rootObjects().first();
         // Exercise populated and empty states, not just an empty landing page.

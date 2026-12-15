@@ -20,6 +20,7 @@ OutputBaseFilename=thematrix-qt-{#AppVersion}-windows-x86_64-setup
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=assets\thematrix-qt-panda.ico
 UninstallDisplayIcon={app}\thematrix-qt.exe
 CloseApplications=yes
 [Files]
@@ -27,7 +28,7 @@ Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 [Icons]
-Name: "{group}\TheMatrix Qt"; Filename: "{app}\thematrix-qt.exe"; WorkingDir: "{app}"
-Name: "{autodesktop}\TheMatrix Qt"; Filename: "{app}\thematrix-qt.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{group}\TheMatrix Qt"; Filename: "{app}\thematrix-qt.exe"; WorkingDir: "{app}"; IconFilename: "{app}\thematrix-qt.exe"; IconIndex: 0
+Name: "{autodesktop}\TheMatrix Qt"; Filename: "{app}\thematrix-qt.exe"; WorkingDir: "{app}"; IconFilename: "{app}\thematrix-qt.exe"; IconIndex: 0; Tasks: desktopicon
 [Run]
 Filename: "{app}\thematrix-qt.exe"; Description: "Launch TheMatrix Qt"; Flags: nowait postinstall skipifsilent unchecked
