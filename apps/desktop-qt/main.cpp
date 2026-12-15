@@ -14,6 +14,8 @@
 #include "thematrix.hpp"
 #include <QGuiApplication>
 #include <QIcon>
+#include <QFontDatabase>
+#include <QScreen>
 #include <QAbstractListModel>
 #include <QQmlPropertyMap>
 #include <QElapsedTimer>
@@ -763,6 +765,19 @@ int main(int argc, char **argv) {
     bool smokeFailure = smoke && !stableRowsSmoke();
 #ifdef _WIN32
     if (smoke) {
+        const auto families = QFontDatabase::families();
+        const auto *screen = app.primaryScreen();
+        qInfo().noquote() << "Windows smoke platform:" << app.platformName()
+                          << "font families:" << families.size()
+                          << "screen:" << (screen ? screen->geometry() : QRect());
+        if (families.isEmpty()) {
+            qCritical("Windows GUI smoke has no usable font families");
+            smokeFailure = true;
+        }
+    }
+#endif
+#ifdef _WIN32
+    if (smoke) {
         // Verify the real executable resource, not just the Qt PNG.
         for (int pixels : {16, 32, 48, 256}) {
             auto icon = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr),
@@ -779,7 +794,10 @@ int main(int argc, char **argv) {
 #endif
     QQmlApplicationEngine qml;
     if (smoke) QObject::connect(&qml, &QQmlApplicationEngine::warnings, &app,
-        [&qmlWarnings](const QList<QQmlError> &warnings){ if (!warnings.isEmpty()) qmlWarnings = true; });
+        [&qmlWarnings](const QList<QQmlError> &warnings){
+            if (!warnings.isEmpty()) qmlWarnings = true;
+            for (const auto &warning : warnings) qWarning().noquote() << warning.toString();
+        });
     qml.rootContext()->setContextProperty("backend", &controller);
 #ifdef _WIN32
     qml.rootContext()->setContextProperty("profileProtection", QStringLiteral("Windows Credential Manager"));
@@ -787,7 +805,7 @@ int main(int argc, char **argv) {
     qml.rootContext()->setContextProperty("profileProtection", QStringLiteral("Linux Secret Service"));
 #endif
     qml.load(QUrl("qrc:/ui/Main.qml"));
-    if (qml.rootObjects().isEmpty()) return 1;
+    if (qml.rootObjects().isEmpty()) { qCritical("QML root window failed to load"); return 1; }
 #ifdef _WIN32
     if (auto *window = qobject_cast<QQuickWindow *>(qml.rootObjects().first()))
         window->setIcon(desktopIcon);
@@ -862,6 +880,8 @@ int main(int argc, char **argv) {
             window->setProperty("showMembers",false);
             settleWorkspace(180);
             if (smokeFailure) qCritical("Workspace layout or control-state regression");
+            if (qmlWarnings) qCritical("QML warnings during GUI smoke");
+            if (!qmlWarnings && !smokeFailure) qInfo("PASS Qt desktop GUI smoke");
             app.exit(qmlWarnings || smokeFailure ? 1 : 0);
         });
     }
