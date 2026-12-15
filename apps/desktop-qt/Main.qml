@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Controls.Fusion as Fusion
 import QtQuick.Layouts
 import QtQuick.Dialogs
 
@@ -758,7 +759,7 @@ ApplicationWindow {
                                     Action { text: win.s.auto_download?"Disable automatic downloads":"Enable automatic downloads"; Layout.fillWidth: true; enabled: win.ready && !!win.s.online; onClicked: win.command("autoDownload",{enabled:!win.s.auto_download}) }
                                     Rule {}
                                     SectionTitle { text: "Protected desktop profile" }
-                                    Sub { Layout.fillWidth: true; text: "Your identity key is protected by Linux Secret Service. Keep the existing keyring and profile when upgrading." }
+                                    Sub { Layout.fillWidth: true; text: "Your identity key is protected by "+profileProtection+". Keep the existing protected credential and profile when upgrading." }
                                     CopyText { text: win.s.profile || "Profile path available after opening a session"; Layout.fillWidth: true; font.pixelSize: 12 }
                                 }
                             }

@@ -1,14 +1,14 @@
 # TheMatrix Qt Desktop
 
-An additional native Linux desktop frontend, written in C++20 and Qt 6 Quick/QML, using the production [C/C++ SDK](C_sdk.md). It does not replace Iced, Ratatui, Android, iOS or the relay binary. No independent networking or crypto is implemented in C++.
+An additional native Linux and Windows x64 desktop frontend, written in C++20 and Qt 6 Quick/QML, using the production [C/C++ SDK](C_sdk.md). It does not replace Iced, Ratatui, Android, iOS or the relay binary. No independent networking or crypto is implemented in C++.
 
 ## Install on Debian 13 (trixie)
 
 From a checked-out repository, as your normal desktop user:
 
 ```bash
-bash script/compile_c_desktop.sh --check
-bash script/compile_c_desktop.sh
+bash script/compile_c_desktop.sh --linux-only --check
+bash script/compile_c_desktop.sh --linux-only
 ```
 
 The first command is a read-only prerequisite check and returns nonzero if anything is missing. The second asks before using sudo to install missing APT packages and before provisioning the repository's minimum Rust version via the official rustup installer if needed. Use --yes for explicit noninteractive consent, or --build-only to compile without installing the app. The canonical script is scripts/compile_c_desktop.sh; the singular script path is a forwarding launcher. The installer builds the locked Rust workspace FFI library, compiles C++20 with CMake/Ninja, runs an offscreen UI smoke check, and installs the executable and its matching shared library under ~/.local/opt/thematrix-qt. It creates a launcher in ~/.local/share/applications and a symlink in ~/.local/bin. It never runs Cargo or CMake as root and does not alter existing Iced profiles. Set THEMATRIX_BUILD_JOBS=4 if the machine has sufficient RAM; default 2 to limit peak compilation resources.
@@ -31,7 +31,63 @@ cmake --build target/desktop-qt --parallel 2
 ./target/desktop-qt/thematrix-qt
 ```
 
-The Qt modules include Quick, Controls, Layouts, Dialogs, Templates, Window and QML Workerscript/Models. Distribution and module licensing, including applicable Qt LGPL requirements, must be reviewed before shipping binary packages. Linux only in this PR; no claim of Windows/macOS packaging.
+The Qt modules include Quick, Controls, Layouts, Dialogs, Templates, Window and QML Workerscript/Models. Distribution and module licensing, including applicable Qt LGPL requirements, must be reviewed before shipping binary packages. Windows builds are produced natively on GitHub Actions as described below. macOS packaging is not implemented.
+
+## Windows x64 release (native GitHub Actions)
+
+Windows is built with the Visual Studio x64 MSVC compiler and the official precompiled shared Qt 6.8.3 MSVC 2022 SDK on a Windows runner. The production Rust `thematrix_ffi.dll` uses an isolated size-oriented `release-windows` Cargo profile; existing Linux release and stress configurations are unchanged. C++ links the Rust C ABI import library and shared Qt libraries. There is no MXE build, MinGW cross-toolchain, or static Qt compilation on Debian.
+
+The workflow verifies the native C ABI export list, uses `windeployqt` to collect required QML imports/plugins and Qt DLLs, includes the app-local Microsoft runtime, and compresses the deployment with Inno Setup. The deployed executable and installed application run the full GUI smoke test with the Qt SDK removed from PATH; the installer is also uninstalled on the disposable CI runner. The installer log reports the actual GUI EXE, Rust DLL and compressed installer sizes. These tests do not prove full online interoperability or performance equivalence with Linux.
+
+### Build from Debian
+
+Authenticate GitHub CLI once (repository write/Actions dispatch permission required):
+
+```bash
+sudo apt-get install gh
+gh auth login --hostname github.com
+```
+
+After the workflow is merged into the default branch, check out and push the exact source commit you want to build:
+
+```bash
+# Build Linux locally, then request and retrieve the native Windows installer.
+bash script/compile_c_desktop.sh --yes
+# Request only Windows; no Linux Qt/Rust build is required.
+bash script/compile_c_desktop.sh --windows-only --yes
+# Preserve the previous local-only Linux behavior.
+bash script/compile_c_desktop.sh --linux-only
+# Read-only check for the Windows dispatch prerequisites.
+bash script/compile_c_desktop.sh --windows-only --check
+```
+
+The helper requires a named branch with clean tracked changes and an exact matching pushed commit in the original repository. It dispatches the workflow with a unique request identifier, matches both that identifier and the commit SHA, waits for success and downloads the named artifact. SHA-256 is checked before replacing any local installer. A failed or cancelled run does not produce a new installer. GitHub authentication is interactive on first use; `--yes` does not grant or bypass account permissions. GitHub Actions availability, runner quota and internet access are required.
+
+Default output:
+
+```text
+target/dist/thematrix-qt-1.1.2-windows-x86_64-setup.exe
+target/dist/thematrix-qt-1.1.2-windows-x86_64-setup.exe.sha256
+```
+
+The version comes from Cargo.toml. `CARGO_TARGET_DIR` changes the local artifact destination. `--build-only` skips Linux installation but still requests Windows if selected. If you prefer the GitHub UI, use Actions → Qt Windows desktop release → Run workflow, then download the `release-windows-qt-x86_64` artifact. GitHub's artifact transport may be a ZIP; its content is a single installer EXE and checksum, not a portable DLL ZIP. The existing tagged-release pipeline also publishes the installer alongside the existing Linux/Windows application packages.
+
+### Install on Windows 10/11 x64
+
+Run the compressed setup executable; the installer extracts the application and required DLLs into the current user's LocalAppData Programs directory and adds a Start Menu shortcut. No separate Qt SDK or Rust installation is required. The GUI EXE is dynamically linked and cannot be moved alone; the single setup EXE is the distribution unit. The installer is not Authenticode-signed. Windows may show a SmartScreen warning. No automatic elevation or release signing has been introduced.
+
+The Windows profile uses the current user's LocalAppData and Windows Credential Manager, with OS-generated BCrypt key material. Existing protected identity data cannot silently regenerate a missing credential. Preserve the Windows credential and profile together; uninstalling does not erase the data directory. Linux continues to use Secret Service. Qt source/license notices are included in the installer; downstream distribution must satisfy the applicable Qt LGPL/GPL/commercial and third-party runtime requirements. The size-oriented Rust profile must be benchmarked before claiming equivalent stress/crypto throughput.
+
+### Native developer build on Windows
+
+With Visual Studio x64 developer environment, Qt 6.8.3 MSVC SDK, Rust MSVC target, CMake/Ninja, Perl and Inno Setup 6 installed:
+
+```powershell
+rustup target add x86_64-pc-windows-msvc
+./scripts/build-qt-windows.ps1 -QtRoot C:/Qt/6.8.3/msvc2022_64
+```
+
+The CI workflow provisions these prerequisites on the native runner. It creates `dist/thematrix-qt-<version>-windows-x86_64-setup.exe`. The first successful CI build and clean Windows runtime/credential/online interoperability validation are required before marking this port verified.
 
 ## Workspace
 
