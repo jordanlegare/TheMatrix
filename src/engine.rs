@@ -77,7 +77,7 @@ pub struct OfflineSnapshot {
 /// Owns an offline worker. Dropping the owner requests graceful shutdown on the
 /// caller's runtime. Await shutdown before reusing the listener or data root.
 pub struct OfflineEngine {
-    handle: dht::DhtHandle,
+    handle: std::sync::Arc<dht::DhtHandle>,
     stop: oneshot::Sender<()>,
     stopped: JoinHandle<Result<()>>,
 }
@@ -98,7 +98,7 @@ impl OfflineEngine {
         });
         // Install the drop guard before awaiting the worker so cancellation
         // cannot strand a live swarm with its own command sender.
-        let engine = Self { handle, stop, stopped };
+        let engine = Self { handle: std::sync::Arc::new(handle), stop, stopped };
         engine.handle.wait_for_startup().await.map_err(OfflineError::Start)?;
         Ok(engine)
     }
@@ -421,7 +421,7 @@ impl OfflineLifecycle {
 
     pub fn network(&self) -> Option<crate::NetworkSession> {
         match &self.state {
-            LifecycleState::Running(engine) => Some(crate::NetworkSession(engine.handle.clone())),
+            LifecycleState::Running(engine) => Some(crate::NetworkSession(std::sync::Arc::downgrade(&engine.handle))),
             _ => None,
         }
     }
@@ -430,7 +430,7 @@ impl OfflineLifecycle {
     #[cfg(feature = "stress-core")]
     pub(crate) fn stress_handle(&self) -> Result<dht::DhtHandle> {
         match &self.state {
-            LifecycleState::Running(engine) => Ok(engine.handle.clone()),
+            LifecycleState::Running(engine) => Ok(engine.handle.as_ref().clone()),
             _ => anyhow::bail!("core worker is not running"),
         }
     }

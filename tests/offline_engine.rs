@@ -59,6 +59,8 @@ async fn cancelled_suspend_is_joined_before_resuming_same_identity() -> Result<(
     timeout(Duration::from_secs(60), async {
         lifecycle.suspend().await?;
         let first = lifecycle.resume().await?;
+        let stale = lifecycle.network().expect("first generation");
+        assert!(stale.state().is_ok());
         assert_eq!(lifecycle.resume().await?.peer_id, first.peer_id);
         {
             let suspend = lifecycle.suspend();
@@ -66,6 +68,8 @@ async fn cancelled_suspend_is_joined_before_resuming_same_identity() -> Result<(
             assert!(futures::poll!(suspend).is_pending());
         }
         assert_eq!(lifecycle.resume().await?.peer_id, first.peer_id);
+        assert!(matches!(stale.state(), Err(thematrix::NetworkFailure::Stopped)));
+        assert!(lifecycle.network().expect("new generation").state().is_ok());
         lifecycle.suspend().await?;
         lifecycle.suspend().await?;
         anyhow::Ok(())

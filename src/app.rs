@@ -1089,7 +1089,8 @@ fn update_action(state: &mut App, message: Message) -> Task<Message> {
         Message::DownloadFrom(id, digest, peer) => {
             if let Some(handle) = state.dht.clone() {
                 return Task::perform(async move {
-                    crate::NetworkSession(handle).download(&id, &digest, peer).await
+                    let handle = std::sync::Arc::new(handle);
+                    crate::NetworkSession(std::sync::Arc::downgrade(&handle)).download(&id, &digest, peer).await
                         .map_err(|_| "Provider unavailable. Refresh the swarm.".to_owned())
                 }, Message::DownloadRequested);
             }

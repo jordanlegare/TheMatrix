@@ -397,3 +397,22 @@ Native Windows job 152202509531 completed the optimized MSVC Rust engine build (
 #### Windows GUI smoke environment follow-up
 
 Windows job 152226987642 completed the optimized Rust build (13m31s), verified all 38 native C ABI exports and three API versions, validated the ten panda icon frames, compiled the native resource and linked/deployed the Qt executable. The staged GUI smoke returned 1, but its uploaded stdout/stderr files were empty. Qt 6.8.3's Windows offscreen platform uses FreeType (defaulting to a Qt lib/fonts directory rather than Windows system fonts), and its Windows logging normally routes GUI messages to the debugger without a console. Both staged and installed smoke runs now explicitly use the host Windows Fonts directory, a temporary deterministic 2560x1440/96-DPI offscreen display, and forced stderr logging. Font availability and the existing icon/layout/QML checks must pass; both completion markers are required. No runtime font redistribution, production UI behavior change, or relaxation of acceptance checks. The original exact failing assertion remains unknown until a diagnostic run; installer generation and installed smoke remain pending.
+
+### M3 SDK and core memory follow-up — validation pending
+
+The 256-node QUIC swarm run grew by 121.26 MiB of tracked live allocations after hour one.
+It exercised the Rust swarm directly. The exact allocation owners and SDK/device behavior remain unverified.
+
+Network sessions now weakly reference their original worker generation. An in-flight call can
+finish against that generation. After suspend, reacquire the network from the resumed engine.
+Catalogue projection is limited to 64 rows and individual seed/provider lookups copy only matches.
+A minute sweep removes obsolete recipient authorization and progress together, preserving
+authorized peers across transport disconnects. Active recipient state still scales with authorized peers.
+
+Run both `THEMATRIX_STRESS_HEAP=1 bash scripts/stress-60000.sh` and
+`THEMATRIX_STRESS_HEAP=1 bash scripts/stress-core.sh` with matched TCP and QUIC parameters.
+Join the new `[STRESS RETENTION]` run.log lines to live-soak.csv by sample.
+Recipient and progress pairs are aggregate transfer/peer counts, progress capacity is map slots,
+and runtime tasks cover the sampling runtime. These counters do not measure transport buffer bytes.
+Compare post-warm-up growth and shutdown checkpoints, then verify retained old handles across
+repeated suspend/resume on developer-owned mobile devices. No soak or device gate is closed by this change.
