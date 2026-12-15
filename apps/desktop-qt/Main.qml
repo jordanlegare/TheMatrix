@@ -8,12 +8,27 @@ ApplicationWindow {
     id: win
     width: 1440; height: 900; minimumWidth: 960; minimumHeight: 660
     visible: true; title: "TheMatrix · Desktop"
-    property color bg: "#10151e"
-    property color surface: "#19212d"
-    property color panel: "#243141"
-    property color accent: "#73e4ca"
-    property color muted: "#acb9cb"
-    property color ink: "#edf5fa"
+    property color bg: "#0d1019"
+    property color surface: "#161a28"
+    property color panel: "#22283a"
+    property color accent: "#b7a5ff"
+    property color mint: "#60e1c1"
+    property color edge: "#2c3247"
+    property color muted: "#a8b1c9"
+    property color ink: "#f2f4ff"
+    property bool finding: false
+    function findHere() {
+        if (tab === 0) {
+            finding = true
+            messageSearch.forceActiveFocus()
+            messageSearch.selectAll()
+        } else if (tab === 2 && transferTab === 0) {
+            filesSearch.forceActiveFocus()
+            filesSearch.selectAll()
+        }
+    }
+    Shortcut { sequence: "Ctrl+F"; enabled: !win.modalOpen && (win.tab===0 || (win.tab===2 && win.transferTab===0)); onActivated: win.findHere() }
+
     property int tab: 0
     property bool showMembers: false
     property int transferTab: 0
@@ -39,7 +54,7 @@ ApplicationWindow {
     property var confirmArgs: ({})
     property string confirmText: ""
     color: bg
-    font.family: "Sans Serif"
+    font.family: Qt.platform.os === "windows" ? "Segoe UI" : "Sans Serif"
     font.pixelSize: 13
     palette.window: bg; palette.windowText: ink; palette.base: surface
     palette.text: ink; palette.button: panel; palette.buttonText: ink
@@ -66,10 +81,107 @@ ApplicationWindow {
         while(v>=1024 && i<units.length-1){v/=1024;++i}
         return v.toFixed(i===0?0:1)+" "+units[i]
     }
+
+    // Small, resolution-independent line icons. No theme or external font dependency.
+    component Glyph: Canvas {
+        id: glyph
+        property string symbol: "chat"
+        property color stroke: win.muted
+        implicitWidth: 20; implicitHeight: 20
+        onStrokeChanged: requestPaint()
+        onSymbolChanged: requestPaint()
+        onPaint: {
+            let c = getContext("2d")
+            c.reset()
+            c.scale(width/24, height/24)
+            c.strokeStyle = stroke
+            c.lineWidth = 1.8
+            c.lineCap = "round"
+            c.lineJoin = "round"
+            function path(points) {
+                c.beginPath()
+                c.moveTo(points[0],points[1])
+                for(let i=2;i<points.length;i+=2) c.lineTo(points[i],points[i+1])
+                c.stroke()
+            }
+            function ring(x,y,r) {
+                c.beginPath(); c.arc(x,y,r,0,Math.PI*2); c.stroke()
+            }
+            switch(symbol) {
+            case "chat":
+                path([4,4,20,4,20,16,11,16,5,21,5,16,3,16,3,4,4,4])
+                path([8,9,16,9]); path([8,12,13,12]); break
+            case "swarm":
+                ring(12,5,3); ring(5,18,3); ring(19,18,3)
+                path([10,8,6,15]); path([14,8,18,15]); path([8,18,16,18]); break
+            case "files":
+                path([3,6,9,6,11,9,21,9,21,19,3,19,3,6]); path([3,11,21,11]); break
+            case "settings":
+                path([3,7,7,7]); ring(10,7,3); path([13,7,21,7])
+                path([3,17,12,17]); ring(15,17,3); path([18,17,21,17]); break
+            case "search": ring(10,10,6.5); path([15,15,21,21]); break
+            case "send": path([3,4,22,12,3,20,6,12,3,4]); path([6,12,15,12]); break
+            case "lock": path([5,10,19,10,19,21,5,21,5,10]); path([8,10,8,6,10,3,14,3,16,6,16,10]); path([12,14,12,17]); break
+            case "brand": c.lineWidth=3; path([3,18,3,5,12,15,21,5,21,18]); break
+            case "clip":
+                c.beginPath(); c.moveTo(9,13); c.lineTo(15,7); c.bezierCurveTo(18,4,21,7,18,10)
+                c.lineTo(10,18); c.bezierCurveTo(5,23,0,17,5,12); c.lineTo(14,3); c.stroke(); break
+            }
+        }
+    }
+    component Avatar: Rectangle {
+        id: avatar
+        property string identity: ""
+        readonly property string shortName: identity.replace(/^[@!#]/,"")
+        readonly property color tone: ["#87dcd7","#bca7ff","#ffb699","#8fc7ff","#edacdd"][(shortName.charCodeAt(0)||0)%5]
+        implicitWidth: 34; implicitHeight: 34; radius: width/2
+        color: Qt.tint(win.surface,Qt.rgba(tone.r,tone.g,tone.b,0.16))
+        Label {
+            anchors.centerIn: parent; font.bold: true; font.pixelSize: 14
+            textFormat: Text.PlainText; color: avatar.tone
+            text: avatar.shortName.slice(0,1).toUpperCase() || "#"
+        }
+    }
+    component Search: Field {
+        id: searchBox
+        leftPadding: 36; rightPadding: 32
+        Accessible.name: placeholderText
+        Glyph { x: 10; anchors.verticalCenter: parent.verticalCenter; symbol: "search"; width: 17; height: 17 }
+        ToolButton {
+            anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+            text: "×"; font.pixelSize: 18; width: 30; height: 30
+            visible: searchBox.text.length > 0
+            Accessible.name: "Clear search"
+            onClicked: { searchBox.clear(); searchBox.forceActiveFocus() }
+        }
+        Keys.onEscapePressed: clear()
+    }
+    component Meter: ProgressBar {
+        id: meter
+        Layout.fillWidth: true; from: 0; to: 1; padding: 0
+        background: Rectangle { implicitHeight: 6; color: "#363e56"; radius: 3 }
+        contentItem: Item {
+            implicitHeight: 6
+            Rectangle {
+                height: parent.height; width: parent.width * meter.visualPosition; radius: 3
+                color: meter.value >= 1 ? win.mint : win.accent
+            }
+        }
+    }
+
     component Heading: Label { font.pixelSize: 24; font.weight: Font.DemiBold; color: win.ink; elide: Text.ElideRight; Layout.fillWidth: true }
     component SectionTitle: Label { font.pixelSize: 16; font.weight: Font.DemiBold; color: win.ink; elide: Text.ElideRight; Layout.fillWidth: true }
-    component Field: TextField { Layout.fillWidth: true; Layout.minimumWidth: 0; implicitHeight: 38; selectByMouse: true; leftPadding: 12; rightPadding: 12; background: Rectangle { radius: 8; color: win.bg; border.color: parent.activeFocus ? win.accent : "#394859" } }
-    component Rule: Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: "#324052" }
+    component Field: TextField { Layout.fillWidth: true; Layout.minimumWidth: 0; implicitHeight: 38; selectByMouse: true; color: win.ink; placeholderTextColor: "#939eb9"; leftPadding: 12; rightPadding: 12; background: Rectangle { radius: 8; color: win.bg; border.color: parent.activeFocus ? win.accent : "#3a415a" } }
+    component Rule: Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: win.edge }
+    component FileBadge: Rectangle {
+        id: badge
+        property string filename: ""
+        readonly property string ext: /\.([a-z0-9]{1,5})$/i.test(filename) ? filename.split(".").pop().toUpperCase() : "FILE"
+        readonly property color tone: ["PNG","JPG","JPEG","WEBP","GIF"].includes(ext) ? win.mint :
+            ["PDF","DOC","DOCX"].includes(ext) ? "#ffac9d" : ["ZIP","TAR","GZ","7Z"].includes(ext) ? "#ffcd80" : win.accent
+        implicitWidth: 44; implicitHeight: 44; radius: 10; color: Qt.tint(win.bg,Qt.rgba(tone.r,tone.g,tone.b,0.14))
+        Label { anchors.centerIn: parent; text: badge.ext; color: badge.tone; font.pixelSize: 10; font.bold: true }
+    }
     component EmptyHint: Item {
         id: emptyHint
         property string heading: ""
@@ -82,11 +194,8 @@ ApplicationWindow {
     }
     component Sub: Label { textFormat: Text.PlainText; color: win.muted; font.pixelSize: 12; wrapMode: Text.Wrap }
     component Card: Rectangle {
-        gradient: Gradient {
-            GradientStop { position: 0; color: "#1b2939" }
-            GradientStop { position: 1; color: win.surface }
-        }
-        radius: 12; border.color: "#304052"; Layout.fillWidth: true; clip: true
+        color: win.surface; radius: 16; border.color: win.edge; Layout.fillWidth: true; clip: true
+
     }
     component Action: Button {
         id: actionButton
@@ -95,22 +204,35 @@ ApplicationWindow {
         property bool primary: false
         property bool danger: false
         property string help: ""
+        property string symbol: ""
+        implicitWidth: Math.max(44, contentItem.implicitWidth + leftPadding + rightPadding)
         ToolTip.visible: hovered && help.length > 0
         ToolTip.delay: 450
         ToolTip.text: help
         Accessible.name: text
         background: Rectangle {
-            radius: 7
-            color: !actionButton.enabled ? "#1a2430" : actionButton.down ? "#285c53" : actionButton.primary ? win.accent : actionButton.danger ? "#442b36" : actionButton.hovered ? "#35475b" : "#293748"
-            border.color: actionButton.activeFocus ? win.accent : "#3a4d60"
+            radius: 10
+            color: !actionButton.enabled ? "#202537" : actionButton.down ? "#433b71" :
+                actionButton.primary ? (actionButton.hovered ? "#d0c5ff" : win.accent) :
+                actionButton.danger ? "#3b2432" : actionButton.hovered ? "#343c54" : win.panel
+            border.width: actionButton.visualFocus ? 2 : 1
+            border.color: actionButton.visualFocus ? win.ink : actionButton.primary && actionButton.enabled ? win.accent : win.edge
+
             Behavior on color { ColorAnimation { duration: 120 } }
         }
-        contentItem: Label {
-            text: actionButton.text; textFormat: Text.PlainText
-            color: !actionButton.enabled ? "#74869a" : actionButton.primary && !actionButton.down ? win.bg : win.ink
-            horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter; elide: Text.ElideRight
-            font.weight: Font.DemiBold
+        contentItem: RowLayout {
+            spacing: 7
+            Item { Layout.fillWidth: true }
+            Glyph { visible: actionButton.symbol!==""; symbol: actionButton.symbol; stroke: caption.color; implicitWidth: 17; implicitHeight: 17 }
+            Label {
+                id: caption; text: actionButton.text; textFormat: Text.PlainText
+                color: !actionButton.enabled ? "#98a1bb" : actionButton.primary && !actionButton.down ? win.bg : actionButton.danger ? "#ffb3c0" : win.ink
+                horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter; elide: Text.ElideRight
+                font.weight: Font.DemiBold; Layout.minimumWidth: 0
+            }
+            Item { Layout.fillWidth: true }
         }
+
     }
     component CopyText: TextEdit {
         readOnly: true; selectByMouse: true; color: win.ink; textFormat: TextEdit.PlainText
@@ -130,7 +252,8 @@ ApplicationWindow {
                 if(ok) Qt.callLater(function(){win.close()})
             }
             if(op==="disconnect" || op==="quitRoom" || op==="goOffline") {
-                composer.clear(); win.fileRoom=""; win.exportId=""; providers.chosenProvider=""; providers.currentIndex=-1
+                composer.clear(); messageSearch.clear(); roomSearch.clear(); win.finding=false
+                win.fileRoom=""; win.exportId=""; providers.chosenProvider=""; providers.currentIndex=-1
             }
             if(op==="login" || op==="restore") password.clear()
             if(ok && (op==="login" || op==="restore" || op==="join" || op==="create" || op==="restoreRoom")) win.tab=0
@@ -198,50 +321,55 @@ ApplicationWindow {
         }
     }
     ColumnLayout {
-        anchors.fill: parent; anchors.margins: 14; spacing: 10
+        anchors.fill: parent; anchors.margins: win.compact ? 10 : 18; spacing: 12
         Rectangle {
-            Layout.fillWidth: true; implicitHeight: 58; radius: 12; color: win.surface; border.color: "#304052"
+            Layout.fillWidth: true; implicitHeight: 58; radius: 12; color: win.surface; border.color: "#2c3247"
             RowLayout {
                 anchors.fill: parent; anchors.margins: 10; spacing: 8
                 Rectangle {
-                    implicitWidth: 34; implicitHeight: 34; radius: 9; color: "#214b44"
-                    Label { anchors.centerIn: parent; text: "M"; font.pixelSize: 20; font.bold: true; color: win.accent }
+                    implicitWidth: 34; implicitHeight: 34; radius: 11; color: win.accent
+                    Glyph { anchors.centerIn: parent; symbol: "brand"; stroke: win.bg; width: 24; height: 24 }
+
                 }
                 Label { text: "TheMatrix"; font.pixelSize: 19; font.weight: Font.DemiBold; color: win.ink }
                 Item { implicitWidth: win.compact ? 4 : 18 }
                 Repeater {
-                    model: ["Conversation","Live swarm","Transfers","Settings"]
+                    model: ["Chat","Swarm","Files","Settings"]
                     delegate: Button {
                         id: nav
                         required property string modelData
                         required property int index
                         objectName: "nav"+index
                         text: modelData; checkable: true; checked: win.tab===index
-                        implicitWidth: Math.max(92, navLabel.implicitWidth+24); implicitHeight: 36
+                        implicitWidth: navLabel.implicitWidth + 26; implicitHeight: 38
                         onClicked: win.navigate(index)
                         ToolTip.visible: hovered; ToolTip.delay: 500; ToolTip.text: modelData+" · Ctrl+"+(index+1)
                         Accessible.name: modelData
                         background: Rectangle {
-                            radius: 8; color: nav.checked ? "#245248" : nav.hovered ? win.panel : "transparent"
+                            radius: 10; color: nav.checked ? "#352e55" : nav.hovered ? win.panel : "transparent"
                             border.color: nav.activeFocus ? win.accent : "transparent"
                         }
-                        contentItem: Label { id: navLabel; text: nav.text; color: nav.checked ? win.accent : win.ink; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter; font.weight: nav.checked ? Font.DemiBold : Font.Normal }
+                        contentItem: RowLayout {
+                            id: navLabel; spacing: 7
+                            Glyph { symbol: ["chat","swarm","files","settings"][nav.index]; stroke: nav.checked ? win.accent : win.muted }
+                            Label { text: nav.text; color: nav.checked ? win.accent : win.ink; font.weight: Font.DemiBold }
+                        }
                     }
                 }
                 Item { Layout.fillWidth: true }
                 BusyIndicator { running: backend.busy; visible: running; implicitWidth: 26; implicitHeight: 26 }
-                Rectangle { implicitWidth: 8; implicitHeight: 8; radius: 4; color: win.s.running ? win.accent : win.muted }
+                Rectangle { implicitWidth: 8; implicitHeight: 8; radius: 4; color: win.s.running ? win.mint : win.muted }
                 Label { text: win.s.running ? String(win.s.connections||0)+" peers" : win.s.authenticated ? "Select room" : win.s.opened ? "Paused" : "Offline"; color: win.muted }
                 Action { objectName: "sessionAction"; text: win.s.opened ? "Disconnect" : "Connect"; help: win.s.opened ? "Stop P2P and pause Matrix, retaining your room membership" : "Open connection settings"; primary: !win.s.opened
                     enabled: win.ready; onClicked: win.s.opened ? win.confirm("disconnect",{},"Stop P2P and Matrix sync? Your protected session and membership will be retained.") : win.navigate(3) }
             }
         }
         RowLayout {
-            Layout.fillWidth: true; spacing: 12
+            visible: win.tab!==0; Layout.fillWidth: true; spacing: 12
             ColumnLayout {
                 Layout.fillWidth: true; spacing: 2
-                Heading { text: ["Conversation","Live swarm","Transfers","Settings"][win.tab] }
-                Sub { Layout.fillWidth: true; text: ["Private room messages and people","Observe real connections and inspect individual peers","Find offers, manage downloads and monitor recipients","Account, network policy and local security"][win.tab] }
+                Heading { text: ["Conversation","Live swarm","Files","Settings"][win.tab] }
+                Sub { Layout.fillWidth: true; text: ["","Inspect active connections and individual peers","Browse room files, track downloads and see recipient progress","Manage your account, network and local security"][win.tab] }
             }
             Label { text: win.s.online ? "Encrypted room" : win.s.running ? "Offline P2P" : win.s.authenticated ? "Matrix connected" : "No active session"; color: win.s.online ? win.accent : win.muted; font.pixelSize: 12 }
         }
@@ -262,7 +390,7 @@ ApplicationWindow {
                     objectName: "conversationPage"
                     spacing: 10
                     Card {
-                        Layout.preferredWidth: win.compact ? 192 : 244; Layout.minimumWidth: Layout.preferredWidth; Layout.maximumWidth: Layout.preferredWidth; Layout.fillWidth: false; Layout.fillHeight: true
+                        Layout.preferredWidth: win.compact ? 204 : 264; Layout.minimumWidth: Layout.preferredWidth; Layout.maximumWidth: Layout.preferredWidth; Layout.fillWidth: false; Layout.fillHeight: true
                         ColumnLayout {
                             anchors.fill: parent; anchors.margins: 12; spacing: 10
                             RowLayout {
@@ -275,27 +403,34 @@ ApplicationWindow {
                                 enabled: win.ready && !win.s.running
                                 onClicked: win.s.authenticated ? roomSetup.open() : win.navigate(3)
                             }
-                            Sub { Layout.fillWidth: true; visible: !!win.s.running; text: "One active room per session. Disconnect to switch rooms." }
+                            Search { id: roomSearch; objectName: "roomFilter"; visible: !!win.s.authenticated; placeholderText: "Find a room"; onTextChanged: backend.setFilter("rooms",text) }
+                                                        Sub { Layout.fillWidth: true; visible: !!win.s.running; text: "Disconnect to switch rooms." }
                             Rule {}
                             ListView {
                                 id: roomList; Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: 4
+                                boundsBehavior: Flickable.StopAtBounds
                                 model: backend.roomsModel
                                 ScrollBar.vertical: ScrollBar {}
                                 delegate: Button {
                                     id: roomEntry; required property var rowData
-                                    width: ListView.view.width-8; height: 58
+                                    width: ListView.view.width-8; height: 58; padding: 8
                                     enabled: win.ready && !!win.s.authenticated && !win.s.running
                                     text: rowData.room_id || ""; Accessible.name: text
                                     ToolTip.visible: hovered; ToolTip.text: text; ToolTip.delay: 450
-                                    background: Rectangle { radius: 8; color: roomEntry.rowData.room_id===win.s.room_id ? "#275045" : roomEntry.hovered ? win.panel : win.surface; border.color: roomEntry.activeFocus ? win.accent : "transparent" }
-                                    contentItem: ColumnLayout {
-                                        spacing: 3
-                                        Label { text: roomEntry.rowData.invited ? "Invitation" : roomEntry.rowData.room_id===win.s.room_id ? "Active room" : "Joined room"; color: win.accent; font.pixelSize: 11; Layout.fillWidth: true }
-                                        Label { text: roomEntry.text; textFormat: Text.PlainText; elide: Text.ElideMiddle; Layout.fillWidth: true; color: win.ink }
+                                    background: Rectangle { radius: 8; color: roomEntry.rowData.room_id===win.s.room_id ? "#37315b" : roomEntry.hovered ? win.panel : win.surface; border.color: roomEntry.activeFocus ? win.accent : "transparent" }
+                                    contentItem: RowLayout {
+                                        spacing: 9
+                                        Avatar { identity: roomEntry.text }
+                                        ColumnLayout {
+                                            Layout.fillWidth: true; spacing: 3
+                                            Label { text: roomEntry.text; textFormat: Text.PlainText; elide: Text.ElideMiddle; Layout.fillWidth: true; Layout.minimumWidth: 0; color: win.ink; font.weight: Font.DemiBold }
+                                            Label { text: roomEntry.rowData.invited ? "Invitation" : roomEntry.rowData.room_id===win.s.room_id ? "Active room" : "Joined"; color: roomEntry.rowData.room_id===win.s.room_id ? win.mint : win.muted; font.pixelSize: 11; Layout.fillWidth: true }
+                                        }
                                     }
+
                                     onClicked: win.confirm("join",{text:rowData.room_id},"Open "+rowData.room_id+"?")
                                 }
-                                Label { anchors.centerIn: parent; width: parent.width-12; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap; color: win.muted; visible: roomList.count===0; text: win.s.authenticated ? "No known rooms. Open or create one above." : "Sign in to see your rooms." }
+                                Label { anchors.centerIn: parent; width: parent.width-12; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap; color: win.muted; visible: roomList.count===0; text: roomSearch.text ? "No matching rooms" : win.s.authenticated ? "No known rooms. Open or create one above." : "Sign in to see your rooms." }
                             }
                             Action { text: "Leave room"; danger: true; Layout.fillWidth: true; visible: !!win.s.online; enabled: win.ready && !!win.s.online; onClicked: win.confirm("quitRoom",{text:win.s.room_id},"Withdraw and permanently leave this room?") }
                         }
@@ -305,39 +440,72 @@ ApplicationWindow {
                         ColumnLayout {
                             anchors.fill: parent; anchors.margins: 14; spacing: 10
                             RowLayout {
+                                Glyph { symbol: win.s.online ? "lock" : "chat"; stroke: win.s.online ? win.mint : win.muted; visible: !win.compact || !win.showMembers }
                                 ColumnLayout {
-                                    Layout.fillWidth: true; spacing: 3
+                                    Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 3
                                     Label { text: win.s.room_id || "No room selected"; Layout.fillWidth: true; elide: Text.ElideMiddle; textFormat: Text.PlainText; font.pixelSize: 16; font.weight: Font.DemiBold; color: win.ink }
                                     Sub { Layout.fillWidth: true; text: win.s.online ? "End-to-end encrypted · "+String(win.s.members_total || (win.s.members||[]).length)+" members" : "Open a session to start messaging" }
+                                }
+                                ToolButton {
+                                    objectName: "findMessages"; Accessible.name: "Find in conversation"
+                                    implicitWidth: 36; implicitHeight: 36
+                                    contentItem: Glyph { symbol: "search"; stroke: win.finding ? win.accent : win.muted }
+                                    ToolTip.visible: hovered; ToolTip.text: "Find messages · Ctrl+F"
+                                    onClicked: if(win.finding) { messageSearch.clear(); win.finding=false } else win.findHere()
                                 }
                                 Action { text: "Refresh"; help: "Refresh recent room messages"; enabled: win.ready && !!win.s.online; onClicked: win.command("timeline") }
                                 Action { text: win.showMembers ? "Hide people" : "People"; enabled: true; onClicked: win.showMembers=!win.showMembers }
                             }
+                            RowLayout {
+                                visible: win.finding; Layout.fillWidth: true
+                                Search {
+                                    id: messageSearch; objectName: "messageFilter"; placeholderText: "Find text or sender in loaded messages"
+                                    onTextChanged: backend.setFilter("timeline",text)
+                                    Keys.onEscapePressed: { clear(); win.finding=false; composer.forceActiveFocus() }
+                                }
+                                Sub { text: messages.count+" shown" }
+                                Action { text: "Done"; enabled: true; onClicked: { messageSearch.clear(); win.finding=false; composer.forceActiveFocus() } }
+                            }
                             Rule {}
                             ListView {
                                 id: messages; objectName: "messageTimeline"; Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: 10
+                                boundsBehavior: Flickable.StopAtBounds
                                 model: backend.timelineModel; ScrollBar.vertical: ScrollBar {}
                                 delegate: Item {
                                     id: messageRow; required property var rowData
-                                    width: ListView.view.width-10; height: bubble.implicitHeight+20
+                                    width: ListView.view.width-12; height: bubble.implicitHeight+26
                                     property bool own: rowData.sender===win.s.user_id
+                                    Avatar { id: portrait; visible: !messageRow.own; identity: messageRow.rowData.sender || ""; anchors.bottom: parent.bottom }
+                                    TextMetrics { id: measure; font: messageBody.font; text: String(messageRow.rowData.body||"").slice(0,160) }
                                     Rectangle {
-                                        width: Math.min(parent.width, Math.max(180,parent.width*0.83)); height: parent.height
+                                        width: Math.min(parent.width-46, Math.max(200, Math.min(parent.width*0.81, measure.advanceWidth+38))); height: parent.height
+                                        anchors.leftMargin: messageRow.own ? 0 : 44
+
                                         anchors.right: messageRow.own ? parent.right : undefined
                                         anchors.left: messageRow.own ? undefined : parent.left
-                                        radius: 12; color: messageRow.own ? "#24483f" : win.panel
+                                        radius: 16; color: messageRow.own ? "#39335e" : win.panel
+                                        border.color: messageRow.own ? "#504681" : win.edge
                                         ColumnLayout {
-                                            id: bubble; anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 10; spacing: 5
-                                            Label { text: messageRow.own ? "You" : messageRow.rowData.sender||""; color: win.accent; font.weight: Font.DemiBold; textFormat: Text.PlainText; elide: Text.ElideRight; Layout.fillWidth: true }
-                                            CopyText { text: messageRow.rowData.body||""; Layout.fillWidth: true }
-                                            Action { text: "View file offers"; visible: !!messageRow.rowData.file; enabled: true; onClicked: {win.transferTab=0;win.navigate(2)} }
+                                            id: bubble; anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 13; spacing: 6
+                                            Label { text: messageRow.own ? "You" : messageRow.rowData.sender||""; color: messageRow.own ? "#d2c6ff" : portrait.tone; font.pixelSize: 12; font.weight: Font.DemiBold; textFormat: Text.PlainText; elide: Text.ElideMiddle; Layout.fillWidth: true }
+                                            CopyText { id: messageBody; text: messageRow.rowData.body||""; Layout.fillWidth: true; Layout.minimumWidth: 0; font.pixelSize: 15 }
+                                            Action { symbol: "files"; text: "View file offers"; visible: !!messageRow.rowData.file; enabled: true; onClicked: {win.transferTab=0;win.navigate(2)} }
                                         }
                                     }
                                 }
                                 Column {
-                                    visible: messages.count===0; anchors.centerIn: parent; width: parent.width-30; spacing: 12
-                                    Label { width: parent.width; horizontalAlignment: Text.AlignHCenter; text: win.s.online ? "Start the conversation" : "Your private workspace"; font.pixelSize: 20; font.weight: Font.DemiBold; color: win.ink; wrapMode: Text.Wrap }
-                                    Label { width: parent.width; horizontalAlignment: Text.AlignHCenter; text: win.s.online ? "Messages and shared file offers will appear here." : "Connect a Matrix account and select an encrypted room."; color: win.muted; wrapMode: Text.Wrap }
+                                    visible: messages.count===0; anchors.centerIn: parent; width: parent.width-30; spacing: 10
+                                    Rectangle {
+                                        visible: messages.height>214
+                                        anchors.horizontalCenter: parent.horizontalCenter; width: 74; height: 74; radius: 26; color: "#302b50"
+                                        Glyph { anchors.centerIn: parent; width: 38; height: 38; symbol: messageSearch.text ? "search" : "chat"; stroke: win.accent }
+                                        Rectangle {
+                                            anchors.right: parent.right; anchors.bottom: parent.bottom; width: 28; height: 28; radius: 14; color: win.mint
+                                            Glyph { anchors.centerIn: parent; width: 16; height: 16; symbol: "lock"; stroke: win.bg }
+                                        }
+                                    }
+                                    Label { width: parent.width; horizontalAlignment: Text.AlignHCenter; text: messageSearch.text ? "No matches" : win.s.online ? "Start the conversation" : "Welcome to TheMatrix"; font.pixelSize: 20; font.weight: Font.DemiBold; color: win.ink; wrapMode: Text.Wrap }
+                                    Label { width: parent.width; horizontalAlignment: Text.AlignHCenter; text: messageSearch.text ? "Try another sender or phrase." : win.s.online ? "Messages and shared file offers will appear here." : "Sign in to Matrix to chat and share files in an encrypted room."; color: win.muted; wrapMode: Text.Wrap }
                                     Action { anchors.horizontalCenter: parent.horizontalCenter; visible: !win.s.online && !win.s.running; text: win.s.authenticated ? "Open a room" : "Connect account"; primary: true; enabled: win.ready; onClicked: win.s.authenticated ? roomSetup.open() : win.navigate(3) }
                                 }
                                 property bool followTail: true
@@ -347,12 +515,14 @@ ApplicationWindow {
                             }
                             Action { Layout.alignment: Qt.AlignRight; text: "Jump to latest"; visible: !messages.followTail && messages.count>0; enabled: true; onClicked: {messages.followTail=true;messages.positionViewAtEnd()} }
                             Rectangle {
-                                Layout.fillWidth: true; implicitHeight: 92; radius: 10; color: win.bg; border.color: composer.activeFocus ? win.accent : "#394859"
+                                Layout.fillWidth: true; implicitHeight: Math.min(124,Math.max(64,composer.contentHeight+28)); radius: 14; color: win.bg; border.color: composer.activeFocus ? win.accent : win.edge
                                 ScrollView {
                                     anchors.fill: parent; anchors.margins: 4; clip: true
                                     TextArea {
-                                        id: composer; objectName: "messageComposer"
+                                        id: composer; objectName: "messageComposer"; font.pixelSize: 15; padding: 10
+                                        Accessible.name: "Message"; placeholderTextColor: win.muted
                                         placeholderText: win.s.online ? "Write a message…" : "Join an encrypted room to write a message"
+                                        Keys.onEscapePressed: if(win.finding) { messageSearch.clear(); win.finding=false }
                                         wrapMode: TextEdit.Wrap; selectByMouse: true; enabled: !!win.s.online
                                         background: null
                                         Keys.onPressed: function(event) {
@@ -364,10 +534,11 @@ ApplicationWindow {
                                 }
                             }
                             RowLayout {
-                                Action { text: "+ Attach file"; help: "Share a file with the current encrypted room"; enabled: win.ready && !!win.s.online; onClicked: win.shareCurrentRoom() }
+                                Action { symbol: "clip"; text: "Attach file"; help: "Share a file with the current encrypted room"; enabled: win.ready && !!win.s.online; onClicked: win.shareCurrentRoom() }
+                                Action { text: "Room files"; symbol: "files"; enabled: true; visible: !win.compact; onClicked: {win.transferTab=0;win.navigate(2)} }
                                 Item { Layout.fillWidth: true }
                                 Sub { text: "Ctrl+Enter to send"; visible: !win.compact || !win.showMembers }
-                                Action { text: "Send"; primary: true; enabled: win.ready && !!win.s.online && composer.text.trim().length>0; onClicked: win.sendDraft() }
+                                Action { symbol: "send"; text: "Send"; primary: true; enabled: win.ready && !!win.s.online && composer.text.trim().length>0; onClicked: win.sendDraft() }
                             }
                         }
                     }
@@ -380,7 +551,7 @@ ApplicationWindow {
                                 Action { text: "Close"; enabled: true; onClicked: win.showMembers=false }
                             }
                             Action { text: "+ Invite / authorize"; primary: true; Layout.fillWidth: true; enabled: win.ready && !!win.s.online; onClicked: {userId.clear();inviteDialog.open()} }
-                            Field { id: membersSearch; placeholderText: "Search members"; onTextChanged: backend.setFilter("members",text) }
+                            Search { id: membersSearch; placeholderText: "Search members"; onTextChanged: backend.setFilter("members",text) }
                             ListView {
                                 id: memberList; Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: 6
                                 model: backend.membersModel; ScrollBar.vertical: ScrollBar {}
@@ -389,7 +560,10 @@ ApplicationWindow {
                                     width: ListView.view.width-8; height: memberInfo.implicitHeight+16; radius: 8; color: win.panel
                                     ColumnLayout {
                                         id: memberInfo; anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 8; spacing: 4
-                                        Label { text: person.rowData.display_name || person.rowData.user_id; textFormat: Text.PlainText; elide: Text.ElideRight; Layout.fillWidth: true; font.weight: Font.DemiBold }
+                                        RowLayout {
+                                            Avatar { identity: person.rowData.display_name || person.rowData.user_id || ""; implicitWidth: 26; implicitHeight: 26 }
+                                            Label { text: person.rowData.display_name || person.rowData.user_id; textFormat: Text.PlainText; elide: Text.ElideRight; Layout.fillWidth: true; Layout.minimumWidth: 0; font.weight: Font.DemiBold }
+                                        }
                                         Sub { Layout.fillWidth: true; text: person.rowData.user_id || ""; textFormat: Text.PlainText; elide: Text.ElideMiddle; maximumLineCount: 1 }
                                         Sub { Layout.fillWidth: true; text: (person.rowData.trusted?"Authorized · ":"")+person.rowData.membership+" · "+person.rowData.presence; textFormat: Text.PlainText }
                                         Action { text: "Manage"; Layout.fillWidth: true; enabled: win.ready && !!win.s.online; onClicked: {userId.text=person.rowData.user_id;inviteDialog.open()} }
@@ -462,7 +636,7 @@ ApplicationWindow {
                             ColumnLayout {
                                 anchors.fill: parent; anchors.margins: 14
                                 SectionTitle { text: "Peer inspector" }
-                                Field { id: peerSearch; placeholderText: "Search peer IDs"; onTextChanged: backend.setFilter("peers",text) }
+                                Search { id: peerSearch; placeholderText: "Search peer IDs"; onTextChanged: backend.setFilter("peers",text) }
                                 ListView {
                                     Layout.fillWidth: true; Layout.fillHeight: true; clip: true
                                     model: backend.peersModel
@@ -523,7 +697,7 @@ ApplicationWindow {
                             }
                         }
                         Action { text: "Refresh offers"; visible: win.transferTab===0; enabled: win.ready && !!win.s.running; onClicked: win.command("refresh") }
-                        Action { text: "+ Share file"; primary: true; enabled: win.ready && !!win.s.online; onClicked: win.shareCurrentRoom() }
+                        Action { symbol: "clip"; text: "Share file"; primary: true; enabled: win.ready && !!win.s.online; onClicked: win.shareCurrentRoom() }
                     }
                     StackLayout {
                         Layout.fillWidth: true; Layout.fillHeight: true; currentIndex: win.transferTab
@@ -535,24 +709,24 @@ ApplicationWindow {
                                     anchors.fill: parent; anchors.margins: 14; spacing: 10
                                     SectionTitle { text: "Room file catalogue" }
                                     Sub { Layout.fillWidth: true; text: "Select an offer to inspect its digest and choose a provider." }
-                                    Field { id: filesSearch; placeholderText: "Search filename or transfer ID"; onTextChanged: backend.setFilter("catalogue",text) }
+                                    Search { id: filesSearch; objectName: "fileFilter"; placeholderText: "Search filename or transfer ID"; onTextChanged: backend.setFilter("catalogue",text) }
                                     Rule {}
                                     ListView {
                                         id: offers; Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: 6
                                         model: backend.catalogueModel; ScrollBar.vertical: ScrollBar {}
                                         delegate: Button {
                                             id: offer; required property var rowData
-                                            width: ListView.view.width-8; height: 66
+                                            width: ListView.view.width-8; height: 70; padding: 12
                                             enabled: win.ready && !!win.s.running
                                             text: rowData.filename || rowData.transfer_id; Accessible.name: text
                                             ToolTip.visible: hovered; ToolTip.text: text; ToolTip.delay: 500
-                                            background: Rectangle { radius: 8; color: offer.rowData.transfer_id===win.s.selected ? "#275045" : offer.hovered ? win.panel : win.bg; border.color: offer.activeFocus ? win.accent : "#324052" }
+                                            background: Rectangle { radius: 8; color: offer.rowData.transfer_id===win.s.selected ? "#37315b" : offer.hovered ? win.panel : win.bg; border.color: offer.activeFocus ? win.accent : "#2c3247" }
                                             contentItem: RowLayout {
                                                 spacing: 10
-                                                Rectangle { implicitWidth: 36; implicitHeight: 36; radius: 7; color: win.panel; Label { anchors.centerIn: parent; text: "FILE"; font.pixelSize: 10; color: win.accent } }
+                                                FileBadge { filename: offer.text }
                                                 ColumnLayout {
                                                     Layout.fillWidth: true; spacing: 3
-                                                    Label { text: offer.text; textFormat: Text.PlainText; elide: Text.ElideRight; Layout.fillWidth: true; font.weight: Font.DemiBold }
+                                                    Label { text: offer.text; textFormat: Text.PlainText; elide: Text.ElideRight; Layout.fillWidth: true; Layout.minimumWidth: 0; font.weight: Font.DemiBold }
                                                     Sub { Layout.fillWidth: true; text: win.amount(offer.rowData.size)+" · "+String(offer.rowData.transfer_id).slice(0,12); elide: Text.ElideRight; maximumLineCount: 1 }
                                                 }
                                                 Label { text: "›"; color: win.muted; font.pixelSize: 20 }
@@ -574,19 +748,23 @@ ApplicationWindow {
                                         Layout.fillWidth: true; Layout.fillHeight: true; clip: true; visible: !!win.s.seed
                                         id: offerScroll; contentWidth: availableWidth
                                         ColumnLayout {
-                                            width: offerScroll.availableWidth; spacing: 12
-                                            Sub { Layout.fillWidth: true; text: "TRANSFER ID" }
-                                            CopyText { Layout.fillWidth: true; text: win.s.seed ? win.s.selected||"" : "" }
-                                            Sub { Layout.fillWidth: true; text: "SIZE" }
-                                            Label { text: win.s.seed ? win.amount(win.s.seed.size) : "—"; font.pixelSize: 22; color: win.accent }
-                                            Rule {}
-                                            Sub { Layout.fillWidth: true; text: "SHA-256 · authenticated offer" }
-                                            CopyText { Layout.fillWidth: true; text: win.s.seed ? win.s.seed.sha256||"" : ""; font.pixelSize: 12 }
+                                            width: offerScroll.availableWidth; spacing: 10
+                                            RowLayout {
+                                                FileBadge { filename: win.fileTitle(win.s.selected) }
+                                                ColumnLayout {
+                                                    Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 4
+                                                    Label { Layout.fillWidth: true; Layout.minimumWidth: 0; textFormat: Text.PlainText; text: win.fileTitle(win.s.selected); elide: Text.ElideMiddle; font.weight: Font.DemiBold }
+                                                    Sub { text: win.s.seed ? win.amount(win.s.seed.size) : ""; color: win.mint }
+                                                }
+                                            }
                                             Rule {}
                                             SectionTitle { text: "Provider" }
-                                            Sub { Layout.fillWidth: true; text: "Choose an offered provider. Discovery can help locate current routes." }
+                                            Sub { Layout.fillWidth: true; text: "Choose a peer listed in the current offer." }
+
                                             ComboBox {
                                                 id: providers; objectName: "providerSelector"; Layout.fillWidth: true; Layout.minimumWidth: 0
+                                                implicitHeight: 38; Accessible.name: "Download provider"
+                                                background: Rectangle { radius: 9; color: win.bg; border.color: providers.activeFocus ? win.accent : win.edge }
                                                 property string chosenProvider: ""
                                                 property string offerId: win.s.selected || ""
                                                 model: win.s.providers || []
@@ -603,6 +781,11 @@ ApplicationWindow {
                                             }
                                             Action { text: "Find providers"; Layout.fillWidth: true; enabled: win.ready && !!win.s.running && !!win.s.seed && !!win.s.selected; onClicked: win.command("discover",{id:win.s.selected}) }
                                             Sub { Layout.fillWidth: true; visible: !!providers.chosenProvider && !!win.s.seed && (win.s.seed.providers||[]).indexOf(providers.chosenProvider)<0; text: "This discovered peer is not in the current offer. Refresh and inspect the offer again before downloading." }
+                                            Rule {}
+                                            Sub { text: "Transfer ID" }
+                                            CopyText { Layout.fillWidth: true; text: win.s.seed ? win.s.selected||"" : "" }
+                                            Sub { text: "SHA-256 · authenticated offer" }
+                                            CopyText { Layout.fillWidth: true; text: win.s.seed ? win.s.seed.sha256||"" : ""; font.pixelSize: 12 }
                                         }
                                     }
                                     Action { text: "Download / retry"; primary: true; Layout.fillWidth: true; visible: !!win.s.seed
@@ -624,19 +807,20 @@ ApplicationWindow {
                                         model: backend.localModel; ScrollBar.vertical: ScrollBar {}
                                         delegate: Button {
                                             id: localEntry; required property var rowData
-                                            width: ListView.view.width-8; height: 91
+                                            width: ListView.view.width-8; height: 96; padding: 12
                                             text: win.fileTitle(rowData.transfer_id); enabled: win.ready && !!win.s.running
                                             Accessible.name: "Inspect transfer "+text
                                             ToolTip.visible: hovered; ToolTip.text: rowData.transfer_id; ToolTip.delay: 450
-                                            background: Rectangle { radius: 9; color: localEntry.rowData.transfer_id===win.s.selected ? "#275045" : localEntry.hovered ? win.panel : win.bg; border.color: localEntry.activeFocus ? win.accent : "#324052" }
+                                            background: Rectangle { radius: 9; color: localEntry.rowData.transfer_id===win.s.selected ? "#37315b" : localEntry.hovered ? win.panel : win.bg; border.color: localEntry.activeFocus ? win.accent : "#2c3247" }
                                             contentItem: ColumnLayout {
                                                 spacing: 6
                                                 RowLayout {
-                                                    Label { text: localEntry.text; textFormat: Text.PlainText; elide: Text.ElideMiddle; Layout.fillWidth: true; font.weight: Font.DemiBold }
+                                                    FileBadge { filename: localEntry.text; implicitHeight: 28; implicitWidth: 38 }
+                                                    Label { text: localEntry.text; textFormat: Text.PlainText; elide: Text.ElideMiddle; Layout.fillWidth: true; Layout.minimumWidth: 0; font.weight: Font.DemiBold }
                                                     Label { text: win.labelPhase(localEntry.rowData.phase); color: localEntry.rowData.phase==="Complete" ? win.accent : win.muted; font.pixelSize: 12 }
                                                 }
-                                                ProgressBar { Layout.fillWidth: true; from: 0; to: 1; value: localEntry.rowData.total>0?Math.min(1,localEntry.rowData.completed/localEntry.rowData.total):0 }
-                                                Sub { Layout.fillWidth: true; text: win.amount(localEntry.rowData.completed)+" / "+win.amount(localEntry.rowData.total)+(localEntry.rowData.seeding?" · Seeding":""); maximumLineCount: 1; elide: Text.ElideRight }
+                                                Meter { value: localEntry.rowData.total>0?Math.min(1,localEntry.rowData.completed/localEntry.rowData.total):0 }
+                                                Sub { Layout.fillWidth: true; text: (localEntry.rowData.total>0 ? Math.min(100,Math.floor(100*localEntry.rowData.completed/localEntry.rowData.total))+"% · " : "")+win.amount(localEntry.rowData.completed)+" / "+win.amount(localEntry.rowData.total)+(localEntry.rowData.seeding?" · Seeding":""); maximumLineCount: 1; elide: Text.ElideRight }
                                             }
                                             onClicked: win.command("localInspect",{id:rowData.transfer_id})
                                         }
@@ -656,7 +840,7 @@ ApplicationWindow {
                                         Sub { Layout.fillWidth: true; text: "TRANSFER ID" }
                                         CopyText { Layout.fillWidth: true; text: win.s.localSelected ? win.s.localSelected.transfer_id : ""; font.pixelSize: 12 }
                                         Label { text: win.s.localSelected ? win.labelPhase(win.s.localSelected.phase) : ""; font.pixelSize: 22; color: win.accent }
-                                        ProgressBar { Layout.fillWidth: true; from: 0; to: 1; value: win.s.localSelected && win.s.localSelected.total>0 ? Math.min(1,win.s.localSelected.completed/win.s.localSelected.total) : 0 }
+                                        Meter { value: win.s.localSelected && win.s.localSelected.total>0 ? Math.min(1,win.s.localSelected.completed/win.s.localSelected.total) : 0 }
                                         Sub { Layout.fillWidth: true; text: win.s.localSelected ? win.amount(win.s.localSelected.completed)+" / "+win.amount(win.s.localSelected.total) : "" }
                                         Rule {}
                                         Action { text: "Save verified copy"; primary: true; Layout.fillWidth: true; visible: !!win.s.localSelected && win.s.localSelected.phase==="Complete"; enabled: win.ready && !!win.s.running; onClicked: {win.exportId=win.s.localSelected.transfer_id;saveFile.open()} }
@@ -679,7 +863,7 @@ ApplicationWindow {
                                     model: backend.recipientsModel; ScrollBar.vertical: ScrollBar {}
                                     delegate: Rectangle {
                                         id: recipient; required property var rowData
-                                        width: ListView.view.width-8; height: recipientInfo.implicitHeight+24; radius: 9; color: win.bg; border.color: "#324052"
+                                        width: ListView.view.width-8; height: recipientInfo.implicitHeight+24; radius: 9; color: win.bg; border.color: "#2c3247"
                                         ColumnLayout {
                                             id: recipientInfo; anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 12; spacing: 7
                                             RowLayout {
@@ -687,7 +871,7 @@ ApplicationWindow {
                                                 Label { text: recipient.rowData.complete ? "Reported complete" : "Receiving"; color: recipient.rowData.complete ? win.accent : win.muted }
                                             }
                                             CopyText { Layout.fillWidth: true; text: recipient.rowData.recipient_peer_id; font.pixelSize: 12 }
-                                            ProgressBar { Layout.fillWidth: true; from: 0; to: 1; value: recipient.rowData.total_bytes>0 ? Math.min(1,recipient.rowData.completed_bytes/recipient.rowData.total_bytes) : 0 }
+                                            Meter { value: recipient.rowData.total_bytes>0 ? Math.min(1,recipient.rowData.completed_bytes/recipient.rowData.total_bytes) : 0 }
                                             Sub { Layout.fillWidth: true; text: win.amount(recipient.rowData.completed_bytes)+" / "+win.amount(recipient.rowData.total_bytes) }
                                         }
                                     }
@@ -704,13 +888,16 @@ ApplicationWindow {
                     ColumnLayout {
                         width: settingsScroll.availableWidth; spacing: 12
                         GridLayout {
-                            Layout.fillWidth: true; columns: win.width>=1300 ? 2 : 1; columnSpacing: 12; rowSpacing: 12
+                            Layout.fillWidth: true; columns: win.width>=1120 ? 2 : 1; columnSpacing: 12; rowSpacing: 12
                             Card {
                                 Layout.fillWidth: true; Layout.alignment: Qt.AlignTop
                                 implicitHeight: account.implicitHeight+32
                                 ColumnLayout {
                                     id: account; anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 10
-                                    SectionTitle { text: "Account & session" }
+                                    RowLayout {
+                                        Glyph { symbol: "lock"; stroke: win.mint }
+                                        SectionTitle { text: "Account & session" }
+                                    }
                                     Sub { Layout.fillWidth: true; text: win.s.opened ? "Disconnect before changing account or startup options." : "Connect to your Matrix homeserver, or restore a protected session." }
                                     Label { text: "Homeserver"; color: win.muted }
                                     Field { id: server; objectName: "accountSettings"; placeholderText: "https://matrix.example.org"; enabled: !win.s.opened }
@@ -732,14 +919,17 @@ ApplicationWindow {
                                 implicitHeight: startup.implicitHeight+32
                                 ColumnLayout {
                                     id: startup; anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 10
-                                    SectionTitle { text: "Startup & connectivity" }
+                                    RowLayout {
+                                        Glyph { symbol: "settings"; stroke: win.accent }
+                                        SectionTitle { text: "Startup & connectivity" }
+                                    }
                                     Sub { Layout.fillWidth: true; text: "Direct-first prefers TCP/QUIC and can fall back to a signed relay route. Port changes apply to the next session." }
                                     RowLayout {
                                         Layout.fillWidth: true
                                         Label { text: "TCP / UDP listen port"; Layout.fillWidth: true; wrapMode: Text.Wrap }
                                         SpinBox { id: port; from: 1; to: 65535; value: 4001; editable: true; enabled: !win.s.opened }
                                     }
-                                    CheckBox { id: initialRelay; text: "Relay-only on startup"; enabled: !win.s.opened }
+                                    Switch { id: initialRelay; text: "Relay-only on startup"; enabled: !win.s.opened }
                                     Rule {}
                                     SectionTitle { text: "Current session" }
                                     Sub { Layout.fillWidth: true; text: "Engine: "+(win.s.phase||"Disconnected")+" · "+(win.s.connections||0)+" observed peers" }
