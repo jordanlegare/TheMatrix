@@ -564,7 +564,7 @@ class Controller : public QObject {
     Worker *worker;
     QVariantMap data;
     QQmlPropertyMap properties;
-    StableRows rooms{{"room_id"}}, timeline{{"event_id"}}, members{{"user_id"},{"user_id","display_name","presence"}},
+    StableRows rooms{{"room_id"},{"room_id"}}, timeline{{"event_id"},{"sender","body"}}, members{{"user_id"},{"user_id","display_name","presence"}},
         peers{{"id"},{"id"}}, catalogue{{"transfer_id"},{"filename","transfer_id"}}, local{{"transfer_id"}},
         recipients{{"transfer_id","recipient_peer_id"}};
     QString lastError;
@@ -626,7 +626,9 @@ public:
     // Used only by the offscreen test; never submitted to the engine.
     void smokeSnapshot(const QVariantMap &next) { apply(next); }
     Q_INVOKABLE void setFilter(const QString &name, const QString &query) {
-        if (name=="members") members.setFilter(query);
+        if (name=="rooms") rooms.setFilter(query);
+        else if (name=="timeline") timeline.setFilter(query);
+        else if (name=="members") members.setFilter(query);
         else if (name=="peers") peers.setFilter(query);
         else if (name=="catalogue") catalogue.setFilter(query);
     }
@@ -652,11 +654,11 @@ signals:
 };
 
 static bool stableRowsSmoke() {
-    StableRows model({"event_id"});
+    StableRows model({"event_id"}, {"sender", "body"});
     int resets = 0, changes = 0;
     QObject::connect(&model, &QAbstractItemModel::modelReset, [&]{++resets;});
     QObject::connect(&model, &QAbstractItemModel::dataChanged, [&]{++changes;});
-    QVariantMap a{{"event_id","one"},{"body","first"}};
+    QVariantMap a{{"event_id","one"},{"body","first"},{"sender","@maya:example.org"}};
     QVariantMap b{{"event_id","two"},{"body","second"}};
     model.setRows({a,b});
     QPersistentModelIndex keep(model.index(0));
@@ -668,7 +670,15 @@ static bool stableRowsSmoke() {
     model.setRows({b,a});
     if (resets || changes!=1 || keep.row()!=1) return false;
     model.setRows({a});
-    return !resets && keep.row()==0 && model.rowCount()==1;
+    if (resets || keep.row()!=0 || model.rowCount()!=1) return false;
+    model.setFilter("MAYA");
+    if (!keep.isValid() || model.rowCount()!=1) return false;
+    model.setFilter("UPDATED");
+    if (model.rowCount()!=0) return false;
+    model.setRows({a,b});
+    if (model.rowCount()!=1 || model.data(model.index(0),Qt::UserRole+1).toMap()!=b) return false;
+    model.setFilter({});
+    return !resets && model.rowCount()==2;
 }
 
 // All named workspace controls are actual QQuickItems. Check the layout at the
@@ -864,7 +874,15 @@ int main(int argc, char **argv) {
                     QStringList names=navigation;
                     names.append(QString::fromLatin1(pages[page]));
                     names.append(QString::fromLatin1(controls[page]));
+                    if (page==0) names << "roomFilter" << "findMessages";
+                    if (page==2) names << "fileFilter";
                     if (!checkWorkspace(window,page,0,size,names)) smokeFailure=true;
+                    if (page==0) {
+                        window->setProperty("finding",true);
+                        names.append(QStringLiteral("messageFilter"));
+                        if (!checkWorkspace(window,page,0,size,names)) smokeFailure=true;
+                        window->setProperty("finding",false);
+                    }
                     if (page==2) {
                         for (int sub=1;sub<=2;++sub) {
                             names=navigation;
