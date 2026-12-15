@@ -803,7 +803,8 @@ impl TuiApp {
             }
             Action::DownloadFrom(id, digest, peer) => {
                 let handle = self.dht.clone().context("start P2P first")?;
-                crate::NetworkSession(handle).download(&id, &digest, peer).await
+                let handle = std::sync::Arc::new(handle);
+                crate::NetworkSession(std::sync::Arc::downgrade(&handle)).download(&id, &digest, peer).await
                     .map_err(|_| anyhow::anyhow!("provider unavailable, refresh the swarm"))?;
                 self.set_status("Download queued with selected provider.");
             }
