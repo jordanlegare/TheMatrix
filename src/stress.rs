@@ -1959,6 +1959,9 @@ fn accumulate_worker(total: &mut dht::StressWorkerStateCounts, next: dht::Stress
     total.inventory_outstanding = total.inventory_outstanding.saturating_add(next.inventory_outstanding);
     total.seed_jobs = total.seed_jobs.saturating_add(next.seed_jobs);
     total.finalizing_downloads = total.finalizing_downloads.saturating_add(next.finalizing_downloads);
+    total.recipient_pairs = total.recipient_pairs.saturating_add(next.recipient_pairs);
+    total.progress_pairs = total.progress_pairs.saturating_add(next.progress_pairs);
+    total.progress_capacity = total.progress_capacity.saturating_add(next.progress_capacity);
     total.retry_entries = total.retry_entries.saturating_add(next.retry_entries);
     total.pending_seed_inventory_requests = total.pending_seed_inventory_requests.saturating_add(next.pending_seed_inventory_requests);
     total.fallback_sends_inflight = total.fallback_sends_inflight.saturating_add(next.fallback_sends_inflight);
@@ -2749,6 +2752,10 @@ async fn run_live_soak(
         }
         worker_csv.flush()?;
 
+        #[cfg(feature = "stress-heap")]
+        println!("[STRESS RETENTION] sample={sample} elapsed_secs={worker_elapsed} recipient_pairs={} progress_pairs={} progress_capacity={} runtime_tasks={}",
+            private_state.recipient_pairs, private_state.progress_pairs, private_state.progress_capacity,
+            tokio::runtime::Handle::current().metrics().num_alive_tasks());
         let (live_bytes, peak_bytes) = heap_bytes();
         let resources = ResourceSnapshot::capture();
         if sample == 5 {

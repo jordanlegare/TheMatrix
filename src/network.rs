@@ -63,7 +63,9 @@ fn recipient_page(rows: &[crate::RemoteRecipientProgress], offset: u32) -> Vec<c
     rows.iter().rev().skip(offset as usize).take(64).cloned().collect()
 }
 
-pub struct NetworkSession(pub(crate) DhtHandle);
+/// A foreign handle must not keep a suspended generation's snapshots alive.
+/// Only an in-flight operation holds a strong reference to its original worker.
+pub struct NetworkSession(pub(crate) std::sync::Weak<DhtHandle>);
 
 pub struct NetworkState {
     pub peer_id: String,
@@ -93,11 +95,8 @@ pub enum NetworkFailure {
 }
 
 impl NetworkSession {
-    fn running(&self) -> Result<&DhtHandle, NetworkFailure> {
-        if self.0.worker_stopped() {
-            return Err(NetworkFailure::Stopped);
-        }
-        Ok(&self.0)
+    fn running(&self) -> Result<std::sync::Arc<DhtHandle>, NetworkFailure> {
+        self.0.upgrade().filter(|worker| !worker.worker_stopped()).ok_or(NetworkFailure::Stopped)
     }
 
     /// Last confirmed Matrix discovery send in this worker generation.
@@ -125,19 +124,13 @@ impl NetworkSession {
         if id.is_empty() || id.len() > 512 {
             return Err(NetworkFailure::UnknownSeed);
         }
-        let mut candidates = worker.room_seed_inventory().into_iter()
-            .filter(|entry| entry.offer.transfer_id == id);
-        let entry = candidates.next().ok_or(NetworkFailure::UnknownSeed)?;
-        if candidates.next().is_some() {
-            return Err(NetworkFailure::UnknownSeed);
-        }
-        Ok(entry)
+        worker.unique_seed(id).ok_or(NetworkFailure::UnknownSeed)
     }
 
     pub fn catalogue(&self, offset: u32) -> Result<Vec<(String, String, u64)>, NetworkFailure> {
-        Ok(self.running()?.room_seed_inventory().into_iter().skip(offset as usize).take(64)
-            .map(|entry| (entry.offer.transfer_id, entry.offer.filename, entry.offer.total_bytes))
-            .collect())
+        Ok(self.running()?.inventory_page(offset, |entry| {
+            (entry.offer.transfer_id.clone(), entry.offer.filename.clone(), entry.offer.total_bytes)
+        }))
     }
 
     /// Recheck a retained incoming receipt against the actual installed bytes.
@@ -156,8 +149,7 @@ impl NetworkSession {
     }
 
     pub fn transfer_ids(&self, offset: u32) -> Result<Vec<String>, NetworkFailure> {
-        Ok(self.running()?.room_seed_inventory().into_iter()
-            .skip(offset as usize).take(64).map(|entry| entry.offer.transfer_id).collect())
+        Ok(self.running()?.inventory_page(offset, |entry| entry.offer.transfer_id.clone()))
     }
 
     pub fn seed(&self, id: &str) -> Result<SeedInfo, NetworkFailure> {
@@ -174,12 +166,12 @@ impl NetworkSession {
         if entry.offer.sha256 != digest || !entry.provider_peer_ids.contains(&provider) {
             return Err(NetworkFailure::UnknownSeed);
         }
-        let room = self.0.active_room_id().ok_or(NetworkFailure::Rejected)?;
+        let room = self.running()?.active_room_id().ok_or(NetworkFailure::Rejected)?;
         if entry.offer.origin_room_id.as_ref().is_some_and(|origin| origin != &room) {
             return Err(NetworkFailure::Rejected);
         }
         // The worker rechecks current membership, trust and block policy.
-        self.0.download_offer_from_room_peers(entry.offer, room, vec![provider])
+        self.running()?.download_offer_from_room_peers(entry.offer, room, vec![provider])
             .await.map_err(|_| NetworkFailure::Rejected)
     }
 
@@ -188,11 +180,11 @@ impl NetworkSession {
         if seed.offer.sha256 != digest {
             return Err(NetworkFailure::UnknownSeed);
         }
-        self.0.discover_providers(seed.offer).await.map_err(|_| NetworkFailure::Rejected)
+        self.running()?.discover_providers(seed.offer).await.map_err(|_| NetworkFailure::Rejected)
     }
 
     pub fn providers(&self, id: &str) -> Result<Vec<String>, NetworkFailure> {
-        Ok(self.running()?.provider_peers().remove(id).unwrap_or_default())
+        Ok(self.running()?.providers_for(id))
     }
 
     pub fn seeding(&self, id: &str) -> Result<bool, NetworkFailure> {
@@ -234,7 +226,7 @@ impl NetworkSession {
         if seed.offer.sha256 != digest {
             return Err(NetworkFailure::UnknownSeed);
         }
-        self.0.download_offer(seed.offer).await.map_err(|_| NetworkFailure::Rejected)
+        self.running()?.download_offer(seed.offer).await.map_err(|_| NetworkFailure::Rejected)
     }
 
     pub fn progress(&self, id: &str) -> Result<Option<DownloadState>, NetworkFailure> {

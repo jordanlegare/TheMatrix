@@ -879,6 +879,39 @@ pub struct RoomSeededFile {
     pub provider_peer_ids: Vec<String>,
 }
 
+fn project_inventory<T>(rows: &[RoomSeededFile], offset: u32, project: impl Fn(&RoomSeededFile) -> T) -> Vec<T> {
+    rows.iter().skip(offset as usize).take(64).map(project).collect()
+}
+
+fn unique_inventory_entry<'a>(rows: &'a [RoomSeededFile], id: &str) -> Option<&'a RoomSeededFile> {
+    let mut matches = rows.iter().filter(|entry| entry.offer.transfer_id == id);
+    let entry = matches.next()?;
+    matches.next().is_none().then_some(entry)
+}
+
+// Keep authorization and monotonic progress together. A transient disconnect
+// is not a withdrawal. A removed peer must be served again before reporting.
+fn prune_recipients(
+    served: &mut HashMap<String, HashSet<libp2p::PeerId>>,
+    progress: &mut HashMap<(String, libp2p::PeerId), (u64, bool)>,
+    allowed: impl Fn(&libp2p::PeerId) -> bool,
+) {
+    served.retain(|_, peers| {
+        peers.retain(&allowed);
+        if peers.capacity() > peers.len().max(16).saturating_mul(4) {
+            peers.shrink_to_fit();
+        }
+        !peers.is_empty()
+    });
+    progress.retain(|(id, peer), _| served.get(id).is_some_and(|peers| peers.contains(peer)));
+    if progress.capacity() > progress.len().max(16).saturating_mul(4) {
+        progress.shrink_to_fit();
+    }
+    if served.capacity() > served.len().max(16).saturating_mul(4) {
+        served.shrink_to_fit();
+    }
+}
+
 impl RoomSeededFile {
     /// Include a matching registered local seed in the displayed total. Keep
     /// the remote inventory itself usable as a list of download candidates.
@@ -1287,6 +1320,9 @@ pub struct PeerHealth {
 #[cfg(feature = "swarm-stress")]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StressWorkerStateCounts {
+    pub recipient_pairs: usize,
+    pub progress_pairs: usize,
+    pub progress_capacity: usize,
     pub local_seed_records: usize,
     pub active_downloads: usize,
     pub pending_file_requests: usize,
@@ -2254,6 +2290,18 @@ impl DhtHandle {
     /// Provider records do not guarantee that every peer is currently reachable.
     pub fn provider_peers(&self) -> HashMap<String, Vec<String>> {
         self.provider_peers.borrow().clone()
+    }
+
+    pub(crate) fn providers_for(&self, id: &str) -> Vec<String> {
+        self.provider_peers.borrow().get(id).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn inventory_page<T>(&self, offset: u32, project: impl Fn(&RoomSeededFile) -> T) -> Vec<T> {
+        project_inventory(&self.room_seed_inventory.borrow(), offset, project)
+    }
+
+    pub(crate) fn unique_seed(&self, id: &str) -> Option<RoomSeededFile> {
+        unique_inventory_entry(&self.room_seed_inventory.borrow(), id).cloned()
     }
 
     /// Current live seed inventory reported directly by authorized room peers over libp2p.
@@ -5438,6 +5486,7 @@ async fn run_node(
     let mut stress_held_file_responses = Vec::<request_response::ResponseChannel<FileResponse>>::new();
     // A peer is eligible to report progress only after this node has served it
     // an authenticated chunk request for the corresponding transfer.
+    let mut recipient_sweep = Instant::now();
     let mut authorized_recipients = HashMap::<String, HashSet<libp2p::PeerId>>::new();
     let mut latest_remote_progress = HashMap::<(String, libp2p::PeerId), (u64, bool)>::new();
     let completed_transfer_ids_path = data_dir.join("completed-p2p-transfers.json");
@@ -5973,6 +6022,12 @@ async fn run_node(
                 let _ = peer_health_tx.send(peer_health_by_id.clone());
             }
             _ = peer_cache_timer.tick() => {
+                if recipient_sweep.elapsed() >= Duration::from_secs(60) {
+                    recipient_sweep = Instant::now();
+                    prune_recipients(&mut authorized_recipients, &mut latest_remote_progress, |peer| {
+                        peer_is_allowed_in_active_overlay(peer, matrix.is_some(), &active_room_peer_ids, &peer_directory)
+                    });
+                }
                 #[cfg(feature = "swarm-stress")]
                 {
                     // A flat pending count cannot distinguish turnover from stuck
@@ -5992,6 +6047,9 @@ async fn run_node(
                         }
                     }
                     let _ = worker_state_counts_tx.send(StressWorkerStateCounts {
+                        recipient_pairs: authorized_recipients.values().map(HashSet::len).sum(),
+                        progress_pairs: latest_remote_progress.len(),
+                        progress_capacity: latest_remote_progress.capacity(),
                         directory_oldest_secs,
                         directory_overdue,
                         directory_overdue_untracked,
@@ -16061,6 +16119,42 @@ mod tests {
         // Once every provider leaves the selected room, its live seed disappears.
         publish_room_seed_inventory(&output, &by_peer, &HashSet::new());
         assert!(snapshot.borrow().is_empty());
+    }
+
+    #[test]
+    fn sdk_page_projects_only_requested_rows_and_rejects_ambiguous_ids() {
+        let mut rows: Vec<_> = (0..130).map(|i| RoomSeededFile {
+            offer: seed_offer(&i.to_string(), "digest"),
+            provider_peer_ids: Vec::new(),
+        }).collect();
+        let project = |entry: &RoomSeededFile| entry.offer.transfer_id.clone();
+        let page = project_inventory(&rows, 64, project);
+        assert_eq!(page.len(), 64);
+        assert_eq!(page[0], "64");
+        assert_eq!(page[63], "127");
+        assert_eq!(project_inventory(&rows, 128, project), ["128", "129"]);
+        assert!(project_inventory(&rows, u32::MAX, project).is_empty());
+        assert!(unique_inventory_entry(&rows, "missing").is_none());
+        assert!(unique_inventory_entry(&rows, "1").is_some());
+        rows.push(rows[1].clone());
+        assert!(unique_inventory_entry(&rows, "1").is_none());
+    }
+
+    #[test]
+    fn recipient_sweep_preserves_authorized_progress_and_reclaims_churn() {
+        let keep = libp2p::PeerId::random();
+        let mut peers: HashSet<_> = (0..512).map(|_| libp2p::PeerId::random()).collect();
+        peers.insert(keep);
+        let mut progress: HashMap<_, _> = peers.iter().map(|peer| (("seed".to_owned(), *peer), (5, true))).collect();
+        let capacity = progress.capacity();
+        let mut served = HashMap::from([("seed".to_owned(), peers)]);
+        prune_recipients(&mut served, &mut progress, |peer| *peer == keep);
+        assert_eq!(served["seed"].len(), 1);
+        assert_eq!(progress.len(), 1);
+        assert_eq!(progress[&("seed".to_owned(), keep)], (5, true));
+        assert!(progress.capacity() < capacity);
+        prune_recipients(&mut served, &mut progress, |_| false);
+        assert!(served.is_empty() && progress.is_empty());
     }
 
     fn seed_offer(transfer_id: &str, digest: &str) -> FileOffer {
