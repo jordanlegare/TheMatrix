@@ -1,16 +1,4 @@
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <wincred.h>
-#include <bcrypt.h>
-#else
 #include <libsecret/secret.h>
-#include <sys/stat.h>
-#include <sys/random.h>
-#endif
-#include <QCryptographicHash>
 #include "thematrix.hpp"
 #include <QGuiApplication>
 #include <QAbstractListModel>
@@ -39,6 +27,8 @@
 #include <QDateTime>
 #include <QSaveFile>
 #include <QDebug>
+#include <sys/stat.h>
+#include <sys/random.h>
 #include <cerrno>
 #include <memory>
 #include <optional>
@@ -56,50 +46,6 @@ static QJsonValue parse(const std::string &s) {
 static QVariantMap record(const std::string &s) { return parse(s).toObject().toVariantMap(); }
 static QVariantList list(const std::string &s) { return parse(s).toArray().toVariantList(); }
 static void require(bool yes, const char *message) { if (!yes) throw std::runtime_error(message); }
-#ifdef _WIN32
-// Credential Manager protects the 32-byte key for the current Windows user.
-// A missing credential for an existing profile is an error, never a reason
-// to silently regenerate an identity. SDK profile locks are already held.
-static QString credentialName(const QString &root) {
-    const auto canonical=QFileInfo(root).canonicalFilePath();
-    require(!canonical.isEmpty(),"Cannot resolve private Windows profile");
-    const auto digest=QCryptographicHash::hash(QDir::cleanPath(canonical).toCaseFolded().toUtf8(),QCryptographicHash::Sha256).toHex();
-    return QStringLiteral("TheMatrix.QtDesktop.Profile/")+QString::fromLatin1(digest);
-}
-static QByteArray profileKey(const QString &root) {
-    auto name=credentialName(root).toStdWString();
-    PCREDENTIALW saved=nullptr;
-    if (CredReadW(name.c_str(),CRED_TYPE_GENERIC,0,&saved)) {
-        const bool valid=saved && saved->CredentialBlobSize==32 && saved->CredentialBlob;
-        QByteArray key;
-        if (valid) key=QByteArray(reinterpret_cast<const char*>(saved->CredentialBlob),32);
-        if (saved) {
-            if (saved->CredentialBlob) SecureZeroMemory(saved->CredentialBlob,saved->CredentialBlobSize);
-            CredFree(saved);
-        }
-        require(valid,"Invalid protected Windows profile key");
-        return key;
-    }
-    require(GetLastError()==ERROR_NOT_FOUND,"Cannot read Windows Credential Manager");
-    require(!QFileInfo::exists(root+"/state/mobile-identity-v1.bin"),"Protected identity exists but its Windows credential is missing");
-    QByteArray key(32,'\0');
-    if (BCryptGenRandom(nullptr,reinterpret_cast<PUCHAR>(key.data()),ULONG(key.size()),BCRYPT_USE_SYSTEM_PREFERRED_RNG)!=0) {
-        key.fill('\0');
-        throw std::runtime_error("Windows OS randomness unavailable");
-    }
-    CREDENTIALW credential{};
-    credential.Type=CRED_TYPE_GENERIC;
-    credential.TargetName=name.data();
-    credential.CredentialBlobSize=DWORD(key.size());
-    credential.CredentialBlob=reinterpret_cast<LPBYTE>(key.data());
-    credential.Persist=CRED_PERSIST_LOCAL_MACHINE; // current user, this computer
-    if (!CredWriteW(&credential,0)) {
-        key.fill('\0');
-        throw std::runtime_error("Cannot save protected key in Windows Credential Manager");
-    }
-    return key;
-}
-#else
 static const SecretSchema schema = {
     "org.thematrix.QtDesktop.Profile", SECRET_SCHEMA_NONE,
     {{"profile", SECRET_SCHEMA_ATTRIBUTE_STRING}, {nullptr, SECRET_SCHEMA_ATTRIBUTE_STRING}}
@@ -135,7 +81,6 @@ static QByteArray profileKey(const QString &root) {
     if (!ok) { key.fill('\0'); throw std::runtime_error("Cannot save profile key in desktop keyring"); }
     return key;
 }
-#endif
 
 class Worker : public QObject {
     Q_OBJECT
@@ -159,16 +104,7 @@ class Worker : public QObject {
         require(port > 0 && port <= 65535, "Invalid port");
         require(!root.isEmpty() && QDir::isAbsolutePath(root), "No private profile path available");
         require(!QFileInfo(root).isSymLink() && QDir().mkpath(root), "Cannot create private profile");
-#ifndef _WIN32
         require(QFile::setPermissions(root, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner), "Cannot secure profile");
-#else
-        // QStandardPaths::AppLocalDataLocation is under the current user's
-        // LocalAppData. Inherit Windows ACLs rather than applying POSIX bits.
-        const QString canonical=QFileInfo(root).canonicalFilePath();
-        const QString local=QFileInfo(qEnvironmentVariable("LOCALAPPDATA")).canonicalFilePath();
-        require(!local.isEmpty() && canonical.startsWith(local+"/",Qt::CaseInsensitive),
-                "Windows profile must stay in the current user's LocalAppData");
-#endif
         QByteArray key;
         try {
             engine = std::make_unique<Engine>((root + "/state").toUtf8().constData(),
@@ -739,9 +675,7 @@ static bool checkWorkspace(QObject *window, int page, int sub, const QSize &size
 }
 
 int main(int argc, char **argv) {
-#ifndef _WIN32
     umask(0077);
-#endif
     QGuiApplication app(argc, argv);
     QCoreApplication::setOrganizationName("TheMatrix");
     QCoreApplication::setApplicationName("TheMatrixQt");
@@ -757,11 +691,6 @@ int main(int argc, char **argv) {
     if (smoke) QObject::connect(&qml, &QQmlApplicationEngine::warnings, &app,
         [&qmlWarnings](const QList<QQmlError> &warnings){ if (!warnings.isEmpty()) qmlWarnings = true; });
     qml.rootContext()->setContextProperty("backend", &controller);
-#ifdef _WIN32
-    qml.rootContext()->setContextProperty("profileProtection", QStringLiteral("Windows Credential Manager"));
-#else
-    qml.rootContext()->setContextProperty("profileProtection", QStringLiteral("Linux Secret Service"));
-#endif
     qml.load(QUrl("qrc:/ui/Main.qml"));
     if (qml.rootObjects().isEmpty()) return 1;
     if (smoke) {

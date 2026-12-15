@@ -1,6 +1,6 @@
 # TheMatrix Qt Desktop
 
-An additional native Linux and Windows x86-64 desktop frontend, written in C++20 and Qt 6 Quick/QML, using the production [C/C++ SDK](C_sdk.md). It does not replace Iced, Ratatui, Android, iOS or the relay binary. No independent networking or crypto is implemented in C++.
+An additional native Linux desktop frontend, written in C++20 and Qt 6 Quick/QML, using the production [C/C++ SDK](C_sdk.md). It does not replace Iced, Ratatui, Android, iOS or the relay binary. No independent networking or crypto is implemented in C++.
 
 ## Install on Debian 13 (trixie)
 
@@ -11,7 +11,7 @@ bash script/compile_c_desktop.sh --check
 bash script/compile_c_desktop.sh
 ```
 
-The first command is a read-only prerequisite check and returns nonzero if anything is missing. The second asks before using sudo to install missing APT packages and before provisioning the repository's minimum Rust version via the official rustup installer if needed. Use --yes for explicit noninteractive consent, or --build-only to compile without installing the app. The canonical script is scripts/compile_c_desktop.sh; the singular script path is a forwarding launcher. By default the installer builds both platforms. On Linux it builds the locked Rust workspace FFI library, compiles C++20 with CMake/Ninja, runs an offscreen UI smoke check, and installs the executable and its matching shared library under ~/.local/opt/thematrix-qt. Windows compilation and packaging use an isolated cross-toolchain as described below. It creates a launcher in ~/.local/share/applications and a symlink in ~/.local/bin. It never runs Cargo or CMake as root and does not alter existing Iced profiles. Set THEMATRIX_BUILD_JOBS=4 if the machine has sufficient RAM; default 2 to limit peak compilation resources.
+The first command is a read-only prerequisite check and returns nonzero if anything is missing. The second asks before using sudo to install missing APT packages and before provisioning the repository's minimum Rust version via the official rustup installer if needed. Use --yes for explicit noninteractive consent, or --build-only to compile without installing the app. The canonical script is scripts/compile_c_desktop.sh; the singular script path is a forwarding launcher. The installer builds the locked Rust workspace FFI library, compiles C++20 with CMake/Ninja, runs an offscreen UI smoke check, and installs the executable and its matching shared library under ~/.local/opt/thematrix-qt. It creates a launcher in ~/.local/share/applications and a symlink in ~/.local/bin. It never runs Cargo or CMake as root and does not alter existing Iced profiles. Set THEMATRIX_BUILD_JOBS=4 if the machine has sufficient RAM; default 2 to limit peak compilation resources.
 
 Launch from the desktop menu or run:
 
@@ -31,43 +31,7 @@ cmake --build target/desktop-qt --parallel 2
 ./target/desktop-qt/thematrix-qt
 ```
 
-The Qt modules include Quick, Controls, Layouts, Dialogs, Templates, Window and QML Workerscript/Models. Distribution and module licensing, including applicable Qt LGPL requirements, must be reviewed before shipping binary packages. Windows x86-64 is cross-compiled and packaged using the procedure below. macOS packaging is not implemented.
-
-## Automatically cross-compile Windows x64 from Debian 13
-
-The standard command builds **both** Linux and Windows. Windows defaults to a single statically linked EXE. It provisions the official Rust `x86_64-pc-windows-gnu` standard library and, after consent, builds the pinned MXE static MinGW-w64 Qt 6 SDK (Qt 6.12.1 at the pinned recipe revision) with matching native Qt host tools. No Windows VM is required for compilation. It never links Linux Qt libraries into the Windows executable.
-
-```bash
-bash script/compile_c_desktop.sh --yes
-# Windows only (no Linux build or installation):
-bash script/compile_c_desktop.sh --windows-only --yes
-# Linux only:
-bash script/compile_c_desktop.sh --linux-only
-# Read-only Windows prerequisite check:
-bash script/compile_c_desktop.sh --windows-only --check
-# Optional dynamically linked portable ZIP instead of the standalone EXE:
-bash script/compile_c_desktop.sh --windows-only --windows-shared --yes
-```
-
-The initial MXE build compiles the toolchain and Qt dependencies from source and requires substantial disk space and resources. Separate static/shared caches are retained below `${XDG_CACHE_HOME:-$HOME/.cache}/thematrix`; later executions reuse the selected cache. Set `THEMATRIX_MXE_ROOT` to an already provisioned matching MXE SDK (static for the default mode, shared for the optional ZIP). The path must contain no whitespace. The default host is Debian 13 x86-64. `THEMATRIX_BUILD_JOBS` controls build concurrency. `--build-only` still builds the selected targets but skips Linux installation.
-
-Default output (relative to the repository; honor `CARGO_TARGET_DIR` if set):
-
-```text
-target/dist/TheMatrix-Qt-Windows-x86_64.exe
-target/dist/TheMatrix-Qt-Windows-x86_64.exe.sha256
-target/dist/TheMatrix-Qt-Windows-x86_64.exe.build-info.txt
-```
-
-The EXE embeds the production Rust static library, Qt libraries, Windows platform plugin, QML modules, Fusion style and MinGW runtime. The Rust compiler supplies the native static library link list; Qt's CMake module/import scanner registers required static plugins. The PE check rejects non-x86-64 files, missing import tables and any imported DLL outside the Windows system allowlist. Windows 10/11 x64 system libraries, OS services, drivers, and network access remain external. No separately installed Qt or Rust runtime is intended. The PE check is not a substitute for launching the application on clean Windows, because dynamically loaded components may not appear in the import table.
-
-For the optional shared mode, extract `target/dist/TheMatrix-Qt-Windows-x86_64.zip` and run `TheMatrix-Qt.exe` with its bundled DLLs, plugins and QML directories intact. The shared-mode verifier recursively resolves imported DLLs including QML plugins.
-
-The executable is unsigned (no Authenticode signing or installer). **Static redistribution has additional licensing obligations.** Qt's LGPLv3 requires the recipient to be able to relink against modified Qt, and requires applicable notices, license texts and corresponding source/materials; GPL or a commercial license may apply instead. The repository's application license does not waive the Qt/runtime licenses. Keep the exact source/toolchain/build provenance and supply the required relinking materials and licenses before redistribution; see [Qt open-source obligations](https://www.qt.io/development/open-source-lgpl-obligations). The checksum/build-info are not a complete redistribution compliance bundle.
-
-On Windows, the identity key is generated using the operating system's BCrypt randomness and stored in the current user's Windows Credential Manager. The app uses the current user's LocalAppData, retains the same protected profile format, and refuses to create a new key when the existing identity's credential is missing. Linux Secret Service remains unchanged. Keep the Windows credential and profile together during backup/restore; copying a Linux profile does not migrate its credential. Default ACLs of the user's LocalAppData must be preserved.
-
-The Linux GUI CI runs packaging regression fixtures (including rejection of external imports in standalone mode). The separate native Windows GNU/Qt workflow compiles and runs the shared GUI smoke test. Full static Debian MXE compilation, isolated Windows execution, credential restoration and online interoperability remain acceptance gates requiring observed successful execution.
+The Qt modules include Quick, Controls, Layouts, Dialogs, Templates, Window and QML Workerscript/Models. Distribution and module licensing, including applicable Qt LGPL requirements, must be reviewed before shipping binary packages. Linux only in this PR; no claim of Windows/macOS packaging.
 
 ## Workspace
 
