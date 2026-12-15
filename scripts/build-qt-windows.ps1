@@ -122,24 +122,78 @@ foreach ($name in @('vcruntime140.dll','vcruntime140_1.dll','msvcp140.dll')) {
 foreach ($file in @('Qt6Core.dll','Qt6Qml.dll','Qt6Quick.dll','thematrix_ffi.dll','platforms/qwindows.dll')) {
     if (-not (Test-Path (Join-Path $stage $file))) { throw "Incomplete deployment: $file" }
 }
-# Test the deployed image, not the SDK-installed build directory. Qt looks
-# for plugins and QML imports relative to the app; remove SDK/toolchain PATH.
-$originalPath = $env:PATH
-$env:PATH = "$stage;$env:SystemRoot\System32;$env:SystemRoot"
-$env:QT_QPA_PLATFORM = 'offscreen'
-$env:QT_QUICK_BACKEND = 'software'
-foreach ($name in @('QT_PLUGIN_PATH','QT_QPA_PLATFORM_PLUGIN_PATH','QML2_IMPORT_PATH','QML_IMPORT_PATH')) {
-    Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+# Both the staged and installed tests must use the same deterministic
+# offscreen environment. Qt's Windows offscreen plugin uses FreeType, not
+# the normal Windows font database, and Qt does not ship lib/fonts.
+# Use Windows' existing system fonts without copying or redistributing them.
+function Invoke-QtSmoke {
+    param([string]$Directory, [string]$LogPrefix)
+    $application = Join-Path $Directory 'thematrix-qt.exe'
+    $fontDir = Join-Path $env:SystemRoot 'Fonts'
+    if (-not (Test-Path $fontDir -PathType Container) -or
+        -not (Get-ChildItem $fontDir -Filter '*.ttf' -File | Select-Object -First 1)) {
+        throw "Windows offscreen test requires installed TrueType fonts: $fontDir"
+    }
+    # Qt 6.8's offscreen backend otherwise advertises an 800x800 display.
+    # Leave the application's tested window sizes and assertions unchanged.
+    # QPA splits platform options on ':', so an absolute Windows drive path
+    # would corrupt configfile=. Resolve a unique relative filename from
+    # the process working directory and delete it before packaging.
+    $configName = ".thematrix-smoke-$([guid]::NewGuid()).json"
+    $config = Join-Path $Directory $configName
+    @{
+        screens = @(@{
+            name = 'TheMatrix smoke display'; x = 0; y = 0
+            width = 2560; height = 1440; logicalDpi = 96; logicalBaseDpi = 96; dpr = 1.0
+        })
+    } | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 $config
+    $stdout = Join-Path $build "$LogPrefix.stdout.log"
+    $stderr = Join-Path $build "$LogPrefix.stderr.log"
+    $names = @('PATH','QT_QPA_PLATFORM','QT_QUICK_BACKEND','QT_QPA_FONTDIR',
+        'QT_FORCE_STDERR_LOGGING','QT_PLUGIN_PATH','QT_QPA_PLATFORM_PLUGIN_PATH',
+        'QML2_IMPORT_PATH','QML_IMPORT_PATH','QT_SCALE_FACTOR','QT_SCREEN_SCALE_FACTORS',
+        'QT_FONT_DPI','QT_LOGGING_RULES')
+    $saved = @{}
+    foreach ($name in $names) {
+        $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+    }
+    try {
+        # No SDK or build-tree plugin paths; this is an installed-image test.
+        $env:PATH = "$Directory;$env:SystemRoot\System32;$env:SystemRoot"
+        $env:QT_QPA_PLATFORM = "offscreen:configfile=$configName"
+        $env:QT_QUICK_BACKEND = 'software'
+        $env:QT_QPA_FONTDIR = $fontDir
+        $env:QT_FORCE_STDERR_LOGGING = '1'
+        foreach ($name in @('QT_PLUGIN_PATH','QT_QPA_PLATFORM_PLUGIN_PATH','QML2_IMPORT_PATH',
+            'QML_IMPORT_PATH','QT_SCALE_FACTOR','QT_SCREEN_SCALE_FACTORS','QT_FONT_DPI','QT_LOGGING_RULES')) {
+            Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+        }
+        Write-Host "Running $LogPrefix GUI smoke with Windows system fonts: $fontDir"
+        $process = Start-Process -FilePath $application -ArgumentList '--smoke-ui' -WorkingDirectory $Directory -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+        $timedOut = -not $process.WaitForExit(60000)
+        if ($timedOut) { $process.Kill() }
+        $process.WaitForExit()
+        # Always emit captured output, including after a timeout. Qt normally
+        # sends GUI-subsystem diagnostics to OutputDebugString on Windows.
+        foreach ($log in @($stdout,$stderr)) {
+            Write-Host "--- $log ---"
+            if (Test-Path $log) { Get-Content $log }
+        }
+        if ($timedOut) { throw "$LogPrefix Windows GUI smoke timed out" }
+        if ($process.ExitCode -ne 0) { throw "$LogPrefix Windows GUI smoke failed ($($process.ExitCode))" }
+        $diagnostics = (Get-Content $stdout,$stderr -Raw | Out-String)
+        if ($diagnostics -notmatch 'PASS Windows executable and Qt panda icons' -or
+            $diagnostics -notmatch 'PASS Qt desktop GUI smoke') {
+            throw "$LogPrefix Windows smoke did not report its required completion markers"
+        }
+    } finally {
+        foreach ($name in $names) {
+            [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process')
+        }
+        Remove-Item -LiteralPath $config -Force -ErrorAction SilentlyContinue
+    }
 }
-try {
-    $process = Start-Process -FilePath $exe -ArgumentList '--smoke-ui' -WorkingDirectory $stage -PassThru -RedirectStandardOutput "$build/smoke.stdout.log" -RedirectStandardError "$build/smoke.stderr.log"
-    if (-not $process.WaitForExit(60000)) { $process.Kill(); throw 'Windows GUI smoke timed out' }
-    Get-Content "$build/smoke.stdout.log","$build/smoke.stderr.log"
-    if ($process.ExitCode -ne 0) { throw "Windows GUI smoke failed ($($process.ExitCode))" }
-} finally {
-    $env:PATH = $originalPath
-    Remove-Item Env:QT_QPA_PLATFORM,Env:QT_QUICK_BACKEND -ErrorAction SilentlyContinue
-}
+Invoke-QtSmoke -Directory $stage -LogPrefix 'smoke'
 Copy-Item LICENSE (Join-Path $stage 'LICENSE-TheMatrix.txt')
 Copy-Item docs/desktop-qt.md (Join-Path $stage 'README.md')
 $notice = @"
@@ -182,19 +236,7 @@ if ($env:GITHUB_ACTIONS -eq 'true') {
     if ($p.ExitCode -ne 0 -or -not (Test-Path (Join-Path $installed 'thematrix-qt.exe'))) {
         throw "Windows installer smoke failed ($($p.ExitCode))"
     }
-    $oldPath = $env:PATH
-    $env:PATH = "$installed;$env:SystemRoot\System32;$env:SystemRoot"
-    $env:QT_QPA_PLATFORM = 'offscreen'
-    $env:QT_QUICK_BACKEND = 'software'
-    try {
-        $p = Start-Process -FilePath (Join-Path $installed 'thematrix-qt.exe') -ArgumentList '--smoke-ui' -WorkingDirectory $installed -PassThru -RedirectStandardOutput "$build/installed.stdout.log" -RedirectStandardError "$build/installed.stderr.log"
-        if (-not $p.WaitForExit(60000)) { $p.Kill(); throw 'Installed Windows GUI smoke timed out' }
-        Get-Content "$build/installed.stdout.log","$build/installed.stderr.log"
-        if ($p.ExitCode -ne 0) { throw "Installed Windows GUI smoke failed ($($p.ExitCode))" }
-    } finally {
-        $env:PATH = $oldPath
-        Remove-Item Env:QT_QPA_PLATFORM,Env:QT_QUICK_BACKEND -ErrorAction SilentlyContinue
-    }
+    Invoke-QtSmoke -Directory $installed -LogPrefix 'installed'
     $uninstaller = Get-ChildItem $installed -Filter 'unins*.exe' | Select-Object -First 1
     if (-not $uninstaller) { throw 'Uninstaller not found' }
     $p = Start-Process $uninstaller.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
