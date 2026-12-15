@@ -40,6 +40,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: qt-windows-msvc-release
+          # Preserve compiled dependencies if a later packaging step fails.
+          cache-on-failure: true
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
