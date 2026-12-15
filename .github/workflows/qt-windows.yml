@@ -11,6 +11,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'scripts/build-qt-windows.ps1'
+      - 'scripts/test-qt-windows-icon.py'
       - 'scripts/compile_c_desktop.sh'
       - 'scripts/download-qt-windows.sh'
       - '.github/workflows/qt-windows.yml'
@@ -61,6 +62,9 @@ jobs:
             choco install innosetup --yes --no-progress
             if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed' }
           }
+      - name: Verify Windows icon assets
+        shell: pwsh
+        run: python scripts/test-qt-windows-icon.py
       - name: Compile, deploy, smoke test and compress the Windows release
         shell: pwsh
         run: ./scripts/build-qt-windows.ps1
