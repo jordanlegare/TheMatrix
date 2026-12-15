@@ -53,6 +53,20 @@ Invoke-Checked $deploy @('--release','--qmldir',(Join-Path $root 'apps/desktop-q
 $offscreen = Join-Path $qt 'plugins/platforms/qoffscreen.dll'
 if (-not (Test-Path $offscreen)) { throw 'Missing Qt offscreen smoke plugin' }
 Copy-Item $offscreen (Join-Path $stage 'platforms/qoffscreen.dll') -Force
+# windeployqt may ship the redistributable installer rather than app-local
+# CRT DLLs. Copy the matching licensed x64 release CRT from Visual Studio
+# so a clean Windows account needs no administrative redistributable setup.
+if (-not $env:VCToolsRedistDir) { throw 'Visual Studio x64 redistributable directory unavailable' }
+$crt = Get-ChildItem (Join-Path $env:VCToolsRedistDir 'x64') -Directory -Filter 'Microsoft.VC*.CRT' | Select-Object -First 1
+if (-not $crt) { throw 'MSVC x64 CRT files not found' }
+Copy-Item (Join-Path $crt.FullName '*.dll') $stage -Force
+foreach ($name in @('vc_redist.x64.exe','vcredist_x64.exe')) {
+    $redist = Join-Path $stage $name
+    if (Test-Path $redist) { Remove-Item $redist -Force }
+}
+foreach ($name in @('vcruntime140.dll','vcruntime140_1.dll','msvcp140.dll')) {
+    if (-not (Test-Path (Join-Path $stage $name))) { throw "Missing app-local MSVC runtime: $name" }
+}
 foreach ($file in @('Qt6Core.dll','Qt6Qml.dll','Qt6Quick.dll','thematrix_ffi.dll','platforms/qwindows.dll')) {
     if (-not (Test-Path (Join-Path $stage $file))) { throw "Incomplete deployment: $file" }
 }
@@ -108,6 +122,32 @@ $installer = Join-Path $dist "thematrix-qt-$version-windows-x86_64-setup.exe"
 if (-not (Test-Path $installer)) { throw 'Missing Windows installer' }
 $hash = (Get-FileHash -Algorithm SHA256 $installer).Hash.ToLowerInvariant()
 "$hash  $([IO.Path]::GetFileName($installer))" | Set-Content -Encoding ascii "$installer.sha256"
+# Test the installer as well as the staged app. Use a unique disposable
+# destination; never remove the user's real profile or installation.
+if ($env:GITHUB_ACTIONS -eq 'true') {
+    $installed = Join-Path $env:RUNNER_TEMP "TheMatrix-Qt-install-$([guid]::NewGuid())"
+    $p = Start-Process -FilePath $installer -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$installed`"") -Wait -PassThru
+    if ($p.ExitCode -ne 0 -or -not (Test-Path (Join-Path $installed 'thematrix-qt.exe'))) {
+        throw "Windows installer smoke failed ($($p.ExitCode))"
+    }
+    $oldPath = $env:PATH
+    $env:PATH = "$installed;$env:SystemRoot\System32;$env:SystemRoot"
+    $env:QT_QPA_PLATFORM = 'offscreen'
+    $env:QT_QUICK_BACKEND = 'software'
+    try {
+        $p = Start-Process -FilePath (Join-Path $installed 'thematrix-qt.exe') -ArgumentList '--smoke-ui' -WorkingDirectory $installed -PassThru -RedirectStandardOutput "$build/installed.stdout.log" -RedirectStandardError "$build/installed.stderr.log"
+        if (-not $p.WaitForExit(60000)) { $p.Kill(); throw 'Installed Windows GUI smoke timed out' }
+        Get-Content "$build/installed.stdout.log","$build/installed.stderr.log"
+        if ($p.ExitCode -ne 0) { throw "Installed Windows GUI smoke failed ($($p.ExitCode))" }
+    } finally {
+        $env:PATH = $oldPath
+        Remove-Item Env:QT_QPA_PLATFORM,Env:QT_QUICK_BACKEND -ErrorAction SilentlyContinue
+    }
+    $uninstaller = Get-ChildItem $installed -Filter 'unins*.exe' | Select-Object -First 1
+    if (-not $uninstaller) { throw 'Uninstaller not found' }
+    $p = Start-Process $uninstaller.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+    if ($p.ExitCode -ne 0) { throw "Uninstaller failed ($($p.ExitCode))" }
+}
 Write-Host "GUI EXE: $((Get-Item $exe).Length) bytes"
 Write-Host "Rust DLL: $((Get-Item $engine).Length) bytes"
 Write-Host "Compressed installer: $((Get-Item $installer).Length) bytes"
