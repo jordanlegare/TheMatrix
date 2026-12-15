@@ -75,5 +75,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: qt-windows-smoke-diagnostics
-          path: target/desktop-qt-windows/smoke.*.log
+          path: target/desktop-qt-windows/*.log
           if-no-files-found: ignore
