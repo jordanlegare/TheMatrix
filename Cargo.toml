@@ -58,6 +58,15 @@ codegen-units = 16
 lto = false
 strip = true
 
+# Windows Qt SDK distribution: size-oriented, isolated from production Linux
+# release and stress profiles. Benchmark throughput before further tuning.
+[profile.release-windows]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 8
+strip = "symbols"
+
 # Local upstream-compatible request-response handler instrumentation.
 [patch.crates-io]
 libp2p-request-response = { path = "vendor/libp2p-request-response" }
