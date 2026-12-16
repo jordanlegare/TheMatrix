@@ -10,6 +10,8 @@ The [Codex workflow](../AI-CORE/CODEX.md) was tested locally with two simultaneo
 
 The [ChatGPT connector](../AI-CORE/CHATGPT.md) adds named pairs and a Rust-only loopback listener option without changing the foreign ABI. The local SDK check started both workers and denied peer shutdown. An independent MCP client exercised discovery, status, duplicate starts and declined approval. Live connector execution and ChatGPT tunnel registration remain unverified.
 
+The [connector supervisor](../AI-CORE/CHATGPT.md#create-a-new-room-with-a-supervisor) uses the existing AI-CORE calls to create a room, invite and join both users, verify the roster and leave. Simulated API tests exercised the sequence, failed sign-in identity checks, unmatched invitations, unexpected members and unconfirmed departure. Live three-account provisioning remains unverified.
+
 ## Cross-client telemetry parity
 
 The two Qt-native telemetry reads are now typed UniFFI calls: connected peers and remote recipient progress. Android presents independently paginated live peers and recipient reports; TUI lists connected and blocked peers even without a room announcement and distinguishes reported from verified completion. The existing Engine v2 / Network v1 contract is extended additively (33 public calls); wire protocols and transfer formats are unchanged. Rust pagination regression, generated Python, Kotlin and Swift smoke checks, stress-core and export contract coverage are updated. Source changes only; CI, native device builds and real Qt/Android/TUI interoperability remain pending verification. Merge after the Qt desktop parent PR.
