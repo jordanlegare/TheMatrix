@@ -6,6 +6,8 @@
 
 The [agent integration guide](../AI-CORE/README.md#connect-an-mcp-client) covers the optional MCP and OpenAPI interfaces. A local Linux release in manual mode passed external MCP client 1.29.0 checks over Streamable HTTP and stdio with protocol 2025-11-25. The client listed 50 tools for the operator and one for a restricted agent, fetched the first-check prompt and called tools. The OpenAPI 3.1.1 document and all 50 call examples validated. SSE, WebSocket snapshots, job isolation and audit redaction were exercised on loopback. No live Matrix delivery or mobile interoperability claim follows from these checks.
 
+The [Codex workflow](../AI-CORE/CODEX.md) was tested locally with two simultaneous MCP clients in control-only mode. They discovered 50 admin tools and 28 peer tools, read both engine states and confirmed peer shutdown was denied. The bindings workflow checks offline worker startup separately. Live homeserver access remains untested.
+
 ## Cross-client telemetry parity
 
 The two Qt-native telemetry reads are now typed UniFFI calls: connected peers and remote recipient progress. Android presents independently paginated live peers and recipient reports; TUI lists connected and blocked peers even without a room announcement and distinguishes reported from verified completion. The existing Engine v2 / Network v1 contract is extended additively (33 public calls); wire protocols and transfer formats are unchanged. Rust pagination regression, generated Python, Kotlin and Swift smoke checks, stress-core and export contract coverage are updated. Source changes only; CI, native device builds and real Qt/Android/TUI interoperability remain pending verification. Merge after the Qt desktop parent PR.

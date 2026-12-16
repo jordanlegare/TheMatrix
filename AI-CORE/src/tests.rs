@@ -41,6 +41,7 @@ async fn offline_http_uses_the_running_sdk() -> Result<()> {
         agents: vec![],
         jobs: Default::default(),
         audit: Default::default(),
+        profile: None,
         subscribers: Arc::new(tokio::sync::Semaphore::new(6)),
     };
     let (stop, done) = tokio::sync::oneshot::channel();
@@ -140,6 +141,7 @@ fn fixture(root: &std::path::Path, port: u16) -> Api {
         agents: vec![],
         jobs: Default::default(),
         audit: Default::default(),
+        profile: None,
         subscribers: Arc::new(tokio::sync::Semaphore::new(6)),
     }
 }

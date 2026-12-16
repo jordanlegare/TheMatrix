@@ -4,6 +4,7 @@ mod catalog;
 mod events;
 mod jobs;
 mod mcp;
+mod session;
 mod tools;
 use agent::Agent;
 
@@ -28,6 +29,7 @@ struct Api {
     engine: tokio::sync::Mutex<Option<Arc<Engine>>>,
     root: PathBuf,
     port: u16,
+    profile: Option<session::Profile>,
     owner: Agent,
     agents: Vec<Agent>,
     jobs: jobs::Jobs,
@@ -36,6 +38,20 @@ struct Api {
 }
 
 impl Api {
+    fn unlock_key(&self) -> Result<Vec<u8>> {
+        match &self.profile {
+            Some(profile) => secret("role profile key", &profile.profile_key),
+            None => profile_key(&self.owner.bearer),
+        }
+    }
+
+    fn login(&self) -> Result<MatrixAction> {
+        match &self.profile {
+            Some(profile) => profile.login(),
+            None => connect_action(),
+        }
+    }
+
     async fn create(&self) -> Result<Arc<Engine>, thematrix_ffi::EngineError> {
         let mut slot = self.engine.lock().await;
         if slot.is_some() {
@@ -342,14 +358,20 @@ async fn stop_signal() {
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     if let Some(arg) = env::args_os().nth(1) {
+        if arg == "codex" {
+            return session::launch(env::args().skip(2).collect()).await;
+        }
+        if arg == "agent" {
+            return session::client(env::args().skip(2).collect()).await;
+        }
         if arg == "mcp" && env::args_os().len() == 2 {
             let token = setting("AI_CORE_TOKEN")?.context("Set AI_CORE_TOKEN for stdio")?;
             secret("AI_CORE_TOKEN", &token)?;
-            return mcp::bridge(&token).await;
+            return mcp::bridge(|line| mcp::post(&token, 4001, line)).await;
         }
         ensure!(
             arg == "generate-secret" && env::args_os().len() == 2,
-            "Usage: AI-CORE [generate-secret|mcp]"
+            "Usage: AI-CORE [generate-secret|mcp|codex|agent]"
         );
         let mut bytes = [0; 32];
         getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("OS randomness unavailable"))?;
@@ -398,6 +420,7 @@ async fn main() -> Result<()> {
         engine: Default::default(),
         root,
         port,
+        profile: None,
         owner,
         agents,
         jobs: Default::default(),

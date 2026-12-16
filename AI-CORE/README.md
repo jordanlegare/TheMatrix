@@ -1,5 +1,9 @@
 # AI-CORE
 
+**[Run from a Codex chat](CODEX.md)**
+
+> Run AI-CORE with two Codex agents, admin and peer. Check the full tool catalog and report both results.
+
 AI-CORE runs one [TheMatrix SDK](../docs/sdk.md) engine for a local agent. It calls the Rust methods exported by [thematrix-ffi](../crates/thematrix-ffi/src/lib.rs) directly, without a foreign ABI round trip. Hyper and Tokio provide HTTP/1.1 and JSON over IPv4 loopback. Bring your own agent or model. There is no model inference, desktop UI, Python runtime or hosted AI dependency.
 
 [Build](#build-and-run) · [Connect an MCP client](#connect-an-mcp-client) · [Agent permissions](#separate-agent-permissions) · [SDK reference](#production-tool-reference)

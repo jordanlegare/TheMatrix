@@ -1,5 +1,9 @@
 # AGENTS.md — TheMatrix engineering instructions
 
+## Running AI-CORE from chat
+
+When the user asks to run or launch AI-CORE, follow [.agents/skills/ai-core/SKILL.md](.agents/skills/ai-core/SKILL.md) from the repository root. For example, “Run AI-CORE with two agents and report” is a run request. Start isolated offline profiles unless live operation is explicit. Keep credentials out of chat. This section applies to runtime requests only.
+
 ## 1. Mission and scope
 
 Evolve TheMatrix from an encrypted Matrix/libp2p desktop application into a portable, mobile-first Rust engine with native iOS and Android applications, while preserving decentralized interoperability, headless relay/full-node operation and production resilience.
