@@ -339,7 +339,7 @@ async fn serve(listener: TcpListener, api: Arc<Api>, stop: impl Future<Output = 
                     // deadline and bounded client count cap idle resource use.
                     let conn = http1::Builder::new().keep_alive(true).max_buf_size(16384)
                         .serve_connection(TokioIo::new(socket), service).with_upgrades();
-                    let _ = timeout(Duration::from_secs(60), conn).await;
+                    let _ = timeout(Duration::from_secs(5 * 60 * 60), conn).await;
                 });
             }
         }

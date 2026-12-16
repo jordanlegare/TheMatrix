@@ -16,6 +16,8 @@ use std::{
 use thematrix_ffi::matrix::MatrixAction;
 use tokio::{net::TcpListener, time::timeout};
 
+const SESSION_MAX_SECS: u64 = 5 * 60 * 60;
+
 #[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
@@ -487,9 +489,9 @@ pub async fn launch(args: Vec<String>) -> Result<()> {
 
             println!(
                 "{}",
-                json!({"ready":report,"session":dir,"binary":std::env::current_exe()?,"expires_seconds":1800})
+                json!({"ready":report,"session":dir,"binary":std::env::current_exe()?,"expires_seconds":SESSION_MAX_SECS})
             );
-            tokio::select! {_=stop_requested(dir)=>{},_=tokio::time::sleep(Duration::from_secs(1800))=>{}}
+            tokio::select! {_=stop_requested(dir)=>{},_=tokio::time::sleep(Duration::from_secs(SESSION_MAX_SECS))=>{}}
             Ok(())
         };
         tokio::select! {
