@@ -258,10 +258,13 @@ class Worker : public QObject {
             state["history"] = history;
             lastHistory.start();
         }
+        if (!background || tab == 1 || tab == 2) {
+            bool catLimited = false;
+            state["catalogue"] = pages([&](uint32_t offset){return net->catalogue(offset);}, catLimited);
+            state["catalogue_limited"] = catLimited;
+        }
         if (!background || tab == 2) {
-        bool catLimited = false;
         state["inventory_ids"] = list(net->transfer_ids(0));
-        state["catalogue"] = pages([&](uint32_t offset){return net->catalogue(offset);}, catLimited);
         QVariantList local; QString cursor; bool localLimited = true;
         for (int i = 0; i < 4; ++i) {
             auto page = list(net->local_transfers(cursor.toUtf8().constData()));
@@ -284,7 +287,7 @@ class Worker : public QObject {
             state["localSelected"] = parse(net->local_transfer(id.constData())).toVariant();
             state["seeding"] = parse(net->seeding(id.constData())).toBool();
         }
-        state["transfer_limited"] = catLimited || localLimited || remoteLimited;
+        state["transfer_limited"] = localLimited || remoteLimited;
         }
         if (!background || tab == 1 || diagnostics) {
         bool blockLimited = false;
@@ -316,7 +319,7 @@ class Worker : public QObject {
         state["observed_direct"] = direct;
         state["observed_relayed"] = relayed;
         }
-        state["limited"] = state.value("peer_limited").toBool() || state.value("transfer_limited").toBool();
+        state["limited"] = state.value("catalogue_limited").toBool() || state.value("peer_limited").toBool() || state.value("transfer_limited").toBool();
         if (background && online && tab == 0) {
             if (!lastRoomSnapshot.isValid() || lastRoomSnapshot.elapsed() >= 30000) {
                 tm_matrix_action a{}; a.kind = TM_MATRIX_SNAPSHOT;
@@ -444,6 +447,7 @@ public:
                     }
                     else if (op == "inspect" || op == "discover") {
                         auto seed = record(net->seed(id.constData()));
+                        seed["filename"] = op == "inspect" ? args.value("filename") : state.value("seed").toMap().value("filename");
                         selectedId = QString::fromUtf8(id); selectedDigest = seed.value("sha256").toString();
                         state["seed"] = seed; state["selected"] = selectedId; state["providers"] = seed.value("providers");
                         if (op == "discover") net->discover(id.constData(), selectedDigest.toUtf8().constData());
@@ -555,6 +559,7 @@ class Controller : public QObject {
     Q_PROPERTY(QAbstractItemModel* timelineModel READ timelineModel CONSTANT)
     Q_PROPERTY(QAbstractItemModel* membersModel READ membersModel CONSTANT)
     Q_PROPERTY(QAbstractItemModel* peersModel READ peersModel CONSTANT)
+    Q_PROPERTY(QAbstractItemModel* swarmModel READ swarmModel CONSTANT)
     Q_PROPERTY(QAbstractItemModel* catalogueModel READ catalogueModel CONSTANT)
     Q_PROPERTY(QAbstractItemModel* localModel READ localModel CONSTANT)
     Q_PROPERTY(QAbstractItemModel* recipientsModel READ recipientsModel CONSTANT)
@@ -565,7 +570,7 @@ class Controller : public QObject {
     QVariantMap data;
     QQmlPropertyMap properties;
     StableRows rooms{{"room_id"},{"room_id"}}, timeline{{"event_id"},{"sender","body"}}, members{{"user_id"},{"user_id","display_name","presence"}},
-        peers{{"id"},{"id"}}, catalogue{{"transfer_id"},{"filename","transfer_id"}}, local{{"transfer_id"}},
+        peers{{"id"},{"id"}}, swarm{{"transfer_id"}}, catalogue{{"transfer_id"},{"filename","transfer_id"}}, local{{"transfer_id"}},
         recipients{{"transfer_id","recipient_peer_id"}};
     QString lastError;
     bool pending = false, pollPending = false;
@@ -582,6 +587,7 @@ class Controller : public QObject {
         for (const auto &k : changed) properties.insert(k, next.value(k));
         rooms.setRows(next.value("rooms").toList()); timeline.setRows(next.value("timeline").toList());
         members.setRows(next.value("members").toList()); peers.setRows(next.value("peers").toList());
+        swarm.setRows(next.value("catalogue").toList());
         catalogue.setRows(next.value("catalogue").toList()); local.setRows(next.value("local").toList());
         recipients.setRows(next.value("recipients").toList());
     }
@@ -592,7 +598,7 @@ public:
                        "relay_server","relayOnly","limited","routes","peer_id","rooms","timeline","members","peers","catalogue",
                        "local","recipients","history","providers","selected","seed","room_id","user_id","notice","poll_error",
                        "snapshot_available","auto_download","profile","network_profile","listen_port","observed_direct","observed_relayed",
-                       "rooms_total","members_total","localSelected","progress","seeding"})
+                       "catalogue_limited","rooms_total","members_total","localSelected","progress","seeding"})
             properties.insert(QString::fromLatin1(k), QVariant());
         worker->moveToThread(&thread);
         connect(&thread, &QThread::finished, worker, &QObject::deleteLater);
@@ -620,6 +626,7 @@ public:
     QAbstractItemModel *timelineModel() {return &timeline;}
     QAbstractItemModel *membersModel() {return &members;}
     QAbstractItemModel *peersModel() {return &peers;}
+    QAbstractItemModel *swarmModel() {return &swarm;}
     QAbstractItemModel *catalogueModel() {return &catalogue;}
     QAbstractItemModel *localModel() {return &local;}
     QAbstractItemModel *recipientsModel() {return &recipients;}
@@ -831,12 +838,13 @@ int main(int argc, char **argv) {
         QVariantMap member{{"user_id","@friend:example.org"},{"display_name","A participant with a long display name"},{"membership","Join"},{"presence","Online"},{"trusted",true}};
         QVariantMap peer{{"id","test-peer-with-a-long-identifier"},{"connected",true},{"relayed",false},{"blocked",false}};
         QVariantMap offer{{"transfer_id","test-offer"},{"filename","A long filename for the layout regression.txt"},{"size",4096}};
-        QVariantMap local{{"transfer_id","test-offer"},{"phase","Transferring"},{"completed",1024},{"total",4096},{"seeding",false}};
+        QVariantMap local{{"transfer_id","local-only"},{"filename","Local download.pdf"},{"phase","Transferring"},{"completed",1024},{"total",4096},{"seeding",false}};
+        QVariantMap shared{{"transfer_id","seed-only"},{"filename","Shared notes.txt"},{"completed",0},{"total",0},{"seeding",true}};
         QVariantMap recipient{{"transfer_id","test-offer"},{"filename","example.txt"},{"recipient_peer_id","test-peer"},{"completed_bytes",1024},{"total_bytes",4096},{"complete",false}};
         QVariantMap seed{{"sha256",QString(64,'a')},{"size",4096},{"providers",QVariantList{"peer-a","peer-b"}}};
         QVariantMap fixture{{"timeline",QVariantList{event}},{"rooms",QVariantList{room}},{"rooms_total",1},
             {"members",QVariantList{member}},{"members_total",1},{"peers",QVariantList{peer}},
-            {"catalogue",QVariantList{offer}},{"local",QVariantList{local}},{"recipients",QVariantList{recipient}},
+            {"catalogue",QVariantList{offer}},{"local",QVariantList{shared,local}},{"recipients",QVariantList{recipient}},
             {"localSelected",local},{"seed",seed},{"selected","test-offer"},{"providers",QVariantList{"peer-a","peer-b"}},
             {"connections",1},{"phase","Running"},{"running",true},{"online",true},{"authenticated",true},
             {"room_id","!test:example.org"},{"user_id","@local:example.org"},{"opened",false}};
@@ -866,6 +874,13 @@ int main(int argc, char **argv) {
                     smokeFailure=true;
                 }
             }
+            auto checkTitle = [&](const char *name, const QString &expected) {
+                auto *item = workspaceItem(window, name);
+                if (!item || item->property("text").toString() != expected) {
+                    qWarning("Unexpected filename in %s", name);
+                    smokeFailure = true;
+                }
+            };
             const QStringList navigation{"nav0","nav1","nav2","nav3","sessionAction"};
             const char *pages[]={"conversationPage","swarmPage","transfersPage","settingsPage"};
             const char *controls[]={"messageComposer","peerInspector","providerSelector","accountSettings"};
@@ -883,12 +898,24 @@ int main(int argc, char **argv) {
                         if (!checkWorkspace(window,page,0,size,names)) smokeFailure=true;
                         window->setProperty("finding",false);
                     }
+                    if (page==1) {
+                        window->setProperty("showSeeds",true);
+                        names.append("swarmSeeds");
+                        if (!checkWorkspace(window,page,0,size,names)) smokeFailure=true;
+                        checkTitle("swarmFilename", "A long filename for the layout regression.txt");
+                        window->setProperty("showSeeds",false);
+                    }
                     if (page==2) {
+                        checkTitle("offerFilename", "A long filename for the layout regression.txt");
                         for (int sub=1;sub<=2;++sub) {
                             names=navigation;
                             names.append("transfersPage");
                             names.append(sub==1?"localTransferActions":"recipientReports");
                             if (!checkWorkspace(window,page,sub,size,names)) smokeFailure=true;
+                            if (sub==1) {
+                                checkTitle("seedFilename", "Shared notes.txt");
+                                checkTitle("managedFilename", "Local download.pdf");
+                            } else checkTitle("recipientFilename", "example.txt");
                         }
                     }
                 }

@@ -7,6 +7,8 @@ The two Qt-native telemetry reads are now typed UniFFI calls: connected peers an
 
 ## Desktop · Qt 6 / C++20
 
+Qt displays filenames from native local transfer snapshots and lists room offers under Swarm → Seeded files. SDK source coverage passed. The new Rust pagination and offscreen Qt filename checks await a build with Rust and Qt 6. Mobile records and milestone status are unchanged.
+
 An additional [Qt desktop frontend](desktop-qt.md) uses the production C++ SDK with all 31 existing production calls and 18 Matrix variants referenced; additive connected-peer and recipient-progress reads fill two Iced parity gaps. Linux test commands: `bash scripts/test-c-sdk.sh` and `bash scripts/test-qt-desktop.sh`. The source implementation and CI steps are committed; local Qt/Cargo compilation, Debian 13 installation, visual review, online Qt/Iced interoperability, desktop-profile parity and resource benchmarks are not yet verified. Iced remains supported and mobile acceptance gates are unchanged.
 
 ## M3 · Native C/C++ SDK

@@ -2223,8 +2223,12 @@ impl DhtHandle {
         crate::network::local_page(
             after,
             updates.iter().map(|(_, row)| row),
-            seeds.keys().map(String::as_str),
+            seeds.iter().map(|(id, seed)| (id.as_str(), seed.filename.as_str())),
         )
+    }
+
+    pub(crate) fn seed_filename(&self, id: &str) -> Option<String> {
+        self.seeded_files.borrow().get(id).map(|seed| seed.filename.clone())
     }
 
     pub(crate) fn is_seeding(&self, id: &str) -> bool {
