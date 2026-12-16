@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 hyper = { version = "1", features = ["server", "http1", "client"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "http1"] }
 http-body-util = "0.1"
 hyper-tungstenite = "0.19"
 futures-util = { version = "0.3", features = ["sink"] }

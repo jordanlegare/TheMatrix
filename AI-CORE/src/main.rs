@@ -244,9 +244,13 @@ async fn handle(api: &Arc<Api>, request: Request<Incoming>) -> Reply {
             StatusCode::OK,
             json!({"agent":agent.name,"access":agent.access,"mcp":mcp::VERSIONS,
             "tools":catalog::visible(agent).map(|c|c.name()).collect::<Vec<_>>(),"jobs":true,
-            "events":agent.permits(&tools::Call::Status{}),"max_body_bytes":327680}),
+            "events":agent.permits(&tools::Call::Status{}),
+            "room_events":agent.permits(&tools::Call::Timeline{}),"max_body_bytes":327680}),
         ),
         (&Method::GET, "/v1/status") => execute(api, agent, tools::Call::Status {}).await,
+        (&Method::GET, "/v1/room/events") => {
+            events::room_subscribe(api.clone(), agent, request).await
+        }
         (&Method::GET, "/v1/events" | "/v1/ws") => {
             events::subscribe(api.clone(), agent, request, path == "/v1/ws").await
         }

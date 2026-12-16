@@ -104,6 +104,7 @@ enum Command {
     Network(Reply<Arc<Network>>),
     VerifiedDownload(String, Reply<Option<String>>),
     Matrix(thematrix::MobileMatrixAction, Reply<MatrixView>),
+    SubscribeMatrixNotifications(Reply<tokio::sync::broadcast::Receiver<thematrix::MatrixNotification>>),
     Resume(Reply<EngineSnapshot>),
     Suspend(Reply<()>),
 }
@@ -194,6 +195,16 @@ impl Engine {
         }))
     }
 
+}
+
+impl Engine {
+    /// Rust-only subscription for trusted local API adapters. Notifications are bounded
+    /// and carry only decrypted messages from the selected, authorized room.
+    pub async fn subscribe_matrix_notifications(
+        &self,
+    ) -> Result<tokio::sync::broadcast::Receiver<thematrix::MatrixNotification>, EngineError> {
+        self.request(Command::SubscribeMatrixNotifications).await
+    }
 }
 
 #[uniffi::export]
@@ -357,6 +368,12 @@ async fn serve(
                     }
                     let _ = reply.send(result);
                 }
+            }
+            Some(Command::SubscribeMatrixNotifications(reply)) => {
+                let result = lifecycle
+                    .subscribe_matrix_notifications()
+                    .ok_or(EngineError::NotRunning);
+                let _ = reply.send(result);
             }
             Some(Command::VerifiedDownload(id, reply)) => {
                 if !reply.is_closed() {

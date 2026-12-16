@@ -12,6 +12,74 @@ use std::{convert::Infallible, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
+/// Stream newly decrypted timeline events from the selected authorized room.
+/// Reconnect with a fresh timeline snapshot if the bounded receiver reports lag.
+pub async fn room_subscribe(
+    api: Arc<Api>,
+    agent: &Agent,
+    req: Request<Incoming>,
+) -> Reply {
+    if !agent.permits(&Call::Timeline {}) {
+        return error(StatusCode::FORBIDDEN, "matrix.refresh_timeline permission required");
+    }
+    if req.headers().contains_key(hyper::header::ORIGIN) {
+        return error(StatusCode::UNAUTHORIZED, "origin denied");
+    }
+    let Ok(slot) = api.subscribers.clone().try_acquire_owned() else {
+        return error(StatusCode::TOO_MANY_REQUESTS, "subscriber limit");
+    };
+    if api.audit.record(&api.root, agent, "matrix.events", "subscribe").await.is_err() {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "audit unavailable");
+    }
+    let Some(engine) = api.engine.lock().await.clone() else {
+        return error(StatusCode::CONFLICT, "create an engine first");
+    };
+    let Ok(mut updates) = engine.subscribe_matrix_notifications().await else {
+        return error(StatusCode::CONFLICT, "select an active Matrix room first");
+    };
+    let (tx, rx) = mpsc::channel::<String>(16);
+    let stream = ReceiverStream::new(rx).map(|data| {
+        Ok::<_, Infallible>(Frame::data(Bytes::from(data)))
+    });
+    let reply = Response::builder()
+        .header("content-type", "text/event-stream")
+        .header("cache-control", "no-store")
+        .header("x-accel-buffering", "no")
+        .body(BodyExt::boxed(StreamBody::new(stream)))
+        .unwrap();
+    tokio::spawn(async move {
+        let _slot = slot;
+        loop {
+            tokio::select! {
+                _ = tx.closed() => break,
+                event = updates.recv() => match event {
+                    Ok(message) => {
+                        if message.resync {
+                            let _ = tx.send("event: resync\ndata: {\"reason\":\"matrix_update_lagged\"}\n\n".into()).await;
+                            break;
+                        }
+                        let data = serde_json::json!({
+                            "event_id": message.event_id,
+                            "sender": message.sender,
+                            "body": message.body,
+                            "file": message.file,
+                        });
+                        let frame = format!("id: {}\nevent: matrix_message\ndata: {}\n\n",
+                            data["event_id"].as_str().unwrap_or_default(), data);
+                        if tx.send(frame).await.is_err() { break; }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let _ = tx.send("event: resync\ndata: {\"reason\":\"subscriber_lagged\"}\n\n".into()).await;
+                        break;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    });
+    reply
+}
+
 async fn sample(api: &Api, transfers: bool) -> Value {
     let Some(engine) = api.engine.lock().await.clone() else {
         return json!({"engine":null});

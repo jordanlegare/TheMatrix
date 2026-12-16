@@ -140,6 +140,11 @@ pub fn openapi(agent: &Agent) -> Value {
         paths["/v1/status"]["get"] = operation("get_status", "Inspect the current engine.", None);
         paths["/v1/events"]["get"] = json!({"operationId":"events","description":"Stream lifecycle and permitted network snapshots.","responses":{"200":{"description":"Live events","content":{"text/event-stream":{"schema":{"type":"string"}}}}}});
     }
+    if agent.permits(&Call::Timeline {}) {
+        paths["/v1/room/events"]["get"] = json!({"operationId":"matrixRoomEvents",
+            "description":"Receive newly decrypted messages from the selected authorized Matrix room. Reconnect after resync and fetch a timeline snapshot.",
+            "responses":{"200":{"description":"Matrix message event stream","content":{"text/event-stream":{"schema":{"type":"string"}}}}}});
+    }
     json!({"openapi":"3.1.1","info":{"title":"TheMatrix AI-CORE","version":"1.0.0"},
         "servers":[{"url":"http://127.0.0.1:4001"}],"security":[{"bearerAuth":[]}],
         "components":{"securitySchemes":{"bearerAuth":{"type":"http","scheme":"bearer"}},

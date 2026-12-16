@@ -3,7 +3,7 @@
 use std::{fmt, path::PathBuf};
 
 use anyhow::{Context, Result};
-use tokio::{sync::{oneshot, watch}, task::JoinHandle};
+use tokio::{sync::{broadcast, oneshot, watch}, task::JoinHandle};
 
 use crate::{config, dht, StoragePaths};
 
@@ -153,6 +153,7 @@ pub struct OfflineLifecycle {
     identities: Option<crate::mobile_identity::Identities>,
     matrix_keys: Option<crate::mobile_matrix::MatrixSecrets>,
     matrix: Option<crate::matrix::MatrixController>,
+    matrix_events: broadcast::Sender<MatrixNotification>,
     online_required: bool,
     requires_unlock: bool,
     #[cfg(feature = "stress-core")]
@@ -165,13 +166,29 @@ enum LifecycleState {
     Suspending(JoinHandle<Result<()>>),
 }
 
+#[derive(Debug, Clone)]
+pub struct MatrixNotification {
+    pub event_id: String,
+    pub sender: String,
+    pub body: String,
+    pub file: bool,
+    pub resync: bool,
+}
+
 impl OfflineLifecycle {
+    pub fn subscribe_matrix_notifications(&self) -> Option<broadcast::Receiver<MatrixNotification>> {
+        self.matrix.as_ref()?.active_room_id()?;
+        Some(self.matrix_events.subscribe())
+    }
+
     pub fn new(options: OfflineOptions) -> Self {
+        let (matrix_events, _) = broadcast::channel(64);
         Self {
             options, state: LifecycleState::Suspended, mobile: false, sdk_desktop: false, loopback_listener: false, mobile_relay_only: false,
             identities: None,
             matrix_keys: None,
             matrix: None,
+            matrix_events,
             online_required: false,
             requires_unlock: false,
             #[cfg(feature = "stress-core")]
@@ -182,6 +199,7 @@ impl OfflineLifecycle {
     /// Use the production transports and signed relay client with relay serving off
     /// by default. Android also discovers routes, maps ports and can serve Kademlia.
     pub fn mobile(paths: StoragePaths, port: u16) -> Self {
+        let (matrix_events, _) = broadcast::channel(64);
         Self {
             options: OfflineOptions::with_paths(paths, port, false),
             state: LifecycleState::Suspended,
@@ -192,6 +210,7 @@ impl OfflineLifecycle {
             identities: None,
             matrix_keys: None,
             matrix: None,
+            matrix_events,
             online_required: false,
             requires_unlock: false,
             #[cfg(feature = "stress-core")]
@@ -279,6 +298,35 @@ impl OfflineLifecycle {
                 downloads_dir: self.options.downloads_dir.clone().context("missing mobile downloads directory")? };
             let controller = crate::matrix::MatrixController::connect_mobile(
                 &homeserver, &username, &password, paths, keys, identities, restore).await?;
+            let mut room_updates = controller.subscribe_room_updates();
+            let notifications = self.matrix_events.clone();
+            tokio::spawn(async move {
+                loop {
+                    match room_updates.recv().await {
+                        Ok(crate::matrix::RoomUpdate::Timeline(entry)) => {
+                            let (body, file) = match entry.content {
+                                crate::matrix::RoomTimelineContent::Chat { body } => (body, false),
+                                crate::matrix::RoomTimelineContent::FileShared { filename, .. } => (filename, true),
+                            };
+                            let _ = notifications.send(MatrixNotification {
+                                event_id: entry.event_id,
+                                sender: entry.sender,
+                                body,
+                                file,
+                                resync: false,
+                            });
+                        }
+                        Ok(_) => continue,
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            let _ = notifications.send(MatrixNotification {
+                                event_id: String::new(), sender: String::new(),
+                                body: String::new(), file: false, resync: true,
+                            });
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
             let view = mobile_matrix::view(&controller, "Matrix session ready; choose an encrypted room.".into(), false).await;
             self.matrix = Some(controller);
             return Ok(view);

@@ -27,7 +27,7 @@ mod stress;
 mod launch;
 mod engine;
 
-pub use engine::{OfflineEngine, OfflineError, OfflineLifecycle, OfflineOptions, OfflineSnapshot};
+pub use engine::{MatrixNotification, OfflineEngine, OfflineError, OfflineLifecycle, OfflineOptions, OfflineSnapshot};
 pub use launch::run_application;
 pub use paths::StoragePaths;
 

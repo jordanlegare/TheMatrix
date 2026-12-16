@@ -119,18 +119,26 @@ pub(crate) async fn post(
     line: Vec<u8>,
 ) -> anyhow::Result<hyper::body::Bytes> {
     use http_body_util::{BodyExt, Full, Limited};
-    use hyper::{Request, body::Bytes};
-    let socket = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await?;
-    let (mut sender, conn) =
-        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(socket)).await?;
-    tokio::spawn(conn);
-    let request = Request::post("/mcp")
-        .header(header::HOST, format!("127.0.0.1:{port}"))
+    use hyper::{Request, Uri, body::Bytes};
+    use std::sync::OnceLock;
+    type HttpClient = hyper_util::client::legacy::Client<
+        hyper_util::client::legacy::connect::HttpConnector,
+        Full<Bytes>,
+    >;
+    static CLIENT: OnceLock<HttpClient> = OnceLock::new();
+    let client = CLIENT.get_or_init(|| {
+        hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+            .pool_idle_timeout(std::time::Duration::from_secs(30))
+            .pool_max_idle_per_host(4)
+            .build_http()
+    });
+    let uri: Uri = format!("http://127.0.0.1:{port}/mcp").parse()?;
+    let request = Request::post(uri)
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::ACCEPT, "application/json, text/event-stream")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from(line)))?;
-    let reply = sender.send_request(request).await?;
+    let reply = client.request(request).await?;
     anyhow::ensure!(
         reply.status().is_success(),
         "AI-CORE HTTP {}",
