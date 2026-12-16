@@ -136,3 +136,64 @@ fn paired_session_connects_two_clients_and_cleans_up() {
     }
     assert!(!dir.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn connector_exposes_only_the_selected_test() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".thematrix-ai-core/demo");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("pair.json");
+    let account = |name: &str, key: &str| json!({"user_id":format!("@{name}:example.org"),"homeserver":"https://example.org","profile_key":key.repeat(64)});
+    let config = json!({"room_id":format!("!{}","a".repeat(43)),"admin":account("one","1"),"peer":account("two","2")});
+    std::fs::write(&path, config.to_string()).unwrap();
+    for (file, mode) in [(&dir, 0o700), (&path, 0o600)] {
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let mut proc = binary()
+        .env("HOME", home.path())
+        .args(["connector", "stdio", "demo", "file"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = proc.stdin.take().unwrap();
+    for (id, method, params) in [
+        (1, "initialize", json!({"protocolVersion":"2025-06-18"})),
+        (2, "tools/list", json!({})),
+        (
+            3,
+            "tools/call",
+            json!({"name":"start_sdk_test","arguments":{"room_id":"other"}}),
+        ),
+        (
+            4,
+            "tools/call",
+            json!({"name":"sdk_test_status","arguments":{}}),
+        ),
+    ] {
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+        )
+        .unwrap();
+    }
+    drop(input);
+    let output = proc.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(!text.contains("example.org") && !text.contains("profile_key"));
+    let replies: Vec<Value> = text
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(replies[2]["error"]["code"], -32602);
+    assert_eq!(
+        replies[3]["result"]["structuredContent"],
+        json!({"mode":"file","phase":"ready"})
+    );
+}

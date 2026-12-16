@@ -2743,18 +2743,23 @@ pub async fn start_offline_with_downloads_dir(
     ).await
 }
 
+pub(crate) struct MobileListener {
+    pub port: u16,
+    pub loopback: bool,
+}
+
 pub(crate) async fn start_mobile(
     matrix: Option<MatrixController>,
     protected: Option<crate::mobile_identity::Identities>,
     relay_only: bool,
-    listen_port: u16,
+    listener: MobileListener,
     reservation: Option<StressListenerReservation>,
     data_dir: PathBuf,
     downloads_dir: PathBuf,
 ) -> Result<DhtHandle> {
     start_worker(
-        listen_port, matrix, data_dir, downloads_dir, false, false,
-        WorkerNetwork::Mobile { loopback_only: reservation.is_some(), relay_only }, reservation, protected,
+        listener.port, matrix, data_dir, downloads_dir, false, false,
+        WorkerNetwork::Mobile { loopback_only: listener.loopback || reservation.is_some(), relay_only }, reservation, protected,
     ).await
 }
 

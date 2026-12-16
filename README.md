@@ -26,6 +26,8 @@ The additional C++20/Qt Quick frontend offers a modern conversation workspace, o
 
 ## AI-CORE
 
+**[Connect ChatGPT to two SDK accounts](AI-CORE/CHATGPT.md)** to repeat an encrypted greeting or a verified 1 MB peer transfer with a saved pair.
+
 **[Run from a Codex chat](AI-CORE/CODEX.md)**
 
 > Run AI-CORE with two Codex agents, admin and peer. Check the full tool catalog and report both results.

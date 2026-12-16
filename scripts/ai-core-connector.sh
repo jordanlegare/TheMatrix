@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+set +x
+umask 077
+cd "$(dirname "$0")/.."
+unset AI_CORE_TOKEN AI_CORE_PROFILE_KEY AI_CORE_USERNAME AI_CORE_PASSWORD AI_CORE_AGENTS AI_CORE_PAIR_CONFIG
+if [[ ${1:-} == agents ]]; then
+    [[ $# -ge 2 && $2 =~ ^[a-zA-Z0-9_-]{1,48}$ ]] || exit 2
+    export AI_CORE_PAIR_CONFIG="$HOME/.thematrix-ai-core/$2/pair.json"
+    shift 2
+    exec bash scripts/ai-core-codex.sh --live --loopback "$@"
+fi
+cargo build --locked --release -p ai-core --bin AI-CORE >&2
+bin="${CARGO_TARGET_DIR:-target}/release/AI-CORE"
+if [[ ${1:-} != configure ]]; then
+    exec "$bin" connector "$@"
+fi
+[[ $# == 2 && -t 0 ]] || { echo "Use configure NAME in your private terminal" >&2; exit 1; }
+read -r -p 'Exact encrypted room ID: ' room
+fields=("$room")
+for role in admin peer; do
+    read -r -p "$role HTTPS homeserver [https://matrix.org]: " server
+    read -r -p "$role full Matrix ID (@name:server): " user
+    read -r -p "$role login username: " login
+    read -rs -p "$role password: " password
+    echo >&2
+    fields+=("${server:-https://matrix.org}" "$user" "$login" "$password")
+    unset password
+done
+printf '%s\0' "${fields[@]}" | "$bin" connector configure "$2"

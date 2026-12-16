@@ -30,8 +30,11 @@ jobs:
           cargo fmt -p ai-core --check
           bash -n scripts/build-ai-core.sh
           bash -n scripts/ai-core-codex.sh
+          bash -n scripts/ai-core-connector.sh
           bash scripts/build-ai-core.sh test
           cargo run --locked -p ai-core --bin AI-CORE -- codex --check
+          cargo run --locked -p ai-core --bin AI-CORE -- connector check
+          cargo run --locked -p ai-core --bin AI-CORE -- codex --loopback --check
       - name: Exercise the generated binding against the production library
         run: |
           cp target/debug/libthematrix_ffi.so target/bindings/

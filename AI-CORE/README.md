@@ -1,5 +1,7 @@
 # AI-CORE
 
+[Configure the ChatGPT SDK test connector](CHATGPT.md) for reusable account pairs, greetings and P2P receipts.
+
 **[Run from a Codex chat](CODEX.md)**
 
 > Run AI-CORE with two Codex agents, admin and peer. Check the full tool catalog and report both results.
