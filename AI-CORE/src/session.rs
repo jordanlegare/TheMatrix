@@ -1,4 +1,5 @@
 //! A bounded Codex session. Separate SDK runtimes and profiles, one MCP client per role.
+pub mod connector;
 use crate::{Api, agent::Agent, mcp, secret, serve, setting, stop_signal, tools::Access};
 use anyhow::{Context, Result, bail, ensure};
 use hyper::body::Bytes;
@@ -15,7 +16,7 @@ use std::{
 use thematrix_ffi::matrix::MatrixAction;
 use tokio::{net::TcpListener, time::timeout};
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     pub profile_key: String,
@@ -23,7 +24,9 @@ pub struct Profile {
     homeserver: String,
     #[serde(default)]
     user_id: String,
+    #[serde(skip_serializing)]
     username: Option<String>,
+    #[serde(skip_serializing)]
     password: Option<String>,
 }
 
@@ -55,7 +58,7 @@ impl Profile {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Pair {
     room_id: String,
@@ -86,12 +89,26 @@ fn private_file(path: &Path) -> Result<Vec<u8>> {
     Ok(fs::read(path)?)
 }
 
+fn valid_room(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix('!') else {
+        return false;
+    };
+    !id.chars().any(|c| c.is_control() || c.is_whitespace())
+        && id.len() <= 255
+        && match rest.split_once(':') {
+            Some((local, server)) => !local.is_empty() && !server.is_empty(),
+            None => {
+                rest.len() == 43
+                    && rest
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            }
+        }
+}
+
 impl Pair {
     fn validate(&self) -> Result<()> {
-        ensure!(
-            self.room_id.starts_with('!') && self.room_id.contains(':'),
-            "expected exact room ID"
-        );
+        ensure!(valid_room(&self.room_id), "expected exact room ID");
         ensure!(
             self.admin.user_id != self.peer.user_id,
             "use different Matrix accounts"
@@ -121,8 +138,11 @@ impl Pair {
             setting("AI_CORE_PAIR_CONFIG")?
                 .context("live mode requires AI_CORE_PAIR_CONFIG outside the checkout")?,
         );
+        Self::read(&path)
+    }
+    fn read(path: &Path) -> Result<(Self, PathBuf)> {
         ensure!(path.is_absolute(), "use an absolute profile path");
-        let data = private_file(&path)?;
+        let data = private_file(path)?;
         let root = path
             .canonicalize()?
             .parent()
@@ -320,23 +340,28 @@ impl Host {
         Ok(Self { api, handle })
     }
 
+    async fn select_room(&self, engine: &thematrix_ffi::Engine, room: &str) -> Result<()> {
+        let session = engine.matrix_command(self.api.login()?).await?;
+        ensure!(
+            session.user_id == self.api.profile.as_ref().unwrap().user_id,
+            "configured Matrix account mismatch"
+        );
+        let hint = hex::encode(Sha256::digest(format!("{}\0{room}", session.user_id)));
+        let view = engine
+            .matrix_command(MatrixAction::RestoreRoom { hint })
+            .await?;
+        ensure!(
+            view.room_id.as_deref() == Some(room),
+            "selected room mismatch"
+        );
+        Ok(())
+    }
+
     async fn prepare(&self, room: Option<&str>, suspended: bool) -> Result<()> {
         let engine = self.api.create().await?;
         engine.unlock_identity(self.api.unlock_key()?).await?;
         if let Some(room) = room {
-            let session = engine.matrix_command(self.api.login()?).await?;
-            ensure!(
-                session.user_id == self.api.profile.as_ref().unwrap().user_id,
-                "configured Matrix account mismatch"
-            );
-            let hint = hex::encode(Sha256::digest(format!("{}\0{room}", session.user_id)));
-            let view = engine
-                .matrix_command(MatrixAction::RestoreRoom { hint })
-                .await?;
-            ensure!(
-                view.room_id.as_deref() == Some(room),
-                "selected room mismatch"
-            );
+            self.select_room(&engine, room).await?;
         }
         if !suspended {
             engine.resume().await.context("peer worker startup")?;
@@ -355,9 +380,9 @@ pub async fn launch(args: Vec<String>) -> Result<()> {
     ensure!(
         args.iter().all(|s| matches!(
             s.as_str(),
-            "--control-only" | "--live" | "--check" | "--full"
+            "--control-only" | "--live" | "--check" | "--full" | "--loopback"
         )),
-        "usage: AI-CORE codex [--control-only | --live [--full]] [--check]"
+        "usage: AI-CORE codex [--control-only | --live [--full]] [--loopback] [--check]"
     );
     let flag = |f| args.iter().any(|s| s == f);
     let live = flag("--live");
@@ -422,13 +447,26 @@ pub async fn launch(args: Vec<String>) -> Result<()> {
     fs::create_dir(&admin_dir)?;
     fs::create_dir(&peer_dir)?;
     let run = async {
-        admin
-            .prepare(room, suspended)
-            .await
-            .context("admin startup")?;
-        peer.prepare(room, suspended)
-            .await
-            .context("peer startup")?;
+        if flag("--loopback") {
+            for host in [&admin, &peer] {
+                if let Some(room) = room {
+                    host.login_room(room).await?;
+                } else {
+                    host.local().await?;
+                }
+            }
+            if !suspended {
+                tokio::try_join!(admin.resume_local(), peer.resume_local())?;
+            }
+        } else {
+            admin
+                .prepare(room, suspended)
+                .await
+                .context("admin startup")?;
+            peer.prepare(room, suspended)
+                .await
+                .context("peer startup")?;
+        }
         let ready = async {
             let admin_client = Handle::Queue(admin_dir.clone());
             let peer_client = Handle::Queue(peer_dir.clone());

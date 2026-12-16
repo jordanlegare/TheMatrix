@@ -163,6 +163,8 @@ fn discovery_matches_production_uniffi_surface() {
             }
         }
     }
+    // Rust-only listener selection is deliberately outside the UniFFI exports.
+    assert!(expected.remove("new_loopback"));
     assert!(expected.remove("matrix_command"));
     let actions = include_str!("../../crates/thematrix-ffi/src/matrix.rs")
         .split_once("pub enum MatrixAction {")

@@ -7,6 +7,17 @@ description: Build and launch TheMatrix AI-CORE for two Codex agents, inspect th
 
 Use the current trusted TheMatrix checkout. This is a run request. Leave source files, Codex settings and installed connectors unchanged. Use the shell with a retained process session. Never show credentials, inspect the live configuration file, persist tokens in the repo or put passwords in prompts.
 
+## Named SDK test profiles
+
+For a named profile use only a name matching `^[a-zA-Z0-9_-]{1,48}$`. Require an explicitly requested live action. Never read the profile JSON or request a password. If missing, direct the operator to [local setup](../../../AI-CORE/CHATGPT.md) on the same host.
+
+- For a fixed test with no delegation request use `bash scripts/ai-core-connector.sh run NAME chat` or `bash scripts/ai-core-connector.sh run NAME file`. This performs real actions immediately. Report the returned evidence and stop. Never silently switch accounts.
+- For two reasoning agents start `bash scripts/ai-core-connector.sh agents NAME` with a retained shell, appending `--full` only for explicitly authorized writes. This replaces step 1 below. Follow steps 2–7 with the assigned role directories. Require both snapshots to have the same exact room, two distinct users, and exactly those two joined and trusted before any message. Do not change membership.
+- For an explicitly requested 1 MB test use a unique random leaf and stage exactly 1,000,000 random bytes under `$HOME/.thematrix-ai-core/NAME/admin/data/outgoing/` with private permissions and no overwrite. Compute SHA-256. Verify the two SDK peer IDs using `snapshot`. For a local route the admin can use `matrix.bootstrap` with the peer's observed `/ip4/127.0.0.1/tcp/4004/p2p/PEER_ID`. Require connected, unblocked direct peers.
+- Have the admin send the unique filename, byte count and digest using `matrix.send` with **only** the body field. Confirm it on the peer timeline. Publish once via `matrix.share` with room_id, filename and size. The peer checks catalogue and seed against the filename, size, admin provider ID and digest before calling download once. Confirm Complete, verified_download and the matching size and SHA-256 of the exact file under the peer downloads directory. Only then send the receipt and verify it from the admin timeline. Never use a copied file as proof. Stop on mismatch or timeout. Do not retry an ambiguous write.
+
+## Standard launcher
+
 1. Start `bash scripts/ai-core-codex.sh --bootstrap` at the repository root. This builds the release and launches two isolated offline profiles. Wait for the JSON readiness line, even if compilation takes several minutes. Keep that process running. Do not start a second copy while the first is building.
    - For an explicitly requested live Matrix run append `--live`. Use `--live --full` only when the operator requests admin/write access or a specific write. The runtime reads `AI_CORE_PAIR_CONFIG`. If missing, explain the one-time setup in AI-CORE/CODEX.md. Never substitute an offline result for live evidence.
    - For a discovery-only run use `--control-only`. If offline startup specifically fails at peer worker startup, report that failure and retry once with `--control-only` for API inspection. Explain that both workers are suspended. Never report connectivity from this mode.

@@ -358,6 +358,9 @@ async fn stop_signal() {
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     if let Some(arg) = env::args_os().nth(1) {
+        if arg == "connector" {
+            return session::connector::cli(env::args().skip(2).collect()).await;
+        }
         if arg == "codex" {
             return session::launch(env::args().skip(2).collect()).await;
         }

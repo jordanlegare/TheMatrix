@@ -119,12 +119,25 @@ pub struct Engine {
 impl Engine {
     pub(crate) fn new_profile(data_dir: String, downloads_dir: String, port: u16, desktop: bool)
         -> Result<Arc<Self>, EngineError> {
+        Self::open_profile(data_dir, downloads_dir, port, desktop, false)
+    }
+
+    /// Rust-only local SDK test host. This does not change the foreign ABI.
+    pub fn new_loopback(data_dir: String, downloads_dir: String, port: u16)
+        -> Result<Arc<Self>, EngineError> {
+        Self::open_profile(data_dir, downloads_dir, port, false, true)
+    }
+
+    fn open_profile(data_dir: String, downloads_dir: String, port: u16, desktop: bool, local: bool)
+        -> Result<Arc<Self>, EngineError> {
         if port == 0 {
             return Err(EngineError::InvalidOptions);
         }
         let slot = RUNTIMES.try_acquire().map_err(|_| EngineError::Busy)?;
         let (paths, locks) = storage::acquire(data_dir.into(), downloads_dir.into())?;
-        let lifecycle = if desktop {
+        let lifecycle = if local {
+            OfflineLifecycle::local_pair(paths, port)
+        } else if desktop {
             OfflineLifecycle::sdk_desktop(paths, port)
         } else {
             #[cfg(feature = "stress-core")]
