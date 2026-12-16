@@ -15,6 +15,9 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 
+/// Maximum number of additional local API agents configured for one AI-CORE process.
+pub const MAX_CONFIGURED_AGENTS: usize = 256;
+
 #[derive(Clone)]
 pub struct Agent {
     pub name: String,
@@ -60,7 +63,10 @@ impl Agent {
     pub fn parse(&self, config: &str, key: Option<&str>) -> Result<Vec<Self>> {
         let entries: Vec<Config> =
             serde_json::from_str(config).map_err(|_| anyhow::anyhow!("Invalid AI_CORE_AGENTS"))?;
-        ensure!(entries.len() <= 32, "Too many agents");
+        ensure!(
+            entries.len() <= MAX_CONFIGURED_AGENTS,
+            "Too many agents (maximum 256)"
+        );
         let mut agents = Vec::<Self>::new();
         for c in entries {
             secret("Agent token", &c.token)?;

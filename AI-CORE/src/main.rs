@@ -25,6 +25,10 @@ use std::{convert::Infallible, env, path::PathBuf, sync::Arc, time::Duration};
 use thematrix_ffi::{Engine, matrix::MatrixAction};
 use tokio::{net::TcpListener, task::JoinSet, time::timeout};
 
+/// Leave headroom for each configured agent to hold a room stream and make
+/// ordinary API calls over a separate keep-alive connection.
+const MAX_API_CONNECTIONS: usize = 512;
+
 struct Api {
     engine: tokio::sync::Mutex<Option<Arc<Engine>>>,
     root: PathBuf,
@@ -35,6 +39,7 @@ struct Api {
     jobs: jobs::Jobs,
     audit: agent::Audit,
     subscribers: Arc<tokio::sync::Semaphore>,
+    room_subscribers: Arc<tokio::sync::Semaphore>,
 }
 
 impl Api {
@@ -245,7 +250,10 @@ async fn handle(api: &Arc<Api>, request: Request<Incoming>) -> Reply {
             json!({"agent":agent.name,"access":agent.access,"mcp":mcp::VERSIONS,
             "tools":catalog::visible(agent).map(|c|c.name()).collect::<Vec<_>>(),"jobs":true,
             "events":agent.permits(&tools::Call::Status{}),
-            "room_events":agent.permits(&tools::Call::Timeline{}),"max_body_bytes":327680}),
+            "room_events":agent.permits(&tools::Call::Timeline{}),
+            "max_configured_agents":agent::MAX_CONFIGURED_AGENTS,
+            "max_room_event_subscribers":events::MAX_ROOM_EVENT_SUBSCRIBERS,
+            "max_api_connections":MAX_API_CONNECTIONS,"max_body_bytes":327680}),
         ),
         (&Method::GET, "/v1/status") => execute(api, agent, tools::Call::Status {}).await,
         (&Method::GET, "/v1/room/events") => {
@@ -328,7 +336,7 @@ async fn serve(listener: TcpListener, api: Arc<Api>, stop: impl Future<Output = 
         tokio::select! {
             _ = &mut stop => break,
             Some(_) = clients.join_next(), if !clients.is_empty() => {},
-            socket = listener.accept(), if clients.len() < 16 => {
+            socket = listener.accept(), if clients.len() < MAX_API_CONNECTIONS => {
                 let (socket, _) = socket?;
                 let api = api.clone();
                 clients.spawn(async move {
@@ -434,6 +442,9 @@ async fn main() -> Result<()> {
         jobs: Default::default(),
         audit: Default::default(),
         subscribers: Arc::new(tokio::sync::Semaphore::new(6)),
+        room_subscribers: Arc::new(tokio::sync::Semaphore::new(
+            events::MAX_ROOM_EVENT_SUBSCRIBERS,
+        )),
     });
     let result = async {
         if !manual {

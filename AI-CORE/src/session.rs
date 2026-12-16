@@ -338,6 +338,9 @@ impl Host {
             jobs: Default::default(),
             audit: Default::default(),
             subscribers: Arc::new(tokio::sync::Semaphore::new(6)),
+            room_subscribers: Arc::new(tokio::sync::Semaphore::new(
+                crate::events::MAX_ROOM_EVENT_SUBSCRIBERS,
+            )),
         });
         Ok(Self { api, handle })
     }

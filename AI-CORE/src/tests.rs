@@ -43,6 +43,9 @@ async fn offline_http_uses_the_running_sdk() -> Result<()> {
         audit: Default::default(),
         profile: None,
         subscribers: Arc::new(tokio::sync::Semaphore::new(6)),
+        room_subscribers: Arc::new(tokio::sync::Semaphore::new(
+            events::MAX_ROOM_EVENT_SUBSCRIBERS,
+        )),
     };
     let (stop, done) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(serve(listener, Arc::new(state), async {
@@ -143,6 +146,9 @@ fn fixture(root: &std::path::Path, port: u16) -> Api {
         audit: Default::default(),
         profile: None,
         subscribers: Arc::new(tokio::sync::Semaphore::new(6)),
+        room_subscribers: Arc::new(tokio::sync::Semaphore::new(
+            events::MAX_ROOM_EVENT_SUBSCRIBERS,
+        )),
     }
 }
 

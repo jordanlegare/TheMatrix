@@ -1,4 +1,4 @@
-//! Bounded, read-only snapshot subscriptions. No chat or file contents.
+//! Bounded room-message and state subscriptions. File contents are never streamed.
 use crate::{Api, Reply, agent::Agent, error, tools::Call};
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, StreamBody};
@@ -12,23 +12,30 @@ use std::{convert::Infallible, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
+/// Maximum number of simultaneous live room-message streams.
+pub const MAX_ROOM_EVENT_SUBSCRIBERS: usize = 256;
+
 /// Stream newly decrypted timeline events from the selected authorized room.
 /// Reconnect with a fresh timeline snapshot if the bounded receiver reports lag.
-pub async fn room_subscribe(
-    api: Arc<Api>,
-    agent: &Agent,
-    req: Request<Incoming>,
-) -> Reply {
+pub async fn room_subscribe(api: Arc<Api>, agent: &Agent, req: Request<Incoming>) -> Reply {
     if !agent.permits(&Call::Timeline {}) {
-        return error(StatusCode::FORBIDDEN, "matrix.refresh_timeline permission required");
+        return error(
+            StatusCode::FORBIDDEN,
+            "matrix.refresh_timeline permission required",
+        );
     }
     if req.headers().contains_key(hyper::header::ORIGIN) {
         return error(StatusCode::UNAUTHORIZED, "origin denied");
     }
-    let Ok(slot) = api.subscribers.clone().try_acquire_owned() else {
+    let Ok(slot) = api.room_subscribers.clone().try_acquire_owned() else {
         return error(StatusCode::TOO_MANY_REQUESTS, "subscriber limit");
     };
-    if api.audit.record(&api.root, agent, "matrix.events", "subscribe").await.is_err() {
+    if api
+        .audit
+        .record(&api.root, agent, "matrix.events", "subscribe")
+        .await
+        .is_err()
+    {
         return error(StatusCode::SERVICE_UNAVAILABLE, "audit unavailable");
     }
     let Some(engine) = api.engine.lock().await.clone() else {
@@ -38,9 +45,8 @@ pub async fn room_subscribe(
         return error(StatusCode::CONFLICT, "select an active Matrix room first");
     };
     let (tx, rx) = mpsc::channel::<String>(16);
-    let stream = ReceiverStream::new(rx).map(|data| {
-        Ok::<_, Infallible>(Frame::data(Bytes::from(data)))
-    });
+    let stream =
+        ReceiverStream::new(rx).map(|data| Ok::<_, Infallible>(Frame::data(Bytes::from(data))));
     let reply = Response::builder()
         .header("content-type", "text/event-stream")
         .header("cache-control", "no-store")
