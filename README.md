@@ -49,24 +49,108 @@ For files and photos, confirm the destination before sharing. Keep Android open 
 
 ## Commercial and research opportunities
 
-The Rust core is useful when several authorized devices need the same large file. For example, a company could publish an AI model once in an encrypted Matrix room. After a workstation downloads and verifies the model, it can seed a copy for other authorized peers. A deployment tool could then check the publisher’s signature and decide which model version to activate.
+TheMatrix can help when several authorized devices need the same large file or when field teams need to bring recordings back to a central site. A lab, for example, could publish a model in an encrypted Matrix room. Once a workstation has verified the download and is serving it, other authorized machines can fetch it from that workstation. The lab can measure how much traffic this saves on its upstream link.
 
-The SDK handles peer discovery, encrypted transfers, retries and local file verification. The examples below are product ideas. The last column shows what developers would need to build around the SDK.
+The Rust core handles peer discovery, encrypted file transfer and local verification. The examples below are **product ideas**. Each table identifies the additional work a developer would own.
 
-| Application | Files peers could exchange | What the application would add |
+### Explore 40 potential applications
+
+<details>
+<summary><strong>Enterprise software, media and data services</strong></summary>
+
+| Application | What peers exchange | What the application adds |
 | --- | --- | --- |
-| Enterprise software delivery and private content networks | Release packages and media assets across branch offices | Package signing, rollout schedules and rollback |
-| AI infrastructure | Model weights and training checkpoints across GPU hosts | Model registry, version approval and compatibility checks |
-| Scientific collaboration | Telescope observations, climate simulations and survey data between labs | Dataset provenance, metadata and reproducible versions |
-| Industrial sites, mines and ships | Inspection imagery and equipment logs over intermittent links | Gateway scheduling, storage quotas and delivery records |
-| Civilian drone fleets and robotics | Recorded LiDAR scans and survey photos after a mission | Flight metadata, dataset assembly and processing queues |
-| Government and defence administration | Training materials and maintenance manuals | Access reviews, audit records and deployment accreditation |
-| Education and digital libraries | Course videos and textbook collections for remote campuses | Catalogues, content rights and update schedules |
-| Archives and disaster recovery | Encrypted snapshots between sites | Retention policies, independent backups and restore tests |
+| Enterprise IT | Distribute a release to branch offices, then let local machines serve it to colleagues | Package signatures, phased rollout and rollback |
+| Private content delivery networks | Preload popular assets at regional sites before a launch | Cache placement, eviction and bandwidth budgets |
+| Software vendors and OEMs | Ship offline installers and reference packs to customer appliances | Device enrollment, entitlement checks and support windows |
+| Engineering and construction | Send revised CAD assemblies and building models to contractors | Revision control, dependency checks and drawing approval |
+| Film and animation | Move footage, proxy files and rendered frames between studios | Shot tracking, colour profiles and review approvals |
+| Legal and financial teams | Exchange versioned due diligence packages with invited reviewers | Document permissions, retention and access records |
+| Retail and franchises | Refresh product catalogues and signage across stores | Regional selection, expiry and scheduled activation |
+| Disaster recovery | Replicate encrypted snapshots to a second site | Independent backups, retention and tested restores |
 
-Software vendors could embed the engine in their own products and offer managed relays, on-premises deployment or long-term support. Start with the [C and C++ SDK](docs/C_sdk.md), [Python examples](docs/uniffi.md) or [Kotlin and Swift guide](docs/sdk.md).
+</details>
 
-For a pilot, authorize devices in a trusted room before testing offline operation. Measure how much data the original host sends, interrupt a download and verify the recovered file on the receiving device. A peer’s progress report alone cannot prove delivery. Review the [security and network limitations](#security-and-network-limitations) before deployment.
+<details>
+<summary><strong>AI, computing and scientific research</strong></summary>
+
+| Application | What peers exchange | What the application adds |
+| --- | --- | --- |
+| Private AI deployment | Deliver model weights and tokenizers to GPU workstations | Model registry, publisher signatures and hardware checks |
+| Machine learning research | Replicate checkpoints so another lab can resume an experiment | Run metadata, dependency versions and checkpoint validation |
+| Federated learning | Exchange approved model updates between institutions | Participant consent, privacy review and aggregation |
+| High-performance computing | Stage simulation inputs and collect completed result files | Job scheduling, resource allocation and reproducibility records |
+| Astronomy | Share telescope observations and calibration frames | Observation metadata and calibration history |
+| Climate and ocean science | Transfer recorded buoy observations and forecast grids to labs | Time alignment, units and quality flags |
+| Geophysics and mining | Deliver seismic recordings and geological models to analysts | Coordinate reference systems and survey provenance |
+| Materials science | Share microscopy image stacks and instrument exports | Sample identifiers, calibration records and analysis pipelines |
+
+</details>
+
+<details>
+<summary><strong>Industrial sites, transport and remote operations</strong></summary>
+
+| Application | What peers exchange | What the application adds |
+| --- | --- | --- |
+| Manufacturing | Collect vibration recordings for predictive maintenance | Machine identifiers, sampling schedules and fault analysis |
+| Wind and solar power | Send inspection images and performance histories to engineering teams | Asset mapping, anomaly review and work orders |
+| Utilities | Exchange inspection reports and offline service maps with field crews | Revision expiry and work assignment |
+| Maritime operations | Synchronize vessel manuals and maintenance archives during connectivity windows | Link budgets, persistent queues and document approval |
+| Railways | Transfer recorded track surveys and inspection imagery | Location indexing, defect review and repair records |
+| Agriculture | Distribute soil maps and harvest datasets across farms | Field boundaries, seasonal versions and equipment formats |
+| Industrial digital twins | Replicate historical plant snapshots for simulation | Schema validation, timestamps and simulation software |
+| Additive manufacturing | Send approved design files to fabrication partners | Material specifications, revision approval and production checks |
+
+</details>
+
+<details>
+<summary><strong>Civilian drone fleets, robotics and aerospace</strong></summary>
+
+| Application | What peers exchange | What the application adds |
+| --- | --- | --- |
+| Drone survey fleets | Consolidate imagery from several aircraft after landing | Flight identifiers, coverage checks and duplicate detection |
+| Photogrammetry | Move overlapping image sets to reconstruction workstations | Camera calibration, georeferencing and reconstruction |
+| LiDAR mapping | Distribute point-cloud tiles among survey teams | Spatial indexing, coordinate transforms and tile versions |
+| Wildlife conservation | Collect recorded camera and acoustic surveys from field stations | Species annotation and protection of sensitive locations |
+| Warehouse robotics | Distribute simulation environments and replay recorded sessions | Simulator compatibility and regression scoring |
+| Underwater robotics | Offload recorded sonar surveys after vehicle recovery | Dive logs, time alignment and scientific review |
+| Satellite ground stations | Replicate archived Earth observation scenes between research sites | Scene catalogues, usage rights and processing history |
+| Aviation maintenance | Deliver approved manuals and collect inspection records | Applicability checks, revision tracking and sign-off |
+
+</details>
+
+<details>
+<summary><strong>Education, public services and institutional archives</strong></summary>
+
+| Application | What peers exchange | What the application adds |
+| --- | --- | --- |
+| Remote education | Cache course videos and textbooks at connected school sites | Course catalogues, content rights and term schedules |
+| Libraries and museums | Replicate digitized collections across partner institutions | Accession records, permissions and preservation checks |
+| Government departments | Distribute approved forms and policy documents to regional offices | Identity integration, approval history and retention |
+| Defence administration | Exchange unclassified training packs and maintenance publications | Information classification, access reviews and deployment approval |
+| Humanitarian logistics | Share relief catalogues and inventory snapshots across field offices | Reconciliation, freshness indicators and local language support |
+| Emergency preparedness | Pre-position public reference maps and training materials | Source validation, expiry warnings and update exercises |
+| Public research repositories | Mirror published datasets at partner universities | Persistent identifiers, licences and citation metadata |
+| Community networks | Distribute local publications and reference collections over limited links | Editorial review, storage quotas and refresh schedules |
+
+</details>
+
+### Choose an integration
+
+- **Native applications and gateways.** Use the [C11 and C++17 SDK](docs/C_sdk.md) to add transfers to an existing desktop application or industrial gateway.
+- **Research and automation.** Start with the [Python example](docs/uniffi.md#python) to retrieve a dataset and verify it before passing it to an analysis job.
+- **Mobile field tools.** Use the [Kotlin and Swift guide](docs/sdk.md) to manage engine lifecycle, show progress and recover the current transfer state after resuming.
+
+A software vendor could offer supported SDK releases and integration services. An operator could run managed relays or deploy the service on a customer's premises. A specialist could build a model registry, field survey application or institutional archive and charge for the workflow, hosting and support.
+
+### Test a deployment with three devices
+
+1. **Establish a baseline.** Use a publisher and two authorized receivers in a trusted room. Send the same representative file to both receivers from the publisher alone. Record publisher traffic, bytes crossing the site boundary and time to verified completion.
+2. **Test peer distribution.** Repeat with fresh downloads. Let the first receiver finish and confirm that it is seeding. Select it as the second receiver's provider if advertised. Record the same measurements, including any relay traffic. A drop in publisher traffic may still leave the site's bandwidth bill unchanged.
+3. **Test interruptions.** Break the connection during a transfer, restore it and retry from a current authorized offer. Measure retransmitted bytes and recovery time. Test [offline operation](#switching-to-offline-p2p) separately with previously authorized peers. A fresh offline profile cannot grant room membership.
+4. **Verify before use.** On the receiving device, check for completion and call [`verified_download`](docs/uniffi.md#engine) to recheck the local receipt and digest. Keep a durable application record if delivery history matters. Remote progress reports alone cannot prove delivery. For software or models, also verify the publisher's signature before activation.
+
+These examples concern file exchange. Live vehicle control, real-time industrial control and safety certification fall outside the SDK's scope. Review the [security and network limitations](#security-and-network-limitations) and [stress test coverage](docs/large-swarm-stress.md#what-this-test-does-not-simulate) before setting deployment targets.
 
 ## What's new in v1.1.2
 
