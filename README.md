@@ -14,6 +14,8 @@ The [GitHub Releases page](https://github.com/jordanlegare/TheMatrix/releases) p
 
 TheMatrix is a file-sharing application built around **end-to-end encrypted Matrix rooms** and **peer-to-peer (P2P) file transfers**. Matrix provides the account, encrypted room, chat, and membership context. libp2p carries encrypted file chunks between peers over direct connections by default, immediately retries known signed Circuit Relay v2 paths when an outbound connection fails, and supports an operator-selectable relay-only routing policy.
 
+Developers can also [embed the Rust core in other applications](#commercial-and-research-opportunities), from private software distribution to scientific data exchange.
+
 Use the Iced desktop application for a graphical workspace, or start the Ratatui terminal interface with `--tui`. Both modes use the same account session, selected room, peer identity, transfer engine, and local configuration.
 
 > **Production release notice:** v1.1.2 is a patch release following v1.1.1. It is not an independent security certification. The project has not received an external security audit, and automated network tests cannot establish compatibility with every home router, carrier-grade NAT, firewall, or ISP. Keep independent backups and do not use TheMatrix as the sole copy of important data.
@@ -44,6 +46,27 @@ On first launch after unlocking, choose **Continue** to request foreground locat
 Tap a shared location in Android chat. If Google Maps is available, choose **Google Maps**, **Browser** or **Cancel**. Otherwise the link opens in your default browser, or Android asks you to choose a browser. Opening the link shares those coordinates with Google Maps. Reading the conversation does not load a map.
 
 For files and photos, confirm the destination before sharing. Keep Android open while Rust creates the encrypted P2P offer. In **Swarm → Local transfers**, use **Save verified copy as…** on completed downloads. **Members** can save and restore desktop-compatible participant lists. See [cross-client checks and limitations](docs/mobile-sdk-local.md#cross-client-file-and-room-checks).
+
+## Commercial and research opportunities
+
+The Rust core is useful when several authorized devices need the same large file. For example, a company could publish an AI model once in an encrypted Matrix room. After a workstation downloads and verifies the model, it can seed a copy for other authorized peers. A deployment tool could then check the publisher’s signature and decide which model version to activate.
+
+The SDK handles peer discovery, encrypted transfers, retries and local file verification. The examples below are product ideas. The last column shows what developers would need to build around the SDK.
+
+| Application | Files peers could exchange | What the application would add |
+| --- | --- | --- |
+| Enterprise software delivery and private content networks | Release packages and media assets across branch offices | Package signing, rollout schedules and rollback |
+| AI infrastructure | Model weights and training checkpoints across GPU hosts | Model registry, version approval and compatibility checks |
+| Scientific collaboration | Telescope observations, climate simulations and survey data between labs | Dataset provenance, metadata and reproducible versions |
+| Industrial sites, mines and ships | Inspection imagery and equipment logs over intermittent links | Gateway scheduling, storage quotas and delivery records |
+| Civilian drone fleets and robotics | Recorded LiDAR scans and survey photos after a mission | Flight metadata, dataset assembly and processing queues |
+| Government and defence administration | Training materials and maintenance manuals | Access reviews, audit records and deployment accreditation |
+| Education and digital libraries | Course videos and textbook collections for remote campuses | Catalogues, content rights and update schedules |
+| Archives and disaster recovery | Encrypted snapshots between sites | Retention policies, independent backups and restore tests |
+
+Software vendors could embed the engine in their own products and offer managed relays, on-premises deployment or long-term support. Start with the [C and C++ SDK](docs/C_sdk.md), [Python examples](docs/uniffi.md) or [Kotlin and Swift guide](docs/sdk.md).
+
+For a pilot, authorize devices in a trusted room before testing offline operation. Measure how much data the original host sends, interrupt a download and verify the recovered file on the receiving device. A peer’s progress report alone cannot prove delivery. Review the [security and network limitations](#security-and-network-limitations) before deployment.
 
 ## What's new in v1.1.2
 
