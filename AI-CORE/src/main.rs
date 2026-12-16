@@ -331,8 +331,8 @@ async fn serve(listener: TcpListener, api: Arc<Api>, stop: impl Future<Output = 
                     let service = service_fn(|request| async {
                         Ok::<_, Infallible>(handle(&api, request).await)
                     });
-                    // One request per connection. Bound idle headers, bodies and stalled readers.
-                    let conn = http1::Builder::new().keep_alive(false).max_buf_size(16384)
+                    // Keep authenticated local API connections reusable. The connection\n                    // deadline and bounded client count cap idle resource use.
+                    let conn = http1::Builder::new().keep_alive(true).max_buf_size(16384)
                         .serve_connection(TokioIo::new(socket), service).with_upgrades();
                     let _ = timeout(Duration::from_secs(60), conn).await;
                 });
