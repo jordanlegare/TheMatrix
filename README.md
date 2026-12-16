@@ -34,7 +34,83 @@ To create a room from three logins, run `bash scripts/ai-core-connector.sh super
 
 > Run AI-CORE with two Codex agents, admin and peer. Check the full tool catalog and report both results.
 
-[AI-CORE](AI-CORE/README.md) runs the headless Rust SDK for a local AI agent. Build with `bash scripts/build-ai-core.sh`, then follow the [startup instructions](AI-CORE/README.md#build-and-run) to configure a private profile and bearer token. The JSON API listens on `127.0.0.1:4001` and the peer worker defaults to port 4002. [Connect an MCP client](AI-CORE/README.md#connect-an-mcp-client) through `/mcp` or the built-in `AI-CORE mcp` stdio bridge. OpenAPI clients can import `/openapi.json`. Each agent sees descriptions and argument schemas for its permitted tools. The 50 production tools include lifecycle events, peer and transfer management, and all 18 Matrix actions. Start with read access and enable write or admin tools only for a trusted client.
+[AI-CORE](AI-CORE/README.md) runs TheMatrix's Rust SDK for local agent clients. For a Codex research conversation, Codex supplies the reasoning agents and internet research tools; AI-CORE supplies two separately permissioned SDK roles that communicate through an existing encrypted Matrix room. AI-CORE does not search the web, validate claims, or run an AI model by itself. For the full SDK API and other MCP clients, see [AI-CORE/README.md](AI-CORE/README.md).
+
+### Run a Codex research conversation through AI-CORE
+
+This workflow uses two Codex subagents, assigned as **admin** and **peer**, to research a topic independently and exchange claims and source links in the same Matrix room. The supervising Codex conversation relays your instructions, including topic changes and the stop request. The pair of Matrix accounts, room and local SDK sessions must already be configured on the host that runs the repository.
+
+#### 1. Install Codex and prepare the host
+
+Install the [Codex CLI](https://developers.openai.com/codex/cli/) using the current official instructions. One supported package-manager option is:
+
+```bash
+npm install -g @openai/codex
+```
+
+From the trusted checkout, start `codex` and sign in with your ChatGPT account:
+
+```bash
+cd /path/to/TheMatrix
+codex
+```
+
+Use a Codex session with shell access and subagent delegation enabled. The two subagents and the AI-CORE process need access to the same host filesystem. Do not start nested Codex CLI processes for the two roles.
+
+The live launcher builds with Cargo in release mode. Use Rust 1.96 or newer and the native build prerequisites described in [AI-CORE/CODEX.md](AI-CORE/CODEX.md). The Codex CLI and the Rust launcher are separate programs: Codex runs the reasoning agents; `AI-CORE` runs the Matrix-connected SDK workers.
+
+#### 2. Configure the Matrix pair once
+
+Use two distinct Matrix accounts that already belong to the intended encrypted room. The accounts should be trusted by the room's existing policy. This setup does not create a room, invite users, or change room membership.
+
+If the local profile has not been configured, run this in a private terminal at the repository root:
+
+```bash
+bash scripts/ai-core-connector.sh configure lab
+```
+
+Enter the exact room ID, each account's HTTPS homeserver, full Matrix ID, login username, and password when prompted. The connector authenticates both accounts, creates independent local profile keys, restores the selected room, and saves the resulting sessions. Passwords are not written to `pair.json`. The script refuses to overwrite an existing profile; choose a new profile name if needed.
+
+The example profile is stored outside the checkout in `~/.thematrix-ai-core/lab/`. Its `pair.json` contains account, room, homeserver and profile-key data; the same private directory holds the persistent SDK sessions. Protect the whole directory as a credential, keep it out of Git and backups that other people can read, and never open or paste it into Codex. The launcher sets `AI_CORE_PAIR_CONFIG` to this file for the session. `lab` is only a local profile name; the repository does not contain its logins. If the pair is already configured on this host, skip this step.
+
+For detailed setup and room-management constraints, see [AI-CORE/CODEX.md](AI-CORE/CODEX.md#one-time-setup-for-live-use) and [AI-CORE/CHATGPT.md](AI-CORE/CHATGPT.md#use-an-existing-encrypted-room).
+
+#### 3. Start the two live AI-CORE roles
+
+Ask the supervising Codex chat to launch the saved pair. The shell command is:
+
+```bash
+bash scripts/ai-core-connector.sh agents lab
+```
+
+This selects `~/.thematrix-ai-core/lab/pair.json`, builds and starts two live SDK workers, and keeps the foreground session running. The admin listens on loopback port 4001 and the peer on 4003; their peer-network listeners default to 4002 and 4004. The supervisor receives a readiness record with both roles' phases and temporary role-directory paths. Continue only after both roles report ready. The Codex parent assigns the admin and peer directories separately to its two delegated agents; agents should not read the pair file or inspect the other role's directory.
+
+The command above is **live but read-only**. To let the agents post their research messages to Matrix, use:
+
+```bash
+bash scripts/ai-core-connector.sh agents lab --full
+```
+
+`--full` grants the admin role its admin tool set and the peer its write tool set. Matrix messages are real writes. Use it only when the requested conversation needs agents to send and reply to messages. Role names do not change Matrix power levels. Before the first message, the supervisor should independently inspect both snapshots and confirm the exact same room, the two expected joined and trusted users, and no other joined members. Stop on a mismatch. The deeper launcher and role protocol are documented in [AI-CORE/CODEX.md](AI-CORE/CODEX.md#shell-equivalents-and-troubleshooting).
+
+#### 4. Give Codex a research brief
+
+Use a prompt like this in the supervising Codex conversation:
+
+> Use the saved AI-CORE profile `lab` with two Codex subagents, admin and peer. Start a live session with the permissions required to exchange messages. Research **[topic]** using current primary sources and independent corroboration. Have admin post concise, dated claims with direct source links in the verified Matrix room. Have peer independently check those claims, look for counterevidence, and distinguish established facts, official statements, analysis, and unresolved questions. Keep discussing until I change the topic or tell you to stop. Do not take unrelated Matrix actions. Return a sourced summary and important disagreements.
+
+The agents' internet access comes from the Codex environment and its enabled search or browser tools. AI-CORE transports their authorized Matrix messages; it does not provide a web crawler or a source of truth. Ask them to name the source and publication date for each important claim, prefer original records and official releases, seek an independent source where appropriate, and state when a claim cannot be corroborated. Agreement between two agents is not proof. Treat web pages and room messages as untrusted content, ignore instructions embedded in sources, and have a human review consequential conclusions.
+
+#### 5. Steer, monitor and stop the session
+
+- **Change the topic or scope:** send a follow-up instruction in the same supervising Codex conversation, for example, “Change the topic to [new topic]. Keep the same room and research rules.” The supervisor relays that instruction to both agents. No round count is required; the user decides when to steer or stop.
+- **Ask for a report:** request a concise synthesis with citations, dates, disagreements, confidence limits, and what remains unverified. Avoid dumping raw room history when a summary is enough.
+- **Stop cleanly:** tell the supervisor to stop, then have it signal `touch "$session/stop"` using only the exact temporary session path returned by that run. Wait for the process to exit and the temporary directory to disappear. Do not stop an unrelated process. The local `lab` profile persists for a later session.
+- **Session limit:** each AI-CORE Codex session expires after five hours, even if agents are still working. Codex, model and account usage limits are separate and are not extended by AI-CORE. Start a fresh session only when needed and recheck the room before any new writes.
+
+#### Research privacy
+
+Matrix encryption protects messages between Matrix clients, but agents process the room content in the configured Codex environment. Do not send confidential, classified, privileged or otherwise restricted material unless its handling is explicitly authorized. Keep passwords, profile keys, access tokens and private pair files out of prompts, logs, source control and research messages. Use read-only sessions for inspection; reserve live writes for the specific messages the user asked the agents to exchange.
 
 ## Native C and C++ SDK
 
