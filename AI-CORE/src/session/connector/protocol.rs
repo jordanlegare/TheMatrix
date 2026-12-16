@@ -120,11 +120,11 @@ impl Server {
         if req.headers().contains_key(header::ORIGIN) {
             return bad(StatusCode::FORBIDDEN);
         }
-        if !req
+        if req
             .headers()
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.split(';').next() == Some("application/json"))
+            .is_none_or(|v| v.split(';').next() != Some("application/json"))
         {
             return bad(StatusCode::UNSUPPORTED_MEDIA_TYPE);
         }
