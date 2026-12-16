@@ -12,6 +12,26 @@ if [[ ${1:-} == agents ]]; then
 fi
 cargo build --locked --release -p ai-core --bin AI-CORE >&2
 bin="${CARGO_TARGET_DIR:-target}/release/AI-CORE"
+if [[ ${1:-} == supervise ]]; then
+    [[ $# -ge 2 && $# -le 3 && -t 0 && $2 =~ ^[a-zA-Z0-9_-]{1,48}$ ]] || {
+        echo "Use supervise NAME [https://homeserver] in a private terminal" >&2
+        exit 1
+    }
+    server=${3:-https://matrix.org}
+    [[ $server =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?/?$ ]] || { echo 'Expected HTTPS homeserver' >&2; exit 1; }
+    echo "Creating an encrypted room on $server. The supervisor leaves after both joins." >&2
+    echo 'The room may have no remaining Matrix administrator.' >&2
+    fields=("$server")
+    for role in supervisor admin peer; do
+        read -r -p "$role username or full Matrix ID: " login
+        read -rs -p "$role password: " password
+        echo >&2
+        fields+=("$login" "$password")
+        unset password
+    done
+    printf '%s\0' "${fields[@]}" | "$bin" connector supervise "$2"
+    exit
+fi
 if [[ ${1:-} != configure ]]; then
     exec "$bin" connector "$@"
 fi

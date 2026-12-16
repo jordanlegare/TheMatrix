@@ -28,6 +28,8 @@ The additional C++20/Qt Quick frontend offers a modern conversation workspace, o
 
 **[Connect ChatGPT to two SDK accounts](AI-CORE/CHATGPT.md)** to repeat an encrypted greeting or a verified 1 MB peer transfer with a saved pair.
 
+To create a room from three logins, run `bash scripts/ai-core-connector.sh supervise lab`. The [supervisor](AI-CORE/CHATGPT.md#create-a-new-room-with-a-supervisor) invites the admin and peer, verifies both joins and leaves. The room may have no remaining Matrix administrator.
+
 **[Run from a Codex chat](AI-CORE/CODEX.md)**
 
 > Run AI-CORE with two Codex agents, admin and peer. Check the full tool catalog and report both results.

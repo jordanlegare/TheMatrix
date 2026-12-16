@@ -4,6 +4,8 @@ use crate::tools::{self, Call};
 use std::io::{Read, Write};
 use tokio::time::sleep;
 mod protocol;
+#[cfg(unix)]
+mod supervisor;
 
 fn profile_dir(name: &str) -> Result<PathBuf> {
     ensure!(
@@ -24,12 +26,17 @@ fn profile_dir(name: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn fields(mut input: impl Read) -> Result<Pair> {
+fn input_fields(mut input: impl Read) -> Result<String> {
     let mut data = String::new();
     input.by_ref().take(16385).read_to_string(&mut data)?;
+    ensure!(data.len() <= 16384, "login input too long");
+    Ok(data)
+}
+fn fields(input: impl Read) -> Result<Pair> {
+    let data = input_fields(input)?;
     let f: Vec<_> = data.split_terminator('\0').collect();
     ensure!(
-        data.len() <= 16384 && f.len() == 9 && f.iter().all(|s| !s.is_empty()),
+        f.len() == 9 && f.iter().all(|s| !s.is_empty()),
         "expected two complete logins from the setup script"
     );
     let role = |i: usize| -> Result<Profile> {
@@ -61,9 +68,8 @@ fn fields(mut input: impl Read) -> Result<Pair> {
 }
 
 #[cfg(unix)]
-async fn configure(dir: &Path) -> Result<()> {
+fn staging_dir(dir: &Path) -> Result<tempfile::TempDir> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    let pair = fields(std::io::stdin())?;
     let parent = dir.parent().context("missing profile root")?;
     if !parent.exists() {
         fs::DirBuilder::new().mode(0o700).create(parent)?;
@@ -82,10 +88,24 @@ async fn configure(dir: &Path) -> Result<()> {
     let staging = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(parent)?;
-    let root = staging.path();
+    Ok(staging)
+}
+
+#[cfg(unix)]
+fn save_pair(root: &Path, pair: &Pair) -> Result<()> {
+    pair.validate()?;
     let mut config = tempfile::NamedTempFile::new_in(root)?;
-    config.write_all(&serde_json::to_vec(&pair)?)?;
-    config.persist(root.join("pair.json"))?;
+    config.write_all(&serde_json::to_vec(pair)?)?;
+    config.persist_noclobber(root.join("pair.json"))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn configure(dir: &Path) -> Result<()> {
+    let pair = fields(std::io::stdin())?;
+    let staging = staging_dir(dir)?;
+    let root = staging.path();
+    save_pair(root, &pair)?;
     let hosts = Roles::new(root, &pair)?;
     let result = timeout(Duration::from_secs(240), hosts.connect(&pair)).await;
     hosts.close().await?;
@@ -158,17 +178,24 @@ impl Host {
     }
 }
 fn membership(view: &Value, pair: &Pair, user: &str) -> bool {
+    exact_members(
+        view,
+        &pair.room_id,
+        user,
+        &[&pair.admin.user_id, &pair.peer.user_id],
+    )
+}
+
+fn exact_members(view: &Value, room: &str, user: &str, expected: &[&str]) -> bool {
     view["user_id"] == user
-        && view["room_id"] == pair.room_id
+        && view["room_id"] == room
         && view["snapshot_available"] == true
-        && view["members_total"] == 2
+        && view["members_total"] == expected.len()
         && view["members"].as_array().is_some_and(|rows| {
-            rows.len() == 2
-                && [&pair.admin.user_id, &pair.peer.user_id].iter().all(|id| {
+            rows.len() == expected.len()
+                && expected.iter().all(|id| {
                     rows.iter().any(|r| {
-                        r["membership"] == "joined"
-                            && r["trusted"] == true
-                            && r["user_id"] == id.as_str()
+                        r["membership"] == "joined" && r["trusted"] == true && r["user_id"] == *id
                     })
                 })
         })
@@ -447,6 +474,8 @@ pub async fn cli(args: Vec<String>) -> Result<()> {
             Ok(())
         }
         #[cfg(unix)]
+        [op, name] if op == "supervise" => supervisor::setup(&profile_dir(name)?).await,
+        #[cfg(unix)]
         [op, name] if op == "configure" => configure(&profile_dir(name)?).await,
         [op, name, mode] if matches!(mode.as_str(), "chat" | "file") => {
             let dir = profile_dir(name)?;
@@ -460,7 +489,9 @@ pub async fn cli(args: Vec<String>) -> Result<()> {
                 _ => bail!("expected run, serve or stdio"),
             }
         }
-        _ => bail!("AI-CORE connector configure NAME | run|serve|stdio NAME chat|file"),
+        _ => bail!(
+            "AI-CORE connector supervise NAME | configure NAME | run|serve|stdio NAME chat|file"
+        ),
     }
 }
 
