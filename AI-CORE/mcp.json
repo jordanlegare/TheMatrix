@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "thematrix": {
+      "command": "AI-CORE",
+      "args": ["mcp"],
+      "env": {
+        "AI_CORE_TOKEN": "REPLACE_IN_PRIVATE_CLIENT_CONFIG"
+      }
+    }
+  }
+}

@@ -1,5 +1,11 @@
 //! One local HTTP listener and one SDK-owned engine. No desktop or binding generator.
+mod agent;
+mod catalog;
+mod events;
+mod jobs;
+mod mcp;
 mod tools;
+use agent::Agent;
 
 use anyhow::{Context, Result, ensure};
 use http_body_util::{BodyExt, Full, Limited};
@@ -14,7 +20,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{convert::Infallible, env, path::PathBuf, sync::Arc, time::Duration};
-use subtle::ConstantTimeEq;
+
 use thematrix_ffi::{Engine, matrix::MatrixAction};
 use tokio::{net::TcpListener, task::JoinSet, time::timeout};
 
@@ -22,8 +28,11 @@ struct Api {
     engine: tokio::sync::Mutex<Option<Arc<Engine>>>,
     root: PathBuf,
     port: u16,
-    bearer: String,
-    access: tools::Access,
+    owner: Agent,
+    agents: Vec<Agent>,
+    jobs: jobs::Jobs,
+    audit: agent::Audit,
+    subscribers: Arc<tokio::sync::Semaphore>,
 }
 
 impl Api {
@@ -100,7 +109,9 @@ async fn start(api: &Api) -> Result<()> {
     let engine = api.create().await?;
     let protected = setting("AI_CORE_PROFILE_KEY")?.is_some();
     if protected {
-        engine.unlock_identity(profile_key(&api.bearer)?).await?;
+        engine
+            .unlock_identity(profile_key(&api.owner.bearer)?)
+            .await?;
     }
     if setting("AI_CORE_HOMESERVER")?.is_some() {
         ensure!(protected, "Set AI_CORE_PROFILE_KEY for Matrix");
@@ -122,35 +133,116 @@ async fn start(api: &Api) -> Result<()> {
     Ok(())
 }
 
-type Reply = Response<Full<Bytes>>;
+type Reply = Response<http_body_util::combinators::BoxBody<Bytes, Infallible>>;
+fn full(data: String) -> http_body_util::combinators::BoxBody<Bytes, Infallible> {
+    Full::new(Bytes::from(data)).boxed()
+}
 
 fn respond(status: StatusCode, data: Value) -> Reply {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CACHE_CONTROL, "no-store")
-        .body(Full::new(Bytes::from(data.to_string())))
-        .expect("static response headers")
+        .body(full(data.to_string()))
+        .expect("static headers")
+}
+
+fn error_data(status: StatusCode, message: &str) -> Value {
+    let code = match status {
+        StatusCode::UNAUTHORIZED => "unauthorized",
+        StatusCode::FORBIDDEN => "forbidden",
+        StatusCode::NOT_FOUND => "not_found",
+        StatusCode::BAD_REQUEST => "invalid_request",
+        StatusCode::CONFLICT => "state_conflict",
+        StatusCode::TOO_MANY_REQUESTS => "busy",
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => "unsupported_media_type",
+        StatusCode::PAYLOAD_TOO_LARGE => "size_limit",
+        StatusCode::METHOD_NOT_ALLOWED => "unsupported_method",
+        StatusCode::GATEWAY_TIMEOUT => "timeout",
+        _ => "unavailable",
+    };
+    json!({"code":code,"error":message,"status":status.as_u16()})
 }
 
 fn error(status: StatusCode, message: &str) -> Reply {
-    respond(status, json!({"error":message}))
+    respond(status, error_data(status, message))
 }
 
-async fn handle(api: &Api, request: Request<Incoming>) -> Reply {
-    let headers = request.headers();
-    if headers.contains_key(header::ORIGIN)
-        || headers.get_all(header::AUTHORIZATION).iter().count() != 1
-        || !headers
-            .get(header::AUTHORIZATION)
-            .is_some_and(|v| bool::from(v.as_bytes().ct_eq(api.bearer.as_bytes())))
-    {
-        return error(StatusCode::UNAUTHORIZED, "unauthorized");
+fn named_call(name: &str, mut args: Value) -> Result<tools::Call, ()> {
+    let fields = args.as_object_mut().ok_or(())?;
+    if fields.contains_key("tool") {
+        return Err(());
     }
-    match (request.method(), request.uri().path()) {
-        (&Method::GET, "/v1/tools") => respond(StatusCode::OK, tools::examples(api)),
-        (&Method::GET, "/v1/status") => tools::execute(api, tools::Call::Status {}).await,
-        (&Method::POST, "/v1/call") => {
+    fields.insert("tool".into(), json!(name));
+    serde_json::from_value(args).map_err(|_| ())
+}
+
+async fn execute(api: &Api, agent: &Agent, call: tools::Call) -> Reply {
+    match tools::run(api, agent, call).await {
+        Ok(data) => respond(StatusCode::OK, data),
+        Err(tools::Failure(status, msg)) => error(status, msg),
+    }
+}
+
+async fn handle(api: &Arc<Api>, request: Request<Incoming>) -> Reply {
+    let headers = request.headers();
+    let path = request.uri().path().to_owned();
+    if headers.contains_key(header::ORIGIN) {
+        return error(
+            if path == "/mcp" {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::UNAUTHORIZED
+            },
+            "origin denied",
+        );
+    }
+    let mut auth = headers.get_all(header::AUTHORIZATION).iter();
+    let agent = auth.next().filter(|_| auth.next().is_none()).and_then(|h| {
+        std::iter::once(&api.owner)
+            .chain(&api.agents)
+            .find(|a| a.matches(h.as_bytes()))
+    });
+    let Some(agent) = agent else {
+        return error(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    if path == "/mcp" {
+        if request.method() != Method::POST {
+            let mut reply = error(StatusCode::METHOD_NOT_ALLOWED, "use POST");
+            reply
+                .headers_mut()
+                .insert(header::ALLOW, header::HeaderValue::from_static("POST"));
+            return reply;
+        }
+        if headers
+            .get("mcp-protocol-version")
+            .is_some_and(|v| !mcp::VERSIONS.contains(&v.to_str().unwrap_or("")))
+        {
+            return error(StatusCode::BAD_REQUEST, "unsupported MCP version");
+        }
+    }
+    match (request.method(), path.as_str()) {
+        (&Method::GET, "/v1/tools") => respond(StatusCode::OK, catalog::discovery(agent)),
+        (&Method::GET, "/openapi.json") => respond(StatusCode::OK, catalog::openapi(agent)),
+        (&Method::GET, "/v1/capabilities") => respond(
+            StatusCode::OK,
+            json!({"agent":agent.name,"access":agent.access,"mcp":mcp::VERSIONS,
+            "tools":catalog::visible(agent).map(|c|c.name()).collect::<Vec<_>>(),"jobs":true,
+            "events":agent.permits(&tools::Call::Status{}),"max_body_bytes":327680}),
+        ),
+        (&Method::GET, "/v1/status") => execute(api, agent, tools::Call::Status {}).await,
+        (&Method::GET, "/v1/events" | "/v1/ws") => {
+            events::subscribe(api.clone(), agent, request, path == "/v1/ws").await
+        }
+        (&Method::GET, "/v1/jobs") => api.jobs.list(agent).await,
+        (&Method::GET | &Method::DELETE, p) if p.starts_with("/v1/jobs/") => {
+            api.jobs
+                .get(agent, &p[9..], request.method() == Method::DELETE)
+                .await
+        }
+        (&Method::POST, p)
+            if matches!(p, "/v1/call" | "/v1/jobs" | "/mcp") || p.starts_with("/v1/tools/") =>
+        {
             if !headers
                 .get(header::CONTENT_TYPE)
                 .and_then(|h| h.to_str().ok())
@@ -167,6 +259,14 @@ async fn handle(api: &Api, request: Request<Incoming>) -> Reply {
                     "expected application/json",
                 );
             }
+            let task = match headers
+                .get("x-ai-core-task")
+                .map(|v| v.to_str())
+                .transpose()
+            {
+                Ok(v) => v.map(str::to_owned),
+                Err(_) => return error(StatusCode::BAD_REQUEST, "invalid task key"),
+            };
             let Ok(body) = Limited::new(request.into_body(), 320 * 1024)
                 .collect()
                 .await
@@ -176,9 +276,25 @@ async fn handle(api: &Api, request: Request<Incoming>) -> Reply {
                     "invalid body or over 320 KiB",
                 );
             };
-            match serde_json::from_slice(&body.to_bytes()) {
-                Ok(call) => tools::execute(api, call).await,
-                Err(_) => error(StatusCode::BAD_REQUEST, "invalid call, see GET /v1/tools"),
+            let body = body.to_bytes();
+            if p == "/mcp" {
+                return match serde_json::from_slice(&body) {
+                    Ok(msg) => mcp::dispatch(api, agent, msg).await,
+                    Err(_) => mcp::parse_error(),
+                };
+            }
+            let result = match p.strip_prefix("/v1/tools/") {
+                Some(name) => serde_json::from_slice(&body)
+                    .map_err(|_| ())
+                    .and_then(|args| named_call(name, args)),
+                None => serde_json::from_slice(&body).map_err(|_| ()),
+            };
+            match result {
+                Ok(call) if p == "/v1/jobs" => {
+                    jobs::submit(api.clone(), agent.clone(), call, task).await
+                }
+                Ok(call) => execute(api, agent, call).await,
+                Err(()) => error(StatusCode::BAD_REQUEST, "invalid call, see GET /v1/tools"),
             }
         }
         _ => error(StatusCode::NOT_FOUND, "unknown route"),
@@ -201,7 +317,7 @@ async fn serve(listener: TcpListener, api: Arc<Api>, stop: impl Future<Output = 
                     });
                     // One request per connection. Bound idle headers, bodies and stalled readers.
                     let conn = http1::Builder::new().keep_alive(false).max_buf_size(16384)
-                        .serve_connection(TokioIo::new(socket), service);
+                        .serve_connection(TokioIo::new(socket), service).with_upgrades();
                     let _ = timeout(Duration::from_secs(60), conn).await;
                 });
             }
@@ -226,9 +342,14 @@ async fn stop_signal() {
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     if let Some(arg) = env::args_os().nth(1) {
+        if arg == "mcp" && env::args_os().len() == 2 {
+            let token = setting("AI_CORE_TOKEN")?.context("Set AI_CORE_TOKEN for stdio")?;
+            secret("AI_CORE_TOKEN", &token)?;
+            return mcp::bridge(&token).await;
+        }
         ensure!(
             arg == "generate-secret" && env::args_os().len() == 2,
-            "Usage: AI-CORE [generate-secret]"
+            "Usage: AI-CORE [generate-secret|mcp]"
         );
         let mut bytes = [0; 32];
         getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("OS randomness unavailable"))?;
@@ -262,12 +383,26 @@ async fn main() -> Result<()> {
         .await
         .context("Cannot bind AI-CORE on 127.0.0.1:4001")?;
     ensure!(root.is_absolute(), "AI_CORE_HOME must be absolute");
+    ensure!(!root.is_symlink(), "Profile must not be a symlink");
+    let mut directory = std::fs::DirBuilder::new();
+    directory.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        directory.mode(0o700);
+    }
+    directory.create(&root)?;
+    let owner = Agent::owner(format!("Bearer {token}"), access);
+    let agents = owner.configured()?;
     let api = Arc::new(Api {
         engine: Default::default(),
         root,
         port,
-        bearer: format!("Bearer {token}"),
-        access,
+        owner,
+        agents,
+        jobs: Default::default(),
+        audit: Default::default(),
+        subscribers: Arc::new(tokio::sync::Semaphore::new(6)),
     });
     let result = async {
         if !manual {
