@@ -126,6 +126,8 @@ All C calls below have the tm_ prefix. The C++ Engine and Network expose matchin
 | network_blocked_peers | offset | string array |
 | network_set_blocked | peer_id, blocked | null |
 
+Both native local transfer calls include a display-only `filename` string in each LocalTransfer JSON object. It can be empty. Use `transfer_id` for commands and verified_download for export. The mobile UniFFI record is unchanged.
+
 See [Engine](uniffi.md#engine) and [Network](uniffi.md#network) for detailed preconditions and recovery. Offsets are uint32_t; start at zero and advance by returned count (64 maximum per page). For local transfers use the last ID as exclusive cursor. Download requires an authorized current seed, its exact digest and a valid provider; only verified completion and verified_download establish a usable installed file.
 
 ## Matrix actions

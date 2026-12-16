@@ -357,11 +357,29 @@ pub unsafe extern "C" fn tm_network_stop_seeding(handle: *const TmNetwork, trans
     })
 }
 
+// Add the display name to native JSON without changing the mobile UniFFI record.
+#[derive(serde::Serialize)]
+struct NativeTransfer {
+    filename: String,
+    #[serde(flatten)]
+    state: super::network::LocalTransfer,
+}
+
+impl From<thematrix::LocalTransfer> for NativeTransfer {
+    fn from(mut row: thematrix::LocalTransfer) -> Self {
+        Self {
+            filename: std::mem::take(&mut row.filename),
+            state: row.into(),
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tm_network_local_transfers(handle: *const TmNetwork, after: *const c_char) -> TmResult {
     ffi(|| unsafe {
         let h = handle.as_ref().ok_or(Fault(1))?;
-        value(h.0.local_transfers(string(after)?)?)
+        let rows = h.0.session.local_transfers(&string(after)?).map_err(NetworkError::from)?;
+        value(rows.into_iter().map(NativeTransfer::from).collect::<Vec<_>>())
     })
 }
 
@@ -369,7 +387,8 @@ pub unsafe extern "C" fn tm_network_local_transfers(handle: *const TmNetwork, af
 pub unsafe extern "C" fn tm_network_local_transfer(handle: *const TmNetwork, transfer_id: *const c_char) -> TmResult {
     ffi(|| unsafe {
         let h = handle.as_ref().ok_or(Fault(1))?;
-        value(h.0.local_transfer(string(transfer_id)?)?)
+        let row = h.0.session.local_transfer(&string(transfer_id)?).map_err(NetworkError::from)?;
+        value(row.map(NativeTransfer::from))
     })
 }
 

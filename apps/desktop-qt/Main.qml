@@ -32,6 +32,7 @@ ApplicationWindow {
     property int tab: 0
     property bool showMembers: false
     property int transferTab: 0
+    property bool showSeeds: false
     property string submittedDraft: ""
     property bool statusExpanded: false
     property bool compact: width < 1200
@@ -66,11 +67,18 @@ ApplicationWindow {
         if(command("send",{text:body})) submittedDraft=body
     }
     function shareCurrentRoom() { if(ready && s.online) {fileRoom=s.room_id;shareFile.open()} }
-    function fileTitle(id) {
-        let known=(s.catalogue||[]).find(row=>row.transfer_id===id)
-        return known && known.filename ? known.filename : String(id||"")
+    function fileTitle(id, filename) {
+        function usable(name) {
+            return name && name.trim() && name !== id
+        }
+        if (usable(filename)) return filename
+        for (let rows of [s.catalogue, s.local, s.recipients]) {
+            let match=(rows||[]).find(row=>row.transfer_id===id && usable(row.filename))
+            if (match) return match.filename
+        }
+        return "Filename unavailable"
     }
-    function labelPhase(p) { return p ? String(p).replace(/([a-z])([A-Z])/g,"$1 $2") : "Seed" }
+    function labelPhase(p) { return p ? String(p).replace(/([a-z])([A-Z])/g,"$1 $2") : "Seeding" }
     function canCancel(p) { return ["Preparing","Discovering","Transferring","FallbackPending","Offered"].indexOf(String(p))>=0 }
     function navigate(page) { tab=page }
     function confirm(op,args,message) {
@@ -191,6 +199,37 @@ ApplicationWindow {
             Label { width: parent.width; text: emptyHint.heading; font.pixelSize: 17; font.weight: Font.DemiBold; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap; color: win.ink }
             Label { width: parent.width; text: emptyHint.explanation; color: win.muted; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap }
         }
+    }
+    component SeedOffers: ListView {
+        id: offers; Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: 6
+        property bool swarm: false
+        model: swarm ? backend.swarmModel : backend.catalogueModel; ScrollBar.vertical: ScrollBar {}
+        delegate: Button {
+            id: offer; required property var rowData
+            width: ListView.view.width-8; height: 70; padding: 12
+            enabled: win.ready && !!win.s.running
+            text: win.fileTitle(rowData.transfer_id, rowData.filename); Accessible.name: text
+            ToolTip.visible: hovered; ToolTip.text: text; ToolTip.delay: 500
+            background: Rectangle { radius: 8; color: offer.rowData.transfer_id===win.s.selected ? "#37315b" : offer.hovered ? win.panel : win.bg; border.color: offer.activeFocus ? win.accent : "#2c3247" }
+            contentItem: RowLayout {
+                spacing: 10
+                FileBadge { filename: offer.text }
+                ColumnLayout {
+                    Layout.fillWidth: true; spacing: 3
+                    Label { objectName: offers.swarm ? "swarmFilename" : "offerFilename"; text: offer.text; textFormat: Text.PlainText; elide: Text.ElideMiddle; Layout.fillWidth: true; Layout.minimumWidth: 0; font.weight: Font.DemiBold }
+                    Sub { Layout.fillWidth: true; text: win.amount(offer.rowData.size); elide: Text.ElideMiddle; maximumLineCount: 1 }
+                }
+                Label { text: "›"; color: win.muted; font.pixelSize: 20 }
+            }
+            onClicked: {
+                if (win.command("inspect",{id:rowData.transfer_id,filename:rowData.filename}) && offers.swarm) {
+                    filesSearch.clear()
+                    win.transferTab=0
+                    win.navigate(2)
+                }
+            }
+        }
+        Label { anchors.centerIn: parent; width: parent.width-24; visible: offers.count===0; text: win.s.running ? "No matching offers. Refresh to request live inventory." : "Connect to a network to browse files."; wrapMode: Text.Wrap; horizontalAlignment: Text.AlignHCenter; color: win.muted }
     }
     component Sub: Label { textFormat: Text.PlainText; color: win.muted; font.pixelSize: 12; wrapMode: Text.Wrap }
     component Card: Rectangle {
@@ -601,34 +640,49 @@ ApplicationWindow {
                             Layout.fillHeight: true
                             ColumnLayout {
                                 anchors.fill: parent; anchors.margins: 14
-                                SectionTitle { text: "Live connection map" }
-                                Canvas {
-                                    id: graph; Layout.fillWidth: true; Layout.fillHeight: true
-                                    property var peers: win.s.peers || []
-                                    onPeersChanged: requestPaint()
-                                    onWidthChanged: requestPaint(); onHeightChanged: requestPaint()
-                                    onPaint: {
-                                        let c=getContext("2d"); c.clearRect(0,0,width,height)
-                                        let x=width/2,y=height/2,rad=Math.max(15,Math.min(x,y)-24)
-                                        for(let ring=1;ring<=3;ring++) {c.strokeStyle="#344456";c.lineWidth=1;c.beginPath();c.arc(x,y,rad*ring/3,0,Math.PI*2);c.stroke()}
-                                        if(!win.s.running) {c.fillStyle=win.muted;c.font="13px sans-serif";c.textAlign="center";c.fillText("Connect to display live links",x,y+4);return}
-                                        c.fillStyle="#73e4ca"; c.beginPath(); c.arc(x,y,11,0,Math.PI*2); c.fill()
-                                        let active=peers.filter(p=>p.connected)
-                                        active.forEach((p,i)=>{
-                                            let a=2*Math.PI*i/Math.max(1,active.length)-Math.PI/2
-                                            let px=x+rad*Math.cos(a), py=y+rad*Math.sin(a)
-                                            c.strokeStyle=p.relayed?"#f0aa55":"#4cdec5"; c.lineWidth=1.5
-                                            c.beginPath();c.moveTo(x,y);c.lineTo(px,py);c.stroke()
-                                            c.fillStyle=c.strokeStyle;c.beginPath();c.arc(px,py,5,0,Math.PI*2);c.fill()
-                                        })
-                                    }
+                                RowLayout {
+                                    Action { text: "Map"; Layout.fillWidth: true; primary: !win.showSeeds; enabled: true; onClicked: win.showSeeds=false }
+                                    Action { text: "Seeded files"; Layout.fillWidth: true; primary: win.showSeeds; enabled: true; onClicked: win.showSeeds=true }
                                 }
-                                RowLayout { Layout.fillWidth: true; Rectangle { implicitWidth: 9; implicitHeight: 9; radius: 5; color: win.accent } Sub { text: "Direct" } Rectangle { implicitWidth: 9; implicitHeight: 9; radius: 5; color: "#f0aa55" } Sub { text: "Relayed" } Item { Layout.fillWidth: true } Sub { text: "Local links only" } }
-                                Sub { Layout.fillWidth: true; text: "Observed direct: "+(win.s.observed_direct||0)+" · relayed: "+(win.s.observed_relayed||0)+" (bounded sample)" }
-                                Sub { Layout.fillWidth: true; text: win.s.running && !(win.s.connections||0) ? (win.s.online ? "No connected peers yet. Verify signed room peers and reachable TCP/UDP port." : "Offline mode needs cached room peers or a trusted bootstrap.") : "" }
+                                ColumnLayout {
+                                    visible: win.showSeeds; Layout.fillWidth: true; Layout.fillHeight: true
+                                    RowLayout {
+                                        Sub { Layout.fillWidth: true; text: "Files advertised by room peers" }
+                                        Action { text: "Refresh"; enabled: win.ready && !!win.s.running; onClicked: win.command("refresh") }
+                                    }
+                                    SeedOffers { objectName: "swarmSeeds"; swarm: true }
+                                    Sub { Layout.fillWidth: true; visible: !!win.s.catalogue_limited; text: "Additional offers may exist." }
+                                }
+                                ColumnLayout {
+                                    visible: !win.showSeeds; Layout.fillWidth: true; Layout.fillHeight: true
+                                    Canvas {
+                                        id: graph; Layout.fillWidth: true; Layout.fillHeight: true
+                                        property var peers: win.s.peers || []
+                                        onPeersChanged: requestPaint()
+                                        onWidthChanged: requestPaint(); onHeightChanged: requestPaint()
+                                        onPaint: {
+                                            let c=getContext("2d"); c.clearRect(0,0,width,height)
+                                            let x=width/2,y=height/2,rad=Math.max(15,Math.min(x,y)-24)
+                                            for(let ring=1;ring<=3;ring++) {c.strokeStyle="#344456";c.lineWidth=1;c.beginPath();c.arc(x,y,rad*ring/3,0,Math.PI*2);c.stroke()}
+                                            if(!win.s.running) {c.fillStyle=win.muted;c.font="13px sans-serif";c.textAlign="center";c.fillText("Connect to display live links",x,y+4);return}
+                                            c.fillStyle="#73e4ca"; c.beginPath(); c.arc(x,y,11,0,Math.PI*2); c.fill()
+                                            let active=peers.filter(p=>p.connected)
+                                            active.forEach((p,i)=>{
+                                                let a=2*Math.PI*i/Math.max(1,active.length)-Math.PI/2
+                                                let px=x+rad*Math.cos(a), py=y+rad*Math.sin(a)
+                                                c.strokeStyle=p.relayed?"#f0aa55":"#4cdec5"; c.lineWidth=1.5
+                                                c.beginPath();c.moveTo(x,y);c.lineTo(px,py);c.stroke()
+                                                c.fillStyle=c.strokeStyle;c.beginPath();c.arc(px,py,5,0,Math.PI*2);c.fill()
+                                            })
+                                        }
+                                    }
+                                    RowLayout { Layout.fillWidth: true; Rectangle { implicitWidth: 9; implicitHeight: 9; radius: 5; color: win.accent } Sub { text: "Direct" } Rectangle { implicitWidth: 9; implicitHeight: 9; radius: 5; color: "#f0aa55" } Sub { text: "Relayed" } Item { Layout.fillWidth: true } Sub { text: "Local links only" } }
+                                    Sub { Layout.fillWidth: true; text: "Observed direct: "+(win.s.observed_direct||0)+" · relayed: "+(win.s.observed_relayed||0)+" (bounded sample)" }
+                                    Sub { Layout.fillWidth: true; text: win.s.running && !(win.s.connections||0) ? (win.s.online ? "No connected peers yet. Verify signed room peers and reachable TCP/UDP port." : "Offline mode needs cached room peers or a trusted bootstrap.") : "" }
                             
-                                Sub { text: "LOCAL PEER ID" }
-                                CopyText { Layout.fillWidth: true; text: win.s.peer_id||"Not running"; font.pixelSize: 11 }
+                                    Sub { text: "LOCAL PEER ID" }
+                                    CopyText { Layout.fillWidth: true; text: win.s.peer_id||"Not running"; font.pixelSize: 11 }
+                                }
                             }
                         }
                         Card {
@@ -711,31 +765,8 @@ ApplicationWindow {
                                     Sub { Layout.fillWidth: true; text: "Select an offer to inspect its digest and choose a provider." }
                                     Search { id: filesSearch; objectName: "fileFilter"; placeholderText: "Search filename or transfer ID"; onTextChanged: backend.setFilter("catalogue",text) }
                                     Rule {}
-                                    ListView {
-                                        id: offers; Layout.fillWidth: true; Layout.fillHeight: true; clip: true; spacing: 6
-                                        model: backend.catalogueModel; ScrollBar.vertical: ScrollBar {}
-                                        delegate: Button {
-                                            id: offer; required property var rowData
-                                            width: ListView.view.width-8; height: 70; padding: 12
-                                            enabled: win.ready && !!win.s.running
-                                            text: rowData.filename || rowData.transfer_id; Accessible.name: text
-                                            ToolTip.visible: hovered; ToolTip.text: text; ToolTip.delay: 500
-                                            background: Rectangle { radius: 8; color: offer.rowData.transfer_id===win.s.selected ? "#37315b" : offer.hovered ? win.panel : win.bg; border.color: offer.activeFocus ? win.accent : "#2c3247" }
-                                            contentItem: RowLayout {
-                                                spacing: 10
-                                                FileBadge { filename: offer.text }
-                                                ColumnLayout {
-                                                    Layout.fillWidth: true; spacing: 3
-                                                    Label { text: offer.text; textFormat: Text.PlainText; elide: Text.ElideRight; Layout.fillWidth: true; Layout.minimumWidth: 0; font.weight: Font.DemiBold }
-                                                    Sub { Layout.fillWidth: true; text: win.amount(offer.rowData.size)+" · "+String(offer.rowData.transfer_id).slice(0,12); elide: Text.ElideRight; maximumLineCount: 1 }
-                                                }
-                                                Label { text: "›"; color: win.muted; font.pixelSize: 20 }
-                                            }
-                                            onClicked: win.command("inspect",{id:rowData.transfer_id})
-                                        }
-                                        Label { anchors.centerIn: parent; width: parent.width-24; visible: offers.count===0; text: win.s.running ? "No matching offers. Refresh to request live inventory." : "Connect to a network to browse files."; wrapMode: Text.Wrap; horizontalAlignment: Text.AlignHCenter; color: win.muted }
-                                    }
-                                    Sub { Layout.fillWidth: true; visible: !!win.s.limited; text: "Bounded view · additional offers may exist." }
+                                    SeedOffers {}
+                                    Sub { Layout.fillWidth: true; visible: !!win.s.catalogue_limited; text: "Additional offers may exist." }
                                 }
                             }
                             Card {
@@ -750,10 +781,10 @@ ApplicationWindow {
                                         ColumnLayout {
                                             width: offerScroll.availableWidth; spacing: 10
                                             RowLayout {
-                                                FileBadge { filename: win.fileTitle(win.s.selected) }
+                                                FileBadge { filename: win.fileTitle(win.s.selected, win.s.seed && win.s.seed.filename) }
                                                 ColumnLayout {
                                                     Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 4
-                                                    Label { Layout.fillWidth: true; Layout.minimumWidth: 0; textFormat: Text.PlainText; text: win.fileTitle(win.s.selected); elide: Text.ElideMiddle; font.weight: Font.DemiBold }
+                                                    Label { Layout.fillWidth: true; Layout.minimumWidth: 0; textFormat: Text.PlainText; text: win.fileTitle(win.s.selected, win.s.seed && win.s.seed.filename); elide: Text.ElideMiddle; font.weight: Font.DemiBold }
                                                     Sub { text: win.s.seed ? win.amount(win.s.seed.size) : ""; color: win.mint }
                                                 }
                                             }
@@ -808,15 +839,15 @@ ApplicationWindow {
                                         delegate: Button {
                                             id: localEntry; required property var rowData
                                             width: ListView.view.width-8; height: 96; padding: 12
-                                            text: win.fileTitle(rowData.transfer_id); enabled: win.ready && !!win.s.running
+                                            text: win.fileTitle(rowData.transfer_id, rowData.filename); enabled: win.ready && !!win.s.running
                                             Accessible.name: "Inspect transfer "+text
-                                            ToolTip.visible: hovered; ToolTip.text: rowData.transfer_id; ToolTip.delay: 450
+                                            ToolTip.visible: hovered; ToolTip.text: localEntry.text; ToolTip.delay: 450
                                             background: Rectangle { radius: 9; color: localEntry.rowData.transfer_id===win.s.selected ? "#37315b" : localEntry.hovered ? win.panel : win.bg; border.color: localEntry.activeFocus ? win.accent : "#2c3247" }
                                             contentItem: ColumnLayout {
                                                 spacing: 6
                                                 RowLayout {
                                                     FileBadge { filename: localEntry.text; implicitHeight: 28; implicitWidth: 38 }
-                                                    Label { text: localEntry.text; textFormat: Text.PlainText; elide: Text.ElideMiddle; Layout.fillWidth: true; Layout.minimumWidth: 0; font.weight: Font.DemiBold }
+                                                    Label { objectName: localEntry.rowData.seeding ? "seedFilename" : "localFilename"; text: localEntry.text; textFormat: Text.PlainText; elide: Text.ElideMiddle; Layout.fillWidth: true; Layout.minimumWidth: 0; font.weight: Font.DemiBold }
                                                     Label { text: win.labelPhase(localEntry.rowData.phase); color: localEntry.rowData.phase==="Complete" ? win.accent : win.muted; font.pixelSize: 12 }
                                                 }
                                                 Meter { value: localEntry.rowData.total>0?Math.min(1,localEntry.rowData.completed/localEntry.rowData.total):0 }
@@ -836,7 +867,7 @@ ApplicationWindow {
                                     EmptyHint { visible: !win.s.localSelected; heading: "Select a transfer"; explanation: "Available actions depend on the current Rust transfer state." }
                                     ColumnLayout {
                                         Layout.fillWidth: true; Layout.fillHeight: true; visible: !!win.s.localSelected; spacing: 10
-                                        Label { Layout.fillWidth: true; text: win.s.localSelected ? win.fileTitle(win.s.localSelected.transfer_id) : ""; textFormat: Text.PlainText; elide: Text.ElideMiddle; font.weight: Font.DemiBold }
+                                        Label { id: managedFile; objectName: "managedFilename"; Layout.fillWidth: true; text: win.s.localSelected ? win.fileTitle(win.s.localSelected.transfer_id, win.s.localSelected.filename) : ""; textFormat: Text.PlainText; elide: Text.ElideMiddle; font.weight: Font.DemiBold }
                                         Sub { Layout.fillWidth: true; text: "TRANSFER ID" }
                                         CopyText { Layout.fillWidth: true; text: win.s.localSelected ? win.s.localSelected.transfer_id : ""; font.pixelSize: 12 }
                                         Label { text: win.s.localSelected ? win.labelPhase(win.s.localSelected.phase) : ""; font.pixelSize: 22; color: win.accent }
@@ -844,8 +875,8 @@ ApplicationWindow {
                                         Sub { Layout.fillWidth: true; text: win.s.localSelected ? win.amount(win.s.localSelected.completed)+" / "+win.amount(win.s.localSelected.total) : "" }
                                         Rule {}
                                         Action { text: "Save verified copy"; primary: true; Layout.fillWidth: true; visible: !!win.s.localSelected && win.s.localSelected.phase==="Complete"; enabled: win.ready && !!win.s.running; onClicked: {win.exportId=win.s.localSelected.transfer_id;saveFile.open()} }
-                                        Action { objectName: "localTransferActions"; text: "Cancel download"; danger: true; Layout.fillWidth: true; visible: !!win.s.localSelected && win.canCancel(win.s.localSelected.phase); enabled: win.ready && !!win.s.running; onClicked: win.confirm("cancel",{id:win.s.localSelected.transfer_id},"Cancel this download?") }
-                                        Action { text: "Stop seeding"; danger: true; Layout.fillWidth: true; visible: !!win.s.localSelected && !!win.s.localSelected.seeding; enabled: win.ready && !!win.s.running; onClicked: win.confirm("stopSeed",{id:win.s.localSelected.transfer_id},"Stop serving this file?") }
+                                        Action { objectName: "localTransferActions"; text: "Cancel download"; danger: true; Layout.fillWidth: true; visible: !!win.s.localSelected && win.canCancel(win.s.localSelected.phase); enabled: win.ready && !!win.s.running; onClicked: win.confirm("cancel",{id:win.s.localSelected.transfer_id},"Cancel the download of “"+managedFile.text+"”?") }
+                                        Action { text: "Stop seeding"; danger: true; Layout.fillWidth: true; visible: !!win.s.localSelected && !!win.s.localSelected.seeding; enabled: win.ready && !!win.s.running; onClicked: win.confirm("stopSeed",{id:win.s.localSelected.transfer_id},"Stop seeding “"+managedFile.text+"”?") }
                                         Sub { Layout.fillWidth: true; text: "Only a completed transfer with a verified core receipt can be exported. A recipient report alone is not a receipt." }
                                         Item { Layout.fillHeight: true }
                                     }
@@ -867,7 +898,7 @@ ApplicationWindow {
                                         ColumnLayout {
                                             id: recipientInfo; anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 12; spacing: 7
                                             RowLayout {
-                                                Label { text: recipient.rowData.filename || recipient.rowData.transfer_id; textFormat: Text.PlainText; Layout.fillWidth: true; elide: Text.ElideRight; font.weight: Font.DemiBold }
+                                                Label { objectName: "recipientFilename"; text: win.fileTitle(recipient.rowData.transfer_id, recipient.rowData.filename); textFormat: Text.PlainText; Layout.fillWidth: true; elide: Text.ElideRight; font.weight: Font.DemiBold }
                                                 Label { text: recipient.rowData.complete ? "Reported complete" : "Receiving"; color: recipient.rowData.complete ? win.accent : win.muted }
                                             }
                                             CopyText { Layout.fillWidth: true; text: recipient.rowData.recipient_peer_id; font.pixelSize: 12 }

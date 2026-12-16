@@ -4,6 +4,7 @@ use crate::{dht::DhtHandle, transfer::TransferPhase};
 use crate::transfer::{TransferDirection, TransferProgress};
 
 pub struct LocalTransfer {
+    pub filename: String,
     pub transfer_id: String,
     pub phase: Option<TransferPhase>,
     pub completed: u64,
@@ -12,44 +13,48 @@ pub struct LocalTransfer {
 }
 
 impl LocalTransfer {
-    fn from_state(id: &str, progress: Option<&TransferProgress>, seeding: bool) -> Self {
+    fn from_state(id: &str, progress: Option<&TransferProgress>, seed_name: Option<&str>) -> Self {
         Self {
             transfer_id: id.to_owned(),
             phase: progress.map(|row| row.phase),
             completed: progress.map_or(0, |row| row.completed_bytes),
             total: progress.map_or(0, |row| row.total_bytes),
-            seeding,
+            seeding: seed_name.is_some(),
+            filename: seed_name.filter(|name| !name.trim().is_empty())
+                .or_else(|| progress.map(|row| row.filename.as_str()))
+                .unwrap_or_default()
+                .rsplit(['/', '\\']).next().unwrap_or_default().to_owned(),
         }
     }
 }
 
-// Merge only the smallest eligible IDs. Never clone provider records or expose
-// filenames, local paths, room IDs or keys. A seed alone is not a download receipt.
+// Merge only the smallest eligible IDs. Only copy display names for returned rows.
+// Never expose local paths, room IDs or keys. A seed alone is not a download receipt.
 pub(crate) fn local_page<'a>(
     after: &str,
     incoming: impl Iterator<Item = &'a TransferProgress>,
-    seeds: impl Iterator<Item = &'a str>,
+    seeds: impl Iterator<Item = (&'a str, &'a str)>,
 ) -> Vec<LocalTransfer> {
     let mut page = std::collections::BTreeMap::new();
     let downloads = incoming
         .filter(|row| row.direction == TransferDirection::Incoming)
-        .map(|row| (row.transfer_id.as_str(), Some(row)));
-    for (id, progress) in downloads.chain(seeds.map(|id| (id, None))) {
+        .map(|row| (row.transfer_id.as_str(), Some(row), None));
+    for (id, progress, seed) in downloads.chain(seeds.map(|(id, name)| (id, None, Some(name)))) {
         if id <= after || id.len() > 512 {
             continue;
         }
-        let entry = page.entry(id).or_insert((None, false));
+        let entry = page.entry(id).or_insert((None, None));
         if progress.is_some() {
             entry.0 = progress;
         } else {
-            entry.1 = true;
+            entry.1 = seed;
         }
         if page.len() > 64 {
             page.pop_last();
         }
     }
     page.into_iter()
-        .map(|(id, (progress, seeding))| LocalTransfer::from_state(id, progress, seeding))
+        .map(|(id, (progress, seed))| LocalTransfer::from_state(id, progress, seed))
         .collect()
 }
 
@@ -205,9 +210,9 @@ impl NetworkSession {
             return Err(NetworkFailure::Rejected);
         }
         let progress = worker.download_progress(id);
-        let seeding = worker.is_seeding(id);
-        Ok((progress.is_some() || seeding)
-            .then(|| LocalTransfer::from_state(id, progress.as_ref(), seeding)))
+        let seed = worker.seed_filename(id);
+        Ok((progress.is_some() || seed.is_some())
+            .then(|| LocalTransfer::from_state(id, progress.as_ref(), seed.as_deref())))
     }
 
     pub async fn cancel(&self, id: String) -> Result<bool, NetworkFailure> {
@@ -314,17 +319,20 @@ mod tests {
         outgoing.direction = TransferDirection::Outgoing;
         outgoing.phase = TransferPhase::Complete;
         let seeds: Vec<_> = (0..70).rev().map(|i| format!("{i:03}")).collect();
-        let first = local_page("", [&incoming, &outgoing].into_iter(), seeds.iter().map(String::as_str));
+        let first = local_page("", [&incoming, &outgoing].into_iter(), seeds.iter().map(|id| (id.as_str(), "notes.pdf")));
         assert_eq!(first.len(), 64);
         assert_eq!(first[1].transfer_id, "001");
         assert_eq!(first[1].phase, None);
+        assert_eq!(first[1].filename, "notes.pdf");
+        assert_eq!(first[45].filename, "notes.pdf");
         assert_eq!(first[45].phase, Some(TransferPhase::Transferring));
         assert!(first[45].seeding);
-        let second = local_page(&first[63].transfer_id, [&incoming].into_iter(), seeds.iter().map(String::as_str));
+        let second = local_page(&first[63].transfer_id, [&incoming].into_iter(), seeds.iter().map(|id| (id.as_str(), "notes.pdf")));
         assert_eq!(second.len(), 6);
         assert_eq!(second[0].transfer_id, "064");
         incoming.phase = TransferPhase::Cancelled;
         let retained = local_page("", [&incoming].into_iter(), std::iter::empty());
+        assert_eq!(retained[0].filename, "private");
         assert!(!retained[0].seeding);
         assert_eq!(retained[0].phase, Some(TransferPhase::Cancelled));
     }
