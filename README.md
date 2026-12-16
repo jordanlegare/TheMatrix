@@ -26,7 +26,7 @@ The additional C++20/Qt Quick frontend offers a modern conversation workspace, o
 
 ## AI-CORE
 
-[AI-CORE](AI-CORE/README.md) runs the headless Rust SDK for a local AI agent. Build with `bash scripts/build-ai-core.sh`, then follow the [startup instructions](AI-CORE/README.md#build-and-run) to configure a private profile and bearer token. The JSON API listens on `127.0.0.1:4001` and the peer worker defaults to port 4002. Discover available tools with `GET /v1/tools`. The 50 production tools include lifecycle events, peer and transfer management, and all 18 Matrix actions. Start with read access and enable write or admin tools only for a trusted client.
+[AI-CORE](AI-CORE/README.md) runs the headless Rust SDK for a local AI agent. Build with `bash scripts/build-ai-core.sh`, then follow the [startup instructions](AI-CORE/README.md#build-and-run) to configure a private profile and bearer token. The JSON API listens on `127.0.0.1:4001` and the peer worker defaults to port 4002. [Connect an MCP client](AI-CORE/README.md#connect-an-mcp-client) through `/mcp` or the built-in `AI-CORE mcp` stdio bridge. OpenAPI clients can import `/openapi.json`. Each agent sees descriptions and argument schemas for its permitted tools. The 50 production tools include lifecycle events, peer and transfer management, and all 18 Matrix actions. Start with read access and enable write or admin tools only for a trusted client.
 
 ## Native C and C++ SDK
 

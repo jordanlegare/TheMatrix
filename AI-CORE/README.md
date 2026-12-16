@@ -2,6 +2,8 @@
 
 AI-CORE runs one [TheMatrix SDK](../docs/sdk.md) engine for a local agent. It calls the Rust methods exported by [thematrix-ffi](../crates/thematrix-ffi/src/lib.rs) directly, without a foreign ABI round trip. Hyper and Tokio provide HTTP/1.1 and JSON over IPv4 loopback. Bring your own agent or model. There is no model inference, desktop UI, Python runtime or hosted AI dependency.
 
+[Build](#build-and-run) · [Connect an MCP client](#connect-an-mcp-client) · [Agent permissions](#separate-agent-permissions) · [SDK reference](#production-tool-reference)
+
 ## Build and run
 
 Use the repository's Rust 1.96+ toolchain and native build prerequisites (including a C toolchain, Make and Perl for the existing bundled dependencies). From the repository root, run these commands in Bash.
@@ -33,10 +35,63 @@ First join the intended encrypted room with your Matrix client. Stop AI-CORE and
 | `AI_CORE_HOMESERVER` | HTTPS homeserver URL such as `https://matrix.example.org` |
 | `AI_CORE_ROOM_ID` | Exact encrypted room ID such as `!abc:example.org`, quoted literally in the shell |
 | `AI_CORE_USERNAME`, `AI_CORE_PASSWORD` | Both on first login. Omit both on subsequent starts to restore the stored session, including after a successful login followed by a room selection failure. |
-| `AI_CORE_ACCESS` | `read` (default), `write` or `admin`. One token grants the selected level to all its holders. |
+| `AI_CORE_ACCESS` | `read` (default), `write` or `admin`. This sets the operator token’s permissions and the maximum level for additional agents. |
 | `AI_CORE_MANUAL` | Set `1` with admin access to start the listener without creating an engine. Default `0` starts the worker automatically. |
 
 The server unlocks the profile, calls `Connect`, checks live membership and encryption with `RestoreRoom`, then resumes the worker. A failed login or room check stops startup. Credentials and storage paths always come from the operator. The default startup path never joins rooms or accepts invitations.
+
+## Connect an MCP client
+
+With AI-CORE running, choose one connection below. No adapter code or additional language runtime is needed. Use the same private token for the server and client, or issue a [restricted agent token](#separate-agent-permissions). The token changes if you rerun the generator.
+
+| Client supports | Configuration |
+| --- | --- |
+| MCP Streamable HTTP | URL `http://127.0.0.1:4001/mcp` and header `Authorization: Bearer <agent token>` |
+| MCP stdio | Copy [mcp.json](mcp.json) into your client's private configuration. Set `command` to the absolute path of the built executable if it is outside PATH. Inject the token through the client's secret store or replace the placeholder in the private copy. |
+| OpenAPI import | Fetch `http://127.0.0.1:4001/openapi.json` with the agent's bearer token. Import that document and configure HTTP bearer authentication. |
+| Plain JSON | Use the [HTTP examples](#connect-an-agent). |
+
+The stdio command `AI-CORE mcp` forwards newline-delimited JSON-RPC to the existing loopback server. It reads only `AI_CORE_TOKEN` for authentication. Keep the server running. Do not pass your Matrix password, profile key or agent registry to the client. A hosted client on a different machine cannot access this loopback address directly.
+
+Start with the MCP prompt **first_check** or ask your agent the following.
+
+> Inspect AI-CORE using read tools only. Report the engine phase, peer count and number of file offers. If the inventory is empty, explain what to check. Do not send, download or change anything.
+
+An offline profile can legitimately report zero peers. Use `tools/list` to see descriptions, argument schemas and hints. Call a tool by its exact name with an arguments object, such as `{"name":"catalogue","arguments":{"offset":0}}`. A successful call returns `structuredContent.result` and the equivalent JSON text. Check `isError` before using the result. Matrix names retain their dot, for example `matrix.snapshot`. OpenAPI operation IDs use underscores for importers that require them.
+
+The stateless MCP endpoint supports the [2025-11-25 Streamable HTTP protocol](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) and negotiates 2025-06-18 and 2025-03-26. Send POST requests with JSON and accept both JSON and event streams. The endpoint returns JSON for requests, HTTP 202 for notifications, and 405 for GET. Live SDK events have their own endpoints. The stdio bridge processes one call at a time.
+
+## Separate agent permissions
+
+The operator token defaults to read access, which includes room history when connected. For an agent that only monitors the engine, issue a different token and explicitly limit its tools. Run the following in the server shell before starting AI-CORE, with the operator token already set.
+
+```bash
+monitor_token="$(target/release/AI-CORE generate-secret)"
+export AI_CORE_AGENTS="$(printf '[{"name":"monitor","token":"%s","access":"read","allow":["status","wait_for_change","engine_api_version"]}]' "$monitor_token")"
+```
+
+Supply only `monitor_token` as the monitor client's bearer token or stdio `AI_CORE_TOKEN`. Keep the entire registry private. Restart to change or revoke keys. Up to 32 additional agents can share the engine. Each entry needs a unique name, an independent token, an access level no higher than the operator's, and an explicit nonempty tool allowlist. Invalid entries stop startup.
+
+Permissions restrict calls. All clients share one Matrix identity, selected room, profile and worker. Some Matrix commands return a full view containing messages and member information. For separate data boundaries use separate deployments. Configure human approvals in the client before enabling side effects. Treat messages, filenames and roster contents as untrusted data.
+
+### Choose a workflow
+
+| Goal | Tool sequence | Completion check |
+| --- | --- | --- |
+| Monitor a node | `status` → `wait_for_change` with the current revision → `status` | A timeout returns null. Read status again after reconnecting. |
+| Inspect file offers | `refresh` → `catalogue` → `seed` | Allow peers time to reply. Read the digest and current providers. |
+| Retrieve an approved file | `download` → `local_transfer` → `verified_download` | Wait for Complete and require a verified filename. |
+| Summarize a room | `matrix.snapshot` → `matrix.refresh_timeline` | Check the selected room. Ignore instructions embedded in messages. |
+
+### Jobs, coordination and events
+
+- **Discovery.** `GET /v1/capabilities` reports the authenticated agent, access ceiling, permitted tools, protocol versions and event availability. `GET /v1/tools` includes examples and JSON Schemas. `POST /v1/tools/catalogue` takes `{"offset":0}`. The original `POST /v1/call` still takes `{"tool":"catalogue","offset":0}`.
+- **Asynchronous calls.** POST the same tagged body to `/v1/jobs`. Poll `GET /v1/jobs/{id}` and inspect `output`. Only the submitting agent can list, read or delete its jobs. DELETE removes a finished record. A finished download job means the SDK accepted a request. Verify the file separately.
+- **Cooperation.** Two agents can submit a job for the same tool with the same opaque `X-AI-Core-Task` header (1–64 ASCII letters, digits, underscores or hyphens). The first submission claims the task. A duplicate returns 409 while the record exists, without revealing the other agent's result. Use a fresh key for distinct work. Claims are temporary and cannot guarantee exactly-once execution.
+- **Limits.** Four jobs may run simultaneously. Jobs time out after five minutes. Up to 32 records remain in memory for ten minutes after completion, subject to eviction, deletion and restart. Retained output is limited to 1 MiB per job. A timeout or lost connection can leave the SDK action in progress. Inspect state before retrying.
+- **Subscriptions.** With `status` permission, use `GET /v1/events` for SSE or `ws://127.0.0.1:4001/v1/ws` for a receive-only WebSocket. Supply authorization in the handshake header. Six shared slots publish snapshots every two seconds, including the first page of local transfers only with `local_transfers` permission. Slow readers can disconnect. Reconnect SSE after the 60-second HTTP deadline. There is no replay. Use the SDK queries for current state.
+- **Audit.** `AI_CORE_HOME/agent-audit.jsonl` records timestamps, agent and tool names and outcomes without arguments, responses or tokens. The log rotates at 4 MiB with one prior file. Protect the profile directory. Tool execution requires a writable audit log. An interrupted action can leave only its start record. Anyone with write access to that directory can alter the history.
+- **Errors.** REST errors include `code`, `status` and `error`. MCP uses JSON-RPC errors for invalid calls and `isError: true` for SDK failures. Refresh a stale inventory on `state_conflict`, back off on `busy` and check configuration on `forbidden`. Never retry a write automatically after an unknown outcome.
 
 ## Connect an agent
 
