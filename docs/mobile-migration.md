@@ -1,5 +1,9 @@
 # TheMatrix 2.0 migration tracker
 
+## AI-CORE host SDK coverage
+
+[AI-CORE](../AI-CORE/README.md) adds an optional Rust HTTP host for Engine v2 and Network v1. Its discovery test compares the public SDK methods and Matrix actions with the HTTP tool list. Run `bash scripts/build-ai-core.sh test` for the host checks. A local Linux release build and authenticated manual creation, unlock, status and shutdown on port 4001 passed. The development sandbox denied the IPv4 libp2p listener, so running-worker tests require a network-capable host. Live homeserver and cross-device checks remain open. No mobile milestone or wire contract changes.
+
 ## Cross-client telemetry parity
 
 The two Qt-native telemetry reads are now typed UniFFI calls: connected peers and remote recipient progress. Android presents independently paginated live peers and recipient reports; TUI lists connected and blocked peers even without a room announcement and distinguishes reported from verified completion. The existing Engine v2 / Network v1 contract is extended additively (33 public calls); wire protocols and transfer formats are unchanged. Rust pagination regression, generated Python, Kotlin and Swift smoke checks, stress-core and export contract coverage are updated. Source changes only; CI, native device builds and real Qt/Android/TUI interoperability remain pending verification. Merge after the Qt desktop parent PR.

@@ -25,6 +25,11 @@ jobs:
           cargo run --locked -p thematrix-ffi --features bindgen --bin thematrix-bindgen -- generate --no-format --language swift --language kotlin --language python --out-dir target/bindings target/debug/libthematrix_ffi.so
           test -n "$(find target/bindings -type f -name '*.swift' -print -quit)"
           test -n "$(find target/bindings -type f -name '*.kt' -print -quit)"
+      - name: Test AI-CORE against the offline SDK
+        run: |
+          cargo fmt -p ai-core --check
+          bash -n scripts/build-ai-core.sh
+          bash scripts/build-ai-core.sh test
       - name: Exercise the generated binding against the production library
         run: |
           cp target/debug/libthematrix_ffi.so target/bindings/

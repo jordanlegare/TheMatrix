@@ -24,6 +24,10 @@ Use the Iced desktop application for a graphical workspace, or start the Ratatui
 
 The additional C++20/Qt Quick frontend offers a modern conversation workspace, observed swarm links, transfer management and settings over the production SDK. On Debian 13, run `bash script/compile_c_desktop.sh --linux-only` for guided local compilation and a per-user launcher. The default command also requests a native Windows GitHub Actions build and retrieves its compressed installer; `--windows-only` requests just the Windows build. Windows uses the precompiled shared Qt 6 MSVC SDK and the production Rust DLL, with no MXE or local cross-toolchain. The Windows installer is included in tagged releases after validation. See the [Qt desktop guide and parity limits](docs/desktop-qt.md). Iced and the other frontends remain available.
 
+## AI-CORE
+
+[AI-CORE](AI-CORE/README.md) runs the headless Rust SDK for a local AI agent. Build with `bash scripts/build-ai-core.sh`, then follow the [startup instructions](AI-CORE/README.md#build-and-run) to configure a private profile and bearer token. The JSON API listens on `127.0.0.1:4001` and the peer worker defaults to port 4002. Discover available tools with `GET /v1/tools`. The 50 production tools include lifecycle events, peer and transfer management, and all 18 Matrix actions. Start with read access and enable write or admin tools only for a trusted client.
+
 ## Native C and C++ SDK
 
 [Embed TheMatrix directly in C11 or C++17](docs/C_sdk.md) using the native shared library and high-level SDK headers. Run `bash scripts/test-c-sdk.sh` for the host smoke test.
