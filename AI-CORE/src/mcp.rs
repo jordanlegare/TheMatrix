@@ -1,6 +1,6 @@
 //! Stateless Streamable HTTP using JSON responses. Stdio reuses the HTTP server.
 use crate::{Api, Reply, agent::Agent, catalog, error_data, respond, tools};
-use hyper::{StatusCode, header};
+use hyper::{StatusCode, body::Bytes, header};
 use serde_json::{Value, json};
 
 pub const VERSION: &str = "2025-11-25";
@@ -87,7 +87,9 @@ pub async fn dispatch(api: &Api, agent: &Agent, msg: Value) -> Reply {
 
 // A client that only supports stdio can attach to an existing local instance.
 // Bound input before allocating the full line. Send protocol messages only on stdout.
-pub async fn bridge(token: &str) -> anyhow::Result<()> {
+pub async fn bridge<F: Future<Output = anyhow::Result<Bytes>>>(
+    send: impl Fn(Vec<u8>) -> F,
+) -> anyhow::Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     let mut input = BufReader::new(tokio::io::stdin());
     let mut output = tokio::io::stdout();
@@ -101,8 +103,7 @@ pub async fn bridge(token: &str) -> anyhow::Result<()> {
             break;
         }
         anyhow::ensure!(n <= 327681, "MCP line exceeds limit");
-        let reply =
-            tokio::time::timeout(std::time::Duration::from_secs(65), post(token, line)).await??;
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(65), send(line)).await??;
         if !reply.is_empty() {
             output.write_all(&reply).await?;
             output.write_all(b"\n").await?;
@@ -112,15 +113,19 @@ pub async fn bridge(token: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn post(token: &str, line: Vec<u8>) -> anyhow::Result<hyper::body::Bytes> {
+pub(crate) async fn post(
+    token: &str,
+    port: u16,
+    line: Vec<u8>,
+) -> anyhow::Result<hyper::body::Bytes> {
     use http_body_util::{BodyExt, Full, Limited};
     use hyper::{Request, body::Bytes};
-    let socket = tokio::net::TcpStream::connect("127.0.0.1:4001").await?;
+    let socket = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let (mut sender, conn) =
         hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(socket)).await?;
     tokio::spawn(conn);
     let request = Request::post("/mcp")
-        .header(header::HOST, "127.0.0.1:4001")
+        .header(header::HOST, format!("127.0.0.1:{port}"))
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::ACCEPT, "application/json, text/event-stream")
         .header(header::CONTENT_TYPE, "application/json")

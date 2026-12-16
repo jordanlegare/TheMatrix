@@ -1,0 +1,547 @@
+//! A bounded Codex session. Separate SDK runtimes and profiles, one MCP client per role.
+use crate::{Api, agent::Agent, mcp, secret, serve, setting, stop_signal, tools::Access};
+use anyhow::{Context, Result, bail, ensure};
+use hyper::body::Bytes;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use thematrix_ffi::matrix::MatrixAction;
+use tokio::{net::TcpListener, time::timeout};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub profile_key: String,
+    #[serde(default)]
+    homeserver: String,
+    #[serde(default)]
+    user_id: String,
+    username: Option<String>,
+    password: Option<String>,
+}
+
+impl Profile {
+    pub fn login(&self) -> Result<MatrixAction> {
+        ensure!(
+            !self.homeserver.is_empty() && !self.user_id.is_empty(),
+            "live role required"
+        );
+        ensure!(
+            self.username.is_some() == self.password.is_some(),
+            "provide both login fields or neither"
+        );
+        Ok(MatrixAction::Connect {
+            homeserver: self.homeserver.clone(),
+            restore: self.username.is_none(),
+            username: self.username.clone().unwrap_or_default(),
+            password: self.password.clone().unwrap_or_default(),
+        })
+    }
+    fn isolated() -> Result<Self> {
+        Ok(Self {
+            profile_key: random_key()?,
+            homeserver: String::new(),
+            user_id: String::new(),
+            username: None,
+            password: None,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pair {
+    room_id: String,
+    admin: Profile,
+    peer: Profile,
+}
+
+fn random_key() -> Result<String> {
+    let mut key = [0; 32];
+    getrandom::fill(&mut key).map_err(|_| anyhow::anyhow!("OS randomness unavailable"))?;
+    Ok(hex::encode(key))
+}
+
+fn private_file(path: &Path) -> Result<Vec<u8>> {
+    let meta = path.symlink_metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() <= 65536,
+        "expected a small regular file"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            meta.permissions().mode() & 0o077 == 0,
+            "restrict the file to its owner (chmod 600)"
+        );
+    }
+    Ok(fs::read(path)?)
+}
+
+impl Pair {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.room_id.starts_with('!') && self.room_id.contains(':'),
+            "expected exact room ID"
+        );
+        ensure!(
+            self.admin.user_id != self.peer.user_id,
+            "use different Matrix accounts"
+        );
+        ensure!(
+            !self
+                .admin
+                .profile_key
+                .eq_ignore_ascii_case(&self.peer.profile_key),
+            "use independent profile keys"
+        );
+        for profile in [&self.admin, &self.peer] {
+            secret("profile_key", &profile.profile_key)?;
+            ensure!(
+                profile.user_id.starts_with('@')
+                    && profile.user_id.contains(':')
+                    && profile.homeserver.starts_with("https://"),
+                "expected full Matrix IDs and HTTPS homeservers"
+            );
+            profile.login()?;
+        }
+        Ok(())
+    }
+
+    fn load() -> Result<(Self, PathBuf)> {
+        let path = PathBuf::from(
+            setting("AI_CORE_PAIR_CONFIG")?
+                .context("live mode requires AI_CORE_PAIR_CONFIG outside the checkout")?,
+        );
+        ensure!(path.is_absolute(), "use an absolute profile path");
+        let data = private_file(&path)?;
+        let root = path
+            .canonicalize()?
+            .parent()
+            .context("missing private profile directory")?
+            .to_owned();
+        ensure!(
+            !root.starts_with(std::env::current_dir()?.canonicalize()?),
+            "keep live credentials outside this checkout"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            ensure!(
+                root.metadata()?.permissions().mode() & 0o077 == 0,
+                "restrict the profile directory to its owner (chmod 700)"
+            );
+        }
+        let pair: Self = serde_json::from_slice(&data)
+            .map_err(|_| anyhow::anyhow!("invalid AI_CORE_PAIR_CONFIG"))?;
+        pair.validate()?;
+        Ok((pair, root))
+    }
+}
+
+#[derive(Clone)]
+enum Handle {
+    Http { port: u16, token: String },
+    Queue(PathBuf),
+}
+
+// Different Codex commands may have different loopback namespaces. Only the
+// supervisor holds the bearer secrets and makes authenticated HTTP requests.
+async fn exchange(dir: &Path, line: Vec<u8>) -> Result<Bytes> {
+    let job = tempfile::Builder::new().prefix("rpc-").tempdir_in(dir)?;
+    let path = job.path();
+    fs::write(path.join("input.tmp"), line)?;
+    fs::rename(path.join("input.tmp"), path.join("request"))?;
+    loop {
+        if let Ok(bytes) = fs::read(path.join("reply")) {
+            return Ok(bytes.into());
+        }
+        ensure!(
+            path.exists() && !path.join("failed").exists(),
+            "session closed or MCP request failed"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn queue(dir: &Path, handle: Handle) -> Result<()> {
+    let mut pending = tokio::task::JoinSet::new();
+    loop {
+        while pending.try_join_next().is_some() {}
+        for job in fs::read_dir(dir)? {
+            if pending.len() >= 8 {
+                break;
+            }
+            let Ok(job) = job else { continue };
+            if !job.file_name().to_string_lossy().starts_with("rpc-")
+                || !job.file_type().is_ok_and(|t| t.is_dir())
+            {
+                continue;
+            }
+            let path = job.path();
+            let claimed = path.join("active");
+            if fs::rename(path.join("request"), &claimed).is_err() {
+                continue;
+            }
+            let handle = handle.clone();
+            pending.spawn(async move {
+                let forward = async {
+                    let meta = claimed.symlink_metadata()?;
+                    ensure!(meta.is_file() && meta.len() <= 327681, "invalid request");
+                    let bytes = fs::read(claimed)?;
+                    let reply = timeout(Duration::from_secs(62), handle.send(bytes)).await??;
+                    fs::write(path.join("out.tmp"), reply)?;
+                    fs::rename(path.join("out.tmp"), path.join("reply"))?;
+                    Ok::<_, anyhow::Error>(())
+                };
+                if forward.await.is_err() {
+                    let _ = fs::write(path.join("failed"), b"");
+                }
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+impl Handle {
+    async fn send(&self, line: Vec<u8>) -> Result<Bytes> {
+        match self {
+            Self::Http { port, token } => mcp::post(token, *port, line).await,
+            Self::Queue(dir) => exchange(dir, line).await,
+        }
+    }
+    async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
+        let line =
+            serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))?;
+        let response = timeout(Duration::from_secs(65), self.send(line)).await??;
+        let reply: Value = serde_json::from_slice(&response)?;
+        ensure!(
+            reply["id"] == 1 && reply["jsonrpc"] == "2.0",
+            "invalid MCP reply"
+        );
+        if let Some(error) = reply.get("error") {
+            bail!("MCP rejected request: {}", error["message"]);
+        }
+        reply.get("result").cloned().context("missing MCP result")
+    }
+
+    async fn call(&self, name: &str, args: Value) -> Result<Value> {
+        let result = self
+            .rpc("tools/call", json!({"name":name,"arguments":args}))
+            .await?;
+        if result["isError"] != false {
+            bail!("tool failed: {}", result["structuredContent"]["code"]);
+        }
+        result["structuredContent"]
+            .get("result")
+            .cloned()
+            .context("missing SDK result")
+    }
+
+    async fn probe(&self, agent: &Agent) -> Result<Value> {
+        let hello = self
+            .rpc(
+                "initialize",
+                json!({
+                    "protocolVersion":mcp::VERSION, "capabilities":{},
+                    "clientInfo":{"name":"codex-session","version":"1"}
+                }),
+            )
+            .await?;
+        ensure!(
+            hello["protocolVersion"] == mcp::VERSION,
+            "MCP negotiation failed"
+        );
+        let initialized =
+            serde_json::to_vec(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
+        let ack = timeout(Duration::from_secs(10), self.send(initialized)).await??;
+        ensure!(ack.is_empty(), "unexpected MCP notification response");
+        let list = self.rpc("tools/list", json!({})).await?;
+        let names = list["tools"]
+            .as_array()
+            .context("invalid tool list")?
+            .iter()
+            .map(|t| {
+                ensure!(
+                    t["inputSchema"]["type"] == "object" && t["description"].is_string(),
+                    "missing tool metadata"
+                );
+                t["name"].as_str().context("unnamed tool")
+            })
+            .collect::<Result<BTreeSet<_>>>()?;
+        let expected = crate::catalog::visible(agent)
+            .map(|c| c.name())
+            .collect::<BTreeSet<_>>();
+        ensure!(names == expected, "unexpected SDK coverage");
+        let state = self.call("status", json!({})).await?;
+        ensure!(
+            state["engine_api"] == 2 && state["network_api"] == 1,
+            "unsupported SDK contract"
+        );
+        Ok(
+            json!({"tools":names.len(),"phase":state["engine"]["phase"],"engine_api":state["engine_api"],"network_api":state["network_api"]}),
+        )
+    }
+}
+
+struct Host {
+    api: Arc<Api>,
+    handle: Handle,
+}
+
+impl Host {
+    fn new(root: &Path, role: &str, profile: Profile, port: u16, access: Access) -> Result<Self> {
+        let root = root.join(role);
+        ensure!(!root.is_symlink(), "profile must not be a symlink");
+        fs::create_dir_all(&root)?;
+        let token = random_key()?;
+        let mut owner = Agent::owner(format!("Bearer {token}"), access);
+        let handle = Handle::Http { port, token };
+        owner.name = role.into();
+        let api = Arc::new(Api {
+            engine: Default::default(),
+            root,
+            port: port + 1,
+            profile: Some(profile),
+            owner,
+            agents: vec![],
+            jobs: Default::default(),
+            audit: Default::default(),
+            subscribers: Arc::new(tokio::sync::Semaphore::new(6)),
+        });
+        Ok(Self { api, handle })
+    }
+
+    async fn prepare(&self, room: Option<&str>, suspended: bool) -> Result<()> {
+        let engine = self.api.create().await?;
+        engine.unlock_identity(self.api.unlock_key()?).await?;
+        if let Some(room) = room {
+            let session = engine.matrix_command(self.api.login()?).await?;
+            ensure!(
+                session.user_id == self.api.profile.as_ref().unwrap().user_id,
+                "configured Matrix account mismatch"
+            );
+            let hint = hex::encode(Sha256::digest(format!("{}\0{room}", session.user_id)));
+            let view = engine
+                .matrix_command(MatrixAction::RestoreRoom { hint })
+                .await?;
+            ensure!(
+                view.room_id.as_deref() == Some(room),
+                "selected room mismatch"
+            );
+        }
+        if !suspended {
+            engine.resume().await.context("peer worker startup")?;
+        }
+        Ok(())
+    }
+}
+
+async fn stop_requested(path: &Path) {
+    while !path.join("stop").exists() {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+pub async fn launch(args: Vec<String>) -> Result<()> {
+    ensure!(
+        args.iter().all(|s| matches!(
+            s.as_str(),
+            "--control-only" | "--live" | "--check" | "--full"
+        )),
+        "usage: AI-CORE codex [--control-only | --live [--full]] [--check]"
+    );
+    let flag = |f| args.iter().any(|s| s == f);
+    let live = flag("--live");
+    let suspended = flag("--control-only");
+    ensure!(
+        !(suspended && live) && (!flag("--full") || live),
+        "invalid session options"
+    );
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("thematrix-codex-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let temp = builder.tempdir()?;
+    let dir = temp.path();
+    let (pair, root) = if live {
+        Pair::load()?
+    } else {
+        (
+            Pair {
+                admin: Profile::isolated()?,
+                peer: Profile::isolated()?,
+                room_id: String::new(),
+            },
+            dir.join("profiles"),
+        )
+    };
+    let readonly = live && !flag("--full");
+    let admin = Host::new(
+        &root,
+        "admin",
+        pair.admin,
+        4001,
+        if readonly {
+            Access::Read
+        } else {
+            Access::Admin
+        },
+    )?;
+    let peer = Host::new(
+        &root,
+        "peer",
+        pair.peer,
+        4003,
+        if readonly {
+            Access::Read
+        } else {
+            Access::Write
+        },
+    )?;
+    let a = TcpListener::bind(("127.0.0.1", 4001))
+        .await
+        .context("admin port 4001 unavailable")?;
+    let b = TcpListener::bind(("127.0.0.1", 4003))
+        .await
+        .context("peer port 4003 unavailable")?;
+    let room = live.then_some(pair.room_id.as_str());
+    let admin_dir = dir.join("admin");
+    let peer_dir = dir.join("peer");
+    fs::create_dir(&admin_dir)?;
+    fs::create_dir(&peer_dir)?;
+    let run = async {
+        admin
+            .prepare(room, suspended)
+            .await
+            .context("admin startup")?;
+        peer.prepare(room, suspended)
+            .await
+            .context("peer startup")?;
+        let ready = async {
+            let admin_client = Handle::Queue(admin_dir.clone());
+            let peer_client = Handle::Queue(peer_dir.clone());
+            let (first, second) = tokio::try_join!(
+                admin_client.probe(&admin.api.owner),
+                peer_client.probe(&peer.api.owner)
+            )?;
+            let phase = if suspended { "Suspended" } else { "Running" };
+            ensure!(
+                first["phase"] == phase && second["phase"] == phase,
+                "SDK worker changed state during launch"
+            );
+            let report = json!({"live":live,"control_only":suspended,"admin":first,"peer":second});
+            if flag("--check") {
+                println!("{report}");
+                return Ok(());
+            }
+
+            println!(
+                "{}",
+                json!({"ready":report,"session":dir,"binary":std::env::current_exe()?,"expires_seconds":1800})
+            );
+            tokio::select! {_=stop_requested(dir)=>{},_=tokio::time::sleep(Duration::from_secs(1800))=>{}}
+            Ok(())
+        };
+        tokio::select! {
+            result=serve(a,admin.api.clone(),std::future::pending())=>result,
+            result=serve(b,peer.api.clone(),std::future::pending())=>result,
+            result=queue(&admin_dir,admin.handle.clone())=>result,
+            result=queue(&peer_dir,peer.handle.clone())=>result,
+            result=ready=>result,
+        }
+    };
+    let result = tokio::select! {r=run=>r,_=stop_signal()=>Ok(())};
+    let (left, right) = tokio::join!(admin.api.shutdown(), peer.api.shutdown());
+    left?;
+    right?;
+    result
+}
+
+pub async fn client(args: Vec<String>) -> Result<()> {
+    use tokio::io::AsyncReadExt;
+    ensure!(
+        (2..=3).contains(&args.len()),
+        "usage: AI-CORE agent HANDLE tools|mcp|call NAME|report"
+    );
+    let path = Path::new(&args[0]);
+    ensure!(
+        path.is_dir() && !path.is_symlink(),
+        "expected active role directory"
+    );
+    let handle = Handle::Queue(path.to_owned());
+    let output = match args[1].as_str() {
+        "mcp" => return mcp::bridge(|line| handle.send(line)).await,
+        "tools" => handle.rpc("tools/list", json!({})).await?,
+        "call" => {
+            let name = args.get(2).context("missing tool name")?;
+            let mut body = Vec::new();
+            tokio::io::stdin()
+                .take(327681)
+                .read_to_end(&mut body)
+                .await?;
+            ensure!(body.len() <= 327680, "arguments too large");
+            let params = if body.is_empty() {
+                json!({})
+            } else {
+                serde_json::from_slice(&body)?
+            };
+            handle.call(name, params).await?
+        }
+        "report" => {
+            let status = handle.call("status", json!({})).await?;
+            let mut report = json!({"status":status});
+            if status["engine"]["phase"] == "Running" {
+                report["transfers"] = handle.call("local_transfers", json!({"after":""})).await?;
+                report["remote_reports"] = handle
+                    .call("remote_recipients", json!({"offset":0}))
+                    .await?;
+                match handle.call("matrix.refresh_timeline", json!({})).await {
+                    Ok(timeline) => report["timeline"] = timeline["timeline"].clone(),
+                    Err(_) => report["timeline_unavailable"] = json!(true),
+                }
+            }
+            report
+        }
+        _ => bail!("expected tools, mcp, call or report"),
+    };
+    println!("{output}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn live_profiles_require_distinct_users_keys_and_complete_logins() {
+        let mut pair = Pair {
+            room_id: "!a:example.org".into(),
+            admin: Profile::isolated().unwrap(),
+            peer: Profile::isolated().unwrap(),
+        };
+        for profile in [&mut pair.admin, &mut pair.peer] {
+            profile.homeserver = "https://example.org".into();
+            profile.user_id = "@admin:example.org".into();
+        }
+        assert!(pair.validate().is_err());
+        pair.peer.user_id = "@peer:example.org".into();
+        assert!(pair.validate().is_ok());
+        pair.peer.username = Some("peer".into());
+        assert!(pair.validate().is_err());
+        pair.peer.password = Some("placeholder".into());
+        assert!(pair.validate().is_ok());
+        pair.peer.profile_key = pair.admin.profile_key.clone();
+        assert!(pair.validate().is_err());
+    }
+}

@@ -183,7 +183,7 @@ async fn invoke(api: &Api, call: Call) -> Result<Value, Failure> {
         }
         Unlock {} => {
             engine
-                .unlock_identity(crate::profile_key(&api.owner.bearer).map_err(|_| missing)?)
+                .unlock_identity(api.unlock_key().map_err(|_| missing)?)
                 .await?;
             return Ok(ok);
         }
@@ -210,7 +210,7 @@ async fn invoke(api: &Api, call: Call) -> Result<Value, Failure> {
         Verified { transfer_id } => {
             return Ok(json!({"filename":engine.verified_download(transfer_id).await?}));
         }
-        Connect {} => crate::connect_action().map_err(|_| missing)?,
+        Connect {} => api.login().map_err(|_| missing)?,
         CreateRoom {} => M::CreateRoom,
         JoinRoom { room_id } => M::JoinRoom { room_id },
         RestoreRoom { hint } => M::RestoreRoom { hint },
