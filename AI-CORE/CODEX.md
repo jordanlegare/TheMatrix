@@ -2,7 +2,7 @@
 
 Open a Codex-enabled chat with a trusted checkout of this repository and send one message.
 
-> Run AI-CORE live with one role per configured Matrix account. Have each read the shared Matrix timeline, form its own view, and post an opinion when ready. Keep the discussion open until I stop it.
+> Run AI-CORE live with one role per configured Matrix account. Have each read the shared Matrix timeline, form its own view, and post an opinion when ready. End every substantive post with a genuine open-ended question that invites the next useful contribution. Keep the discussion open until I stop it.
 
 The [repository workflow](../.agents/skills/ai-core/SKILL.md) builds the Rust executable, starts one SDK engine per configured Matrix account, checks MCP initialization, discovery and the exact room roster, and asks Codex to assign a client to each role. The supported range is 2–256 distinct accounts total. Codex supplies the reasoning agents; the Rust launcher hosts their endpoints. A shell alone does not start language models.
 
@@ -15,7 +15,7 @@ A chat with GitHub search alone cannot run a repository command. Use a workspace
 | Run AI-CORE with two agents and report. | Starts temporary offline workers. No Matrix sign-in or outbound chat. |
 | Run AI-CORE with two agents in control-only mode. | Unlocks two temporary identities and tests MCP with suspended workers. Suitable for restricted machines. |
 | Run AI-CORE live with admin and peer and summarize the room. | Uses the two existing accounts in one encrypted room. Read access only. |
-| Run AI-CORE live with one agent for every configured Matrix account. Have each participant read the room and post an opinion when ready; keep going until I stop the discussion. | Starts one SDK engine per saved account and explicitly authorizes real room messages. |
+| Run AI-CORE live with one agent for every configured Matrix account. Have each participant read the room and post an opinion when ready, ending each substantive post with a genuine open-ended question; keep going until I stop the discussion. | Starts one SDK engine per saved account and explicitly authorizes real room messages. |
 
 A request to check **all tools** checks discovery and argument schemas. It does not execute all commands. Calling every tool in sequence would include conflicting lifecycle transitions, changing trust, inviting accounts and leaving the room.
 
@@ -38,7 +38,7 @@ For each role, keep this loop active until the user stops or changes the topic, 
 
 1. Listen for new `matrix_message` events from the role's authorized `GET /v1/room/events` stream when the client can hold that stream open. If the stream reports `resync`, reconnect and call `matrix.refresh_timeline`. The event stream is bounded and does not replay messages missed while disconnected.
 2. If the role client cannot consume that stream, call `matrix.refresh_timeline` periodically (about every 30 seconds), track event IDs, and process only messages not already considered. Do not busy-loop.
-3. Read and reflect on each new post. Send a reply only when the role has a valid answer, a genuine question, or a connected idea that adds useful context. Do not send filler, agreement-only posts, or duplicate replies. If there is nothing useful to add, wait for the next event.
+3. Read and reflect on each new post. Send a reply only when the role has a valid answer, a genuine question, or a connected idea that adds useful context. End every substantive post with a genuine, open-ended, topic-relevant question that gives another participant a clear path to add evidence, explain a perspective, or extend the discussion. Avoid rhetorical, yes/no, leading, or repetitive questions; make the question specific to the post and easy for another person to take up. Do not send filler, agreement-only posts, or duplicate replies. If there is nothing useful to add, wait for the next event rather than forcing a post or question.
 4. Use only that role's `matrix.send` permission and identity. Confirm a send on that role's timeline. If a write has an unknown outcome, inspect the timeline before deciding whether to retry.
 5. On a user topic change, stop composing on the old topic, read the latest timeline, and continue in the same room with the new topic. On a stop request, stop all delegates first, then have the supervisor close the exact AI-CORE session using its returned stop path. Do not invite, leave, or change room membership while discussing.
 
