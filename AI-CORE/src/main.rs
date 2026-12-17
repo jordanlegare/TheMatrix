@@ -252,6 +252,7 @@ async fn handle(api: &Arc<Api>, request: Request<Incoming>) -> Reply {
             "events":agent.permits(&tools::Call::Status{}),
             "room_events":agent.permits(&tools::Call::Timeline{}),
             "max_configured_agents":agent::MAX_CONFIGURED_AGENTS,
+            "max_matrix_room_members":session::MAX_ROOM_MEMBERS,
             "max_room_event_subscribers":events::MAX_ROOM_EVENT_SUBSCRIBERS,
             "max_api_connections":MAX_API_CONNECTIONS,"max_body_bytes":327680}),
         ),

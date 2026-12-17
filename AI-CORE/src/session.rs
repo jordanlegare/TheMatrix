@@ -22,6 +22,10 @@ use thematrix_ffi::matrix::MatrixAction;
 use tokio::{net::TcpListener, task::JoinSet, time::timeout};
 
 const SESSION_MAX_SECS: u64 = 5 * 60 * 60;
+pub(crate) const MAX_ROOM_MEMBERS: usize = 256;
+const MAX_PROFILE_FILE_BYTES: u64 = 1_048_576;
+const FIRST_API_PORT: u16 = 4001;
+const API_PORT_STRIDE: u16 = 2;
 
 #[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -72,7 +76,82 @@ struct Pair {
     admin: Profile,
     peer: Profile,
     #[serde(default)]
+    additional_peers: Vec<Profile>,
+    #[serde(default)]
     supervisor: Option<Profile>,
+}
+
+impl Pair {
+    fn room_profiles(&self) -> Vec<&Profile> {
+        let mut profiles = vec![&self.admin, &self.peer];
+        profiles.extend(&self.additional_peers);
+        profiles.extend(self.supervisor.iter());
+        profiles
+    }
+
+    fn participant_profiles(&self) -> Vec<&Profile> {
+        let mut profiles = vec![&self.admin, &self.peer];
+        profiles.extend(&self.additional_peers);
+        profiles
+    }
+
+    fn role_profiles(&self, readonly: bool) -> Result<Vec<(String, Profile, u16, Access)>> {
+        let mut roles = Vec::with_capacity(self.room_profiles().len());
+        roles.push((
+            "admin".to_owned(),
+            self.admin.clone(),
+            FIRST_API_PORT,
+            if readonly {
+                Access::Read
+            } else {
+                Access::Admin
+            },
+        ));
+        roles.push((
+            "peer".to_owned(),
+            self.peer.clone(),
+            FIRST_API_PORT + API_PORT_STRIDE,
+            if readonly {
+                Access::Read
+            } else {
+                Access::Write
+            },
+        ));
+        for (index, profile) in self.additional_peers.iter().enumerate() {
+            let ordinal = index + 3;
+            let port = FIRST_API_PORT
+                .checked_add(API_PORT_STRIDE * 3 + API_PORT_STRIDE * index as u16)
+                .context("too many Matrix role ports")?;
+            roles.push((
+                format!("peer_{ordinal:03}"),
+                profile.clone(),
+                port,
+                if readonly {
+                    Access::Read
+                } else {
+                    Access::Write
+                },
+            ));
+        }
+        if let Some(profile) = &self.supervisor {
+            let port = FIRST_API_PORT + API_PORT_STRIDE * 2;
+            roles.push((
+                "supervisor007".to_owned(),
+                profile.clone(),
+                port,
+                if readonly {
+                    Access::Read
+                } else {
+                    Access::Write
+                },
+            ));
+        }
+        ensure!(
+            roles.len() <= MAX_ROOM_MEMBERS,
+            "room member limit is 256 including supervisor, admin and peer"
+        );
+        Ok(roles)
+    }
 }
 
 fn random_key() -> Result<String> {
@@ -84,7 +163,7 @@ fn random_key() -> Result<String> {
 fn private_file(path: &Path) -> Result<Vec<u8>> {
     let meta = path.symlink_metadata()?;
     ensure!(
-        meta.is_file() && meta.len() <= 65536,
+        meta.is_file() && meta.len() <= MAX_PROFILE_FILE_BYTES,
         "expected a small regular file"
     );
     #[cfg(unix)]
@@ -118,10 +197,11 @@ fn valid_room(id: &str) -> bool {
 impl Pair {
     fn validate(&self) -> Result<()> {
         ensure!(valid_room(&self.room_id), "expected exact room ID");
-        let mut profiles = vec![&self.admin, &self.peer];
-        if let Some(supervisor) = &self.supervisor {
-            profiles.push(supervisor);
-        }
+        let profiles = self.room_profiles();
+        ensure!(
+            profiles.len() <= MAX_ROOM_MEMBERS,
+            "room member limit is 256 including supervisor, admin and peer"
+        );
         let users = profiles
             .iter()
             .map(|profile| profile.user_id.to_ascii_lowercase())
@@ -149,10 +229,11 @@ impl Pair {
     }
 
     fn roster_matches(&self, view: &Value, user: &str) -> bool {
-        let mut expected = vec![self.admin.user_id.as_str(), self.peer.user_id.as_str()];
-        if let Some(supervisor) = &self.supervisor {
-            expected.push(supervisor.user_id.as_str());
-        }
+        let expected = self
+            .room_profiles()
+            .into_iter()
+            .map(|profile| profile.user_id.as_str())
+            .collect::<Vec<_>>();
         view["user_id"] == user
             && view["room_id"] == self.room_id
             && view["snapshot_available"] == true
@@ -415,8 +496,8 @@ async fn stop_requested(path: &Path) {
     }
 }
 
-async fn wait_live_roster(hosts: &[(&'static str, Host, u16)], pair: &Pair) -> Result<()> {
-    let mut last_pending = "room";
+async fn wait_live_roster(hosts: &[(String, Host, u16)], pair: &Pair) -> Result<()> {
+    let mut last_pending = "room".to_owned();
     let mut last_counts = json!({});
     for attempt in 0..20 {
         let mut pending = None;
@@ -440,11 +521,8 @@ async fn wait_live_roster(hosts: &[(&'static str, Host, u16)], pair: &Pair) -> R
                 "{role} selected an unexpected Matrix room"
             );
             if !pair.roster_matches(&view, user) {
-                pending = Some(*role);
-                let expected = [&pair.admin, &pair.peer]
-                    .into_iter()
-                    .chain(pair.supervisor.iter())
-                    .collect::<Vec<_>>();
+                pending = Some(role.clone());
+                let expected = pair.room_profiles();
                 let rows = view["members"].as_array();
                 let members = rows.map_or(&[][..], Vec::as_slice);
                 let configured_seen = expected
@@ -516,6 +594,7 @@ pub async fn launch(args: Vec<String>) -> Result<()> {
             Pair {
                 admin: Profile::isolated()?,
                 peer: Profile::isolated()?,
+                additional_peers: vec![],
                 supervisor: None,
                 room_id: String::new(),
             },
@@ -523,55 +602,17 @@ pub async fn launch(args: Vec<String>) -> Result<()> {
         )
     };
     let readonly = live && !flag("--full");
-    let mut hosts: Vec<(&'static str, Host, u16)> = vec![
-        (
-            "admin",
-            Host::new(
-                &root,
-                "admin",
-                pair.admin.clone(),
-                4001,
-                if readonly {
-                    Access::Read
-                } else {
-                    Access::Admin
-                },
-            )?,
-            4001,
-        ),
-        (
-            "peer",
-            Host::new(
-                &root,
-                "peer",
-                pair.peer.clone(),
-                4003,
-                if readonly {
-                    Access::Read
-                } else {
-                    Access::Write
-                },
-            )?,
-            4003,
-        ),
-    ];
-    if let Some(profile) = pair.supervisor.clone() {
-        hosts.push((
-            "supervisor007",
-            Host::new(
-                &root,
-                "supervisor007",
-                profile,
-                4005,
-                if readonly {
-                    Access::Read
-                } else {
-                    Access::Write
-                },
-            )?,
-            4005,
-        ));
-    }
+    let hosts = pair
+        .role_profiles(readonly)?
+        .into_iter()
+        .map(|(role, profile, port, access)| {
+            Ok((
+                role.clone(),
+                Host::new(&root, &role, profile, port, access)?,
+                port,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut listeners = Vec::with_capacity(hosts.len());
     let mut role_dirs = Vec::with_capacity(hosts.len());
     for (role, _, port) in &hosts {
@@ -637,7 +678,7 @@ pub async fn launch(args: Vec<String>) -> Result<()> {
                     probe["phase"] == phase,
                     "{role} worker changed state during launch"
                 );
-                report[*role] = probe;
+                report[role.as_str()] = probe;
             }
             if flag("--check") {
                 println!("{report}");
@@ -723,6 +764,7 @@ mod tests {
             room_id: "!a:example.org".into(),
             admin: Profile::isolated().unwrap(),
             peer: Profile::isolated().unwrap(),
+            additional_peers: vec![],
             supervisor: None,
         };
         for profile in [&mut pair.admin, &mut pair.peer] {
@@ -746,6 +788,7 @@ mod tests {
             room_id: "!a:example.org".into(),
             admin: Profile::isolated().unwrap(),
             peer: Profile::isolated().unwrap(),
+            additional_peers: vec![],
             supervisor: Some(Profile::isolated().unwrap()),
         };
         for (profile, user) in [

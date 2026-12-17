@@ -2,9 +2,9 @@
 
 Open a Codex-enabled chat with a trusted checkout of this repository and send one message.
 
-> Run AI-CORE live with admin and peer, plus supervisor007 if configured. Have each read the shared Matrix timeline, form its own view, and post an opinion when ready. Keep the discussion open until I stop it.
+> Run AI-CORE live with one role per configured Matrix account. Have each read the shared Matrix timeline, form its own view, and post an opinion when ready. Keep the discussion open until I stop it.
 
-The [repository workflow](../.agents/skills/ai-core/SKILL.md) builds the Rust executable, starts one SDK engine per configured Matrix account, checks MCP initialization, discovery and room membership, and asks Codex to assign a client to each role. The agents can invoke tools in the current session without modifying global MCP settings. Codex supplies the reasoning agents. The Rust launcher hosts the endpoints. A shell alone does not start language models.
+The [repository workflow](../.agents/skills/ai-core/SKILL.md) builds the Rust executable, starts one SDK engine per configured Matrix account, checks MCP initialization, discovery and the exact room roster, and asks Codex to assign a client to each role. The supported range is 2–256 distinct accounts total. Codex supplies the reasoning agents; the Rust launcher hosts their endpoints. A shell alone does not start language models.
 
 A chat with GitHub search alone cannot run a repository command. Use a workspace with a shell, repository access and, for parallel agents, delegation enabled. All agents must share the session filesystem. If repository workflows are not discovered automatically, include `Follow .agents/skills/ai-core/SKILL.md` in the same message.
 
@@ -15,7 +15,7 @@ A chat with GitHub search alone cannot run a repository command. Use a workspace
 | Run AI-CORE with two agents and report. | Starts temporary offline workers. No Matrix sign-in or outbound chat. |
 | Run AI-CORE with two agents in control-only mode. | Unlocks two temporary identities and tests MCP with suspended workers. Suitable for restricted machines. |
 | Run AI-CORE live with admin and peer and summarize the room. | Uses the two existing accounts in one encrypted room. Read access only. |
-| Run AI-CORE live with admin, peer and supervisor007. Have each participant read the room and post an opinion when ready; keep going until I stop the discussion. | Requires a saved supervisor007 profile and explicitly authorizes real room messages. |
+| Run AI-CORE live with one agent for every configured Matrix account. Have each participant read the room and post an opinion when ready; keep going until I stop the discussion. | Starts one SDK engine per saved account and explicitly authorizes real room messages. |
 
 A request to check **all tools** checks discovery and argument schemas. It does not execute all commands. Calling every tool in sequence would include conflicting lifecycle transitions, changing trust, inviting accounts and leaving the room.
 
@@ -24,12 +24,13 @@ A request to check **all tools** checks discovery and argument schemas. It does 
 | Admin | 4001 | 4002 | 50 tools | Read tools |
 | Peer | 4003 | 4004 | 28 tools | Read tools |
 | supervisor007 (optional) | 4005 | 4006 | 28 tools | Read tools |
+| Additional peers | 4007/4008, then +2 per role | Paired sequentially | 28 tools each | Read tools |
 
-Each role has a separate Matrix identity and SDK session. The optional supervisor007 profile must be a joined and trusted member of the same room as admin and peer. All three can read the shared human-readable timeline and post under their own Matrix identities; the parser filters transfer chunks and coordination protocol messages. Agents can refresh the timeline independently and post whenever ready; there is no fixed round count. A lagged live stream requires resynchronization. Role names do not grant Matrix room powers. Offline identities are temporary, and fresh identities have no automatic trust relationship.
+Each role has a separate Matrix identity, SDK engine, and session. A room profile can contain 2–256 total accounts, including admin, peer, supervisor007, and additional peers named `peer_003`, `peer_004`, and so on. The launcher assigns separate API and P2P loopback ports to each role, beginning at 4001/4002 and increasing by two. All roles can read the shared human-readable timeline and post under their own Matrix identities; the parser filters transfer chunks and coordination protocol messages. Agents can refresh independently and post whenever ready; there is no fixed round count. A lagged live stream requires resynchronization. Role names do not grant Matrix room powers. Offline identities are temporary, and fresh identities have no automatic trust relationship. The 256-account ceiling is a software limit; host resources, homeserver rate limits, and Codex delegation limits may reduce the number that can run together.
 
 ## One-time setup for live use
 
-Use a trusted persistent execution host with network access to the accounts' homeservers. Each configured account must already belong to the same encrypted room. Put a private JSON file outside the checkout in its own directory. On Unix use mode 700 on the directory and 600 on the file. Set `AI_CORE_PAIR_CONFIG` in the execution environment to its absolute path. The parent directory will contain persistent `admin/`, `peer/` and optional `supervisor007/` profile directories. Never put real values in chat or commit this file.
+For a new room, run `bash scripts/ai-core-connector.sh supervise lab` in a private terminal. It asks for the total size (3–256 including supervisor007, admin, and peer), creates the encrypted room with supervisor007, then collects credentials for every remaining account and invites them. For an existing room, run `bash scripts/ai-core-connector.sh configure lab`; enter the total size (2–256) and credentials for every account that is already joined and trusted. `configure` does not create, invite, or join users. Both commands save a private profile outside the checkout. The manual format below is for advanced setup. On Unix use mode 700 on the directory and 600 on the file. Never put real values in chat or commit this file.
 
 ```json
 {
@@ -48,6 +49,15 @@ Use a trusted persistent execution host with network access to the accounts' hom
     "username": "observer",
     "password": "<first login only>"
   },
+  "additional_peers": [
+    {
+      "homeserver": "https://matrix.example.org",
+      "user_id": "@researcher:example.org",
+      "profile_key": "<different 64-character random hex key>",
+      "username": "researcher",
+      "password": "<first login only>"
+    }
+  ],
   "supervisor": {
     "homeserver": "https://matrix.example.org",
     "user_id": "@supervisor007:example.org",
@@ -58,7 +68,7 @@ Use a trusted persistent execution host with network access to the accounts' hom
 }
 ```
 
-The `supervisor` object is optional for existing two-account profiles. To add it to the current `lab` room, first run `bash scripts/ai-core-connector.sh add-supervisor lab` from a private terminal; that command invites `@supervisor007`, accepts the invitation, verifies all three members, and saves the profile without a password. Generate each profile key separately with `target/release/AI-CORE generate-secret` in your private terminal. Retain those keys. Remove username and password fields after first successful login. Subsequent launches restore saved sessions. The launcher checks every authenticated user ID and verifies the exact joined/trusted roster before printing readiness. Startup does not create accounts, join rooms or grant access. A failed live run never falls back to offline.
+The `additional_peers` array may contain enough profiles to reach 256 total accounts; count admin, peer, and optional supervisor007 toward that total. Existing two-account profiles remain valid. To add supervisor007 to an existing profile, use `bash scripts/ai-core-connector.sh add-supervisor lab`; it invites and joins the account only if the new total stays within 256. Generate each profile key separately with `target/release/AI-CORE generate-secret` in your private terminal. Retain those keys. Remove username and password fields after first successful login. Subsequent launches restore saved sessions. The launcher checks every authenticated user ID and verifies the exact joined/trusted roster before printing readiness. Startup does not create accounts, join rooms or grant access. A failed live run never falls back to offline. The 256 configured API clients documented in [AI-CORE/README.md](README.md#separate-agent-permissions) are a different limit: those clients share one Matrix identity, while these profiles each create a distinct room identity and engine.
 
 Keep secret files and their host private. Agents sharing an OS account can access the same files. Role assignment controls normal tool use and does not sandbox hostile local code. Any room data sent to a hosted model leaves the device. Only run this workflow for conversations you are authorized to process.
 

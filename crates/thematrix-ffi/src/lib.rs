@@ -16,9 +16,10 @@ use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 
 uniffi::setup_scaffolding!();
 
-// Each handle owns a runtime. Different storage roots must not allow an
-// embedding application to create an unlimited number of worker threads.
+// Production engines stay tightly bounded. AI-CORE loopback roles have a
+// separate, explicit 256-engine ceiling for multi-account Matrix sessions.
 static RUNTIMES: Semaphore = Semaphore::const_new(4);
+static LOCAL_RUNTIMES: Semaphore = Semaphore::const_new(256);
 
 #[uniffi::export]
 pub fn engine_api_version() -> u32 {
@@ -134,7 +135,9 @@ impl Engine {
         if port == 0 {
             return Err(EngineError::InvalidOptions);
         }
-        let slot = RUNTIMES.try_acquire().map_err(|_| EngineError::Busy)?;
+        let slot = if local { &LOCAL_RUNTIMES } else { &RUNTIMES }
+            .try_acquire()
+            .map_err(|_| EngineError::Busy)?;
         let (paths, locks) = storage::acquire(data_dir.into(), downloads_dir.into())?;
         let lifecycle = if local {
             OfflineLifecycle::local_pair(paths, port)
@@ -157,12 +160,12 @@ impl Engine {
         std::thread::Builder::new()
             .name("thematrix-engine".into())
             .spawn(move || {
-                let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .max_blocking_threads(4)
-                    .enable_all()
-                    .build()
-                else {
+                let mut runtime_builder = tokio::runtime::Builder::new_multi_thread();
+                runtime_builder
+                    .worker_threads(if local { 1 } else { 2 })
+                    .max_blocking_threads(if local { 1 } else { 4 })
+                    .enable_all();
+                let Ok(runtime) = runtime_builder.build() else {
                     return;
                 };
                 if ready.send(()).is_err() {

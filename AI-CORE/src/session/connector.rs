@@ -28,18 +28,32 @@ fn profile_dir(name: &str) -> Result<PathBuf> {
 
 fn input_fields(mut input: impl Read) -> Result<String> {
     let mut data = String::new();
-    input.by_ref().take(16385).read_to_string(&mut data)?;
-    ensure!(data.len() <= 16384, "login input too long");
+    input.by_ref().take(2_097_153).read_to_string(&mut data)?;
+    ensure!(data.len() <= 2_097_152, "login input too long");
     Ok(data)
 }
 fn fields(input: impl Read) -> Result<Pair> {
     let data = input_fields(input)?;
     let f: Vec<_> = data.split_terminator('\0').collect();
     ensure!(
-        f.len() == 9 && f.iter().all(|s| !s.is_empty()),
-        "expected two complete logins from the setup script"
+        f.len() >= 10 && f.iter().all(|s| !s.is_empty()),
+        "expected a room member count and complete login credentials"
+    );
+    let count = f[1]
+        .parse::<usize>()
+        .context("invalid configured room member count")?;
+    ensure!(
+        (2..=MAX_ROOM_MEMBERS).contains(&count) && f.len() == 2 + count * 4,
+        "configure between 2 and 256 room members"
     );
     let role = |i: usize| -> Result<Profile> {
+        ensure!(
+            f[i].len() <= 2048
+                && f[i + 1].len() <= 512
+                && f[i + 2].len() <= 512
+                && f[i + 3].len() <= 4096,
+            "account credentials exceed the configured field limits"
+        );
         let url = f[i]
             .parse::<hyper::Uri>()
             .map_err(|_| anyhow::anyhow!("invalid homeserver"))?;
@@ -58,10 +72,15 @@ fn fields(input: impl Read) -> Result<Pair> {
             profile_key: random_key()?,
         })
     };
+    let mut profiles = (0..count)
+        .map(|index| role(2 + index * 4))
+        .collect::<Result<Vec<_>>>()?;
+    let peer = profiles.remove(1);
     let pair = Pair {
         room_id: f[0].into(),
-        admin: role(1)?,
-        peer: role(5)?,
+        admin: profiles.remove(0),
+        peer,
+        additional_peers: profiles,
         supervisor: None,
     };
     pair.validate()?;
@@ -129,6 +148,24 @@ async fn configure(dir: &Path) -> Result<()> {
     let result = timeout(Duration::from_secs(240), hosts.connect(&pair)).await;
     hosts.close().await?;
     result.context("login timeout")??;
+    for (index, profile) in pair.additional_peers.iter().enumerate() {
+        let ordinal = index + 3;
+        let role = format!("peer_{ordinal:03}");
+        let port = 4007 + 2 * index as u16;
+        let host = Host::new(root, &role, profile.clone(), port, Access::Admin)?;
+        let verify = async {
+            host.login_room(&pair.room_id).await?;
+            ensure!(
+                membership(&host.tool(Call::Room {}).await?, &pair, &profile.user_id),
+                "{role} is not joined and trusted with the exact configured room roster"
+            );
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        let close = host.api.shutdown().await;
+        close?;
+        verify.with_context(|| format!("{role} room verification failed"))?;
+    }
     fs::rename(root, dir)?;
     println!("Accounts verified and sessions saved. Passwords were not stored.");
     Ok(())
@@ -524,6 +561,7 @@ async fn check() -> Result<Value> {
         room_id: String::new(),
         admin: Profile::isolated()?,
         peer: Profile::isolated()?,
+        additional_peers: vec![],
         supervisor: None,
     };
     let roles = Roles::new(tmp.path(), &p)?;
@@ -554,6 +592,7 @@ mod tests {
     fn pair() -> Pair {
         let data = [
             "!room:example.org",
+            "2",
             "https://example.org",
             "@one:example.org",
             "alice",

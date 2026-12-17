@@ -10,21 +10,21 @@ Run this command once in a private terminal at the repository root. Choose an un
 bash scripts/ai-core-connector.sh supervise lab
 ```
 
-The default homeserver is `https://matrix.org`. For another trusted server use `bash scripts/ai-core-connector.sh supervise lab https://matrix.example.org`. Enter full IDs such as `@alice:example.org` when their domain differs from the server host. All three accounts must already exist and be distinct.
+The default homeserver is `https://matrix.org`. For another trusted server use `bash scripts/ai-core-connector.sh supervise lab https://matrix.example.org`. Enter full IDs such as `@alice:example.org` when their domain differs from the server host. All accounts must already exist and be distinct. The flow supports 3–256 total accounts, counting `supervisor007`, admin, peer, and additional peers.
 
-`supervisor007` remains joined as a persistent third room member. The admin label controls AI-CORE tools; it does not grant Matrix room powers. The creating account can retain Matrix administration for room moderation.
+`supervisor007` remains joined as a persistent room member. The admin label controls AI-CORE tools; it does not grant Matrix room powers. The creating account can retain Matrix administration for room moderation.
 
 The local Rust supervisor uses TheMatrix's AI-CORE tools only. Setup performs these live operations immediately.
 
-1. Enter the `supervisor007` login. AI-CORE authenticates that account and creates the encrypted room through `matrix.create_room`.
-2. The script prints the returned room ID, then prompts for admin and peer logins. AI-CORE authenticates both before sending any invitations.
-3. Invite both accounts using `matrix.invite`. Each accepts only the matching invitation via `matrix.join_room`.
-4. Check that all three accounts see exactly the same three joined and trusted members.
-5. Save the generated room ID and all three protected SDK profiles under `~/.thematrix-ai-core/lab/`. Passwords are not saved. Stopping an SDK does not remove its Matrix room membership or revoke its server device; revoke the device from the account if needed.
+1. Choose the total member count, then enter the `supervisor007` login. AI-CORE authenticates that account and creates the encrypted room through `matrix.create_room`.
+2. The script prints the returned room ID, then prompts for admin, peer, and every additional peer login. AI-CORE authenticates all accounts before sending invitations.
+3. Invite each account using `matrix.invite`. Each accepts only its matching invitation via `matrix.join_room`.
+4. Check that every configured account sees exactly the same joined and trusted roster.
+5. Save the generated room ID and all protected SDK profiles under `~/.thematrix-ai-core/lab/`. Passwords are not saved. Stopping an SDK does not remove its Matrix room membership or revoke its server device; revoke devices from their accounts if needed.
 
-On success, the command prints the room ID and confirms three joined accounts, `supervisor_left: false` and `profile_saved`. No room ID needs to be copied. Start `bash scripts/ai-core-connector.sh agents lab --full` when ready. Setup is separate from ChatGPT tools, so no credentials pass through MCP.
+On success, the command prints the room ID and confirms the joined account count, `supervisor_left: false` and `profile_saved`. No room ID needs to be copied. Start `bash scripts/ai-core-connector.sh agents lab --full` when ready. AI-CORE creates one SDK worker and role directory per saved account. Setup is separate from ChatGPT tools, so no credentials pass through MCP.
 
-**Interrupted setup.** Rooms, invitations or devices can survive a failed run. Before creating a room the command reserves `~/.thematrix-ai-core/lab.pending`; after creation it records the room ID there. If an admin or peer login fails before invitations start, rerun the same `supervise` command to reuse that room and re-enter their credentials. Once invitations may have been sent, the command refuses another attempt; inspect and reconcile room membership first. Remove pending data only after reviewing the attempt, and use a new profile name if partial data remains. After successful setup, start the three reasoning workers with `bash scripts/ai-core-connector.sh agents lab --full`.
+**Interrupted setup.** Rooms, invitations or devices can survive a failed run. Before creating a room the command reserves `~/.thematrix-ai-core/lab.pending`; after creation it records the room ID and selected member count there. If an account login fails before invitations start, rerun the same `supervise` command, enter the same total count, and re-enter credentials in the same order. Once invitations may have been sent, the command refuses another attempt; inspect and reconcile room membership first. Remove pending data only after reviewing the attempt, and use a new profile name if partial data remains. After successful setup, start the saved roles with `bash scripts/ai-core-connector.sh agents lab --full`.
 
 ## Add supervisor007 to an existing encrypted room
 
@@ -34,11 +34,11 @@ First save the existing two-account room with `configure` below. Then run this c
 bash scripts/ai-core-connector.sh add-supervisor lab
 ```
 
-Enter the `supervisor007` homeserver, full Matrix ID, login username and hidden password when prompted. The command invites the account once, accepts the invitation, verifies that admin and supervisor007 both see exactly three joined and trusted users, and saves a protected supervisor session. It never writes the password to disk or sends it through MCP. If the command reports an uncertain result, inspect the room before retrying. Once added, the account stays joined even when its worker is stopped.
+Enter the `supervisor007` homeserver, full Matrix ID, login username and hidden password when prompted. The command invites the account once, accepts the invitation, verifies that admin and supervisor007 see the same full configured roster, and saves a protected supervisor session. The configured count must remain at or below 256. It never writes the password to disk or sends it through MCP. If the command reports an uncertain result, inspect the room before retrying. Once added, the account stays joined even when its worker is stopped.
 
 ## Configure an existing two-account encrypted room
 
-Both accounts must already be the only joined members. This option does not create rooms or issue invitations.
+All 2–256 configured accounts must already be joined and trusted. This option does not create rooms or issue invitations.
 
 Run these in your own terminal at the repository root.
 
@@ -47,9 +47,9 @@ bash scripts/ai-core-connector.sh check
 bash scripts/ai-core-connector.sh configure lab
 ```
 
-The offline check boots two independent SDK workers on loopback and checks that the peer cannot shut down its host. Configuration asks for the exact room ID, then the HTTPS homeserver, full Matrix ID, login username and hidden password **separately for admin and peer**. For example, enter `@alice:matrix.org` for the Matrix ID and `alice` for the username. Use a trusted homeserver. Both traditional IDs and modern 43-character room hashes prefixed with `!` work. Protect your terminal and never paste passwords into ChatGPT, tool arguments or a shell command.
+The offline check boots two independent SDK workers on loopback and checks that the peer cannot shut down its host. Configuration asks for the exact room ID and member count, then the HTTPS homeserver, full Matrix ID, login username and hidden password for each account. The count must be 2–256; the first two profiles are admin and peer, and remaining profiles are named additional peers. For example, enter `@alice:matrix.org` for the Matrix ID and `alice` for the username. Use a trusted homeserver. Both traditional IDs and modern 43-character room hashes prefixed with `!` work. Protect your terminal and never paste passwords into ChatGPT, tool arguments or a shell command.
 
-Configuration logs in both devices, verifies their identities and restores the encrypted room. It saves independent profile keys and protected SDK sessions under `~/.thematrix-ai-core/lab/`. Passwords travel through a local pipe and are omitted from the saved configuration. Treat the entire directory as a credential. Anyone with access to it may act as both users. Use a private OS account and encrypted storage. The paired hosts share that OS account.
+Configuration logs in every device, verifies its identity and exact room roster, and restores the encrypted room. It saves independent profile keys and protected SDK sessions under `~/.thematrix-ai-core/lab/`. Passwords travel through a local pipe and are omitted from the saved configuration. Treat the entire directory as a credential. Anyone with access to it may act as every configured user. Use a private OS account and encrypted storage. Starting hundreds of accounts can exceed local thread, file-descriptor, homeserver rate, or Codex delegation limits; 256 is the software ceiling, not a guarantee that every host can run that many roles at once.
 
 Repeat configuration with a different name such as `lab2` to use different usernames, passwords or rooms. Existing names cannot be overwritten. If a session expires, configure a fresh profile. Revoke old devices from each Matrix account, including after a partial setup failure. Removing local files or stopping a process does not revoke server sessions.
 
@@ -83,9 +83,9 @@ bash scripts/ai-core-connector.sh run lab file
 
 A trusted local stdio MCP client can launch `target/release/AI-CORE connector stdio lab file` with the checkout as its working directory. The first start call authorizes the run without a terminal prompt. Restrict that client to trusted users and enable tool confirmation.
 
-For **two independent reasoning agents** in a delegation-enabled Codex chat on that host, use this prompt.
+For one delegated Codex agent per configured Matrix account in a delegation-enabled Codex chat on that host, use this prompt.
 
-> Use AI-CORE profile lab with two Codex agents. Run one live admin-to-peer 1 MB P2P transfer. Have the admin announce the SHA-256, the peer verify and acknowledge it, and check both timelines.
+> Use AI-CORE profile lab. Start one delegated agent for every configured role. Have each read the shared Matrix timeline and contribute asynchronously to **[topic]**. Keep going until I change the topic or tell you to stop.
 
 The [repository workflow](../.agents/skills/ai-core/SKILL.md) uses the existing paired MCP hosts. The smaller ChatGPT connector uses two deterministic Rust roles and requires no model API key. It cannot independently provision ChatGPT agents. A hosted checkout does not automatically have your local profiles.
 

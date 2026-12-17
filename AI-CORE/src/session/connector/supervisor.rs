@@ -1,7 +1,7 @@
 //! Local setup only. Every room operation goes through the AI-CORE tool dispatcher.
 use super::*;
 
-const NAMES: [&str; 3] = ["supervisor007", "admin", "peer"];
+const SUPERVISOR_NAME: &str = "supervisor007";
 #[cfg(test)]
 const VIEW_POLL_DELAY: Duration = Duration::from_millis(1);
 #[cfg(not(test))]
@@ -12,13 +12,17 @@ const VIEW_POLL_DELAY: Duration = Duration::from_secs(2);
 struct PendingSetup {
     creation_started: bool,
     room_id: Option<String>,
+    total_members: usize,
     supervisor: Profile,
-    admin: Option<Profile>,
-    peer: Option<Profile>,
+    participants: Vec<Profile>,
     invites_started: bool,
 }
 
 fn account(server: &str, login: &str, password: &str) -> Result<Profile> {
+    ensure!(
+        server.len() <= 2048 && login.len() <= 512 && password.len() <= 4096,
+        "account credentials exceed the configured field limits"
+    );
     let uri = server
         .parse::<hyper::Uri>()
         .map_err(|_| anyhow::anyhow!("invalid homeserver"))?;
@@ -48,15 +52,20 @@ fn account(server: &str, login: &str, password: &str) -> Result<Profile> {
     })
 }
 
-fn creator_credentials(input: impl Read) -> Result<Profile> {
+fn creator_credentials(input: impl Read) -> Result<(usize, Profile)> {
     let data = input_fields(input)?;
     let f: Vec<_> = data.split_terminator('\0').collect();
     ensure!(
-        f.len() == 3 && f.iter().all(|v| !v.is_empty()),
-        "expected the homeserver and supervisor007 login"
+        f.len() == 4 && f.iter().all(|v| !v.is_empty()),
+        "expected homeserver, total room members, and supervisor007 login"
     );
     let server = f[0].trim_end_matches('/');
-    let profile = account(server, f[1], f[2])?;
+    let total = f[1].parse::<usize>().context("invalid room member count")?;
+    ensure!(
+        (3..=MAX_ROOM_MEMBERS).contains(&total),
+        "choose between 3 and 256 total room members, including supervisor007"
+    );
+    let profile = account(server, f[2], f[3])?;
     ensure!(
         profile
             .user_id
@@ -64,28 +73,59 @@ fn creator_credentials(input: impl Read) -> Result<Profile> {
             .is_some_and(|(local, _)| local == "@supervisor007"),
         "use the @supervisor007 Matrix account to create the room"
     );
-    Ok(profile)
+    Ok((total, profile))
 }
 
-fn participant_credentials(input: impl Read, setup: &PendingSetup) -> Result<[Profile; 2]> {
+fn participant_credentials(input: impl Read, setup: &PendingSetup) -> Result<Vec<Profile>> {
     let data = input_fields(input)?;
     let f: Vec<_> = data.split_terminator('\0').collect();
     ensure!(
-        f.len() == 4 && f.iter().all(|v| !v.is_empty()),
-        "expected admin and peer login credentials"
+        f.len() >= 3 && f.iter().all(|v| !v.is_empty()),
+        "expected total room members and participant credentials"
+    );
+    let total = f[0].parse::<usize>().context("invalid room member count")?;
+    ensure!(
+        total == setup.total_members && (3..=MAX_ROOM_MEMBERS).contains(&total),
+        "member count must match the count selected before room creation"
+    );
+    ensure!(
+        f.len() == 1 + (total - 1) * 2,
+        "provide credentials for every account after supervisor007"
     );
     let server = &setup.supervisor.homeserver;
-    let profiles = [account(server, f[0], f[1])?, account(server, f[2], f[3])?];
-    let ids = [
-        setup.supervisor.user_id.to_ascii_lowercase(),
-        profiles[0].user_id.to_ascii_lowercase(),
-        profiles[1].user_id.to_ascii_lowercase(),
-    ];
+    let profiles = f[1..]
+        .chunks_exact(2)
+        .map(|fields| account(server, fields[0], fields[1]))
+        .collect::<Result<Vec<_>>>()?;
+    let ids = std::iter::once(&setup.supervisor)
+        .chain(profiles.iter())
+        .map(|profile| profile.user_id.to_ascii_lowercase())
+        .collect::<Vec<_>>();
     ensure!(
-        ids.iter().collect::<BTreeSet<_>>().len() == 3,
-        "supervisor, admin and peer must be distinct accounts"
+        ids.iter().collect::<BTreeSet<_>>().len() == ids.len(),
+        "all room participants must use distinct Matrix accounts"
+    );
+    ensure!(
+        ids.len() == total,
+        "configured room member count does not match credentials"
     );
     Ok(profiles)
+}
+
+fn participant_role(index: usize) -> String {
+    match index {
+        0 => "admin".to_owned(),
+        1 => "peer".to_owned(),
+        _ => format!("peer_{:03}", index + 1),
+    }
+}
+
+fn participant_api_port(index: usize) -> u16 {
+    match index {
+        0 => 4001,
+        1 => 4003,
+        _ => 4007 + 2 * (index - 2) as u16,
+    }
 }
 
 trait SetupApi {
@@ -136,37 +176,41 @@ async fn create_room_api<A: SetupApi>(
 }
 
 async fn invite_and_join<A: SetupApi>(
-    agents: &[A; 3],
-    ids: [&str; 3],
+    creator: &A,
+    participants: &[A],
+    ids: &[String],
     room: &str,
     before_invites: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    // Both participants authenticate only after the creator has created the room.
-    for i in 1..3 {
-        let view = agents[i]
+    ensure!(
+        ids.len() == participants.len() + 1 && (3..=MAX_ROOM_MEMBERS).contains(&ids.len()),
+        "room setup supports 3 to 256 distinct accounts including the creator"
+    );
+    // Participants authenticate only after the creator has created the room.
+    for (participant, id) in participants.iter().zip(&ids[1..]) {
+        let view = participant
             .invoke(Call::Connect {})
             .await
-            .with_context(|| format!("{} sign-in", NAMES[i]))?;
+            .context("participant sign-in")?;
         ensure!(
-            view["user_id"] == ids[i] && view["room_id"].is_null(),
-            "unexpected {} identity or selected room",
-            NAMES[i]
+            view["user_id"].as_str() == Some(id.as_str()) && view["room_id"].is_null(),
+            "unexpected participant identity or selected room"
         );
     }
     before_invites()?;
     for id in &ids[1..] {
-        let view = agents[0]
+        let view = creator
             .invoke(Call::Invite {
-                user_id: (*id).to_owned(),
+                user_id: id.clone(),
             })
             .await?;
         ensure!(
-            view["room_id"] == room && view["user_id"] == ids[0],
+            view["room_id"] == room && view["user_id"].as_str() == Some(ids[0].as_str()),
             "invitation room changed"
         );
     }
-    for i in 1..3 {
-        wait_view(&agents[i], ids[i], |v| {
+    for (participant, id) in participants.iter().zip(&ids[1..]) {
+        wait_view(participant, id, |v| {
             v["rooms"].as_array().is_some_and(|rooms| {
                 rooms
                     .iter()
@@ -174,20 +218,21 @@ async fn invite_and_join<A: SetupApi>(
             })
         })
         .await?;
-        let joined = agents[i]
+        let joined = participant
             .invoke(Call::JoinRoom {
                 room_id: room.to_owned(),
             })
             .await?;
         ensure!(
-            joined["user_id"] == ids[i] && joined["room_id"] == room,
+            joined["user_id"].as_str() == Some(id.as_str()) && joined["room_id"] == room,
             "join mismatch"
         );
     }
-    for (api, id) in agents.iter().zip(ids) {
-        wait_view(api, id, |v| exact_members(v, room, id, &ids))
+    let expected = ids.iter().map(String::as_str).collect::<Vec<_>>();
+    for (api, id) in std::iter::once(creator).chain(participants).zip(ids) {
+        wait_view(api, id, |v| exact_members(v, room, id, &expected))
             .await
-            .context("all three accounts must be joined and trusted")?;
+            .context("all configured accounts must be joined and trusted")?;
     }
     Ok(())
 }
@@ -235,6 +280,14 @@ fn load_pending(root: &Path) -> Result<PendingSetup> {
         "no confirmed room ID in pending setup; inspect Matrix before retrying"
     );
     ensure!(
+        (3..=MAX_ROOM_MEMBERS).contains(&setup.total_members),
+        "pending setup has an invalid room member count"
+    );
+    ensure!(
+        setup.participants.is_empty() || setup.participants.len() + 1 == setup.total_members,
+        "pending setup has an inconsistent participant count"
+    );
+    ensure!(
         setup.creation_started,
         "pending room creation was not started"
     );
@@ -254,20 +307,26 @@ fn load_pending(root: &Path) -> Result<PendingSetup> {
 }
 
 pub(super) async fn create_room(dir: &Path) -> Result<()> {
-    let supervisor = creator_credentials(std::io::stdin())?;
+    let (total_members, supervisor) = creator_credentials(std::io::stdin())?;
     let root = pending_root(dir)?;
     let mut setup = PendingSetup {
         creation_started: false,
         room_id: None,
+        total_members,
         supervisor: supervisor.clone(),
-        admin: None,
-        peer: None,
+        participants: Vec::new(),
         invites_started: false,
     };
     // Persist only the session key and identity. Profile serialization omits
     // login passwords; the encrypted SDK session is retained under this root.
     save_pending(&root, &setup)?;
-    let host = Host::new(&root, NAMES[0], supervisor.clone(), 4005, Access::Admin)?;
+    let host = Host::new(
+        &root,
+        SUPERVISOR_NAME,
+        supervisor.clone(),
+        4005,
+        Access::Admin,
+    )?;
     let result = timeout(Duration::from_secs(240), async {
         host.local().await?;
         let room = create_room_api(&host, &supervisor.user_id, || {
@@ -302,45 +361,62 @@ pub(super) async fn create_room(dir: &Path) -> Result<()> {
 pub(super) async fn join_created_room(dir: &Path) -> Result<()> {
     let root = dir.with_extension("pending");
     let mut setup = load_pending(&root)?;
-    let [mut admin_profile, mut peer_profile] = participant_credentials(std::io::stdin(), &setup)?;
-    for (candidate, saved, role) in [
-        (&mut admin_profile, &setup.admin, "admin"),
-        (&mut peer_profile, &setup.peer, "peer"),
-    ] {
-        if let Some(saved) = saved {
+    let mut participants = participant_credentials(std::io::stdin(), &setup)?;
+    if !setup.participants.is_empty() {
+        ensure!(
+            participants.len() == setup.participants.len(),
+            "participant count changed in pending setup; inspect it and use a fresh profile name"
+        );
+        for (index, (candidate, saved)) in
+            participants.iter_mut().zip(&setup.participants).enumerate()
+        {
             ensure!(
                 candidate.user_id == saved.user_id,
-                "{role} Matrix ID changed in pending setup; inspect it and use a fresh profile name"
+                "participant {} Matrix ID changed in pending setup; inspect it and use a fresh profile name",
+                index + 1
             );
             candidate.profile_key.clone_from(&saved.profile_key);
         }
     }
-    setup.admin = Some(admin_profile.clone());
-    setup.peer = Some(peer_profile.clone());
+    setup.participants.clone_from(&participants);
     save_pending(&root, &setup)?;
     let room = setup.room_id.clone().context("missing pending room ID")?;
-    let profiles = [
+    let ids = std::iter::once(&setup.supervisor)
+        .chain(participants.iter())
+        .map(|profile| profile.user_id.clone())
+        .collect::<Vec<_>>();
+    let creator = Host::new(
+        &root,
+        SUPERVISOR_NAME,
         setup.supervisor.clone(),
-        admin_profile.clone(),
-        peer_profile.clone(),
-    ];
-    let ids = profiles.each_ref().map(|profile| profile.user_id.as_str());
-    let hosts = [
-        Host::new(&root, NAMES[0], profiles[0].clone(), 4005, Access::Admin)?,
-        Host::new(&root, NAMES[1], profiles[1].clone(), 4001, Access::Admin)?,
-        Host::new(&root, NAMES[2], profiles[2].clone(), 4003, Access::Admin)?,
-    ];
-    let result = timeout(Duration::from_secs(480), async {
-        for host in &hosts[1..] {
+        4005,
+        Access::Admin,
+    )?;
+    let participant_hosts = participants
+        .iter()
+        .enumerate()
+        .map(|(index, profile)| {
+            Host::new(
+                &root,
+                &participant_role(index),
+                profile.clone(),
+                participant_api_port(index),
+                Access::Admin,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let setup_timeout = Duration::from_secs(480.max(ids.len() as u64 * 15));
+    let result = timeout(setup_timeout, async {
+        for host in &participant_hosts {
             host.local().await?;
         }
-        hosts[0].login_room(&room).await?;
-        let creator_view = hosts[0].tool(Call::Room {}).await?;
+        creator.login_room(&room).await?;
+        let creator_view = creator.tool(Call::Room {}).await?;
         ensure!(
-            exact_members(&creator_view, &room, ids[0], &[ids[0]]),
+            exact_members(&creator_view, &room, ids[0].as_str(), &[ids[0].as_str()],),
             "created room membership changed before participant setup"
         );
-        invite_and_join(&hosts, ids, &room, || {
+        invite_and_join(&creator, &participant_hosts, &ids, &room, || {
             setup.invites_started = true;
             let mut marker = fs::OpenOptions::new()
                 .write(true)
@@ -354,20 +430,25 @@ pub(super) async fn join_created_room(dir: &Path) -> Result<()> {
         Ok::<_, anyhow::Error>(())
     })
     .await;
-    let (a, b, c) = tokio::join!(
-        hosts[0].api.shutdown(),
-        hosts[1].api.shutdown(),
-        hosts[2].api.shutdown()
-    );
-    a?;
-    b?;
-    c?;
+    let mut close_error = None;
+    for host in &participant_hosts {
+        if let Err(error) = host.api.shutdown().await {
+            close_error.get_or_insert(error);
+        }
+    }
+    if let Err(error) = creator.api.shutdown().await {
+        close_error.get_or_insert(error);
+    }
+    if let Some(error) = close_error {
+        return Err(error.into());
+    }
     result.context("joining timed out; inspect the room before retrying")??;
     let pair = Pair {
         room_id: room,
-        supervisor: Some(profiles[0].clone()),
-        admin: admin_profile,
-        peer: peer_profile,
+        admin: participants.remove(0),
+        peer: participants.remove(0),
+        additional_peers: participants,
+        supervisor: Some(setup.supervisor.clone()),
     };
     save_pair(&root, &pair)?;
     fs::remove_file(root.join("setup.json"))?;
@@ -376,7 +457,7 @@ pub(super) async fn join_created_room(dir: &Path) -> Result<()> {
     fs::rename(&root, dir)?;
     println!(
         "{}",
-        json!({"room_id":pair.room_id,"joined":3,"supervisor_left":false,"profile_saved":true,"next":"start agents"})
+        json!({"room_id":pair.room_id,"joined":ids.len(),"supervisor_left":false,"profile_saved":true,"next":"start agents"})
     );
     Ok(())
 }
@@ -480,10 +561,14 @@ pub(super) async fn add_to_existing(dir: &Path) -> Result<()> {
     let setup = timeout(Duration::from_secs(240), async {
         admin.login_room(&pair.room_id).await?;
         let before = admin.tool(Call::Room {}).await?;
-        let pair_members = [pair.admin.user_id.as_str(), pair.peer.user_id.as_str()];
+        let pair_members = pair
+            .participant_profiles()
+            .into_iter()
+            .map(|profile| profile.user_id.as_str())
+            .collect::<Vec<_>>();
         ensure!(
             exact_members(&before, &pair.room_id, &pair.admin.user_id, &pair_members),
-            "room must contain exactly the existing admin and peer before adding supervisor007"
+            "room must contain exactly the configured members before adding supervisor007"
         );
 
         supervisor.local().await?;
@@ -514,25 +599,14 @@ pub(super) async fn add_to_existing(dir: &Path) -> Result<()> {
             joined["user_id"] == profile.user_id && joined["room_id"] == pair.room_id,
             "supervisor join did not select the intended room"
         );
-        supervisor.resume_local().await?;
-
         for (host, user) in [
             (&admin, pair.admin.user_id.as_str()),
             (&supervisor, profile.user_id.as_str()),
         ] {
             let view = host.tool(Call::Room {}).await?;
             ensure!(
-                exact_members(
-                    &view,
-                    &pair.room_id,
-                    user,
-                    &[
-                        pair.admin.user_id.as_str(),
-                        pair.peer.user_id.as_str(),
-                        profile.user_id.as_str(),
-                    ],
-                ),
-                "all three users must be joined and trusted in the same room"
+                updated.roster_matches(&view, user),
+                "all configured users must be joined and trusted in the same room"
             );
         }
         Ok::<_, anyhow::Error>(())
@@ -547,9 +621,10 @@ pub(super) async fn add_to_existing(dir: &Path) -> Result<()> {
     fs::rename(staging.path().join("supervisor007"), &destination)?;
     pair.supervisor = Some(profile);
     super::replace_pair(&pair_path, &pair)?;
+    let joined = pair.room_profiles().len();
     println!(
         "{}",
-        json!({"room_id":pair.room_id,"joined":3,"supervisor":"supervisor007","profile_saved":true})
+        json!({"room_id":pair.room_id,"joined":joined,"supervisor":"supervisor007","profile_saved":true})
     );
     Ok(())
 }
@@ -571,28 +646,30 @@ mod tests {
         let pending = PendingSetup {
             creation_started: true,
             room_id: None,
+            total_members: 3,
             supervisor: supervisor.clone(),
-            admin: None,
-            peer: None,
+            participants: Vec::new(),
             invites_started: false,
         };
-        let participants = format!("{}\0pass-two\0bob\0pass-three", IDS[1]);
-        let [admin, peer] = participant_credentials(participants.as_bytes(), &pending).unwrap();
+        let participants = format!("3\0{}\0pass-two\0bob\0pass-three", IDS[1]);
+        let mut profiles = participant_credentials(participants.as_bytes(), &pending).unwrap();
         assert_eq!(
-            [&supervisor.user_id, &admin.user_id, &peer.user_id].map(String::as_str),
+            std::iter::once(supervisor.user_id.as_str())
+                .chain(profiles.iter().map(|profile| profile.user_id.as_str()))
+                .collect::<Vec<_>>(),
             IDS
         );
         assert!(account("http://example.org", "alice", "pass-two").is_err());
         assert!(
             participant_credentials(
-                format!("{}\0pass-two\0supervisor007\0pass-three", IDS[1]).as_bytes(),
+                format!("3\0{}\0pass-two\0supervisor007\0pass-three", IDS[1]).as_bytes(),
                 &pending
             )
             .is_err()
         );
         assert!(
             participant_credentials(
-                format!("{}\0\0bob\0pass-three", IDS[1]).as_bytes(),
+                format!("3\0{}\0\0bob\0pass-three", IDS[1]).as_bytes(),
                 &pending
             )
             .is_err()
@@ -601,8 +678,9 @@ mod tests {
         let pair = Pair {
             room_id: ROOM.into(),
             supervisor: Some(supervisor.clone()),
-            admin,
-            peer,
+            admin: profiles.remove(0),
+            peer: profiles.remove(0),
+            additional_peers: profiles,
         };
         save_pair(tmp.path(), &pair).unwrap();
         let saved = fs::read_to_string(tmp.path().join("pair.json")).unwrap();
@@ -694,6 +772,7 @@ mod tests {
     }
     async fn simulate(state: &RefCell<State>, pending: &Path) -> Result<String> {
         let agents = [0, 1, 2].map(|role| Fake(role, state));
+        let ids = IDS.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
         let room = timeout(
             Duration::from_millis(150),
             create_room_api(&agents[0], IDS[0], || {
@@ -706,7 +785,7 @@ mod tests {
         )
         .await??;
         fs::write(pending, &room)?;
-        invite_and_join(&agents, IDS, &room, || Ok(())).await?;
+        invite_and_join(&agents[0], &agents[1..], &ids, &room, || Ok(())).await?;
         Ok(room)
     }
     #[tokio::test]

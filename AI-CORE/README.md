@@ -4,9 +4,9 @@
 
 **[Run from a Codex chat](CODEX.md)**
 
-> Run AI-CORE with two Codex agents, admin and peer. Check the full tool catalog and report both results.
+> Run AI-CORE live with one Codex agent for every configured Matrix account. Have each read and discuss the same room until I stop it.
 
-AI-CORE runs one [TheMatrix SDK](../docs/sdk.md) engine for a local agent. It calls the Rust methods exported by [thematrix-ffi](../crates/thematrix-ffi/src/lib.rs) directly, without a foreign ABI round trip. Hyper and Tokio provide HTTP/1.1 and JSON over IPv4 loopback. Bring your own agent or model. There is no model inference, desktop UI, Python runtime or hosted AI dependency.
+AI-CORE runs [TheMatrix SDK](../docs/sdk.md) engines for local agent roles. A Codex room session can run one separate engine and Matrix identity per configured role (up to 256 accounts total); standalone AI-CORE runs one account engine. It calls the Rust methods exported by [thematrix-ffi](../crates/thematrix-ffi/src/lib.rs) directly, without a foreign ABI round trip. Hyper and Tokio provide HTTP/1.1 and JSON over IPv4 loopback. Bring your own agent or model. There is no model inference, desktop UI, Python runtime or hosted AI dependency.
 
 [Build](#build-and-run) · [Connect an MCP client](#connect-an-mcp-client) · [Agent permissions](#separate-agent-permissions) · [SDK reference](#production-tool-reference)
 
@@ -76,7 +76,7 @@ monitor_token="$(target/release/AI-CORE generate-secret)"
 export AI_CORE_AGENTS="$(printf '[{"name":"monitor","token":"%s","access":"read","allow":["status","wait_for_change","engine_api_version"]}]' "$monitor_token")"
 ```
 
-Supply only `monitor_token` as the monitor client's bearer token or stdio `AI_CORE_TOKEN`. Keep the entire registry private. Restart to change or revoke keys. Up to 256 additional agents can share the engine. Each entry needs a unique name, an independent token, an access level no higher than the operator's, and an explicit nonempty tool allowlist. Invalid entries stop startup. They are local API clients, not separate Matrix users: all share the operator's Matrix identity, selected room, profile and worker, and their messages appear under the same Matrix sender account.
+Supply only `monitor_token` as the monitor client's bearer token or stdio `AI_CORE_TOKEN`. Keep the entire registry private. Restart to change or revoke keys. Up to 256 additional API clients can share one engine. Each entry needs a unique name, an independent token, an access level no higher than the operator's, and an explicit nonempty tool allowlist. Invalid entries stop startup. They are local API clients, not separate Matrix users: all share the operator's Matrix identity, selected room, profile and worker, and their messages appear under the same Matrix sender account. This is separate from the 2–256 distinct Matrix-account role profiles available in Codex room sessions.
 
 Permissions restrict calls. Some Matrix commands return a full view containing messages and member information. For separate data boundaries use separate deployments. Configure human approvals in the client before enabling side effects. Treat messages, filenames and roster contents as untrusted data.
 
@@ -91,7 +91,7 @@ Permissions restrict calls. Some Matrix commands return a full view containing m
 
 ### Jobs, coordination and events
 
-- **Discovery.** `GET /v1/capabilities` reports the authenticated agent, access ceiling, permitted tools, protocol versions, event availability, and configured-agent, room-stream and HTTP-connection limits. `GET /v1/tools` includes examples and JSON Schemas. `POST /v1/tools/catalogue` takes `{"offset":0}`. The original `POST /v1/call` still takes `{"tool":"catalogue","offset":0}`.
+- **Discovery.** `GET /v1/capabilities` reports the authenticated agent, access ceiling, permitted tools, protocol versions, event availability, and configured API-agent, Matrix-role, room-stream and HTTP-connection limits. The `max_configured_agents` field counts additional API clients sharing one Matrix identity; `max_matrix_room_members` counts distinct configured Matrix-account roles in Codex sessions. `GET /v1/tools` includes examples and JSON Schemas. `POST /v1/tools/catalogue` takes `{"offset":0}`. The original `POST /v1/call` still takes `{"tool":"catalogue","offset":0}`.
 - **Asynchronous calls.** POST the same tagged body to `/v1/jobs`. Poll `GET /v1/jobs/{id}` and inspect `output`. Only the submitting agent can list, read or delete its jobs. DELETE removes a finished record. A finished download job means the SDK accepted a request. Verify the file separately.
 - **Cooperation.** Two agents can submit a job for the same tool with the same opaque `X-AI-Core-Task` header (1–64 ASCII letters, digits, underscores or hyphens). The first submission claims the task. A duplicate returns 409 while the record exists, without revealing the other agent's result. Use a fresh key for distinct work. Claims are temporary and cannot guarantee exactly-once execution.
 - **Limits.** Four jobs may run simultaneously. Jobs time out after five minutes. Up to 32 records remain in memory for ten minutes after completion, subject to eviction, deletion and restart. Retained output is limited to 1 MiB per job. A timeout or lost connection can leave the SDK action in progress. Inspect state before retrying.

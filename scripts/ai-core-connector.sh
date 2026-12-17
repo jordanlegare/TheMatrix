@@ -4,6 +4,36 @@ set +x
 umask 077
 cd "$(dirname "$0")/.."
 unset AI_CORE_TOKEN AI_CORE_PROFILE_KEY AI_CORE_USERNAME AI_CORE_PASSWORD AI_CORE_AGENTS AI_CORE_PAIR_CONFIG
+
+read_member_count() {
+    local minimum="$1" label value
+    label="$2"
+    read -r -p "$label" value
+    [[ "$value" =~ ^[0-9]+$ ]] || { echo 'Enter a whole number.' >&2; exit 1; }
+    member_count=$((10#$value))
+    (( member_count >= minimum && member_count <= 256 )) || {
+        echo "Choose between $minimum and 256 total room members." >&2
+        exit 1
+    }
+}
+
+collect_supervise_participants() {
+    local total="$1" index role login password
+    participant_fields=("$total")
+    for ((index = 1; index < total; index++)); do
+        case "$index" in
+            1) role='admin' ;;
+            2) role='peer' ;;
+            *) role="additional peer $((index - 2))" ;;
+        esac
+        read -r -p "$role username or full Matrix ID: " login
+        read -rs -p "$role password: " password
+        echo >&2
+        participant_fields+=("$login" "$password")
+        unset password login
+    done
+}
+
 if [[ ${1:-} == agents ]]; then
     [[ $# -ge 2 && $2 =~ ^[a-zA-Z0-9_-]{1,48}$ ]] || exit 2
     export AI_CORE_PAIR_CONFIG="$HOME/.thematrix-ai-core/$2/pair.json"
@@ -29,36 +59,25 @@ if [[ ${1:-} == supervise ]]; then
         exit 1
     fi
     if [[ -f "$pending/room-created" ]]; then
-        echo 'Reusing the confirmed pending room. Enter admin and peer credentials to continue.' >&2
-        fields=()
-        for role in admin peer; do
-            read -r -p "$role username or full Matrix ID: " login
-            read -rs -p "$role password: " password
-            echo >&2
-            fields+=("$login" "$password")
-            unset password login
-        done
-        printf '%s\0' "${fields[@]}" | "$bin" connector supervise-join "$2"
-        unset fields
+        echo 'Reusing the confirmed pending room. Enter the same total member count, then the account credentials.' >&2
+        read_member_count 3 'Total room members including supervisor007 [3-256]: '
+        collect_supervise_participants "$member_count"
+        printf '%s\0' "${participant_fields[@]}" | "$bin" connector supervise-join "$2"
+        unset participant_fields
         exit
     fi
-    echo "First authenticate supervisor007 so AI-CORE can create the encrypted room. Admin and peer credentials are requested after creation." >&2
+    read_member_count 3 'Total room members including supervisor007 [3-256]: '
+    total_members="$member_count"
+    echo "First authenticate supervisor007 so AI-CORE can create the encrypted room. Credentials for the other $((total_members - 1)) accounts are requested after creation." >&2
     read -r -p 'supervisor007 username or full Matrix ID: ' login
     read -rs -p 'supervisor007 password: ' password
     echo >&2
-    printf '%s\0' "$server" "$login" "$password" | "$bin" connector supervise-create "$2"
+    printf '%s\0' "$server" "$total_members" "$login" "$password" | "$bin" connector supervise-create "$2"
     unset password login
-    echo 'Room created. Enter the two participant logins so AI-CORE can invite them.' >&2
-    fields=()
-    for role in admin peer; do
-        read -r -p "$role username or full Matrix ID: " login
-        read -rs -p "$role password: " password
-        echo >&2
-        fields+=("$login" "$password")
-        unset password login
-    done
-    printf '%s\0' "${fields[@]}" | "$bin" connector supervise-join "$2"
-    unset fields
+    echo "Room created. Enter credentials for the remaining $((total_members - 1)) accounts so AI-CORE can invite and verify them." >&2
+    collect_supervise_participants "$total_members"
+    printf '%s\0' "${participant_fields[@]}" | "$bin" connector supervise-join "$2"
+    unset participant_fields
     exit
 fi
 if [[ ${1:-} == add-supervisor ]]; then
@@ -82,8 +101,14 @@ if [[ ${1:-} != configure ]]; then
 fi
 [[ $# == 2 && -t 0 ]] || { echo "Use configure NAME in your private terminal" >&2; exit 1; }
 read -r -p 'Exact encrypted room ID: ' room
-fields=("$room")
-for role in admin peer; do
+read_member_count 2 'Total configured room members [2-256]: '
+fields=("$room" "$member_count")
+for ((index = 0; index < member_count; index++)); do
+    case "$index" in
+        0) role='admin' ;;
+        1) role='peer' ;;
+        *) role="peer $((index + 1))" ;;
+    esac
     read -r -p "$role HTTPS homeserver [https://matrix.org]: " server
     read -r -p "$role full Matrix ID (@name:server): " user
     read -r -p "$role login username: " login
