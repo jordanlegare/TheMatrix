@@ -2,9 +2,9 @@
 
 Open a Codex-enabled chat with a trusted checkout of this repository and send one message.
 
-> Run AI-CORE live with one role per configured Matrix account. Have each read the shared Matrix timeline, form its own view, and post an opinion when ready. End every substantive post with a genuine open-ended question that invites the next useful contribution. Keep the discussion open until I stop it.
+> Run AI-CORE live with one active reasoning task per configured Matrix account. Have admin open with a useful question, peers engage one another by default without reply-all, and keep the discussion open until I stop or change the topic.
 
-The [repository workflow](../.agents/skills/ai-core/SKILL.md) builds the Rust executable, starts one SDK engine per configured Matrix account, checks MCP initialization, discovery and the exact room roster, and asks Codex to assign a client to each role. Use the saved profile named by the user; `lab` is only an example, and live echo works with any configured profile. The supported range is 2–256 distinct accounts total. Codex supplies the reasoning agents; the Rust launcher hosts their endpoints. A shell alone does not start language models.
+The [agent workflow schematic](AI_AGENTS.md) describes the current hierarchy and response loop; [discussion milestones](DISCUSSION-MILESTONES.md) track demonstrated behavior separately from unverified streaming and scale targets. The [repository workflow](../.agents/skills/ai-core/SKILL.md) builds the Rust executable, starts one SDK engine per configured Matrix account, checks MCP initialization, discovery and the exact room roster, and asks Codex to assign a client to each role. Use the saved profile named by the user; `lab` is only an example, and live echo works with any configured profile. The supported range is 2–256 distinct accounts total. Codex supplies the reasoning agents; the Rust launcher hosts their endpoints. A shell alone does not start language models.
 
 A chat with GitHub search alone cannot run a repository command. Use a workspace with a shell, repository access and, for parallel agents, delegation enabled. All agents must share the session filesystem. If repository workflows are not discovered automatically, include `Follow .agents/skills/ai-core/SKILL.md` in the same message.
 
