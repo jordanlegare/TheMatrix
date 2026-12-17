@@ -415,6 +415,76 @@ async fn stop_requested(path: &Path) {
     }
 }
 
+async fn wait_live_roster(hosts: &[(&'static str, Host, u16)], pair: &Pair) -> Result<()> {
+    let mut last_pending = "room";
+    let mut last_counts = json!({});
+    for attempt in 0..20 {
+        let mut pending = None;
+        for (role, host, _) in hosts {
+            let user = &host
+                .api
+                .profile
+                .as_ref()
+                .context("live role profile missing")?
+                .user_id;
+            let view = host
+                .tool(Call::Room {})
+                .await
+                .with_context(|| format!("{role} room snapshot"))?;
+            ensure!(
+                view["user_id"] == user.as_str(),
+                "{role} authenticated as an unexpected Matrix user"
+            );
+            ensure!(
+                view["room_id"] == pair.room_id,
+                "{role} selected an unexpected Matrix room"
+            );
+            if !pair.roster_matches(&view, user) {
+                pending = Some(*role);
+                let expected = [&pair.admin, &pair.peer]
+                    .into_iter()
+                    .chain(pair.supervisor.iter())
+                    .collect::<Vec<_>>();
+                let rows = view["members"].as_array();
+                let members = rows.map_or(&[][..], Vec::as_slice);
+                let configured_seen = expected
+                    .iter()
+                    .filter(|profile| {
+                        members.iter().any(|row| {
+                            row["user_id"] == profile.user_id
+                                && row["membership"] == "joined"
+                                && row["trusted"] == true
+                        })
+                    })
+                    .count();
+                let joined_trusted = members
+                    .iter()
+                    .filter(|row| row["membership"] == "joined" && row["trusted"] == true)
+                    .count();
+                last_counts = json!({
+                    "snapshot_available":view["snapshot_available"],
+                    "members_total":view["members_total"],
+                    "member_rows":members.len(),
+                    "joined_trusted":joined_trusted,
+                    "configured_members_seen":configured_seen,
+                    "configured_members_expected":expected.len()
+                });
+            }
+        }
+        if let Some(role) = pending {
+            last_pending = role;
+            if attempt < 19 {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        } else {
+            return Ok(());
+        }
+    }
+    bail!(
+        "{last_pending} did not observe the exact joined and trusted room roster after 40 seconds; snapshot counts: {last_counts}"
+    )
+}
+
 pub async fn launch(args: Vec<String>) -> Result<()> {
     ensure!(
         args.iter().all(|s| matches!(
@@ -524,28 +594,26 @@ pub async fn launch(args: Vec<String>) -> Result<()> {
                     host.local().await?;
                 }
             }
-            if !suspended {
+            if !suspended && !live {
                 for (_, host, _) in &hosts {
                     host.resume_local().await?;
                 }
             }
         } else {
             for (role, host, _) in &hosts {
-                host.prepare(room, suspended)
+                host.prepare(room, suspended || live)
                     .await
                     .with_context(|| format!("{role} startup"))?;
             }
         }
         if live {
-            for (role, host, _) in &hosts {
-                let view = host
-                    .tool(Call::Room {})
-                    .await
-                    .with_context(|| format!("{role} room snapshot"))?;
-                ensure!(
-                    pair.roster_matches(&view, &host.api.owner.name),
-                    "{role} must see exactly the configured joined and trusted room members"
-                );
+            wait_live_roster(&hosts, &pair).await?;
+            if !suspended {
+                for (role, host, _) in &hosts {
+                    host.resume_local()
+                        .await
+                        .with_context(|| format!("{role} worker startup"))?;
+                }
             }
         }
         let mut workers = JoinSet::new();

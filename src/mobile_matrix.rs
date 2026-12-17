@@ -207,10 +207,10 @@ pub(crate) async fn view(controller: &MatrixController, mut notice: String, load
         auto_download: controller.auto_download_enabled(), notice: String::new(), roster: None,
     };
     if load_room && view.room_id.is_some() {
-        match controller.room_snapshot().await {
-            Ok(snapshot) => {
-                view.members_total = snapshot.members.len() as u64;
-                view.members = snapshot.members.into_iter().take(PAGE).map(|m| MobileMatrixMember {
+        match controller.room_members_snapshot().await {
+            Ok(members) => {
+                view.members_total = members.len() as u64;
+                view.members = members.into_iter().take(PAGE).map(|m| MobileMatrixMember {
                     user_id: m.user_id, display_name: bounded_text(&m.display_name),
                     membership: m.membership, trusted: m.trusted,
                     presence: match m.presence {
@@ -218,9 +218,15 @@ pub(crate) async fn view(controller: &MatrixController, mut notice: String, load
                         MemberPresence::Offline => "Offline", MemberPresence::Unknown => "Unknown",
                     }.into(),
                 }).collect();
-                view.timeline = messages(snapshot.timeline);
                 view.snapshot_available = true;
             }
+            Err(_) => {
+                if !notice.is_empty() { notice.push(' '); }
+                notice.push_str("Room membership unavailable; refresh to reconcile.");
+            }
+        }
+        match controller.recent_messages().await {
+            Ok(timeline) => view.timeline = messages(timeline),
             Err(_) => {
                 if !notice.is_empty() { notice.push(' '); }
                 notice.push_str("Room history unavailable; refresh to reconcile.");

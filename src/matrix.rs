@@ -851,6 +851,60 @@ impl MatrixController {
         Ok(RoomSnapshot { members, timeline, offers })
     }
 
+    /// Read current joined Matrix members without replaying historical P2P
+    /// announcements. Roster checks remain available when an old event cannot
+    /// be replayed or decrypted.
+    pub(crate) async fn room_members_snapshot(&self) -> Result<Vec<RoomMemberInfo>> {
+        use matrix_sdk::ruma::api::client::membership::joined_members;
+
+        let room_id = self.current_room_id()?;
+        let response = self.client.send(joined_members::v3::Request::new(room_id.clone()))
+            .await.context("could not fetch joined Matrix room members")?;
+        let current_users: HashSet<String> = response.joined.keys().map(ToString::to_string).collect();
+        let (authorized, serialized) = {
+            let mut users = self.authorized_users.write()
+                .map_err(|_| anyhow::anyhow!("authorized-user lock poisoned"))?;
+            let mut changed = false;
+            for user in &current_users {
+                if users.get(user).copied() != Some(true) {
+                    users.insert(user.clone(), true);
+                    changed = true;
+                }
+            }
+            let serialized = if changed {
+                let mut ids: Vec<String> = users.iter()
+                    .filter(|(_, approved)| **approved)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                ids.sort();
+                Some(serde_json::to_vec_pretty(&ids)?)
+            } else { None };
+            (users.clone(), serialized)
+        };
+        if let Some(serialized) = serialized {
+            let path = self.data_dir.join("authorized-users.json");
+            tokio::fs::write(&path, serialized).await?;
+            set_private_file_permissions(&path)?;
+        }
+        if let Ok(mut presence) = self.member_presence.write() {
+            presence.retain(|user_id, _| current_users.contains(user_id));
+        }
+        let presence = self.member_presence.read()
+            .map_err(|_| anyhow::anyhow!("member-presence lock poisoned"))?;
+        let mut members = response.joined.into_iter().map(|(user_id, member)| {
+            let id = user_id.to_string();
+            RoomMemberInfo {
+                user_id: id.clone(),
+                display_name: member.display_name.unwrap_or_default(),
+                membership: "joined".into(),
+                trusted: authorized.get(&id).copied().unwrap_or(false),
+                presence: presence.get(&id).copied().unwrap_or_default(),
+            }
+        }).collect::<Vec<_>>();
+        members.sort_by(|a, b| a.user_id.cmp(&b.user_id));
+        Ok(members)
+    }
+
     // A foreground chat refresh must not replay membership, file offers or
     // fallback requests. Full reconciliation remains an explicit snapshot.
     pub(crate) async fn recent_messages(&self) -> Result<Vec<RoomTimelineEntry>> {

@@ -128,7 +128,6 @@ async fn create_room_api<A: SetupApi>(
         .context("no valid encrypted room ID returned by AI-CORE")?
         .to_owned();
     ensure!(created["user_id"] == supervisor, "unexpected room creator");
-    owner.invoke(Call::Resume {}).await?;
     wait_view(owner, supervisor, |v| {
         exact_members(v, &room, supervisor, &[supervisor])
     })
@@ -184,7 +183,6 @@ async fn invite_and_join<A: SetupApi>(
             joined["user_id"] == ids[i] && joined["room_id"] == room,
             "join mismatch"
         );
-        agents[i].invoke(Call::Resume {}).await?;
     }
     for (api, id) in agents.iter().zip(ids) {
         wait_view(api, id, |v| exact_members(v, room, id, &ids))
@@ -337,7 +335,6 @@ pub(super) async fn join_created_room(dir: &Path) -> Result<()> {
             host.local().await?;
         }
         hosts[0].login_room(&room).await?;
-        hosts[0].resume_local().await?;
         let creator_view = hosts[0].tool(Call::Room {}).await?;
         ensure!(
             exact_members(&creator_view, &room, ids[0], &[ids[0]]),

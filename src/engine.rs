@@ -370,6 +370,7 @@ impl OfflineLifecycle {
             });
         }
         let matrix = self.matrix.as_ref().context("connect to Matrix first")?;
+        let room_snapshot_requested = matches!(&action, A::Snapshot);
         let mut notice = String::new();
         let mut roster = None;
         match action {
@@ -463,7 +464,12 @@ impl OfflineLifecycle {
                 notice = "Auto-download preference updated.".into();
             }
         }
-        let mut view = mobile_matrix::view(matrix, notice, matches!(self.state, LifecycleState::Running(_))).await;
+        let mut view = mobile_matrix::view(
+            matrix,
+            notice,
+            matches!(self.state, LifecycleState::Running(_)) || room_snapshot_requested,
+        )
+        .await;
         view.roster = roster;
         Ok(view)
     }
