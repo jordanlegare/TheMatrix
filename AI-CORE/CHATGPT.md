@@ -1,4 +1,4 @@
-# Test two Matrix accounts from ChatGPT or Codex
+# Test AI-CORE Matrix room participants from ChatGPT or Codex
 
 Use a private Linux or macOS host with a trusted checkout, Rust 1.96+, Bash, Cargo and the [AI-CORE prerequisites](README.md). Use dedicated test accounts. Select one setup option per profile. Neither option changes Matrix power levels.
 
@@ -10,23 +10,33 @@ Run this command once in a private terminal at the repository root. Choose an un
 bash scripts/ai-core-connector.sh supervise lab
 ```
 
-Enter the supervisor, admin and peer usernames and hidden passwords in that order. All three accounts must already exist and be distinct. The default homeserver is `https://matrix.org`. For another trusted server use `bash scripts/ai-core-connector.sh supervise lab https://matrix.example.org`. Enter full IDs such as `@alice:example.org` when their domain differs from the server host.
+Enter credentials for `supervisor007`, admin and peer in that order. All three accounts must already exist and be distinct. The default homeserver is `https://matrix.org`. For another trusted server use `bash scripts/ai-core-connector.sh supervise lab https://matrix.example.org`. Enter full IDs such as `@alice:example.org` when their domain differs from the server host.
 
-**The supervisor leaves the room.** The admin label controls AI-CORE tools. It does not grant Matrix room administration. This can leave the room without a Matrix administrator. Use an existing managed room instead if you need ongoing moderation.
+`supervisor007` remains joined as a persistent third room member. The admin label controls AI-CORE tools; it does not grant Matrix room powers. The creating account can retain Matrix administration for room moderation.
 
 The local Rust supervisor uses TheMatrix's AI-CORE tools only. Setup performs these live operations immediately.
 
 1. Authenticate all three identities before creating a room.
 2. Create an encrypted room as the supervisor and obtain its ID from `matrix.create_room`.
 3. Invite both accounts using `matrix.invite`. Each accepts only the matching invitation via `matrix.join_room`.
-4. Check the exact three joined and trusted members through all three `matrix.snapshot` views. Then call `matrix.quit_room` as the supervisor.
-5. Confirm the admin and peer independently see only each other and themselves. Save the generated room ID and their protected sessions under `~/.thematrix-ai-core/lab/`. The supervisor's local profile is temporary. Leaving and stopping the SDK do not revoke the server device. Review and revoke the setup device in the supervisor account.
+4. Check that all three accounts see exactly the same three joined and trusted members.
+5. Save the generated room ID and all three protected SDK profiles under `~/.thematrix-ai-core/lab/`. Passwords are not saved. Stopping an SDK does not remove its Matrix room membership or revoke its server device; revoke the device from the account if needed.
 
-On success, the command prints the room ID and `supervisor_left`, `profile_saved` and `joined`. No room ID needs to be copied. Start `bash scripts/ai-core-connector.sh serve lab file` when ready. Setup is separate from the two ChatGPT tools, so no credentials pass through MCP.
+On success, the command prints the room ID and confirms three joined accounts, `supervisor_left: false` and `profile_saved`. No room ID needs to be copied. Start `bash scripts/ai-core-connector.sh agents lab --full` when ready. Setup is separate from ChatGPT tools, so no credentials pass through MCP.
 
-**Interrupted setup.** Invitations, rooms or devices can survive a failed run. The supervisor never retries a write. Before issuing creation it reserves `~/.thematrix-ai-core/lab.pending` and records the returned ID when available. An empty marker means creation may have succeeded without a confirmed ID. Check all three accounts before another attempt. If the room already has just the two intended members, use the existing-room setup below to recover it. Otherwise reconcile membership first. Remove the marker only after reviewing the attempted creation. An existing profile cannot be overwritten.
+**Interrupted setup.** Invitations, rooms or devices can survive a failed run. The supervisor never retries a write. Before issuing creation it reserves `~/.thematrix-ai-core/lab.pending` and records the returned ID when available. An empty marker means creation may have succeeded without a confirmed ID. Check all three accounts before another attempt. Reconcile membership first, remove the marker only after reviewing the attempted creation, and use a new profile name if partial data exists.
 
-## Use an existing encrypted room
+## Add supervisor007 to an existing encrypted room
+
+First save the existing two-account room with `configure` below. Then run this command in a private terminal:
+
+```bash
+bash scripts/ai-core-connector.sh add-supervisor lab
+```
+
+Enter the `supervisor007` homeserver, full Matrix ID, login username and hidden password when prompted. The command invites the account once, accepts the invitation, verifies that admin and supervisor007 both see exactly three joined and trusted users, and saves a protected supervisor session. It never writes the password to disk or sends it through MCP. If the command reports an uncertain result, inspect the room before retrying. Once added, the account stays joined even when its worker is stopped.
+
+## Configure an existing two-account encrypted room
 
 Both accounts must already be the only joined members. This option does not create rooms or issue invitations.
 
@@ -37,7 +47,7 @@ bash scripts/ai-core-connector.sh check
 bash scripts/ai-core-connector.sh configure lab
 ```
 
-The offline check boots two independent SDK workers on loopback and checks that the peer cannot shut down its host. Configuration asks for the exact room ID, then the HTTPS homeserver, full Matrix ID, login username and hidden password **separately for each role**. For example, enter `@alice:matrix.org` for the Matrix ID and `alice` for the username. Use a trusted homeserver. Both traditional IDs and modern 43-character room hashes prefixed with `!` work. Protect your terminal and never paste passwords into ChatGPT, tool arguments or a shell command.
+The offline check boots two independent SDK workers on loopback and checks that the peer cannot shut down its host. Configuration asks for the exact room ID, then the HTTPS homeserver, full Matrix ID, login username and hidden password **separately for admin and peer**. For example, enter `@alice:matrix.org` for the Matrix ID and `alice` for the username. Use a trusted homeserver. Both traditional IDs and modern 43-character room hashes prefixed with `!` work. Protect your terminal and never paste passwords into ChatGPT, tool arguments or a shell command.
 
 Configuration logs in both devices, verifies their identities and restores the encrypted room. It saves independent profile keys and protected SDK sessions under `~/.thematrix-ai-core/lab/`. Passwords travel through a local pipe and are omitted from the saved configuration. Treat the entire directory as a credential. Anyone with access to it may act as both users. Use a private OS account and encrypted storage. The paired hosts share that OS account.
 

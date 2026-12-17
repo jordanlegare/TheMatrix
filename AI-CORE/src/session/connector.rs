@@ -62,6 +62,7 @@ fn fields(input: impl Read) -> Result<Pair> {
         room_id: f[0].into(),
         admin: role(1)?,
         peer: role(5)?,
+        supervisor: None,
     };
     pair.validate()?;
     Ok(pair)
@@ -97,6 +98,24 @@ fn save_pair(root: &Path, pair: &Pair) -> Result<()> {
     let mut config = tempfile::NamedTempFile::new_in(root)?;
     config.write_all(&serde_json::to_vec(pair)?)?;
     config.persist_noclobber(root.join("pair.json"))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn replace_pair(path: &Path, pair: &Pair) -> Result<()> {
+    pair.validate()?;
+    let meta = path.symlink_metadata()?;
+    ensure!(
+        meta.is_file() && !meta.file_type().is_symlink(),
+        "invalid pair profile"
+    );
+    let parent = path.parent().context("missing profile root")?;
+    let mut config = tempfile::NamedTempFile::new_in(parent)?;
+    config.write_all(&serde_json::to_vec(pair)?)?;
+    config.as_file().sync_all()?;
+    config
+        .persist(path)
+        .map_err(|e| anyhow::anyhow!("could not update private pair profile: {}", e.error))?;
     Ok(())
 }
 
@@ -141,7 +160,7 @@ impl Host {
             .context("engine missing")?;
         self.select_room(&engine, room).await
     }
-    async fn tool(&self, call: Call) -> Result<Value> {
+    pub(super) async fn tool(&self, call: Call) -> Result<Value> {
         let name = call.name();
         tools::run(&self.api, &self.api.owner, call)
             .await
@@ -178,12 +197,7 @@ impl Host {
     }
 }
 fn membership(view: &Value, pair: &Pair, user: &str) -> bool {
-    exact_members(
-        view,
-        &pair.room_id,
-        user,
-        &[&pair.admin.user_id, &pair.peer.user_id],
-    )
+    pair.roster_matches(view, user)
 }
 
 fn exact_members(view: &Value, room: &str, user: &str, expected: &[&str]) -> bool {
@@ -476,6 +490,10 @@ pub async fn cli(args: Vec<String>) -> Result<()> {
         #[cfg(unix)]
         [op, name] if op == "supervise" => supervisor::setup(&profile_dir(name)?).await,
         #[cfg(unix)]
+        [op, name] if op == "add-supervisor" => {
+            supervisor::add_to_existing(&profile_dir(name)?).await
+        }
+        #[cfg(unix)]
         [op, name] if op == "configure" => configure(&profile_dir(name)?).await,
         [op, name, mode] if matches!(mode.as_str(), "chat" | "file") => {
             let dir = profile_dir(name)?;
@@ -501,6 +519,7 @@ async fn check() -> Result<Value> {
         room_id: String::new(),
         admin: Profile::isolated()?,
         peer: Profile::isolated()?,
+        supervisor: None,
     };
     let roles = Roles::new(tmp.path(), &p)?;
     let result = async {

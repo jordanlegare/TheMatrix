@@ -1,6 +1,11 @@
 //! A bounded Codex session. Separate SDK runtimes and profiles, one MCP client per role.
 pub mod connector;
-use crate::{Api, agent::Agent, mcp, secret, serve, setting, stop_signal, tools::Access};
+use crate::{
+    Api,
+    agent::Agent,
+    mcp, secret, serve, setting, stop_signal,
+    tools::{Access, Call},
+};
 use anyhow::{Context, Result, bail, ensure};
 use hyper::body::Bytes;
 use serde::Deserialize;
@@ -14,7 +19,7 @@ use std::{
     time::Duration,
 };
 use thematrix_ffi::matrix::MatrixAction;
-use tokio::{net::TcpListener, time::timeout};
+use tokio::{net::TcpListener, task::JoinSet, time::timeout};
 
 const SESSION_MAX_SECS: u64 = 5 * 60 * 60;
 
@@ -66,6 +71,8 @@ struct Pair {
     room_id: String,
     admin: Profile,
     peer: Profile,
+    #[serde(default)]
+    supervisor: Option<Profile>,
 }
 
 fn random_key() -> Result<String> {
@@ -111,18 +118,24 @@ fn valid_room(id: &str) -> bool {
 impl Pair {
     fn validate(&self) -> Result<()> {
         ensure!(valid_room(&self.room_id), "expected exact room ID");
+        let mut profiles = vec![&self.admin, &self.peer];
+        if let Some(supervisor) = &self.supervisor {
+            profiles.push(supervisor);
+        }
+        let users = profiles
+            .iter()
+            .map(|profile| profile.user_id.to_ascii_lowercase())
+            .collect::<BTreeSet<_>>();
+        let keys = profiles
+            .iter()
+            .map(|profile| profile.profile_key.to_ascii_lowercase())
+            .collect::<BTreeSet<_>>();
         ensure!(
-            self.admin.user_id != self.peer.user_id,
+            users.len() == profiles.len(),
             "use different Matrix accounts"
         );
-        ensure!(
-            !self
-                .admin
-                .profile_key
-                .eq_ignore_ascii_case(&self.peer.profile_key),
-            "use independent profile keys"
-        );
-        for profile in [&self.admin, &self.peer] {
+        ensure!(keys.len() == profiles.len(), "use independent profile keys");
+        for profile in profiles {
             secret("profile_key", &profile.profile_key)?;
             ensure!(
                 profile.user_id.starts_with('@')
@@ -133,6 +146,27 @@ impl Pair {
             profile.login()?;
         }
         Ok(())
+    }
+
+    fn roster_matches(&self, view: &Value, user: &str) -> bool {
+        let mut expected = vec![self.admin.user_id.as_str(), self.peer.user_id.as_str()];
+        if let Some(supervisor) = &self.supervisor {
+            expected.push(supervisor.user_id.as_str());
+        }
+        view["user_id"] == user
+            && view["room_id"] == self.room_id
+            && view["snapshot_available"] == true
+            && view["members_total"] == expected.len()
+            && view["members"].as_array().is_some_and(|rows| {
+                rows.len() == expected.len()
+                    && expected.iter().all(|id| {
+                        rows.iter().any(|row| {
+                            row["user_id"] == *id
+                                && row["membership"] == "joined"
+                                && row["trusted"] == true
+                        })
+                    })
+            })
     }
 
     fn load() -> Result<(Self, PathBuf)> {
@@ -412,48 +446,78 @@ pub async fn launch(args: Vec<String>) -> Result<()> {
             Pair {
                 admin: Profile::isolated()?,
                 peer: Profile::isolated()?,
+                supervisor: None,
                 room_id: String::new(),
             },
             dir.join("profiles"),
         )
     };
     let readonly = live && !flag("--full");
-    let admin = Host::new(
-        &root,
-        "admin",
-        pair.admin,
-        4001,
-        if readonly {
-            Access::Read
-        } else {
-            Access::Admin
-        },
-    )?;
-    let peer = Host::new(
-        &root,
-        "peer",
-        pair.peer,
-        4003,
-        if readonly {
-            Access::Read
-        } else {
-            Access::Write
-        },
-    )?;
-    let a = TcpListener::bind(("127.0.0.1", 4001))
-        .await
-        .context("admin port 4001 unavailable")?;
-    let b = TcpListener::bind(("127.0.0.1", 4003))
-        .await
-        .context("peer port 4003 unavailable")?;
+    let mut hosts: Vec<(&'static str, Host, u16)> = vec![
+        (
+            "admin",
+            Host::new(
+                &root,
+                "admin",
+                pair.admin.clone(),
+                4001,
+                if readonly {
+                    Access::Read
+                } else {
+                    Access::Admin
+                },
+            )?,
+            4001,
+        ),
+        (
+            "peer",
+            Host::new(
+                &root,
+                "peer",
+                pair.peer.clone(),
+                4003,
+                if readonly {
+                    Access::Read
+                } else {
+                    Access::Write
+                },
+            )?,
+            4003,
+        ),
+    ];
+    if let Some(profile) = pair.supervisor.clone() {
+        hosts.push((
+            "supervisor007",
+            Host::new(
+                &root,
+                "supervisor007",
+                profile,
+                4005,
+                if readonly {
+                    Access::Read
+                } else {
+                    Access::Write
+                },
+            )?,
+            4005,
+        ));
+    }
+    let mut listeners = Vec::with_capacity(hosts.len());
+    let mut role_dirs = Vec::with_capacity(hosts.len());
+    for (role, _, port) in &hosts {
+        listeners.push(
+            TcpListener::bind(("127.0.0.1", *port))
+                .await
+                .with_context(|| format!("{role} port {port} unavailable"))?,
+        );
+        let role_dir = dir.join(role);
+        fs::create_dir(&role_dir)?;
+        role_dirs.push(role_dir);
+    }
     let room = live.then_some(pair.room_id.as_str());
-    let admin_dir = dir.join("admin");
-    let peer_dir = dir.join("peer");
-    fs::create_dir(&admin_dir)?;
-    fs::create_dir(&peer_dir)?;
     let run = async {
         if flag("--loopback") {
-            for host in [&admin, &peer] {
+            for (_, host, _) in &hosts {
                 if let Some(room) = room {
                     host.login_room(room).await?;
                 } else {
@@ -461,30 +525,52 @@ pub async fn launch(args: Vec<String>) -> Result<()> {
                 }
             }
             if !suspended {
-                tokio::try_join!(admin.resume_local(), peer.resume_local())?;
+                for (_, host, _) in &hosts {
+                    host.resume_local().await?;
+                }
             }
         } else {
-            admin
-                .prepare(room, suspended)
-                .await
-                .context("admin startup")?;
-            peer.prepare(room, suspended)
-                .await
-                .context("peer startup")?;
+            for (role, host, _) in &hosts {
+                host.prepare(room, suspended)
+                    .await
+                    .with_context(|| format!("{role} startup"))?;
+            }
+        }
+        if live {
+            for (role, host, _) in &hosts {
+                let view = host
+                    .tool(Call::Room {})
+                    .await
+                    .with_context(|| format!("{role} room snapshot"))?;
+                ensure!(
+                    pair.roster_matches(&view, &host.api.owner.name),
+                    "{role} must see exactly the configured joined and trusted room members"
+                );
+            }
+        }
+        let mut workers = JoinSet::new();
+        for (((_, host, _), listener), role_dir) in hosts.iter().zip(listeners).zip(&role_dirs) {
+            let api = host.api.clone();
+            workers.spawn(serve(listener, api, std::future::pending()));
+            let role_dir = role_dir.clone();
+            let handle = host.handle.clone();
+            workers.spawn(async move { queue(&role_dir, handle).await });
         }
         let ready = async {
-            let admin_client = Handle::Queue(admin_dir.clone());
-            let peer_client = Handle::Queue(peer_dir.clone());
-            let (first, second) = tokio::try_join!(
-                admin_client.probe(&admin.api.owner),
-                peer_client.probe(&peer.api.owner)
-            )?;
             let phase = if suspended { "Suspended" } else { "Running" };
-            ensure!(
-                first["phase"] == phase && second["phase"] == phase,
-                "SDK worker changed state during launch"
-            );
-            let report = json!({"live":live,"control_only":suspended,"admin":first,"peer":second});
+            let mut report = json!({"live":live,"control_only":suspended});
+            for ((role, host, _), role_dir) in hosts.iter().zip(&role_dirs) {
+                let client = Handle::Queue(role_dir.clone());
+                let probe = client
+                    .probe(&host.api.owner)
+                    .await
+                    .with_context(|| format!("{role} API readiness"))?;
+                ensure!(
+                    probe["phase"] == phase,
+                    "{role} worker changed state during launch"
+                );
+                report[*role] = probe;
+            }
             if flag("--check") {
                 println!("{report}");
                 return Ok(());
@@ -498,17 +584,14 @@ pub async fn launch(args: Vec<String>) -> Result<()> {
             Ok(())
         };
         tokio::select! {
-            result=serve(a,admin.api.clone(),std::future::pending())=>result,
-            result=serve(b,peer.api.clone(),std::future::pending())=>result,
-            result=queue(&admin_dir,admin.handle.clone())=>result,
-            result=queue(&peer_dir,peer.handle.clone())=>result,
             result=ready=>result,
+            Some(result)=workers.join_next()=>result.context("AI-CORE role worker failed")?,
         }
     };
     let result = tokio::select! {r=run=>r,_=stop_signal()=>Ok(())};
-    let (left, right) = tokio::join!(admin.api.shutdown(), peer.api.shutdown());
-    left?;
-    right?;
+    for (_, host, _) in &hosts {
+        host.api.shutdown().await?;
+    }
     result
 }
 
@@ -572,6 +655,7 @@ mod tests {
             room_id: "!a:example.org".into(),
             admin: Profile::isolated().unwrap(),
             peer: Profile::isolated().unwrap(),
+            supervisor: None,
         };
         for profile in [&mut pair.admin, &mut pair.peer] {
             profile.homeserver = "https://example.org".into();
@@ -585,6 +669,30 @@ mod tests {
         pair.peer.password = Some("placeholder".into());
         assert!(pair.validate().is_ok());
         pair.peer.profile_key = pair.admin.profile_key.clone();
+        assert!(pair.validate().is_err());
+    }
+
+    #[test]
+    fn optional_supervisor_must_be_a_distinct_member_and_identity() {
+        let mut pair = Pair {
+            room_id: "!a:example.org".into(),
+            admin: Profile::isolated().unwrap(),
+            peer: Profile::isolated().unwrap(),
+            supervisor: Some(Profile::isolated().unwrap()),
+        };
+        for (profile, user) in [
+            (&mut pair.admin, "@admin:example.org"),
+            (&mut pair.peer, "@peer:example.org"),
+            (
+                pair.supervisor.as_mut().unwrap(),
+                "@supervisor007:example.org",
+            ),
+        ] {
+            profile.homeserver = "https://example.org".into();
+            profile.user_id = user.into();
+        }
+        assert!(pair.validate().is_ok());
+        pair.supervisor.as_mut().unwrap().user_id = pair.admin.user_id.clone();
         assert!(pair.validate().is_err());
     }
 }

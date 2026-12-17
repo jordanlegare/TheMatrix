@@ -1,7 +1,7 @@
 //! Local setup only. Every room operation goes through the AI-CORE tool dispatcher.
 use super::*;
 
-const NAMES: [&str; 3] = ["supervisor", "admin", "peer"];
+const NAMES: [&str; 3] = ["supervisor007", "admin", "peer"];
 
 fn credentials(input: impl Read) -> Result<[Profile; 3]> {
     let data = input_fields(input)?;
@@ -49,6 +49,13 @@ fn credentials(input: impl Read) -> Result<[Profile; 3]> {
         })
     };
     let profiles = [account(1)?, account(3)?, account(5)?];
+    ensure!(
+        profiles[0]
+            .user_id
+            .split_once(':')
+            .is_some_and(|(local, _)| local == "@supervisor007"),
+        "use the @supervisor007 Matrix account for the persistent supervisor role"
+    );
     ensure!(
         profiles
             .iter()
@@ -150,17 +157,7 @@ async fn provision<A: SetupApi>(agents: &[A; 3], ids: [&str; 3], pending: &Path)
     for (api, id) in agents.iter().zip(ids) {
         wait_view(api, id, |v| exact_members(v, &room, id, &ids))
             .await
-            .context("three joined accounts required before departure")?;
-    }
-    owner
-        .invoke(Call::Quit {
-            room_id: room.clone(),
-        })
-        .await?;
-    for (api, id) in [(admin, ids[1]), (peer, ids[2])] {
-        wait_view(api, id, |v| exact_members(v, &room, id, &ids[1..]))
-            .await
-            .context("final admin and peer roster")?;
+            .context("all three accounts must be joined and trusted")?;
     }
     Ok(room)
 }
@@ -174,16 +171,10 @@ pub(super) async fn setup(dir: &Path) -> Result<()> {
         !pending.exists(),
         "an earlier setup may have created a room. Inspect the private .pending file before retrying"
     );
-    let temporary = tempfile::tempdir()?;
-    // Setup has no external clients or listeners for MCP. The normal peer retains Write.
+    // Setup has no external clients or listeners for MCP. Preserve all three
+    // account sessions so each can participate in later live discussions.
     let agents = [
-        Host::new(
-            temporary.path(),
-            NAMES[0],
-            profiles[0].clone(),
-            4005,
-            Access::Admin,
-        )?,
+        Host::new(root, NAMES[0], profiles[0].clone(), 4005, Access::Admin)?,
         Host::new(root, NAMES[1], profiles[1].clone(), 4001, Access::Admin)?,
         Host::new(root, NAMES[2], profiles[2].clone(), 4003, Access::Admin)?,
     ];
@@ -208,9 +199,10 @@ pub(super) async fn setup(dir: &Path) -> Result<()> {
     b?;
     c?;
     let room_id = result.context("supervision timed out. Inspect the room before retrying")??;
-    let [_, admin, peer] = profiles;
+    let [supervisor, admin, peer] = profiles;
     let pair = Pair {
         room_id,
+        supervisor: Some(supervisor),
         admin,
         peer,
     };
@@ -219,7 +211,180 @@ pub(super) async fn setup(dir: &Path) -> Result<()> {
     fs::remove_file(pending)?;
     println!(
         "{}",
-        json!({"room_id":pair.room_id,"joined":2,"supervisor_left":true,"profile_saved":true})
+        json!({"room_id":pair.room_id,"joined":3,"supervisor_left":false,"profile_saved":true})
+    );
+    Ok(())
+}
+
+fn supervisor_profile(input: impl Read, pair: &Pair) -> Result<Profile> {
+    let data = input_fields(input)?;
+    let fields: Vec<_> = data.split_terminator('\0').collect();
+    ensure!(
+        fields.len() == 4 && fields.iter().all(|value| !value.is_empty()),
+        "expected supervisor homeserver, Matrix ID, username and password"
+    );
+    let homeserver = fields[0].trim_end_matches('/');
+    let uri = homeserver
+        .parse::<hyper::Uri>()
+        .map_err(|_| anyhow::anyhow!("invalid homeserver"))?;
+    ensure!(
+        uri.scheme_str() == Some("https")
+            && uri.host().is_some()
+            && uri.query().is_none()
+            && uri.authority().is_some(),
+        "use an HTTPS homeserver URL"
+    );
+    let user_id = if fields[1].starts_with('@') {
+        fields[1].to_owned()
+    } else {
+        format!("@{}:{}", fields[1], uri.host().unwrap())
+    };
+    ensure!(
+        user_id
+            .strip_prefix('@')
+            .and_then(|value| value.split_once(':'))
+            .is_some_and(|(local, server)| {
+                local == "supervisor007"
+                    && !server.is_empty()
+                    && !server.contains('@')
+                    && !user_id.chars().any(|c| c.is_whitespace() || c.is_control())
+            }),
+        "use the @supervisor007 Matrix account"
+    );
+    let profile = Profile {
+        profile_key: random_key()?,
+        homeserver: homeserver.into(),
+        user_id,
+        username: Some(fields[2].into()),
+        password: Some(fields[3].into()),
+    };
+    let mut candidate = pair.clone();
+    candidate.supervisor = Some(profile.clone());
+    candidate.validate()?;
+    Ok(profile)
+}
+
+async fn wait_for_invitation(host: &Host, room: &str, user: &str) -> Result<()> {
+    for _ in 0..20 {
+        let view = host.tool(Call::Room {}).await?;
+        ensure!(view["user_id"] == user, "supervisor account changed");
+        if view["rooms"].as_array().is_some_and(|rooms| {
+            rooms
+                .iter()
+                .any(|row| row["room_id"] == room && row["invited"] == true)
+        }) {
+            return Ok(());
+        }
+        sleep(Duration::from_secs(2)).await;
+    }
+    bail!("supervisor invitation did not appear")
+}
+
+pub(super) async fn add_to_existing(dir: &Path) -> Result<()> {
+    let pair_path = dir.join("pair.json");
+    let (mut pair, root) = Pair::read(&pair_path)?;
+    ensure!(
+        pair.supervisor.is_none(),
+        "supervisor007 is already configured"
+    );
+    let profile = supervisor_profile(std::io::stdin(), &pair)?;
+    let mut updated = pair.clone();
+    updated.supervisor = Some(profile.clone());
+    updated.validate()?;
+    let destination = root.join("supervisor007");
+    ensure!(
+        !destination.exists(),
+        "supervisor007 profile directory already exists"
+    );
+
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    builder.permissions(fs::Permissions::from_mode(0o700));
+    let staging = builder.tempdir_in(&root)?;
+    let admin = Host::new(&root, "admin", pair.admin.clone(), 4001, Access::Admin)?;
+    let supervisor = Host::new(
+        staging.path(),
+        "supervisor007",
+        profile.clone(),
+        4005,
+        Access::Admin,
+    )?;
+
+    let setup = timeout(Duration::from_secs(240), async {
+        admin.login_room(&pair.room_id).await?;
+        let before = admin.tool(Call::Room {}).await?;
+        let pair_members = [pair.admin.user_id.as_str(), pair.peer.user_id.as_str()];
+        ensure!(
+            exact_members(&before, &pair.room_id, &pair.admin.user_id, &pair_members),
+            "room must contain exactly the existing admin and peer before adding supervisor007"
+        );
+
+        supervisor.local().await?;
+        let engine = supervisor
+            .api
+            .engine
+            .lock()
+            .await
+            .clone()
+            .context("supervisor engine missing")?;
+        let login = engine.matrix_command(profile.login()?).await?;
+        ensure!(
+            login.user_id == profile.user_id && login.room_id.is_none(),
+            "unexpected supervisor identity or selected room"
+        );
+        admin
+            .tool(Call::Invite {
+                user_id: profile.user_id.clone(),
+            })
+            .await?;
+        wait_for_invitation(&supervisor, &pair.room_id, &profile.user_id).await?;
+        let joined = supervisor
+            .tool(Call::JoinRoom {
+                room_id: pair.room_id.clone(),
+            })
+            .await?;
+        ensure!(
+            joined["user_id"] == profile.user_id && joined["room_id"] == pair.room_id,
+            "supervisor join did not select the intended room"
+        );
+        supervisor.resume_local().await?;
+
+        for (host, user) in [
+            (&admin, pair.admin.user_id.as_str()),
+            (&supervisor, profile.user_id.as_str()),
+        ] {
+            let view = host.tool(Call::Room {}).await?;
+            ensure!(
+                exact_members(
+                    &view,
+                    &pair.room_id,
+                    user,
+                    &[
+                        pair.admin.user_id.as_str(),
+                        pair.peer.user_id.as_str(),
+                        profile.user_id.as_str(),
+                    ],
+                ),
+                "all three users must be joined and trusted in the same room"
+            );
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    let (admin_close, supervisor_close) =
+        tokio::join!(admin.api.shutdown(), supervisor.api.shutdown());
+    admin_close?;
+    supervisor_close?;
+    setup.context("adding supervisor007 timed out; inspect room membership before retrying")??;
+
+    fs::rename(staging.path().join("supervisor007"), &destination)?;
+    pair.supervisor = Some(profile);
+    super::replace_pair(&pair_path, &pair)?;
+    println!(
+        "{}",
+        json!({"room_id":pair.room_id,"joined":3,"supervisor":"supervisor007","profile_saved":true})
     );
     Ok(())
 }
@@ -229,7 +394,7 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     const IDS: [&str; 3] = [
-        "@boss:example.org",
+        "@supervisor007:example.org",
         "@alice:example.org",
         "@bob:example.org",
     ];
@@ -238,7 +403,7 @@ mod tests {
     fn logins() -> String {
         [
             "https://example.org",
-            "boss",
+            "supervisor007",
             "pass-one",
             IDS[1],
             "pass-two",
@@ -248,31 +413,31 @@ mod tests {
         .join("\0")
     }
     #[test]
-    fn distinct_accounts_and_only_two_saved() {
+    fn distinct_accounts_and_three_saved_without_passwords() {
         let data = logins();
         let profiles = credentials(data.as_bytes()).unwrap();
         assert_eq!(profiles.each_ref().map(|p| p.user_id.as_str()), IDS);
-        assert!(credentials(data.replace("bob", "BOSS").as_bytes()).is_err());
+        assert!(credentials(data.replace("\0bob\0", "\0supervisor007\0").as_bytes()).is_err());
         assert!(credentials(data.replace("https:", "http:").as_bytes()).is_err());
         assert!(credentials(data.replace("pass-two", "").as_bytes()).is_err());
         let [supervisor, admin, peer] = profiles;
         let tmp = tempfile::tempdir().unwrap();
         let pair = Pair {
             room_id: ROOM.into(),
+            supervisor: Some(supervisor.clone()),
             admin,
             peer,
         };
         save_pair(tmp.path(), &pair).unwrap();
         let saved = fs::read_to_string(tmp.path().join("pair.json")).unwrap();
-        assert!(
-            !saved.contains("boss")
-                && !saved.contains(&supervisor.profile_key)
-                && !saved.contains("pass-")
-        );
+        assert!(saved.contains(&supervisor.user_id));
+        assert!(saved.contains(&supervisor.profile_key));
+        assert!(!saved.contains("pass-"));
         let restored: Pair = serde_json::from_str(&saved).unwrap();
         assert_eq!(restored.room_id, ROOM);
         assert_eq!(restored.admin.user_id, IDS[1]);
         assert_eq!(restored.peer.user_id, IDS[2]);
+        assert_eq!(restored.supervisor.unwrap().user_id, IDS[0]);
         assert!(save_pair(tmp.path(), &pair).is_err());
     }
 
@@ -282,12 +447,10 @@ mod tests {
         created: usize,
         invited: Vec<String>,
         joined: Vec<String>,
-        left: bool,
         final_reads: usize,
         wrong_login: bool,
         wrong_invite: bool,
         extra_member: bool,
-        fail_quit: bool,
     }
     struct Fake<'a>(usize, &'a RefCell<State>);
     impl SetupApi for Fake<'_> {
@@ -323,7 +486,7 @@ mod tests {
                     return Ok(json!({"user_id":id,"rooms":[{"room_id":room,"invited":true}]}));
                 }
                 Call::Room {} => {
-                    if s.left {
+                    if s.joined.len() == 3 {
                         s.final_reads += 1;
                     }
                     let mut rows: Vec<Value> = s
@@ -343,17 +506,6 @@ mod tests {
                     assert!(role > 0);
                     s.joined.push(id.into());
                 }
-                Call::Quit { room_id } => {
-                    assert_eq!(room_id, ROOM);
-                    assert_eq!(role, 0);
-                    assert_eq!(s.joined, IDS);
-                    assert!(!s.left);
-                    if s.fail_quit {
-                        bail!("unconfirmed leave")
-                    }
-                    s.left = true;
-                    s.joined.remove(0);
-                }
                 Call::Resume {} => assert!(s.joined.iter().any(|u| u == id)),
                 other => panic!("unexpected API call {}", other.name()),
             }
@@ -365,14 +517,14 @@ mod tests {
         timeout(Duration::from_millis(150), provision(&agents, IDS, pending)).await?
     }
     #[tokio::test]
-    async fn both_invited_and_joined_before_supervisor_leaves() {
+    async fn all_three_accounts_remain_joined_and_trusted() {
         let dir = tempfile::tempdir().unwrap();
         let pending = dir.path().join("lab.pending");
         let s = RefCell::new(State::default());
         assert_eq!(simulate(&s, &pending).await.unwrap(), ROOM);
         assert_eq!(fs::read_to_string(&pending).unwrap().trim(), ROOM);
-        assert_eq!(s.borrow().joined, IDS[1..]);
-        assert_eq!(s.borrow().final_reads, 2);
+        assert_eq!(s.borrow().joined, IDS);
+        assert_eq!(s.borrow().final_reads, 3);
         assert!(
             simulate(&RefCell::new(State::default()), &pending)
                 .await
@@ -380,19 +532,17 @@ mod tests {
         );
     }
     #[tokio::test]
-    async fn reject_wrong_identity_wrong_invite_extra_user_and_unconfirmed_leave() {
-        for case in 0..4 {
+    async fn reject_wrong_identity_wrong_invite_and_extra_user() {
+        for case in 0..3 {
             let dir = tempfile::tempdir().unwrap();
             let s = RefCell::new(State {
                 wrong_login: case == 0,
                 wrong_invite: case == 1,
                 extra_member: case == 2,
-                fail_quit: case == 3,
                 ..State::default()
             });
             assert!(simulate(&s, &dir.path().join("lab.pending")).await.is_err());
             let s = s.borrow();
-            assert!(!s.left);
             assert_eq!(s.created, usize::from(case != 0));
             if case == 1 {
                 assert_eq!(s.joined, [IDS[0]]);

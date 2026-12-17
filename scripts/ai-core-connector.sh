@@ -19,10 +19,9 @@ if [[ ${1:-} == supervise ]]; then
     }
     server=${3:-https://matrix.org}
     [[ $server =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?/?$ ]] || { echo 'Expected HTTPS homeserver' >&2; exit 1; }
-    echo "Creating an encrypted room on $server. The supervisor leaves after both joins." >&2
-    echo 'The room may have no remaining Matrix administrator.' >&2
+    echo "Creating an encrypted room on $server. supervisor007, admin and peer will stay joined." >&2
     fields=("$server")
-    for role in supervisor admin peer; do
+    for role in supervisor007 admin peer; do
         read -r -p "$role username or full Matrix ID: " login
         read -rs -p "$role password: " password
         echo >&2
@@ -30,6 +29,22 @@ if [[ ${1:-} == supervise ]]; then
         unset password
     done
     printf '%s\0' "${fields[@]}" | "$bin" connector supervise "$2"
+    exit
+fi
+if [[ ${1:-} == add-supervisor ]]; then
+    [[ $# == 2 && -t 0 && $2 =~ ^[a-zA-Z0-9_-]{1,48}$ ]] || {
+        echo "Use add-supervisor PROFILE in a private terminal" >&2
+        exit 1
+    }
+    echo 'This invites @supervisor007 to the selected encrypted room and keeps that account joined.' >&2
+    read -r -p 'supervisor007 HTTPS homeserver [https://matrix.org]: ' server
+    read -r -p 'supervisor007 full Matrix ID (@supervisor007:server): ' user
+    read -r -p 'supervisor007 login username: ' login
+    read -rs -p 'supervisor007 password: ' password
+    echo >&2
+    fields=("${server:-https://matrix.org}" "$user" "$login" "$password")
+    printf '%s\0' "${fields[@]}" | "$bin" connector add-supervisor "$2"
+    unset password fields
     exit
 fi
 if [[ ${1:-} != configure ]]; then
