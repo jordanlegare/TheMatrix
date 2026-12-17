@@ -105,8 +105,49 @@ impl From<EngineError> for Failure {
         match e {
             EngineError::Busy => Self(StatusCode::TOO_MANY_REQUESTS, "engine busy"),
             EngineError::InvalidOptions => Self(StatusCode::BAD_REQUEST, "invalid argument"),
+            EngineError::RuntimeUnavailable => Self(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "engine runtime unavailable",
+            ),
+            EngineError::Closed => Self(StatusCode::SERVICE_UNAVAILABLE, "engine closed"),
+            EngineError::StartFailed => Self(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "engine worker startup failed",
+            ),
+            EngineError::ShutdownFailed => Self(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "engine worker shutdown failed",
+            ),
+            EngineError::StorageUnavailable => Self(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "engine storage unavailable",
+            ),
+            EngineError::NotRunning => Self(StatusCode::CONFLICT, "engine worker is not running"),
             EngineError::MatrixRejected => Self(StatusCode::CONFLICT, "Matrix action rejected"),
-            _ => Self(StatusCode::SERVICE_UNAVAILABLE, "engine unavailable"),
+            EngineError::MatrixSessionUnavailable => Self(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "saved Matrix session unavailable",
+            ),
+            EngineError::MatrixRestoreRequired => Self(
+                StatusCode::CONFLICT,
+                "saved Matrix session must be restored",
+            ),
+            EngineError::MatrixNoSession => Self(StatusCode::CONFLICT, "no saved Matrix session"),
+            EngineError::MatrixClientFailed => Self(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Matrix client initialization failed",
+            ),
+            EngineError::MatrixLoginRejected => {
+                Self(StatusCode::UNAUTHORIZED, "Matrix homeserver rejected login")
+            }
+            EngineError::MatrixTransportFailed => Self(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Matrix homeserver connection failed",
+            ),
+            EngineError::MatrixSyncFailed => Self(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Matrix initial sync failed",
+            ),
         }
     }
 }

@@ -128,6 +128,14 @@ fn participant_api_port(index: usize) -> u16 {
     }
 }
 
+fn invited_room(view: &Value, room: &str) -> Option<bool> {
+    view["rooms"].as_array()?.iter().find_map(|entry| {
+        (entry["room_id"] == room)
+            .then(|| entry["invited"].as_bool())
+            .flatten()
+    })
+}
+
 trait SetupApi {
     async fn invoke(&self, call: Call) -> Result<Value>;
 }
@@ -137,7 +145,8 @@ impl SetupApi for Host {
     }
 }
 
-// Only poll reads. Never repeat creation, invitation, join or departure on uncertainty.
+// Setup resumes by reconciling live room state. Invite checks active membership
+// before issuing a new invite; already joined participants restore the room.
 async fn wait_view(api: &impl SetupApi, user: &str, ready: impl Fn(&Value) -> bool) -> Result<()> {
     for _ in 0..20 {
         let view = api.invoke(Call::Room {}).await?;
@@ -210,19 +219,21 @@ async fn invite_and_join<A: SetupApi>(
         );
     }
     for (participant, id) in participants.iter().zip(&ids[1..]) {
-        wait_view(participant, id, |v| {
-            v["rooms"].as_array().is_some_and(|rooms| {
-                rooms
-                    .iter()
-                    .any(|r| r["room_id"] == room && r["invited"] == true)
-            })
-        })
-        .await?;
-        let joined = participant
-            .invoke(Call::JoinRoom {
-                room_id: room.to_owned(),
-            })
-            .await?;
+        let mut view = participant.invoke(Call::Room {}).await?;
+        if invited_room(&view, room).is_none() {
+            wait_view(participant, id, |v| invited_room(v, room).is_some()).await?;
+            view = participant.invoke(Call::Room {}).await?;
+        }
+        let joined = if invited_room(&view, room) == Some(false) {
+            let hint = hex::encode(Sha256::digest(format!("{}\0{room}", id)));
+            participant.invoke(Call::RestoreRoom { hint }).await?
+        } else {
+            participant
+                .invoke(Call::JoinRoom {
+                    room_id: room.to_owned(),
+                })
+                .await?
+        };
         ensure!(
             joined["user_id"].as_str() == Some(id.as_str()) && joined["room_id"] == room,
             "join mismatch"
@@ -290,10 +301,6 @@ fn load_pending(root: &Path) -> Result<PendingSetup> {
     ensure!(
         setup.creation_started,
         "pending room creation was not started"
-    );
-    ensure!(
-        !root.join("invitations-started").exists() && !setup.invites_started,
-        "room invitations may already have been sent. Inspect membership before retrying"
     );
     ensure!(
         setup
@@ -416,14 +423,27 @@ pub(super) async fn join_created_room(dir: &Path) -> Result<()> {
             exact_members(&creator_view, &room, ids[0].as_str(), &[ids[0].as_str()],),
             "created room membership changed before participant setup"
         );
+        creator.resume_local().await?;
         invite_and_join(&creator, &participant_hosts, &ids, &room, || {
+            let marker_path = root.join("invitations-started");
+            match fs::symlink_metadata(&marker_path) {
+                Ok(meta) => {
+                    ensure!(
+                        meta.is_file() && !meta.file_type().is_symlink(),
+                        "invalid invitation progress marker"
+                    );
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let mut marker = fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&marker_path)?;
+                    marker.write_all(room.as_bytes())?;
+                    marker.sync_all()?;
+                }
+                Err(error) => return Err(error.into()),
+            }
             setup.invites_started = true;
-            let mut marker = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(root.join("invitations-started"))?;
-            marker.write_all(room.as_bytes())?;
-            marker.sync_all()?;
             save_pending(&root, &setup)
         })
         .await?;

@@ -50,16 +50,12 @@ if [[ ${1:-} == supervise ]]; then
     server=${3:-https://matrix.org}
     [[ $server =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?/?$ ]] || { echo 'Expected HTTPS homeserver' >&2; exit 1; }
     pending="$HOME/.thematrix-ai-core/$2.pending"
-    if [[ -f "$pending/invitations-started" ]]; then
-        echo "An invitation may already have been sent for this room. Inspect room membership before retrying." >&2
-        exit 1
-    fi
     if [[ -e "$pending" && ! -f "$pending/room-created" ]]; then
         echo "A setup is pending but room creation is not confirmed. Inspect $pending and Matrix before retrying." >&2
         exit 1
     fi
     if [[ -f "$pending/room-created" ]]; then
-        echo 'Reusing the confirmed pending room. Enter the same total member count, then the account credentials.' >&2
+        echo 'Resuming the confirmed pending room. AI-CORE will reconcile existing invitations and memberships. Enter the same total member count, then account credentials.' >&2
         read_member_count 3 'Total room members including supervisor007 [3-256]: '
         collect_supervise_participants "$member_count"
         printf '%s\0' "${participant_fields[@]}" | "$bin" connector supervise-join "$2"

@@ -439,6 +439,23 @@ impl Host {
         let root = root.join(role);
         ensure!(!root.is_symlink(), "profile must not be a symlink");
         fs::create_dir_all(&root)?;
+        let mut profile = profile;
+        let saved_session = root.join("data/mobile-matrix-session-v1.bin");
+        match fs::symlink_metadata(&saved_session) {
+            Ok(meta) => {
+                ensure!(
+                    meta.is_file() && !meta.file_type().is_symlink(),
+                    "invalid saved Matrix session file"
+                );
+                // A previous setup attempt may have authenticated this role
+                // before another participant failed. Restore that encrypted
+                // session instead of attempting password login again.
+                profile.username = None;
+                profile.password = None;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
         let token = random_key()?;
         let mut owner = Agent::owner(format!("Bearer {token}"), access);
         let handle = Handle::Http { port, token };
