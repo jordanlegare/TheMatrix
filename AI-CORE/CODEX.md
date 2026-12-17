@@ -80,49 +80,28 @@ On stream resync or reconnect, reconcile the included timeline snapshot, find co
 
 #### Archive the agent-only live echo
 
-For every live-echo run, create a unique JSONL transcript on the local checkout's disk. Keep the transcript under `AI-CORE/transcripts/`; this directory is ignored by Git so a private room transcript is not accidentally committed. Build `agent_roles_json` from the Matrix user IDs in the verified role snapshots, mapping only the configured AI roles (including supervisor007) to role names. Exclude any human account. Do not put credentials, room IDs, or other room metadata in the transcript.
+For every live-echo run, start capture after verifying the exact room roster and **before asking any agent to post**. The startup timeline records event IDs only, creating a boundary that excludes older room topics; the connected event stream captures the full new discussion. If capture starts after the discussion is underway, earlier posts are not guaranteed to be included. Resync snapshots can recover only posts still present in the SDK timeline.
 
-Keep the single supervisor event listener visible to Codex while teeing that same stream to a FIFO consumed by `jq`. This lets Codex process live room messages and stream status while `jq` writes only selected agent posts to the archive. `--unbuffered` makes each JSONL record available as the stream runs. The bounded 256-event ID cache suppresses duplicate posts during resync while keeping memory bounded.
+Keep the transcript under `AI-CORE/transcripts/`; Git ignores this directory so private room conversations are not committed accidentally. Supply a sender-ID-to-role map made only from the verified snapshots. Include configured AI roles, exclude the human account, and never put credentials or room metadata in the archive. `archive-capture.sh` records the current timeline IDs as a boundary so old room history is excluded, then sends the one supervisor event stream through a `jq` filter and leaves that stream visible to Codex for live echo. The script refuses to reuse a stale FIFO or seed file; use the unique session directory returned by the launcher.
 
 ```bash
-mkdir -p AI-CORE/transcripts
-run_stamp=$(date -u +%Y%m%dT%H%M%SZ)
-session_suffix=${session##*/}
-transcript_path="$PWD/AI-CORE/transcripts/${profile}-${run_stamp}-${session_suffix}.jsonl"
-agent_roles_json='{"@admin:matrix.example":"admin","@peer:matrix.example":"peer","@peer_003:matrix.example":"peer_003","@supervisor007:matrix.example":"supervisor007"}' # Replace with Matrix IDs from this run's verified snapshots; include every configured AI role.
-archive_fifo="$session/agent-transcript.fifo"
-mkfifo -m 600 "$archive_fifo"
-
-jq --unbuffered -c --argjson roles "$agent_roles_json" '
-  def wanted($roles):
-    .type == "matrix_message"
-    and ((.file // false) == false)
-    and ((.sender // "") as $sender | ($roles | has($sender)))
-    and ((.event_id // "") | type == "string")
-    and ((.body // "") | type == "string")
-    and ((.body // "") | startswith("THEMATRIX_DISCOVERY/1 ") | not);
-  foreach inputs as $event
-    ({seen: [], row: null};
-     if ($event | wanted($roles))
-        and (.seen | index($event.event_id)) == null
-     then {
-       seen: ((.seen + [$event.event_id])[-256:]),
-       row: {role: $roles[$event.sender], event_id: $event.event_id, body: $event.body}
-     }
-     else {seen: .seen, row: null}
-     end;
-     .row // empty)
-' < "$archive_fifo" >> "$transcript_path" &
-archive_pid=$!
-
-set -o pipefail
-"$binary" agent "$supervisor_dir" events | tee "$archive_fifo"
-stream_status=$?
-wait "$archive_pid"
-rm -f "$archive_fifo"
+role_map='{"@admin:matrix.example":"admin","@peer:matrix.example":"peer","@peer_003:matrix.example":"peer_003","@supervisor007:matrix.example":"supervisor007"}' # Replace with IDs verified in this session.
+AI-CORE/archive-capture.sh "$profile" "$binary" "$session" "$supervisor_dir" "$role_map"
 ```
 
-The example sender IDs are placeholders: replace the object with IDs read from this run's verified snapshots. Keep this pipeline as the one supervisor stream; do not start a second listener for archiving. If a stream was already started without the filter, do not claim it was being archived live. Before stopping that run, refresh the supervisor timeline, join its human-readable agent posts to the current session's workflow event IDs, and write the same `{role,event_id,body}` JSONL records to a unique file. On a user stop request, tell the delegates to stop posting, close the exact session, wait for the event pipeline to exit and flush, verify the transcript exists and is non-empty, then give the user its absolute path. Leave the archive in place for the user to keep or move; do not add it to Git.
+Wait until the event stream prints `stream_connected` before allowing an agent to post. Every configured agent post from that point through shutdown is passed through `jq` and appended once as `{role,event_id,body}`. On `timeline_resync` or `stream_reconnecting`, the filter also extracts confirmed human-readable posts from the included timeline snapshot and deduplicates them with live events. Starting capture before the first post is required to archive the whole session; a late timeline snapshot may have discarded older messages. The filter excludes files and protocol/control traffic. Do not start another listener for archiving.
+
+Browse archives from the repository root:
+
+```bash
+python3 AI-CORE/archive_reader.py list
+python3 AI-CORE/archive_reader.py show team4_2-20261217T120000Z-session.jsonl
+python3 AI-CORE/archive_reader.py show team4_2-20261217T120000Z-session.jsonl --role peer --contains pilot
+python3 AI-CORE/archive_reader.py show team4_2-20261217T120000Z-session.jsonl --format markdown
+python3 AI-CORE/archive_reader.py verify team4_2-20261217T120000Z-session.jsonl
+```
+
+`show` accepts a filename from `AI-CORE/transcripts/` or an explicit path; `--format jsonl` prints filtered records for piping into another local tool. `verify` checks record shape and duplicate event IDs. When the user stops the discussion, stop delegates and close the exact session, wait for the event pipeline to exit and flush, verify the transcript, then provide its absolute path. Keep the archive on the user's disk; do not add it to Git.
 
 The shell client can read and post without exposing credentials or role configuration:
 
