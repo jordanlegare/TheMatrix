@@ -1,6 +1,7 @@
 //! A bounded Codex session. Separate SDK runtimes and profiles, one MCP client per role.
 pub mod connector;
 mod room_stream;
+mod workflow;
 use crate::{
     Api,
     agent::Agent,
@@ -310,7 +311,12 @@ async fn exchange(dir: &Path, line: Vec<u8>) -> Result<Bytes> {
     }
 }
 
-async fn queue(dir: &Path, handle: Handle) -> Result<()> {
+async fn queue(
+    dir: &Path,
+    role: &str,
+    handle: Handle,
+    coordinator: Arc<workflow::Coordinator>,
+) -> Result<()> {
     let mut pending = tokio::task::JoinSet::new();
     let mut room_streams = tokio::task::JoinSet::new();
     loop {
@@ -337,6 +343,15 @@ async fn queue(dir: &Path, handle: Handle) -> Result<()> {
                 "invalid request"
             );
             let request = fs::read(&claimed)?;
+            if workflow::is_request(&request) {
+                let reply = match workflow::handle_request(&coordinator, role, &request).await {
+                    Ok(reply) => reply,
+                    Err(error) => serde_json::to_vec(&json!({"error":error.to_string()}))?,
+                };
+                fs::write(path.join("out.tmp"), reply)?;
+                fs::rename(path.join("out.tmp"), path.join("reply"))?;
+                continue;
+            }
             if request == room_stream::REQUEST {
                 if room_streams.len() >= 1 {
                     fs::write(
@@ -346,8 +361,10 @@ async fn queue(dir: &Path, handle: Handle) -> Result<()> {
                     continue;
                 }
                 let handle = handle.clone();
+                let coordinator = coordinator.clone();
+                let role = role.to_owned();
                 room_streams.spawn(async move {
-                    let _ = room_stream::forward(&path, &handle).await;
+                    let _ = room_stream::forward(&path, &handle, &coordinator, &role).await;
                 });
                 continue;
             }
@@ -662,6 +679,11 @@ pub async fn launch(args: Vec<String>) -> Result<()> {
         fs::create_dir(&role_dir)?;
         role_dirs.push(role_dir);
     }
+    let workflow_roles = hosts
+        .iter()
+        .map(|(role, _, _)| role.clone())
+        .collect::<Vec<_>>();
+    let coordinator = workflow::Coordinator::create(dir, &workflow_roles)?;
     let room = live.then_some(pair.room_id.as_str());
     let run = async {
         if flag("--loopback") {
@@ -695,12 +717,20 @@ pub async fn launch(args: Vec<String>) -> Result<()> {
             }
         }
         let mut workers = JoinSet::new();
+        let coordinator_flush = coordinator.clone();
+        workers.spawn(async move { coordinator_flush.flush_loop().await });
         for (((_, host, _), listener), role_dir) in hosts.iter().zip(listeners).zip(&role_dirs) {
             let api = host.api.clone();
             workers.spawn(serve(listener, api, std::future::pending()));
             let role_dir = role_dir.clone();
             let handle = host.handle.clone();
-            workers.spawn(async move { queue(&role_dir, handle).await });
+            let role = role_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .context("invalid role directory")?
+                .to_owned();
+            let coordinator = coordinator.clone();
+            workers.spawn(async move { queue(&role_dir, &role, handle, coordinator).await });
         }
         let ready = async {
             let phase = if suspended { "Suspended" } else { "Running" };
@@ -738,6 +768,7 @@ pub async fn launch(args: Vec<String>) -> Result<()> {
     for (_, host, _) in &hosts {
         host.api.shutdown().await?;
     }
+    coordinator.flush().await?;
     result
 }
 
@@ -745,7 +776,7 @@ pub async fn client(args: Vec<String>) -> Result<()> {
     use tokio::io::AsyncReadExt;
     ensure!(
         (2..=3).contains(&args.len()),
-        "usage: AI-CORE agent HANDLE tools|mcp|call NAME|report|events"
+        "usage: AI-CORE agent HANDLE tools|mcp|call NAME|report|events|workflow [status]"
     );
     let path = Path::new(&args[0]);
     ensure!(
@@ -756,6 +787,7 @@ pub async fn client(args: Vec<String>) -> Result<()> {
     let output = match args[1].as_str() {
         "mcp" => return mcp::bridge(|line| handle.send(line)).await,
         "events" => return room_stream::consume(path).await,
+        "workflow" => return workflow::client(path, &args[2..]).await,
         "tools" => handle.rpc("tools/list", json!({})).await?,
         "call" => {
             let name = args.get(2).context("missing tool name")?;
@@ -787,10 +819,14 @@ pub async fn client(args: Vec<String>) -> Result<()> {
             }
             report
         }
-        _ => bail!("expected tools, mcp, call, report or events"),
+        _ => bail!("expected tools, mcp, call, report, events or workflow"),
     };
     println!("{output}");
     Ok(())
+}
+
+pub fn workflow_status(args: Vec<String>) -> Result<()> {
+    workflow::session_status(&args)
 }
 
 #[cfg(test)]

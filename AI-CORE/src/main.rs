@@ -381,6 +381,9 @@ async fn main() -> Result<()> {
         if arg == "agent" {
             return session::client(env::args().skip(2).collect()).await;
         }
+        if arg == "workflow" {
+            return session::workflow_status(env::args().skip(2).collect());
+        }
         if arg == "mcp" && env::args_os().len() == 2 {
             let token = setting("AI_CORE_TOKEN")?.context("Set AI_CORE_TOKEN for stdio")?;
             secret("AI_CORE_TOKEN", &token)?;
@@ -388,7 +391,7 @@ async fn main() -> Result<()> {
         }
         ensure!(
             arg == "generate-secret" && env::args_os().len() == 2,
-            "Usage: AI-CORE [generate-secret|mcp|codex|agent]"
+            "Usage: AI-CORE [generate-secret|mcp|codex|agent|workflow]"
         );
         let mut bytes = [0; 32];
         getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("OS randomness unavailable"))?;

@@ -104,7 +104,12 @@ fn client_is_alive(dir: &Path) -> bool {
         .is_some_and(|elapsed| elapsed <= HEARTBEAT_TIMEOUT)
 }
 
-async fn forward_inner(dir: &Path, handle: &Handle) -> Result<()> {
+async fn forward_inner(
+    dir: &Path,
+    role: &str,
+    handle: &Handle,
+    coordinator: &super::workflow::Coordinator,
+) -> Result<()> {
     let Handle::Http { port, token } = handle else {
         bail!("room event stream requires the role's HTTP host")
     };
@@ -114,6 +119,7 @@ async fn forward_inner(dir: &Path, handle: &Handle) -> Result<()> {
     )
     .await
     .context("room event stream connection timed out")??;
+    coordinator.stream_connected(role).await?;
     write_json_atomic(&dir.join("ready.json"), &json!({"type":"stream_connected"}))?;
     let mut buffered = Vec::new();
     let mut sequence = 0_u64;
@@ -175,6 +181,9 @@ async fn forward_inner(dir: &Path, handle: &Handle) -> Result<()> {
                     });
                     let path = event_path(dir, sequence);
                     write_json_atomic(&path, &value)?;
+                    coordinator
+                        .observe_event(role, data["event_id"].as_str().unwrap_or_default())
+                        .await?;
                     sequence = sequence.saturating_add(1);
                 }
                 "resync" => {
@@ -191,8 +200,15 @@ async fn forward_inner(dir: &Path, handle: &Handle) -> Result<()> {
 
 /// Pull events from the authenticated HTTP stream and spool a bounded queue
 /// for the role-scoped CLI consumer.
-pub(super) async fn forward(dir: &Path, handle: &Handle) -> Result<()> {
-    if let Err(error) = forward_inner(dir, handle).await {
+pub(super) async fn forward(
+    dir: &Path,
+    handle: &Handle,
+    coordinator: &super::workflow::Coordinator,
+    role: &str,
+) -> Result<()> {
+    let result = forward_inner(dir, role, handle, coordinator).await;
+    let _ = coordinator.stream_disconnected(role).await;
+    if let Err(error) = result {
         write_closed(dir, &error.to_string())?;
         return Err(error);
     }
@@ -256,6 +272,13 @@ async fn consume_loop(role_dir: &Path) -> Result<()> {
                 let snapshot = handle.call("matrix.refresh_timeline", json!({})).await;
                 let message = match snapshot {
                     Ok(snapshot) => {
+                        if let Err(error) =
+                            super::workflow::record_timeline_events(&handle, &snapshot).await
+                        {
+                            print_json(
+                                &json!({"type":"workflow_reconciliation_failed","error":error.to_string()}),
+                            )?;
+                        }
                         json!({"type":"timeline_resync","reason":reason["reason"],"snapshot":snapshot})
                     }
                     Err(error) => {
@@ -283,6 +306,13 @@ async fn consume_loop(role_dir: &Path) -> Result<()> {
                 let snapshot = handle.call("matrix.refresh_timeline", json!({})).await;
                 let message = match snapshot {
                     Ok(snapshot) => {
+                        if let Err(error) =
+                            super::workflow::record_timeline_events(&handle, &snapshot).await
+                        {
+                            print_json(
+                                &json!({"type":"workflow_reconciliation_failed","error":error.to_string()}),
+                            )?;
+                        }
                         json!({"type":"stream_reconnecting","reason":closed["reason"],"snapshot":snapshot})
                     }
                     Err(error) => {
