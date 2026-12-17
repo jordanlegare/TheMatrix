@@ -21,6 +21,7 @@ pub(super) const REQUEST_PREFIX: &[u8] = b"AI_CORE_WORKFLOW/1\n";
 const MAX_EVENTS: usize = 256;
 const MAX_TOPIC_HANDOFFS: usize = 16;
 const MAX_LATENCY_SAMPLES: usize = 128;
+const MAX_RECOGNITIONS: usize = 128;
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const TASK_STALE_AFTER_MS: u64 = 90_000;
 const MAX_SNAPSHOT_BYTES: u64 = 8 * 1024 * 1024;
@@ -57,6 +58,17 @@ enum HandoffStatus {
     Opened,
 }
 
+/// Observable contribution types that a supervisor may recognize. These are
+/// qualitative feedback labels, not points or an automated quality score.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum EngagementSignal {
+    AnsweredOpenPoint,
+    BuiltOnPeer,
+    AddedEvidenceOrCorrection,
+    UsefulSynthesis,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
@@ -82,6 +94,11 @@ enum Request {
     TopicOpened {
         handoff_id: u64,
         event_id: String,
+    },
+    RecognizeContribution {
+        event_id: String,
+        recipient: String,
+        signal: EngagementSignal,
     },
 }
 
@@ -121,6 +138,7 @@ struct EventState {
     reply_updated_at_ms: Option<u64>,
     echoed: bool,
     echoed_at_ms: Option<u64>,
+    recognition_recorded: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -145,6 +163,7 @@ struct Metrics {
     echoed_events: u64,
     evicted_event_records: u64,
     reply_latency_samples_ms: Vec<u64>,
+    engagement_recognitions: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -155,7 +174,17 @@ struct Snapshot {
     roles: BTreeMap<String, RoleState>,
     events: Vec<EventState>,
     topic_handoffs: Vec<TopicHandoff>,
+    #[serde(default)]
+    engagement_recognitions: Vec<EngagementRecognition>,
     metrics: Metrics,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct EngagementRecognition {
+    event_id: String,
+    recipient: String,
+    signal: EngagementSignal,
+    recorded_at_ms: u64,
 }
 
 impl Snapshot {
@@ -171,6 +200,7 @@ impl Snapshot {
                 .collect(),
             events: Vec::new(),
             topic_handoffs: Vec::new(),
+            engagement_recognitions: Vec::new(),
             metrics: Metrics::default(),
         }
     }
@@ -281,6 +311,7 @@ impl Coordinator {
                 reply_updated_at_ms: None,
                 echoed: false,
                 echoed_at_ms: None,
+                recognition_recorded: false,
             });
             Ok(())
         })
@@ -508,6 +539,54 @@ impl Coordinator {
                 .await?;
                 Ok(serde_json::json!({"updated":true,"handoff_id":handoff_id}))
             }
+            Request::RecognizeContribution {
+                event_id,
+                recipient,
+                signal,
+            } => {
+                if role != "supervisor007" {
+                    bail!("only supervisor007 can recognize contributions")
+                }
+                validate_event_id(&event_id)?;
+                let updated = self
+                    .update(|snapshot, now| {
+                        ensure!(
+                            snapshot.roles.contains_key(&recipient) && recipient != "supervisor007",
+                            "recognition recipient must be a configured admin or peer"
+                        );
+                        let event = snapshot
+                            .events
+                            .iter_mut()
+                            .find(|event| event.event_id == event_id)
+                            .context("recognition event must already be observed in the room")?;
+                        if event.recognition_recorded {
+                            return Ok(false);
+                        }
+                        event.recognition_recorded = true;
+                        if snapshot.engagement_recognitions.len() == MAX_RECOGNITIONS {
+                            snapshot.engagement_recognitions.remove(0);
+                        }
+                        snapshot
+                            .engagement_recognitions
+                            .push(EngagementRecognition {
+                                event_id: event_id.clone(),
+                                recipient: recipient.clone(),
+                                signal,
+                                recorded_at_ms: now,
+                            });
+                        snapshot.metrics.engagement_recognitions =
+                            snapshot.metrics.engagement_recognitions.saturating_add(1);
+                        Ok(true)
+                    })
+                    .await?;
+                Ok(serde_json::json!({
+                    "updated":updated,
+                    "already_recognized":!updated,
+                    "event_id":event_id,
+                    "recipient":recipient,
+                    "signal":signal
+                }))
+            }
         }
     }
 }
@@ -710,6 +789,7 @@ fn find_or_insert_event<'a>(
         reply_updated_at_ms: None,
         echoed: false,
         echoed_at_ms: None,
+        recognition_recorded: false,
     });
     snapshot.events.last_mut().expect("event just inserted")
 }
