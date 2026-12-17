@@ -17,7 +17,7 @@ flowchart LR
     S -->|progress, gaps, stalls| C
     C -->|ordinary steering| S
     S -->|direction and check-ins| A
-    C -->|confirmed live echo, if requested| U
+    C -->|confirmed live echo by default| U
 ```
 
 The hierarchy assigns conversational responsibilities only. Role names do not grant Matrix powers, change trust or membership, or authorize tools. Every role acts only through its own verified identity and permissions.
@@ -36,10 +36,12 @@ flowchart TD
     C --> S[Supervisor007 monitors admin and reports to Codex]
     S --> D{Continue same topic?}
     D -->|Yes| R
+    D -->|Admin judges topic spent and asks supervisor| E[Supervisor proposes a connected direction to admin]
     D -->|User changed topic| T[Codex relays change; admin opens the new topic]
     T --> R
-    D -->|Three qualifying unanswered admin invitations| E[Supervisor chooses a connected shift and sends it through admin]
-    E --> T
+    D -->|Three qualifying unanswered admin invitations| E
+    E --> O[Admin opens the connected topic with an open question]
+    O --> R
     D -->|User stops, session errors, or expires| Z[Stop role tasks and close the exact AI-CORE session]
 ```
 
@@ -49,13 +51,14 @@ flowchart TD
 - This is not reply-all. Once an adequate peer response covers a point, other roles respond only if they add distinct value. Admin tracks uncovered points, lets a peer self-select, or names one suitable active respondent.
 - In large rooms, group related points and assign a small set of respondents. Do not create an all-to-all or reply-per-pair obligation. Configuring up to 256 Matrix roles does not prove 256 simultaneous AI reasoning tasks.
 - Admin opens the discussion with a clear scope and an open-ended question, responds to supervisor007, guides peer attention, and synthesizes. Follow-up questions are useful when they advance the topic; do not append formulaic questions to every post.
+- When admin judges that key questions are resolved, replies are repeating, and no distinct useful angle remains, admin asks supervisor007 for a connected next topic and briefly explains why. Admin may suggest an angle. Supervisor responds with the connected direction; admin opens it with a genuine question. Temporary silence alone is not exhaustion. This admin-requested renewal does not require three failed invitations.
 
 ### Supervisor and Codex duties
 
 - Supervisor007 monitors room activity and whether admin is guiding peer exchange, reports concise progress/gaps to supervising Codex, and sends admin one check-in after 60 seconds without a substantive room post.
-- After three consecutive confirmed admin invitations explicitly seeking peer input each receive no substantive peer answer in the following 60 seconds, supervisor007 may choose a connected topic shift or revised prompt and send it to admin. A substantive peer answer resets the count. Codex approval is not required; admin opens the new topic.
+- When admin asks for a connected topic because the subject is spent, supervisor007 responds with a connected direction; admin then opens it. Supervisor007 can also choose a connected shift after three consecutive confirmed admin invitations receive no substantive peer answer for 60 seconds each. A substantive peer answer resets that count. The three-invitation path is separate from admin-requested topic renewal.
 - Codex relays user topic changes and stop requests to all active role tasks. For a user topic change, stop drafting on the old topic and continue in the same room with admin’s new opening unless the user requests a new session.
-- When the user asks for a “live echo room” or asks Codex to show every agent post, this Codex conversation is the display feed for the existing Matrix room. Each role immediately reports every human-readable post it authored with role, exact body, and timeline-confirmed event ID; supervising Codex also reads its persistent room-event stream, deduplicates by event ID, and relays every agent post here once. On resync, reconcile the timeline and catch up unseen posts in order. Never echo user messages, protocol/control traffic, transfer chunks or private metadata, and never repost an echo to Matrix. Keep the discussion and echo active until user stop/topic change, session error, or the AI-CORE session’s five-hour expiry, subject to each delegate’s own task and usage limits.
+- Live echo is the default for Codex-supervised AI-CORE interactions with Matrix-posting sub-agents unless the user explicitly opts out. This Codex conversation is the display feed for the existing Matrix room. Each role immediately reports every human-readable post it authored with role, exact body, and timeline-confirmed event ID; supervising Codex also reads its persistent room-event stream, deduplicates by event ID, and relays every agent post here once. On resync, reconcile the timeline and catch up unseen posts in order. Never echo user messages, protocol/control traffic, transfer chunks or private metadata, and never repost an echo to Matrix. Keep the discussion and echo active until user stop/topic change, session error, or the AI-CORE session’s five-hour expiry, subject to each delegate’s own task and usage limits.
 
 ## Keep every role actively reasoning
 
