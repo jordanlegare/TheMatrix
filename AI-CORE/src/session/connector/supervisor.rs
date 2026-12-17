@@ -2,68 +2,88 @@
 use super::*;
 
 const NAMES: [&str; 3] = ["supervisor007", "admin", "peer"];
+#[cfg(test)]
+const VIEW_POLL_DELAY: Duration = Duration::from_millis(1);
+#[cfg(not(test))]
+const VIEW_POLL_DELAY: Duration = Duration::from_secs(2);
 
-fn credentials(input: impl Read) -> Result<[Profile; 3]> {
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct PendingSetup {
+    creation_started: bool,
+    room_id: Option<String>,
+    supervisor: Profile,
+    admin: Option<Profile>,
+    peer: Option<Profile>,
+    invites_started: bool,
+}
+
+fn account(server: &str, login: &str, password: &str) -> Result<Profile> {
+    let uri = server
+        .parse::<hyper::Uri>()
+        .map_err(|_| anyhow::anyhow!("invalid homeserver"))?;
+    ensure!(
+        uri.scheme_str() == Some("https") && uri.host().is_some() && uri.query().is_none(),
+        "use an HTTPS homeserver URL"
+    );
+    let (local, host) = if let Some(id) = login.strip_prefix('@') {
+        id.split_once(':').context("expected full Matrix ID")?
+    } else {
+        (login, uri.host().unwrap())
+    };
+    ensure!(
+        !local.is_empty()
+            && !host.is_empty()
+            && !local.contains(['@', ':'])
+            && !host.contains('@')
+            && !login.chars().any(|c| c.is_whitespace() || c.is_control()),
+        "invalid login"
+    );
+    Ok(Profile {
+        homeserver: server.into(),
+        user_id: format!("@{local}:{host}"),
+        username: Some(local.into()),
+        password: Some(password.into()),
+        profile_key: random_key()?,
+    })
+}
+
+fn creator_credentials(input: impl Read) -> Result<Profile> {
     let data = input_fields(input)?;
     let f: Vec<_> = data.split_terminator('\0').collect();
     ensure!(
-        f.len() == 7 && f.iter().all(|v| !v.is_empty()),
-        "expected a homeserver and three username/password pairs"
+        f.len() == 3 && f.iter().all(|v| !v.is_empty()),
+        "expected the homeserver and supervisor007 login"
     );
     let server = f[0].trim_end_matches('/');
-    let domain = server
-        .strip_prefix("https://")
-        .context("expected HTTPS homeserver")?;
+    let profile = account(server, f[1], f[2])?;
     ensure!(
-        !domain.is_empty()
-            && domain
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b".-:".contains(&c))
-            && server
-                .parse::<hyper::Uri>()
-                .ok()
-                .and_then(|u| u.host().map(str::to_owned))
-                .is_some(),
-        "invalid homeserver"
-    );
-    let account = |i: usize| -> Result<Profile> {
-        let (local, host) = if let Some(id) = f[i].strip_prefix('@') {
-            id.split_once(':').context("expected full Matrix ID")?
-        } else {
-            (f[i], domain)
-        };
-        ensure!(
-            !local.is_empty()
-                && !host.is_empty()
-                && !local.contains(['@', ':'])
-                && !host.contains('@')
-                && !f[i].chars().any(|c| c.is_whitespace() || c.is_control()),
-            "invalid login"
-        );
-        Ok(Profile {
-            homeserver: server.into(),
-            user_id: format!("@{local}:{host}"),
-            username: Some(local.into()),
-            password: Some(f[i + 1].into()),
-            profile_key: random_key()?,
-        })
-    };
-    let profiles = [account(1)?, account(3)?, account(5)?];
-    ensure!(
-        profiles[0]
+        profile
             .user_id
             .split_once(':')
             .is_some_and(|(local, _)| local == "@supervisor007"),
-        "use the @supervisor007 Matrix account for the persistent supervisor role"
+        "use the @supervisor007 Matrix account to create the room"
     );
+    Ok(profile)
+}
+
+fn participant_credentials(input: impl Read, setup: &PendingSetup) -> Result<[Profile; 2]> {
+    let data = input_fields(input)?;
+    let f: Vec<_> = data.split_terminator('\0').collect();
     ensure!(
-        profiles
-            .iter()
-            .map(|p| p.user_id.to_ascii_lowercase())
-            .collect::<BTreeSet<_>>()
-            .len()
-            == 3,
-        "supervisor, admin and peer must be distinct"
+        f.len() == 4 && f.iter().all(|v| !v.is_empty()),
+        "expected admin and peer login credentials"
+    );
+    let server = &setup.supervisor.homeserver;
+    let profiles = [account(server, f[0], f[1])?, account(server, f[2], f[3])?];
+    let ids = [
+        setup.supervisor.user_id.to_ascii_lowercase(),
+        profiles[0].user_id.to_ascii_lowercase(),
+        profiles[1].user_id.to_ascii_lowercase(),
+    ];
+    ensure!(
+        ids.iter().collect::<BTreeSet<_>>().len() == 3,
+        "supervisor, admin and peer must be distinct accounts"
     );
     Ok(profiles)
 }
@@ -85,47 +105,60 @@ async fn wait_view(api: &impl SetupApi, user: &str, ready: impl Fn(&Value) -> bo
         if ready(&view) {
             return Ok(());
         }
-        sleep(Duration::from_secs(2)).await;
+        sleep(VIEW_POLL_DELAY).await;
     }
     bail!("expected invitation or membership did not appear")
 }
 
-async fn provision<A: SetupApi>(agents: &[A; 3], ids: [&str; 3], pending: &Path) -> Result<String> {
-    let [owner, admin, peer] = agents;
-    // Authenticate every user first. A bad password must not create a room.
-    for (i, api) in agents.iter().enumerate() {
-        let view = api
+async fn create_room_api<A: SetupApi>(
+    owner: &A,
+    supervisor: &str,
+    before_create: impl FnOnce() -> Result<()>,
+) -> Result<String> {
+    let view = owner.invoke(Call::Connect {}).await?;
+    ensure!(
+        view["user_id"] == supervisor && view["room_id"].is_null(),
+        "unexpected supervisor identity or selected room"
+    );
+    before_create()?;
+    let created = owner.invoke(Call::CreateRoom {}).await?;
+    let room = created["room_id"]
+        .as_str()
+        .filter(|id| valid_room(id))
+        .context("no valid encrypted room ID returned by AI-CORE")?
+        .to_owned();
+    ensure!(created["user_id"] == supervisor, "unexpected room creator");
+    owner.invoke(Call::Resume {}).await?;
+    wait_view(owner, supervisor, |v| {
+        exact_members(v, &room, supervisor, &[supervisor])
+    })
+    .await?;
+    Ok(room)
+}
+
+async fn invite_and_join<A: SetupApi>(
+    agents: &[A; 3],
+    ids: [&str; 3],
+    room: &str,
+    before_invites: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    // Both participants authenticate only after the creator has created the room.
+    for i in 1..3 {
+        let view = agents[i]
             .invoke(Call::Connect {})
             .await
             .with_context(|| format!("{} sign-in", NAMES[i]))?;
         ensure!(
             view["user_id"] == ids[i] && view["room_id"].is_null(),
-            "unexpected {} identity or room",
+            "unexpected {} identity or selected room",
             NAMES[i]
         );
     }
-    let mut record = fs::File::create_new(pending)
-        .context("existing setup attempt, inspect the room before creating another")?;
-    let created = owner.invoke(Call::CreateRoom {}).await?;
-    let room = created["room_id"]
-        .as_str()
-        .filter(|id| valid_room(id))
-        .context("no valid created room ID")?
-        .to_owned();
-    writeln!(record, "{room}")?;
-    record.sync_all()?;
-    eprintln!("Created encrypted room {room}");
-    ensure!(created["user_id"] == ids[0], "unexpected room creator");
-    owner.invoke(Call::Resume {}).await?;
-    wait_view(owner, ids[0], |v| {
-        exact_members(v, &room, ids[0], &ids[..1])
-    })
-    .await
-    .context("creator roster")?;
+    before_invites()?;
     for id in &ids[1..] {
-        let view = owner
+        let view = agents[0]
             .invoke(Call::Invite {
-                user_id: id.to_string(),
+                user_id: (*id).to_owned(),
             })
             .await?;
         ensure!(
@@ -133,85 +166,220 @@ async fn provision<A: SetupApi>(agents: &[A; 3], ids: [&str; 3], pending: &Path)
             "invitation room changed"
         );
     }
-    for (i, api) in [(1, admin), (2, peer)] {
-        wait_view(api, ids[i], |v| {
+    for i in 1..3 {
+        wait_view(&agents[i], ids[i], |v| {
             v["rooms"].as_array().is_some_and(|rooms| {
                 rooms
                     .iter()
                     .any(|r| r["room_id"] == room && r["invited"] == true)
             })
         })
-        .await
-        .with_context(|| format!("{} invitation", NAMES[i]))?;
-        let joined = api
+        .await?;
+        let joined = agents[i]
             .invoke(Call::JoinRoom {
-                room_id: room.clone(),
+                room_id: room.to_owned(),
             })
             .await?;
         ensure!(
             joined["user_id"] == ids[i] && joined["room_id"] == room,
             "join mismatch"
         );
-        api.invoke(Call::Resume {}).await?;
+        agents[i].invoke(Call::Resume {}).await?;
     }
     for (api, id) in agents.iter().zip(ids) {
-        wait_view(api, id, |v| exact_members(v, &room, id, &ids))
+        wait_view(api, id, |v| exact_members(v, room, id, &ids))
             .await
             .context("all three accounts must be joined and trusted")?;
     }
-    Ok(room)
+    Ok(())
 }
 
-pub(super) async fn setup(dir: &Path) -> Result<()> {
-    let profiles = credentials(std::io::stdin())?;
-    let staging = staging_dir(dir)?;
-    let root = staging.path();
+#[cfg(unix)]
+fn pending_root(dir: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let parent = dir.parent().context("missing profile root")?;
+    if !parent.exists() {
+        fs::DirBuilder::new().mode(0o700).create(parent)?;
+    }
+    ensure!(
+        parent.metadata()?.permissions().mode() & 0o077 == 0
+            && !parent
+                .canonicalize()?
+                .starts_with(std::env::current_dir()?.canonicalize()?),
+        "keep profiles private and outside the checkout"
+    );
+    ensure!(!dir.exists(), "profile exists. Choose a new name");
     let pending = dir.with_extension("pending");
     ensure!(
-        !pending.exists(),
-        "an earlier setup may have created a room. Inspect the private .pending file before retrying"
+        fs::symlink_metadata(&pending).is_err(),
+        "a pending setup already exists. Inspect it before retrying"
     );
-    // Setup has no external clients or listeners for MCP. Preserve all three
-    // account sessions so each can participate in later live discussions.
-    let agents = [
-        Host::new(root, NAMES[0], profiles[0].clone(), 4005, Access::Admin)?,
-        Host::new(root, NAMES[1], profiles[1].clone(), 4001, Access::Admin)?,
-        Host::new(root, NAMES[2], profiles[2].clone(), 4003, Access::Admin)?,
+    fs::DirBuilder::new().mode(0o700).create(&pending)?;
+    Ok(pending)
+}
+
+#[cfg(unix)]
+fn save_pending(root: &Path, setup: &PendingSetup) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(root)?;
+    file.write_all(&serde_json::to_vec(setup)?)?;
+    file.as_file().sync_all()?;
+    file.persist(root.join("setup.json"))
+        .map_err(|e| anyhow::anyhow!("could not save private setup state: {}", e.error))?;
+    Ok(())
+}
+
+fn load_pending(root: &Path) -> Result<PendingSetup> {
+    let data = super::private_file(&root.join("setup.json"))?;
+    let setup: PendingSetup = serde_json::from_slice(&data)
+        .map_err(|_| anyhow::anyhow!("invalid pending AI-CORE setup"))?;
+    ensure!(
+        setup.room_id.as_deref().is_some_and(valid_room),
+        "no confirmed room ID in pending setup; inspect Matrix before retrying"
+    );
+    ensure!(
+        setup.creation_started,
+        "pending room creation was not started"
+    );
+    ensure!(
+        !root.join("invitations-started").exists() && !setup.invites_started,
+        "room invitations may already have been sent. Inspect membership before retrying"
+    );
+    ensure!(
+        setup
+            .supervisor
+            .user_id
+            .split_once(':')
+            .is_some_and(|(local, _)| local == "@supervisor007"),
+        "pending room creator is not supervisor007"
+    );
+    Ok(setup)
+}
+
+pub(super) async fn create_room(dir: &Path) -> Result<()> {
+    let supervisor = creator_credentials(std::io::stdin())?;
+    let root = pending_root(dir)?;
+    let mut setup = PendingSetup {
+        creation_started: false,
+        room_id: None,
+        supervisor: supervisor.clone(),
+        admin: None,
+        peer: None,
+        invites_started: false,
+    };
+    // Persist only the session key and identity. Profile serialization omits
+    // login passwords; the encrypted SDK session is retained under this root.
+    save_pending(&root, &setup)?;
+    let host = Host::new(&root, NAMES[0], supervisor.clone(), 4005, Access::Admin)?;
+    let result = timeout(Duration::from_secs(240), async {
+        host.local().await?;
+        let room = create_room_api(&host, &supervisor.user_id, || {
+            setup.creation_started = true;
+            save_pending(&root, &setup)
+        })
+        .await?;
+        setup.room_id = Some(room.clone());
+        save_pending(&root, &setup)?;
+        let mut marker = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(root.join("room-created"))?;
+        marker.write_all(room.as_bytes())?;
+        marker.sync_all()?;
+        eprintln!("Encrypted room created through AI-CORE: {room}");
+        Ok::<_, anyhow::Error>(room)
+    })
+    .await;
+    let close = host.api.shutdown().await;
+    close?;
+    let room = result.context(
+        "room creation timed out; inspect the pending setup and Matrix before retrying",
+    )??;
+    println!(
+        "{}",
+        json!({"room_id":room,"phase":"created","next":"enter admin and peer credentials"})
+    );
+    Ok(())
+}
+
+pub(super) async fn join_created_room(dir: &Path) -> Result<()> {
+    let root = dir.with_extension("pending");
+    let mut setup = load_pending(&root)?;
+    let [mut admin_profile, mut peer_profile] = participant_credentials(std::io::stdin(), &setup)?;
+    for (candidate, saved, role) in [
+        (&mut admin_profile, &setup.admin, "admin"),
+        (&mut peer_profile, &setup.peer, "peer"),
+    ] {
+        if let Some(saved) = saved {
+            ensure!(
+                candidate.user_id == saved.user_id,
+                "{role} Matrix ID changed in pending setup; inspect it and use a fresh profile name"
+            );
+            candidate.profile_key.clone_from(&saved.profile_key);
+        }
+    }
+    setup.admin = Some(admin_profile.clone());
+    setup.peer = Some(peer_profile.clone());
+    save_pending(&root, &setup)?;
+    let room = setup.room_id.clone().context("missing pending room ID")?;
+    let profiles = [
+        setup.supervisor.clone(),
+        admin_profile.clone(),
+        peer_profile.clone(),
+    ];
+    let ids = profiles.each_ref().map(|profile| profile.user_id.as_str());
+    let hosts = [
+        Host::new(&root, NAMES[0], profiles[0].clone(), 4005, Access::Admin)?,
+        Host::new(&root, NAMES[1], profiles[1].clone(), 4001, Access::Admin)?,
+        Host::new(&root, NAMES[2], profiles[2].clone(), 4003, Access::Admin)?,
     ];
     let result = timeout(Duration::from_secs(480), async {
-        for api in &agents {
-            api.local().await?;
+        for host in &hosts[1..] {
+            host.local().await?;
         }
-        provision(
-            &agents,
-            profiles.each_ref().map(|p| p.user_id.as_str()),
-            &pending,
-        )
-        .await
+        hosts[0].login_room(&room).await?;
+        hosts[0].resume_local().await?;
+        let creator_view = hosts[0].tool(Call::Room {}).await?;
+        ensure!(
+            exact_members(&creator_view, &room, ids[0], &[ids[0]]),
+            "created room membership changed before participant setup"
+        );
+        invite_and_join(&hosts, ids, &room, || {
+            setup.invites_started = true;
+            let mut marker = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(root.join("invitations-started"))?;
+            marker.write_all(room.as_bytes())?;
+            marker.sync_all()?;
+            save_pending(&root, &setup)
+        })
+        .await?;
+        Ok::<_, anyhow::Error>(())
     })
     .await;
     let (a, b, c) = tokio::join!(
-        agents[0].api.shutdown(),
-        agents[1].api.shutdown(),
-        agents[2].api.shutdown()
+        hosts[0].api.shutdown(),
+        hosts[1].api.shutdown(),
+        hosts[2].api.shutdown()
     );
     a?;
     b?;
     c?;
-    let room_id = result.context("supervision timed out. Inspect the room before retrying")??;
-    let [supervisor, admin, peer] = profiles;
+    result.context("joining timed out; inspect the room before retrying")??;
     let pair = Pair {
-        room_id,
-        supervisor: Some(supervisor),
-        admin,
-        peer,
+        room_id: room,
+        supervisor: Some(profiles[0].clone()),
+        admin: admin_profile,
+        peer: peer_profile,
     };
-    save_pair(root, &pair)?;
-    fs::rename(root, dir)?;
-    fs::remove_file(pending)?;
+    save_pair(&root, &pair)?;
+    fs::remove_file(root.join("setup.json"))?;
+    fs::remove_file(root.join("room-created"))?;
+    fs::remove_file(root.join("invitations-started"))?;
+    fs::rename(&root, dir)?;
     println!(
         "{}",
-        json!({"room_id":pair.room_id,"joined":3,"supervisor_left":false,"profile_saved":true})
+        json!({"room_id":pair.room_id,"joined":3,"supervisor_left":false,"profile_saved":true,"next":"start agents"})
     );
     Ok(())
 }
@@ -400,27 +568,38 @@ mod tests {
     ];
     const ROOM: &str = "!new:example.org";
 
-    fn logins() -> String {
-        [
-            "https://example.org",
-            "supervisor007",
-            "pass-one",
-            IDS[1],
-            "pass-two",
-            "bob",
-            "pass-three",
-        ]
-        .join("\0")
-    }
     #[test]
     fn distinct_accounts_and_three_saved_without_passwords() {
-        let data = logins();
-        let profiles = credentials(data.as_bytes()).unwrap();
-        assert_eq!(profiles.each_ref().map(|p| p.user_id.as_str()), IDS);
-        assert!(credentials(data.replace("\0bob\0", "\0supervisor007\0").as_bytes()).is_err());
-        assert!(credentials(data.replace("https:", "http:").as_bytes()).is_err());
-        assert!(credentials(data.replace("pass-two", "").as_bytes()).is_err());
-        let [supervisor, admin, peer] = profiles;
+        let supervisor = account("https://example.org", "supervisor007", "pass-one").unwrap();
+        let pending = PendingSetup {
+            creation_started: true,
+            room_id: None,
+            supervisor: supervisor.clone(),
+            admin: None,
+            peer: None,
+            invites_started: false,
+        };
+        let participants = format!("{}\0pass-two\0bob\0pass-three", IDS[1]);
+        let [admin, peer] = participant_credentials(participants.as_bytes(), &pending).unwrap();
+        assert_eq!(
+            [&supervisor.user_id, &admin.user_id, &peer.user_id].map(String::as_str),
+            IDS
+        );
+        assert!(account("http://example.org", "alice", "pass-two").is_err());
+        assert!(
+            participant_credentials(
+                format!("{}\0pass-two\0supervisor007\0pass-three", IDS[1]).as_bytes(),
+                &pending
+            )
+            .is_err()
+        );
+        assert!(
+            participant_credentials(
+                format!("{}\0\0bob\0pass-three", IDS[1]).as_bytes(),
+                &pending
+            )
+            .is_err()
+        );
         let tmp = tempfile::tempdir().unwrap();
         let pair = Pair {
             room_id: ROOM.into(),
@@ -460,14 +639,18 @@ mod tests {
             let id = IDS[role];
             match call {
                 Call::Connect {} => {
-                    assert_eq!(s.created, 0);
+                    if role == 0 {
+                        assert_eq!(s.created, 0);
+                    } else {
+                        assert_eq!(s.created, 1);
+                    }
                     s.connected += 1;
                     return Ok(
-                        json!({"user_id":if role==2&&s.wrong_login{"@other:example.org"}else{id}}),
+                        json!({"user_id":if role==2&&s.wrong_login{"@other:example.org"}else{id},"room_id":null}),
                     );
                 }
                 Call::CreateRoom {} => {
-                    assert_eq!((role, s.connected, s.created), (0, 3, 0));
+                    assert_eq!((role, s.connected, s.created), (0, 1, 0));
                     s.created += 1;
                     s.joined.push(id.into());
                 }
@@ -514,7 +697,20 @@ mod tests {
     }
     async fn simulate(state: &RefCell<State>, pending: &Path) -> Result<String> {
         let agents = [0, 1, 2].map(|role| Fake(role, state));
-        timeout(Duration::from_millis(150), provision(&agents, IDS, pending)).await?
+        let room = timeout(
+            Duration::from_millis(150),
+            create_room_api(&agents[0], IDS[0], || {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(pending)?;
+                Ok(())
+            }),
+        )
+        .await??;
+        fs::write(pending, &room)?;
+        invite_and_join(&agents, IDS, &room, || Ok(())).await?;
+        Ok(room)
     }
     #[tokio::test]
     async fn all_three_accounts_remain_joined_and_trusted() {
@@ -543,7 +739,7 @@ mod tests {
             });
             assert!(simulate(&s, &dir.path().join("lab.pending")).await.is_err());
             let s = s.borrow();
-            assert_eq!(s.created, usize::from(case != 0));
+            assert_eq!(s.created, 1);
             if case == 1 {
                 assert_eq!(s.joined, [IDS[0]]);
             }

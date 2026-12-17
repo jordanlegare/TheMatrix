@@ -19,16 +19,46 @@ if [[ ${1:-} == supervise ]]; then
     }
     server=${3:-https://matrix.org}
     [[ $server =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?/?$ ]] || { echo 'Expected HTTPS homeserver' >&2; exit 1; }
-    echo "Creating an encrypted room on $server. supervisor007, admin and peer will stay joined." >&2
-    fields=("$server")
-    for role in supervisor007 admin peer; do
+    pending="$HOME/.thematrix-ai-core/$2.pending"
+    if [[ -f "$pending/invitations-started" ]]; then
+        echo "An invitation may already have been sent for this room. Inspect room membership before retrying." >&2
+        exit 1
+    fi
+    if [[ -e "$pending" && ! -f "$pending/room-created" ]]; then
+        echo "A setup is pending but room creation is not confirmed. Inspect $pending and Matrix before retrying." >&2
+        exit 1
+    fi
+    if [[ -f "$pending/room-created" ]]; then
+        echo 'Reusing the confirmed pending room. Enter admin and peer credentials to continue.' >&2
+        fields=()
+        for role in admin peer; do
+            read -r -p "$role username or full Matrix ID: " login
+            read -rs -p "$role password: " password
+            echo >&2
+            fields+=("$login" "$password")
+            unset password login
+        done
+        printf '%s\0' "${fields[@]}" | "$bin" connector supervise-join "$2"
+        unset fields
+        exit
+    fi
+    echo "First authenticate supervisor007 so AI-CORE can create the encrypted room. Admin and peer credentials are requested after creation." >&2
+    read -r -p 'supervisor007 username or full Matrix ID: ' login
+    read -rs -p 'supervisor007 password: ' password
+    echo >&2
+    printf '%s\0' "$server" "$login" "$password" | "$bin" connector supervise-create "$2"
+    unset password login
+    echo 'Room created. Enter the two participant logins so AI-CORE can invite them.' >&2
+    fields=()
+    for role in admin peer; do
         read -r -p "$role username or full Matrix ID: " login
         read -rs -p "$role password: " password
         echo >&2
         fields+=("$login" "$password")
-        unset password
+        unset password login
     done
-    printf '%s\0' "${fields[@]}" | "$bin" connector supervise "$2"
+    printf '%s\0' "${fields[@]}" | "$bin" connector supervise-join "$2"
+    unset fields
     exit
 fi
 if [[ ${1:-} == add-supervisor ]]; then

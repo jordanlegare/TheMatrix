@@ -488,7 +488,12 @@ pub async fn cli(args: Vec<String>) -> Result<()> {
             Ok(())
         }
         #[cfg(unix)]
-        [op, name] if op == "supervise" => supervisor::setup(&profile_dir(name)?).await,
+        [op, name] if op == "supervise-create" => {
+            supervisor::create_room(&profile_dir(name)?).await
+        }
+        [op, name] if op == "supervise-join" => {
+            supervisor::join_created_room(&profile_dir(name)?).await
+        }
         #[cfg(unix)]
         [op, name] if op == "add-supervisor" => {
             supervisor::add_to_existing(&profile_dir(name)?).await
@@ -508,7 +513,7 @@ pub async fn cli(args: Vec<String>) -> Result<()> {
             }
         }
         _ => bail!(
-            "AI-CORE connector supervise NAME | configure NAME | run|serve|stdio NAME chat|file"
+            "AI-CORE connector supervise-create|supervise-join NAME | configure NAME | run|serve|stdio NAME chat|file"
         ),
     }
 }
