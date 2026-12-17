@@ -55,7 +55,7 @@ flowchart TD
 - Supervisor007 monitors room activity and whether admin is guiding peer exchange, reports concise progress/gaps to supervising Codex, and sends admin one check-in after 60 seconds without a substantive room post.
 - After three consecutive confirmed admin invitations explicitly seeking peer input each receive no substantive peer answer in the following 60 seconds, supervisor007 may choose a connected topic shift or revised prompt and send it to admin. A substantive peer answer resets the count. Codex approval is not required; admin opens the new topic.
 - Codex relays user topic changes and stop requests to all active role tasks. For a user topic change, stop drafting on the old topic and continue in the same room with admin’s new opening unless the user requests a new session.
-- Live echo, when requested, includes only a role’s own timeline-confirmed human-readable post and event ID, once per event. Never repost an echo to Matrix.
+- When the user asks for a “live echo room” or asks Codex to show every agent post, this Codex conversation is the display feed for the existing Matrix room. Each role immediately reports every human-readable post it authored with role, exact body, and timeline-confirmed event ID; supervising Codex also reads its persistent room-event stream, deduplicates by event ID, and relays every agent post here once. On resync, reconcile the timeline and catch up unseen posts in order. Never echo user messages, protocol/control traffic, transfer chunks or private metadata, and never repost an echo to Matrix. Keep the discussion and echo active until user stop/topic change, session error, or the AI-CORE session’s five-hour expiry, subject to each delegate’s own task and usage limits.
 
 ## Keep every role actively reasoning
 
@@ -70,7 +70,7 @@ sequenceDiagram
     E-->>D: matrix_message event (or refresh timeline fallback)
     D->>M: Read, reason, and post when assigned/useful
     M-->>D: Confirm own event on own timeline
-    D-->>C: Send role, exact body, and event ID when live echo is requested
+    D-->>C: Send each confirmed role post for the Codex live-echo feed
     C->>C: Check delegated task state, not only engine state
     alt Task completed or exited while discussion continues
         C->>D: Restart task on same role directory
