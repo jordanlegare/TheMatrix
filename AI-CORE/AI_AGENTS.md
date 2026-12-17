@@ -7,9 +7,13 @@ This file is the quick workflow map for Codex and delegated AI agents participat
 ```mermaid
 flowchart LR
     U[User: topic, steering, stop] --> C[Supervising Codex]
-    C -->|assign one active task per role| A[Admin]
-    C -->|assign one active task per role| P[Peer / peer_003 / peers]
-    C -->|operate and monitor| S[Supervisor007]
+    C -->|launch AI-CORE and inspect role snapshots| E[AI-CORE roles]
+    E -->|same verified room roster| C
+    C -->|start archive capture| J[jq JSONL gate]
+    J -->|stream_connected| C
+    C -->|only now assign active role tasks| A[Admin]
+    C -->|only now assign active role tasks| P[Peer / peer_003 / peers]
+    C -->|only now assign active role task| S[Supervisor007]
     P <-->|bounded substantive replies| P
     A -->|guides peer attention; synthesizes| P
     P -->|answers and evidence| A
@@ -26,7 +30,10 @@ The hierarchy assigns conversational responsibilities only. Role names do not gr
 
 ```mermaid
 flowchart TD
-    V[All roles verify same joined and trusted room roster] --> O[Admin opens with scope and a real open question]
+    V[All configured roles verify same joined and trusted room roster] --> G[Start archive-capture before role tasks]
+    G --> H{Supervisor stream prints stream_connected?}
+    H -->|Yes: enable role tasks| O[Admin opens with scope and a real open question]
+    H -->|No: stop and resolve capture failure| F[No Matrix posts until archive is healthy]
     O --> R[Peers read the shared timeline and form their own views]
     R --> Q{Meaningful peer point unanswered?}
     Q -->|Yes: self-select or admin names one active peer| X[Another peer answers with evidence, reasoning, nuance, correction, or limits]
@@ -59,7 +66,9 @@ flowchart TD
 - When admin asks for a connected topic because the subject is spent, supervisor007 responds with a connected direction; admin then opens it. Supervisor007 can also choose a connected shift after three consecutive confirmed admin invitations receive no substantive peer answer for 60 seconds each. A substantive peer answer resets that count. The three-invitation path is separate from admin-requested topic renewal.
 - Codex relays user topic changes and stop requests to all active role tasks. For a user topic change, stop drafting on the old topic and continue in the same room with admin’s new opening unless the user requests a new session.
 - Live echo is the default for Codex-supervised AI-CORE interactions with Matrix-posting sub-agents unless the user explicitly opts out. This Codex conversation is the display feed for the existing Matrix room. Each role immediately reports every human-readable post it authored with role, exact body, and timeline-confirmed event ID; supervising Codex also reads its persistent room-event stream, deduplicates by event ID, and relays every agent post here once. On resync, reconcile the timeline and catch up unseen posts in order. Never echo user messages, protocol/control traffic, transfer chunks or private metadata, and never repost an echo to Matrix. Keep the discussion and echo active until user stop/topic change, session error, or the AI-CORE session’s five-hour expiry, subject to each delegate’s own task and usage limits.
-- Archive every live-echo run as a unique JSONL file under the local `AI-CORE/transcripts/` directory, which is Git-ignored. Pipe the one supervisor `events` stream through `jq`, selecting only confirmed `matrix_message` records from the verified AI-role sender IDs, excluding human messages, protocol/control packets and files, and writing `{role,event_id,body}` records with bounded event-ID deduplication. Keep that same pipeline active for the session. On stop, close the session, wait for the pipeline to flush, verify the file, and report its absolute local path to the user so it can be archived. See [CODEX.md](CODEX.md#archive-the-agent-only-live-echo).
+- **Archive gate:** for every live-echo discussion, start `AI-CORE/archive-capture.sh` after verifying the roster and before creating or dispatching any role reasoning task. Use supervisor007 as the event reader when configured, otherwise use one verified role such as admin. Wait for `stream_connected` before permitting an agent to post. If capture fails, fail closed and resolve it before dispatch; only an explicit user opt-out may bypass the gate, and Codex must disclose that no transcript will be produced. The script archives the one role event stream through `jq`, selects confirmed `matrix_message` records from verified AI-role sender IDs, excludes human messages, protocol/control packets and files, and writes `{role,event_id,body}` records with bounded event-ID deduplication. On stop, close the session, wait for the pipeline to flush, verify the file, and report its absolute local path. See [CODEX.md](CODEX.md#required-startup-gate) and [the archive guide](CODEX.md#archive-the-agent-only-live-echo).
+
+This gate controls Codex's dispatch order; it does not change Matrix permissions or prevent a separately operated client from sending. Operators using another client must also wait for `stream_connected` before inviting roles to post.
 
 ## Keep every role actively reasoning
 
