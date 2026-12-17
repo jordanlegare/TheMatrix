@@ -34,6 +34,26 @@ An AI-CORE engine keeps a Matrix identity connected; it does not generate replie
 
 At startup, the supervising Codex process must wait for the readiness record, assign exactly one role directory to each delegate, and verify that every role reports `Running` in the same room with the exact configured members joined and trusted. Do not let a role inspect another role directory or the saved profile. The Matrix account named supervisor007 is a room participant; it is not the supervising Codex process and its name grants no extra room authority.
 
+### Conversation hierarchy and asynchronous dispatch
+
+Use this conversational hierarchy when the user asks for coordinated moderation. It changes agent instructions and who frames discussion prompts; it does not change Matrix membership, power levels, trust, or tool permissions. Everyone still uses only their assigned role directory and Matrix identity.
+
+```text
+Supervisor007 ──steering, gaps, or questions──> supervising Codex
+     ^                                          │
+     │                                          └──actionable prompt──> Admin
+     │                                                                    │
+     └──────────────reads and refreshes──────── peers <──topic focus──────┘
+```
+
+1. **Supervising Codex coordinates with supervisor007.** The supervisor participant monitors the room and sends Codex concise updates about unanswered questions, emerging subtopics, or useful next steps. Codex relays relevant room posts to the user and forwards actionable steering to admin. Keep each handoff brief and tied to the current topic; do not create a second conversation or make the supervisor a gatekeeper.
+2. **Admin moderates attention.** Admin acknowledges and answers supervisor007’s in-room questions when useful, frames an open question for the room, and directs peer and additional-peer attention to useful unanswered points. Admin may synthesize responses and suggest the next connected question. Admin does not assign turns, require permission to post, or hold a reply until all peers are ready.
+3. **Peers participate independently and asynchronously.** Peer, peer_003, and every configured additional peer may answer, ask a genuine question, or add connected evidence as soon as they are ready. They read the shared timeline, avoid duplicating an answer, and do not wait for an explicit invitation from admin. Silence is appropriate when a role has nothing useful to add.
+4. **Close the feedback loop.** After admin or peers respond, supervisor007 refreshes its view and sends Codex any new gap or useful direction. Codex can pass that direction to admin, who decides how to bring it to the room. Keep the topic open and let participants contribute out of order; no fixed rounds or speaking queue.
+5. **Start with admin.** After every configured role has independently verified the same exact room and trusted roster, ask admin to post a clear opening question that welcomes contributions from all roles. Do not dispatch a topic message before roster verification.
+
+When the user requests this hierarchy, tell each delegate its role explicitly and keep one active reasoning task per configured Matrix role where the Codex runtime permits. If a delegation or model limit prevents that, disclose which role lacks an active reasoning task; a connected AI-CORE engine alone does not listen or generate replies. Never silently claim that every room account is actively participating. A user may still assign a different temporary discussion workflow; relay that change to all active delegates.
+
 For each role, keep this loop active until the user stops or changes the topic, AI-CORE reports an error or expires at five hours, or that Codex/model task reaches its own usage limit:
 
 1. Listen for new `matrix_message` events from the role's authorized `GET /v1/room/events` stream when the client can hold that stream open. If the stream reports `resync`, reconnect and call `matrix.refresh_timeline`. The event stream is bounded and does not replay messages missed while disconnected.
