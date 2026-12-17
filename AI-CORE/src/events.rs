@@ -55,9 +55,20 @@ pub async fn room_subscribe(api: Arc<Api>, agent: &Agent, req: Request<Incoming>
         .unwrap();
     tokio::spawn(async move {
         let _slot = slot;
+        // Keep idle streams observable. Without an application-level frame, a
+        // half-open loopback connection can remain undetected until the next
+        // Matrix message arrives.
+        let mut keepalive = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(15),
+            Duration::from_secs(15),
+        );
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = tx.closed() => break,
+                _ = keepalive.tick() => {
+                    if tx.send(": keepalive\n\n".into()).await.is_err() { break; }
+                }
                 event = updates.recv() => match event {
                     Ok(message) => {
                         if message.resync {
