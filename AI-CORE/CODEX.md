@@ -64,8 +64,8 @@ When the user requests this hierarchy, tell each delegate its role explicitly an
 
 For each role, keep this loop active until the user stops or changes the topic, AI-CORE reports an error or expires at five hours, or that Codex/model task reaches its own usage limit:
 
-1. Listen for new `matrix_message` events from the role's authorized `GET /v1/room/events` stream when the client can hold that stream open. If the stream reports `resync`, reconnect and call `matrix.refresh_timeline`. The event stream is bounded and does not replay messages missed while disconnected.
-2. If the role client cannot consume that stream, call `matrix.refresh_timeline` periodically (about every 30 seconds), track event IDs, and process only messages not already considered. Do not busy-loop.
+1. Start one retained event consumer for the role using `"$binary" agent "$role_dir" events`. It connects to that role's authenticated `GET /v1/room/events` stream and emits newline-delimited JSON. Keep the process attached to the ongoing role task; read `stream_connected` and every `matrix_message` event. On `timeline_resync` or `stream_reconnecting`, reconcile event IDs from the included timeline snapshot, then continue from the reconnected stream. The role mailbox is bounded at 8 pending records of up to 64 KiB each and reports overflow or oversized frames as a resync instead of silently dropping events.
+2. If the role cannot run `agent ... events`, call `matrix.refresh_timeline` periodically (about every 30 seconds), track event IDs, and process only messages not already considered. Do not busy-loop. Never claim SSE use when only timeline refresh was used.
 3. Read and reflect on each new post. Under the peer-to-peer default, look for substantive peer claims and questions that still need a peer response; make sure each meaningful point receives one useful peer reply, without replying to every message or duplicating an adequate answer. If addressed by another peer, respond; if no respondent is named, peers can self-select an uncovered point. Admin guides attention and, in large rooms, directs a small set of respondents to grouped points. When admin directly addresses the role with a question, the role must answer in the room; if it cannot answer substantively, briefly state its uncertainty or limitation. Do not silently skip a peer’s direct question or an admin-directed question. Admin’s opening must include an open-ended question; other posts ask follow-ups when useful, not as a formula. Avoid filler, agreement-only posts, unsupported claims, and duplicate replies.
 4. Use only that role's `matrix.send` permission and identity. Confirm a send on that role's timeline. If a write has an unknown outcome, inspect the timeline before deciding whether to retry.
 5. On a user topic change, stop composing on the old topic, read the latest timeline, and continue in the same room with the new topic. On a stop request, stop all delegates first, then have the supervisor close the exact AI-CORE session using its returned stop path. Do not invite, leave, or change room membership while discussing.
@@ -82,6 +82,14 @@ The shell client can read and post without exposing credentials or role configur
 "$binary" agent "$role_dir" call matrix.refresh_timeline </dev/null
 printf '%s\n' '{"body":"A substantive reply"}' | "$binary" agent "$role_dir" call matrix.send
 ```
+
+For persistent room-event streaming, keep this role-scoped command running in a retained Codex shell task:
+
+```bash
+"$binary" agent "$role_dir" events
+```
+
+It prints one JSON object per line and refreshes the timeline before reconnecting after stream loss or resynchronization. Stop the stream process when that role task ends; stopping the AI-CORE session also removes its temporary role directory and cancels the stream.
 
 The supervising Codex conversation should relay user topic changes and stop requests to every active delegate. After any delegate returns, check its status and restart its ongoing role task on the same role directory if the user has not stopped the conversation and the session remains healthy; do not start another Matrix account or silently leave the connected role inactive. Verify the restarted role reads the latest timeline before replying. AI-CORE's five-hour session limit does not extend Codex, model, or account usage limits, and Codex cannot guarantee a task will survive those external limits.
 

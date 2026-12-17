@@ -1,7 +1,24 @@
 //! Stateless Streamable HTTP using JSON responses. Stdio reuses the HTTP server.
 use crate::{Api, Reply, agent::Agent, catalog, error_data, respond, tools};
-use hyper::{StatusCode, body::Bytes, header};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{Request, StatusCode, Uri, body::Bytes, header};
 use serde_json::{Value, json};
+
+type HttpClient = hyper_util::client::legacy::Client<
+    hyper_util::client::legacy::connect::HttpConnector,
+    Full<Bytes>,
+>;
+
+fn http_client() -> &'static HttpClient {
+    use std::sync::OnceLock;
+    static CLIENT: OnceLock<HttpClient> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+            .pool_idle_timeout(std::time::Duration::from_secs(30))
+            .pool_max_idle_per_host(4)
+            .build_http()
+    })
+}
 
 pub const VERSION: &str = "2025-11-25";
 pub const VERSIONS: &[&str] = &[VERSION, "2025-06-18", "2025-03-26"];
@@ -118,27 +135,13 @@ pub(crate) async fn post(
     port: u16,
     line: Vec<u8>,
 ) -> anyhow::Result<hyper::body::Bytes> {
-    use http_body_util::{BodyExt, Full, Limited};
-    use hyper::{Request, Uri, body::Bytes};
-    use std::sync::OnceLock;
-    type HttpClient = hyper_util::client::legacy::Client<
-        hyper_util::client::legacy::connect::HttpConnector,
-        Full<Bytes>,
-    >;
-    static CLIENT: OnceLock<HttpClient> = OnceLock::new();
-    let client = CLIENT.get_or_init(|| {
-        hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
-            .pool_idle_timeout(std::time::Duration::from_secs(30))
-            .pool_max_idle_per_host(4)
-            .build_http()
-    });
     let uri: Uri = format!("http://127.0.0.1:{port}/mcp").parse()?;
     let request = Request::post(uri)
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::ACCEPT, "application/json, text/event-stream")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from(line)))?;
-    let reply = client.request(request).await?;
+    let reply = http_client().request(request).await?;
     anyhow::ensure!(
         reply.status().is_success(),
         "AI-CORE HTTP {}",
@@ -149,4 +152,28 @@ pub(crate) async fn post(
         .await
         .map_err(|_| anyhow::anyhow!("Invalid AI-CORE reply"))?
         .to_bytes())
+}
+
+/// Open the authenticated room-event SSE endpoint for a Codex role session.
+pub(crate) async fn room_events(token: &str, port: u16) -> anyhow::Result<hyper::body::Incoming> {
+    let uri: Uri = format!("http://127.0.0.1:{port}/v1/room/events").parse()?;
+    let request = Request::get(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::ACCEPT, "text/event-stream")
+        .body(Full::new(Bytes::new()))?;
+    let response = http_client().request(request).await?;
+    anyhow::ensure!(
+        response.status() == StatusCode::OK,
+        "AI-CORE room event stream returned HTTP {}",
+        response.status()
+    );
+    anyhow::ensure!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/event-stream")),
+        "AI-CORE room event stream returned an unexpected content type"
+    );
+    Ok(response.into_body())
 }

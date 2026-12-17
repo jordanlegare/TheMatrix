@@ -1,5 +1,6 @@
 //! A bounded Codex session. Separate SDK runtimes and profiles, one MCP client per role.
 pub mod connector;
+mod room_stream;
 use crate::{
     Api,
     agent::Agent,
@@ -311,8 +312,10 @@ async fn exchange(dir: &Path, line: Vec<u8>) -> Result<Bytes> {
 
 async fn queue(dir: &Path, handle: Handle) -> Result<()> {
     let mut pending = tokio::task::JoinSet::new();
+    let mut room_streams = tokio::task::JoinSet::new();
     loop {
         while pending.try_join_next().is_some() {}
+        while room_streams.try_join_next().is_some() {}
         for job in fs::read_dir(dir)? {
             if pending.len() >= 8 {
                 break;
@@ -328,13 +331,30 @@ async fn queue(dir: &Path, handle: Handle) -> Result<()> {
             if fs::rename(path.join("request"), &claimed).is_err() {
                 continue;
             }
+            let meta = claimed.symlink_metadata()?;
+            ensure!(
+                meta.is_file() && !meta.file_type().is_symlink() && meta.len() <= 327681,
+                "invalid request"
+            );
+            let request = fs::read(&claimed)?;
+            if request == room_stream::REQUEST {
+                if room_streams.len() >= 1 {
+                    fs::write(
+                        path.join("closed.json"),
+                        br#"{"type":"stream_closed","reason":"role_stream_already_active"}"#,
+                    )?;
+                    continue;
+                }
+                let handle = handle.clone();
+                room_streams.spawn(async move {
+                    let _ = room_stream::forward(&path, &handle).await;
+                });
+                continue;
+            }
             let handle = handle.clone();
             pending.spawn(async move {
                 let forward = async {
-                    let meta = claimed.symlink_metadata()?;
-                    ensure!(meta.is_file() && meta.len() <= 327681, "invalid request");
-                    let bytes = fs::read(claimed)?;
-                    let reply = timeout(Duration::from_secs(62), handle.send(bytes)).await??;
+                    let reply = timeout(Duration::from_secs(62), handle.send(request)).await??;
                     fs::write(path.join("out.tmp"), reply)?;
                     fs::rename(path.join("out.tmp"), path.join("reply"))?;
                     Ok::<_, anyhow::Error>(())
@@ -725,7 +745,7 @@ pub async fn client(args: Vec<String>) -> Result<()> {
     use tokio::io::AsyncReadExt;
     ensure!(
         (2..=3).contains(&args.len()),
-        "usage: AI-CORE agent HANDLE tools|mcp|call NAME|report"
+        "usage: AI-CORE agent HANDLE tools|mcp|call NAME|report|events"
     );
     let path = Path::new(&args[0]);
     ensure!(
@@ -735,6 +755,7 @@ pub async fn client(args: Vec<String>) -> Result<()> {
     let handle = Handle::Queue(path.to_owned());
     let output = match args[1].as_str() {
         "mcp" => return mcp::bridge(|line| handle.send(line)).await,
+        "events" => return room_stream::consume(path).await,
         "tools" => handle.rpc("tools/list", json!({})).await?,
         "call" => {
             let name = args.get(2).context("missing tool name")?;
@@ -766,7 +787,7 @@ pub async fn client(args: Vec<String>) -> Result<()> {
             }
             report
         }
-        _ => bail!("expected tools, mcp, call or report"),
+        _ => bail!("expected tools, mcp, call, report or events"),
     };
     println!("{output}");
     Ok(())

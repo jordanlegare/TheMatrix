@@ -21,13 +21,21 @@ For a named profile use only a name matching `^[a-zA-Z0-9_-]{1,48}$`. Require an
 1. Start `bash scripts/ai-core-codex.sh --bootstrap` at the repository root. This builds the release and launches two isolated offline profiles. Wait for the JSON readiness line, even if compilation takes several minutes. Keep that process running. Do not start a second copy while the first is building.
    - For an explicitly requested live Matrix run append `--live`. Use `--live --full` only when the operator requests admin/write access or a specific write. The runtime reads `AI_CORE_PAIR_CONFIG`. If missing, explain the one-time setup in AI-CORE/CODEX.md. Never substitute an offline result for live evidence.
    - For a discovery-only run use `--control-only`. If offline startup specifically fails at peer worker startup, report that failure and retry once with `--control-only` for API inspection. Explain that both workers are suspended. Never report connectivity from this mode.
-2. Use the returned `binary` and `session` paths. Validate `ready` before dispatch. Start one Codex agent per returned Matrix role if delegation is available: admin, peer, and `supervisor007` when configured. Give each only its assigned role directory, binary path, task and authorized actions. Do not launch nested Codex processes or change global MCP settings. If delegation is unavailable, inspect each role directly and disclose that one assistant ran the checks.
+2. Use the returned `binary` and `session` paths. Validate `ready` before dispatch. Start one Codex agent per returned Matrix role if delegation is available: admin, peer, and `supervisor007` when configured. Give each only its assigned role directory, binary path, task and authorized actions. For an ongoing discussion, have each role start one retained `"$binary" agent "$role_dir" events` process and read its JSON-line output. Do not start duplicate streams for a role. Do not launch nested Codex processes or change global MCP settings. If delegation is unavailable, inspect each role directly and disclose that one assistant ran the checks.
 3. Each agent runs the following with its assigned absolute paths. Use only the assigned role. A role directory is temporary and is not a credential file to read.
 
    ```bash
    "$binary" agent "$role_dir" tools
    "$binary" agent "$role_dir" report
    ```
+
+   For an ongoing live discussion, keep the role event stream in a retained shell:
+
+   ```bash
+   "$binary" agent "$role_dir" events
+   ```
+
+   It emits `stream_connected`, `matrix_message`, resynchronization snapshots, and reconnect status as JSON lines. Process unseen messages by event ID. On stream resync or reconnection, reconcile the included timeline snapshot before responding. If the command is unavailable, use the documented 30-second timeline-refresh fallback and do not describe that fallback as streaming.
 
    For individual tools, supply the name and pipe an arguments object without a tool field. Use `</dev/null` for no arguments. For example, on a running worker:
 
