@@ -12,7 +12,7 @@ and the mobile migration. Implement in order on
 | M3 | Unified Matrix event ingestion | Offline archive and dispatch from one normalized stream; authorized live integration pending |
 | M4 | Recovery, deduplication, and cancellation | Offline outbox, authoritative reconciliation, and persistent Stop; live effects pending |
 | M5 | Adaptive concurrency | Mock backpressure and rate-limit recovery within configured bounds |
-| M6 | Scale validation | Staged configured-role and active-turn measurements |
+| M6 | Scale validation | Offline 4–256 role ladder passed through the same scheduler; live roles pending |
 | M7 | Authorized soak | Five-hour continuity and resource measurements |
 | M8 | Production integration | Opt-in config, operator documentation, and CI evidence |
 
@@ -175,3 +175,26 @@ reservations plus shared work. Backwards timestamps are rejected. The
 fixture verifies an eight-to-four decrease, a gradual return to eight, and
 another pressure-driven decrease; no real rate limits, provider calls, or
 machine metrics are used. Live telemetry and policy calibration remain open.
+
+## M6: offline research-roster scale ladder
+
+```sh
+cargo run --locked -p ai-core --bin AI-CORE -- orchestration-scale-check
+```
+
+The default [research roster](fixtures/orchestration/research-roles.v1.json)
+defines admin and three peer batches. The runner validates it, expands
+specialties round-robin, and keeps one quarter of the configured synthetic
+roles idle. The admin and a separate synthetic supervisor use reserved control
+capacity. A different version-one roster can be loaded using
+`--roster PATH`; classifications and descriptions are validated data, not
+permissions or instructions.
+
+The check exercises 4, 16, 32, 64, 128 and 256 configured mock roles using the
+dispatcher, durable scheduler, fake backpressure, and mock completion. Each
+stage reports batch counts, assigned and idle roles, peak simultaneous
+claims, completions, mock queue wait and elapsed time, and explicit counts of
+live reasoning turns and Matrix accounts (both zero). The mock measurement
+does not establish a live capacity, network throughput, or reasoning speed.
+M6's live staging is pending. Jordan runs the M7 soak separately; no M7 or M8
+execution was performed.

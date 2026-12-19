@@ -4,7 +4,15 @@ mod adaptive;
 mod codex_backend;
 mod ingest;
 mod recovery_probe;
+mod scale;
 mod scheduler;
+
+pub(super) fn run_scale_check(
+    output: impl std::io::Write,
+    roster: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    scale::run_check(output, roster)
+}
 
 pub(super) fn run_adaptive_check(output: impl std::io::Write) -> anyhow::Result<()> {
     adaptive::run_check(output)

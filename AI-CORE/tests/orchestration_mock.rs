@@ -185,3 +185,35 @@ fn orchestration_adaptive_check_pauses_then_recovers_without_exceeding_the_cap()
         "mode=mock-adaptive initial_cap=8 rate_limited_cap=4 recovered_cap=8 pressure_cap=4 control_floor=3\n"
     );
 }
+
+#[test]
+fn orchestration_scale_check_runs_six_offline_stages_with_saved_roles() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let roster = root.join("fixtures/orchestration/research-roles.v1.json");
+    let output = Command::new(env!("CARGO_BIN_EXE_AI-CORE"))
+        .args(["orchestration-scale-check", "--roster"])
+        .arg(roster)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = String::from_utf8(output.stdout).unwrap();
+    let mut lines = report.lines();
+    assert_eq!(
+        lines.next().unwrap(),
+        "mode=mock-scale roster=admin-led-research batches=3 stages=6"
+    );
+    let mut stages = Vec::new();
+    for line in lines {
+        let stage: serde_json::Value = serde_json::from_str(line).unwrap();
+        stages.push(stage["configured_roles"].as_u64().unwrap());
+        assert_eq!(stage["completed_mock_turns"], stage["assigned_roles"]);
+        assert!(stage["peak_active_claims"].as_u64().unwrap() <= 8);
+        assert_eq!(stage["live_reasoning_turns"], 0);
+        assert_eq!(stage["live_matrix_accounts"], 0);
+    }
+    assert_eq!(stages, [4, 16, 32, 64, 128, 256]);
+}

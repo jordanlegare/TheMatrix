@@ -99,6 +99,18 @@ The fixture verifies that old IDs are not replayed and that human and file
 events do not enter the agent archive. It does not connect to a homeserver,
 start a model turn, or read any of your Matrix accounts.
 
+The offline recovery, backpressure, and scale checks can be run independently:
+
+```sh
+cargo run --locked -p ai-core --bin AI-CORE -- orchestration-recovery-check
+cargo run --locked -p ai-core --bin AI-CORE -- orchestration-adaptive-check
+cargo run --locked -p ai-core --bin AI-CORE -- orchestration-scale-check
+```
+
+The scale command reads the saved research-peer classifications and reports
+configured roles, idle roles, and active mock claims separately for six
+stages. It does not count those claims as live Codex turns or Matrix accounts.
+
 ## Connect an existing Matrix account
 
 First join the intended encrypted room with your Matrix client. Stop AI-CORE and supply these environment variables to the server process through a trusted launcher or secret manager.
