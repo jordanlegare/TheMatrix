@@ -11,7 +11,7 @@ and the mobile migration. Implement in order on
 | M2 | Codex lifecycle client and offline fixture | Mock start, resume, completion and interrupt; real app-server acceptance pending |
 | M3 | Unified Matrix event ingestion | Offline archive and dispatch from one normalized stream; authorized live integration pending |
 | M4 | Recovery, deduplication, and cancellation | Offline outbox, authoritative reconciliation, and persistent Stop; live effects pending |
-| M5 | Adaptive concurrency | Backpressure and rate-limit recovery within configured bounds |
+| M5 | Adaptive concurrency | Mock backpressure and rate-limit recovery within configured bounds |
 | M6 | Scale validation | Staged configured-role and active-turn measurements |
 | M7 | Authorized soak | Five-hour continuity and resource measurements |
 | M8 | Production integration | Opt-in config, operator documentation, and CI evidence |
@@ -159,3 +159,19 @@ Stop survives restart. Pending drafts are plaintext inside the private
 snapshot only; no real room data is used in this test. Live adapter
 reconciliation, cancellation of actual Codex turns, archive/queue crash
 atomicity, and end-to-end Matrix no-duplicate evidence remain open.
+
+## M5: offline adaptive concurrency
+
+```sh
+cargo run --locked -p ai-core --bin AI-CORE -- orchestration-adaptive-check
+```
+
+Rate-limit and resource-pressure feedback pause new claims and decrease the
+cap without evicting existing claims. Cooldown honors the supplied retry
+delay and a later signal cannot shorten an existing pause. Three successful
+observations after cooldown grow the cap by one, up to the configured
+ceiling. The floor leaves enough room for configured admin and supervisor
+reservations plus shared work. Backwards timestamps are rejected. The
+fixture verifies an eight-to-four decrease, a gradual return to eight, and
+another pressure-driven decrease; no real rate limits, provider calls, or
+machine metrics are used. Live telemetry and policy calibration remain open.

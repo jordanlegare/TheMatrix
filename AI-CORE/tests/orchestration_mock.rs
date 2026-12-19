@@ -168,3 +168,20 @@ fn orchestration_recovery_check_reconciles_without_duplicate_posts() {
         "mode=mock-recovery confirmed_posts=2 duplicate_posts=0 retried_after_proven_absence=1 interrupted=1 pending_preserved=1 stopped=true\n"
     );
 }
+
+#[test]
+fn orchestration_adaptive_check_pauses_then_recovers_without_exceeding_the_cap() {
+    let output = Command::new(env!("CARGO_BIN_EXE_AI-CORE"))
+        .arg("orchestration-adaptive-check")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "mode=mock-adaptive initial_cap=8 rate_limited_cap=4 recovered_cap=8 pressure_cap=4 control_floor=3\n"
+    );
+}

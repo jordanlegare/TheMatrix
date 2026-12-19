@@ -373,6 +373,9 @@ async fn stop_signal() {
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     if let Some(arg) = env::args_os().nth(1) {
+        if arg == "orchestration-adaptive-check" && env::args_os().len() == 2 {
+            return orchestration::run_adaptive_check(std::io::stdout().lock());
+        }
         if arg == "orchestration-recovery-check" && env::args_os().len() == 2 {
             return orchestration::run_recovery_check(std::io::stdout().lock());
         }

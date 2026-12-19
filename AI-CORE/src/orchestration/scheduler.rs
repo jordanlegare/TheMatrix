@@ -356,7 +356,16 @@ impl Scheduler {
     }
 
     pub(super) fn claim(&mut self) -> Result<Option<Claim>> {
+        self.claim_up_to(self.limits.max_active)
+    }
+
+    pub(super) fn claim_up_to(&mut self, limit: usize) -> Result<Option<Claim>> {
         self.writable()?;
+        ensure!(
+            limit <= self.limits.max_active
+                && limit > self.limits.admin_slots + self.limits.supervisor_slots,
+            "adaptive cap violates configured queue bounds"
+        );
         if self.state.stopped {
             return Ok(None);
         }
@@ -381,7 +390,7 @@ impl Scheduler {
                 self.limits.supervisor_slots.saturating_sub(supervisor)
             };
             !active_roles.contains(job.role.as_str())
-                && active_roles.len() + reserved_for_other_roles < self.limits.max_active
+                && active_roles.len() + reserved_for_other_roles < limit
         };
         let last = self.state.last_role.as_deref();
         let Some((index, _)) = self
