@@ -17,6 +17,7 @@ use super::{
 };
 
 const ARCHIVE: &str = "messages.jsonl";
+const MOCK_ROOM: &str = "!research:fixture.invalid";
 const MAX_FRAME: usize = 2 * 1024 * 1024;
 const MAX_HISTORY: usize = 256;
 const MAX_SEEN: usize = 4096;
@@ -44,6 +45,7 @@ enum Frame {
 
 #[derive(Deserialize)]
 struct Snapshot {
+    room_id: Option<String>,
     timeline: Vec<RoomMessage>,
 }
 
@@ -87,6 +89,7 @@ struct Counts {
 }
 
 struct Ingest<'a> {
+    room_id: &'a str,
     roster: BTreeMap<&'a str, &'a str>,
     intents: BTreeMap<&'a str, Intent<'a>>,
     dispatcher: Dispatcher<'a>,
@@ -105,10 +108,17 @@ fn valid_event_id(id: &str) -> bool {
 impl<'a> Ingest<'a> {
     fn new(
         directory: &Path,
+        room_id: &'a str,
         roster: BTreeMap<&'a str, &'a str>,
         baseline: &[&str],
         intents: BTreeMap<&'a str, Intent<'a>>,
     ) -> Result<Self> {
+        ensure!(
+            room_id.starts_with('!')
+                && (2..=255).contains(&room_id.len())
+                && room_id.bytes().all(|byte| byte.is_ascii_graphic()),
+            "invalid verified Matrix room ID"
+        );
         ensure!(
             !roster.is_empty() && roster.len() <= MAX_HISTORY,
             "invalid verified room roster"
@@ -157,6 +167,7 @@ impl<'a> Ingest<'a> {
             .sync_all()
             .context("sync room archive directory")?;
         Ok(Self {
+            room_id,
             roster,
             intents,
             dispatcher,
@@ -256,6 +267,18 @@ impl<'a> Ingest<'a> {
                 .iter()
                 .all(|event| valid_event_id(&event.event_id)),
             "invalid reconnect event ID"
+        );
+        ensure!(
+            snapshot.room_id.as_deref() == Some(self.room_id),
+            "reconnect snapshot belongs to a different or missing room"
+        );
+        let mut snapshot_ids = BTreeSet::new();
+        ensure!(
+            snapshot
+                .timeline
+                .iter()
+                .all(|event| snapshot_ids.insert(event.event_id.as_str())),
+            "reconnect snapshot contains duplicate event IDs"
         );
         let anchor = self
             .cursor
@@ -357,7 +380,7 @@ fn fixture_runner(directory: &Path) -> Result<Ingest<'static>> {
             },
         ),
     ]);
-    Ingest::new(directory, roster, &["$baseline"], intents)
+    Ingest::new(directory, MOCK_ROOM, roster, &["$baseline"], intents)
 }
 
 pub(super) fn run_check(mut output: impl Write) -> Result<()> {
@@ -405,7 +428,7 @@ pub(super) fn run_check(mut output: impl Write) -> Result<()> {
         asked,
         plain,
         human.clone(),
-        json!({"type":"stream_reconnecting","snapshot":{"timeline":[human,later.clone(),files]}}),
+        json!({"type":"stream_reconnecting","snapshot":{"room_id":MOCK_ROOM,"timeline":[human,later.clone(),files]}}),
         json!({"type":"stream_connected"}),
         later,
     ];

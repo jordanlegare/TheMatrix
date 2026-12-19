@@ -122,7 +122,7 @@ File events, protocol records, and human messages are excluded from the agent
 archive. Each included record is synced before work can be queued.
 
 Reconnection requires an overlapping last-seen event in an oldest-first
-bounded snapshot. Old or duplicate IDs do not produce second archive rows or
+bounded snapshot from the same configured room. Old or duplicate IDs do not produce second archive rows or
 jobs. A missing anchor, failed catch-up, incomplete stream, exhausted bound, or
 archive write failure stops intake instead of treating the stream as healthy.
 The offline gate exercises the normal path plus injected failures. It opens

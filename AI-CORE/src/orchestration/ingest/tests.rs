@@ -17,7 +17,7 @@ fn reconciliation_without_an_anchor_does_not_accept_new_events() -> Result<()> {
     let mut runner = fixture_runner(dir.path())?;
     runner.accept(serde_json::from_value(json!({"type":"stream_connected"}))?)?;
     let result = runner.accept(serde_json::from_value(json!({
-        "type":"timeline_resync","snapshot":{"timeline":[
+        "type":"timeline_resync","snapshot":{"room_id":MOCK_ROOM,"timeline":[
             {"event_id":"$missing-gap","sender":"@peer:fixture.invalid","body":"new", "file":false}
         ]}
     }))?);
@@ -100,5 +100,24 @@ fn a_failed_snapshot_at_eof_cannot_report_a_healthy_finish() -> Result<()> {
     let frames = b"{\"type\":\"stream_connected\"}\n{\"type\":\"timeline_resync_failed\"}\n";
     assert!(runner.read(&frames[..]).is_err());
     assert_eq!(runner.queue.counts(), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn snapshot_from_another_room_cannot_recover_this_stream() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut runner = fixture_runner(dir.path())?;
+    runner.accept(serde_json::from_value(json!({"type":"stream_connected"}))?)?;
+    let result = runner.accept(serde_json::from_value(json!({
+        "type":"timeline_resync","snapshot":{
+            "room_id":"!different:fixture.invalid","timeline":[
+                {"event_id":"$baseline","sender":"@admin:fixture.invalid","body":"history","file":false},
+                {"event_id":"$asked","sender":"@admin:fixture.invalid","body":"Other room","file":false}
+            ]
+        }
+    }))?);
+    assert!(result.is_err());
+    assert_eq!(runner.queue.counts(), (0, 0));
+    assert_eq!(std::fs::metadata(dir.path().join(ARCHIVE))?.len(), 0);
     Ok(())
 }
