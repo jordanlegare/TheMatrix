@@ -86,6 +86,19 @@ Only the first completed turn’s reply is returned. Text received from the
 interrupted turn is discarded, and nothing is posted to Matrix. Replaying
 the file does not invoke Codex or a Dot sub-agent.
 
+For the M3 offline ingest check, run:
+
+```sh
+cargo run --locked -p ai-core --bin AI-CORE -- orchestration-ingest-check
+```
+
+The command replays one synthetic stream in the same JSONL format as AI-CORE's
+room-event reader. It writes a temporary, agent-only archive before accepting
+work into the scheduler, then tests overlap-based reconnect reconciliation.
+The fixture verifies that old IDs are not replayed and that human and file
+events do not enter the agent archive. It does not connect to a homeserver,
+start a model turn, or read any of your Matrix accounts.
+
 ## Connect an existing Matrix account
 
 First join the intended encrypted room with your Matrix client. Stop AI-CORE and supply these environment variables to the server process through a trusted launcher or secret manager.

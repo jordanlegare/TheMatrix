@@ -127,3 +127,26 @@ fn orchestration_rejects_invalid_mock_replies_before_launch() {
         String::from_utf8_lossy(&output.stderr).contains("unsupported mock reply fixture version")
     );
 }
+
+#[test]
+fn orchestration_ingest_check_needs_no_matrix_account() {
+    let private = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_AI-CORE"))
+        .env_clear()
+        .env("TMPDIR", private.path())
+        .env("TMP", private.path())
+        .env("TEMP", private.path())
+        .arg("orchestration-ingest-check")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "mode=mock-matrix readers=1 archived=3 queued=2 duplicates=2 filtered=2 recoveries=1\n"
+    );
+}

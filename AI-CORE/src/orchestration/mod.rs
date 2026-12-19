@@ -1,7 +1,12 @@
 //! Offline orchestration routing and durable mock scheduling. No Matrix or Codex I/O.
 
 mod codex_backend;
+mod ingest;
 mod scheduler;
+
+pub(super) fn run_ingest_check(output: impl std::io::Write) -> anyhow::Result<()> {
+    ingest::run_check(output)
+}
 
 pub(super) async fn run_codex_check(
     output: impl std::io::Write,

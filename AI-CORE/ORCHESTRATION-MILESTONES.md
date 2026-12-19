@@ -9,7 +9,7 @@ and the mobile migration. Implement in order on
 | M0 | Offline dispatcher and mock turn backend | Deterministic single-role routing, no live side effects |
 | M1 | Durable queue, fairness, and bounded concurrency | 256 queued roles without exceeding the test cap |
 | M2 | Codex lifecycle client and offline fixture | Mock start, resume, completion and interrupt; real app-server acceptance pending |
-| M3 | Unified Matrix event ingestion | Archive and dispatch from one authorized stream |
+| M3 | Unified Matrix event ingestion | Offline archive and dispatch from one normalized stream; authorized live integration pending |
 | M4 | Recovery, deduplication, and cancellation | No lost acknowledged work or duplicate confirmed posts |
 | M5 | Adaptive concurrency | Backpressure and rate-limit recovery within configured bounds |
 | M6 | Scale validation | Staged configured-role and active-turn measurements |
@@ -59,7 +59,7 @@ M1 may requeue interrupted claims because the mock has no external side
 effects. M1 suppresses duplicate outstanding jobs, not replays of completed
 events. Before enabling live execution, reconcile interrupted turns and posts
 against the real backend and timeline; exactly-once effects are not claimed.
-M3–M8 remain open. The [M6 research roster
+M3’s live acceptance and M4–M8 remain open. The [M6 research roster
 fixture](fixtures/orchestration/research-roles.v1.json) is data only and is not
 loaded by this runner.
 
@@ -105,3 +105,32 @@ items only for the matching thread and turn, filters duplicate items, and
 returns no text for failed or interrupted turns. Test text is never run as a
 command, used to grant approvals, or posted to Matrix. The sample is
 reproducible data, not a live Dot backend.
+
+## M3: offline unified Matrix ingestion
+
+```sh
+cargo test --locked -p ai-core orchestration
+cargo run --locked -p ai-core --bin AI-CORE -- orchestration-ingest-check
+```
+
+A single normalized JSONL reader handles the existing room reader's
+`stream_connected`, `matrix_message`, `timeline_resync`, and
+`stream_reconnecting` frames. The synthetic fixture uses a known baseline,
+an allowlisted agent roster, and preclassified routing decisions bound to the
+same event and verified sender. Free-form room text cannot activate a role.
+File events, protocol records, and human messages are excluded from the agent
+archive. Each included record is synced before work can be queued.
+
+Reconnection requires an overlapping last-seen event in an oldest-first
+bounded snapshot. Old or duplicate IDs do not produce second archive rows or
+jobs. A missing anchor, failed catch-up, incomplete stream, exhausted bound, or
+archive write failure stops intake instead of treating the stream as healthy.
+The offline gate exercises the normal path plus injected failures. It opens
+no Matrix stream and starts no reasoning turn.
+
+Before enabling live use, integrate the single verified role reader and room
+roster, confirm snapshot ordering and the overlap gate against the actual
+homeserver, and cover events arriving between a snapshot and the resumed
+subscription. Existing live archive tooling is unchanged. This code does
+not prove live reconnect coverage, persistent cross-process deduplication, or
+atomic crash recovery across the archive and queue; those gates remain open.
