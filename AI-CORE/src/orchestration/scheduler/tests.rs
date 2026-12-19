@@ -180,3 +180,20 @@ fn role_thread_ids_persist_and_cannot_be_shared_or_silently_replaced() -> Result
     assert_eq!(queue.thread_for("role-b"), None);
     Ok(())
 }
+
+#[test]
+#[cfg(unix)]
+fn dropping_queue_unlocks_before_an_inherited_descriptor_closes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let first = Scheduler::open(dir.path(), "session", limits(1))?;
+    // A child between fork and exec can briefly retain this same open file
+    // description, just as a cloned descriptor does here.
+    let inherited = first.lock.try_clone()?;
+    assert!(Scheduler::open(dir.path(), "session", limits(1)).is_err());
+    drop(first);
+    let second = Scheduler::open(dir.path(), "session", limits(1))?;
+    drop(inherited);
+    assert!(Scheduler::open(dir.path(), "session", limits(1)).is_err());
+    drop(second);
+    Ok(())
+}

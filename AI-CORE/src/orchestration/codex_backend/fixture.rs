@@ -134,8 +134,9 @@ async fn run_exchange(directory: &Path, resumed: bool, example: &Example) -> Res
     })
     .await
     .context("mock app-server exchange timed out")?;
+    let outcome = result.0?;
     result.1?;
-    result.0
+    Ok(outcome)
 }
 
 pub(super) async fn operate<T: AsyncRead + AsyncWrite + Unpin>(

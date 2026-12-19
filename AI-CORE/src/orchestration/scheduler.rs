@@ -181,10 +181,19 @@ pub(super) struct Claim {
 
 pub(super) struct Scheduler {
     directory: PathBuf,
-    _lock: File,
+    lock: File,
     limits: Limits,
     state: State,
     sync_failed: bool,
+}
+
+impl Drop for Scheduler {
+    fn drop(&mut self) {
+        // On Unix, a concurrently spawned child can retain the same file
+        // description briefly before exec closes it. Release the lock now
+        // instead of waiting for the last descriptor to disappear.
+        let _ = self.lock.unlock();
+    }
 }
 
 impl Scheduler {
@@ -232,7 +241,7 @@ impl Scheduler {
         state.validate(session, limits)?;
         let mut scheduler = Self {
             directory: directory.to_owned(),
-            _lock: lock,
+            lock,
             limits,
             state,
             sync_failed: false,
