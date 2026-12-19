@@ -1,6 +1,11 @@
 //! Offline orchestration routing and durable mock scheduling. No Matrix or Codex I/O.
 
+mod codex_backend;
 mod scheduler;
+
+pub(super) async fn run_codex_check(output: impl std::io::Write) -> anyhow::Result<()> {
+    codex_backend::run_mock_check(output).await
+}
 
 use std::{
     collections::BTreeSet,

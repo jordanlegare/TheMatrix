@@ -166,3 +166,17 @@ fn job_keys_include_topic_and_do_not_allow_class_changes() -> Result<()> {
     assert_eq!(q.counts(), (2, 0));
     Ok(())
 }
+
+#[test]
+fn role_thread_ids_persist_and_cannot_be_shared_or_silently_replaced() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut queue = Scheduler::open(dir.path(), "session", limits(1))?;
+    queue.remember_thread("role-a", "thread-a")?;
+    assert!(queue.remember_thread("role-b", "thread-a").is_err());
+    assert!(queue.remember_thread("role-a", "thread-b").is_err());
+    drop(queue);
+    let queue = Scheduler::open(dir.path(), "session", limits(1))?;
+    assert_eq!(queue.thread_for("role-a"), Some("thread-a"));
+    assert_eq!(queue.thread_for("role-b"), None);
+    Ok(())
+}

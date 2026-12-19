@@ -8,7 +8,7 @@ and the mobile migration. Implement in order on
 | --- | --- | --- |
 | M0 | Offline dispatcher and mock turn backend | Deterministic single-role routing, no live side effects |
 | M1 | Durable queue, fairness, and bounded concurrency | 256 queued roles without exceeding the test cap |
-| M2 | Codex lifecycle backend | Start, resume, and cancel turns through a supported interface |
+| M2 | Codex lifecycle client and offline fixture | Mock start, resume, completion and interrupt; real app-server acceptance pending |
 | M3 | Unified Matrix event ingestion | Archive and dispatch from one authorized stream |
 | M4 | Recovery, deduplication, and cancellation | No lost acknowledged work or duplicate confirmed posts |
 | M5 | Adaptive concurrency | Backpressure and rate-limit recovery within configured bounds |
@@ -59,6 +59,31 @@ M1 may requeue interrupted claims because the mock has no external side
 effects. M1 suppresses duplicate outstanding jobs, not replays of completed
 events. Before enabling live execution, reconcile interrupted turns and posts
 against the real backend and timeline; exactly-once effects are not claimed.
-M2–M8 remain open. The [M6 research roster
+M3–M8 remain open. The [M6 research roster
 fixture](fixtures/orchestration/research-roles.v1.json) is data only and is not
 loaded by this runner.
+
+## M2: Codex lifecycle mock
+
+```sh
+cargo test --locked -p ai-core orchestration
+cargo run --locked -p ai-core --bin AI-CORE -- orchestration-codex-check
+```
+
+The lifecycle client speaks the [Codex app-server protocol](https://developers.openai.com/blog/codex-as-a-platform):
+`initialize` / `initialized`, `thread/start` or `thread/resume`,
+`turn/start`, `turn/interrupt`, and `turn/completed`. A role-to-thread ID
+mapping is persisted in the scheduler snapshot; old snapshots without it
+remain readable. One thread cannot be assigned to two roles. The client
+bounds frames, response deadlines, and buffered completions. It binds
+terminal notifications to both thread and turn, rejects unsolicited client
+actions rather than granting approvals, and does not release a lease on an
+RPC acknowledgment alone.
+
+The offline check uses a temporary private queue and an in-memory fake
+server. It proves command and protocol behavior without starting Codex or
+Matrix or consuming quota. It does not certify a real app-server version,
+account session, model turn, external cleanup, or post recovery. Live
+process wiring and account-backed acceptance are intentionally not enabled
+in this check; verify them separately after quota returns. An interrupted or
+ambiguous external action must be reconciled before retrying (M4).

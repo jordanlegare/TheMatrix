@@ -111,6 +111,8 @@ struct State {
     next_lease: u64,
     last_role: Option<String>,
     entries: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    threads: BTreeMap<String, String>,
 }
 
 impl State {
@@ -131,6 +133,17 @@ impl State {
             self.last_role.as_deref().is_none_or(valid_id) && self.next_lease != 0,
             "invalid orchestration queue cursor"
         );
+        ensure!(
+            self.threads.len() <= MAX_JOBS,
+            "too many saved role threads"
+        );
+        let mut thread_ids = BTreeSet::new();
+        for (role, thread) in &self.threads {
+            ensure!(
+                valid_id(role) && valid_id(thread) && thread_ids.insert(thread),
+                "invalid saved role thread"
+            );
+        }
         let mut keys = BTreeSet::new();
         let mut roles = BTreeMap::new();
         let mut leases = BTreeSet::new();
@@ -212,6 +225,7 @@ impl Scheduler {
                 next_lease: 1,
                 last_role: None,
                 entries: Vec::new(),
+                threads: BTreeMap::new(),
             },
             Err(e) => return Err(e).context("inspect orchestration queue snapshot"),
         };
@@ -238,6 +252,36 @@ impl Scheduler {
             scheduler.commit(recovered)?;
         }
         Ok(scheduler)
+    }
+
+    pub(super) fn thread_for(&self, role: &str) -> Option<&str> {
+        self.state.threads.get(role).map(String::as_str)
+    }
+
+    pub(super) fn remember_thread(&mut self, role: &str, thread: &str) -> Result<()> {
+        self.writable()?;
+        ensure!(
+            valid_id(role) && valid_id(thread),
+            "invalid role or thread identifier"
+        );
+        if let Some(previous) = self.thread_for(role) {
+            ensure!(
+                previous == thread,
+                "role thread cannot be replaced implicitly"
+            );
+            return Ok(());
+        }
+        ensure!(
+            !self.state.threads.values().any(|saved| saved == thread),
+            "thread already belongs to another role"
+        );
+        ensure!(
+            self.state.threads.len() < MAX_JOBS,
+            "too many saved role threads"
+        );
+        let mut next = self.state.clone();
+        next.threads.insert(role.to_owned(), thread.to_owned());
+        self.commit(next)
     }
 
     pub(super) fn counts(&self) -> (usize, usize) {

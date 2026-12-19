@@ -58,6 +58,20 @@ exceeding the cap. It uses a temporary private directory and does not start a
 real Codex turn or connect to Matrix. The peak counts scheduler claims, not
 live reasoning agents.
 
+For the M2 Codex lifecycle check, run:
+
+```sh
+cargo run --locked -p ai-core --bin AI-CORE -- orchestration-codex-check
+```
+
+The check sends Codex app-server JSON-RPC messages over an in-memory stream
+to a fake server. It starts one role thread, completes a turn, reopens the
+scheduler, resumes the same thread, and interrupts the next turn. A matching
+terminal notification, not the interrupt acknowledgment alone, releases the
+scheduler claim. It launches no Codex executable, uses no quota or
+credentials, and makes no network or Matrix requests. This command does
+not expose a live transport.
+
 ## Connect an existing Matrix account
 
 First join the intended encrypted room with your Matrix client. Stop AI-CORE and supply these environment variables to the server process through a trusted launcher or secret manager.

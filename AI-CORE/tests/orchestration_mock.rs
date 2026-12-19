@@ -55,3 +55,26 @@ fn orchestration_queue_check_exercises_m1_without_credentials() {
         );
     }
 }
+
+#[test]
+fn orchestration_codex_check_is_fake_and_needs_no_credentials() {
+    let tmp = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_AI-CORE"))
+        .env_clear()
+        .env("TMPDIR", tmp.path())
+        .env("TEMP", tmp.path())
+        .env("TMP", tmp.path())
+        .arg("orchestration-codex-check")
+        .output()
+        .expect("AI-CORE should launch");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "mode=mock-codex threads_started=1 threads_resumed=1 turns_started=2 completed=1 interrupted=1 active_claims=0\n"
+    );
+}

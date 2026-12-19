@@ -1,0 +1,183 @@
+use std::{io::Write, path::Path};
+
+use super::*;
+use crate::orchestration::{
+    Reason, Work,
+    scheduler::{Class, Job, Limits, Scheduler},
+};
+
+const LIMITS: Limits = Limits {
+    max_jobs: 2,
+    max_active: 1,
+    admin_slots: 0,
+    supervisor_slots: 0,
+};
+const SESSION: &str = "mock-lifecycle-session";
+const ROLE: &str = "research-peer";
+
+pub(super) async fn run_mock_check(mut output: impl Write) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let first = run_exchange(dir.path(), false).await?;
+    ensure!(
+        first == Terminal::Completed,
+        "first mock turn did not complete"
+    );
+    let second = run_exchange(dir.path(), true).await?;
+    ensure!(
+        second == Terminal::Interrupted,
+        "second mock turn was not interrupted"
+    );
+    let saved = Scheduler::open(dir.path(), SESSION, LIMITS)?;
+    ensure!(
+        saved.counts() == (0, 0),
+        "terminal events did not release queue claims"
+    );
+    ensure!(
+        saved.thread_for(ROLE) == Some("fixture-thread"),
+        "role thread was not retained"
+    );
+    writeln!(
+        output,
+        "mode=mock-codex threads_started=1 threads_resumed=1 turns_started=2 completed=1 interrupted=1 active_claims=0"
+    )?;
+    Ok(())
+}
+
+async fn run_exchange(directory: &Path, resumed: bool) -> Result<Terminal> {
+    let (host, fake) = tokio::io::duplex(8192);
+    let result = timeout(DEADLINE, async {
+        tokio::join!(
+            operate(host, directory, resumed),
+            fake_server(fake, resumed)
+        )
+    })
+    .await
+    .context("mock app-server exchange timed out")?;
+    result.1?;
+    result.0
+}
+
+async fn operate(
+    stream: tokio::io::DuplexStream,
+    directory: &Path,
+    resumed: bool,
+) -> Result<Terminal> {
+    let mut queue = Scheduler::open(directory, SESSION, LIMITS)?;
+    let mut client = Client::new(stream);
+    client.initialize().await?;
+    let event = if resumed {
+        "mock-event-2"
+    } else {
+        "mock-event-1"
+    };
+    ensure!(queue.enqueue(Job::from_work(
+        "research",
+        Work {
+            event_id: event,
+            role: ROLE,
+            reason: Reason::Assignment
+        },
+        Class::Peer
+    ))?);
+    let claim = queue.claim()?.context("expected one scheduled mock turn")?;
+    let work = claim.job.work();
+    let thread = client.thread(queue.thread_for(work.role)).await?;
+    queue.remember_thread(work.role, &thread)?;
+    let turn = client
+        .start(&thread, "Summarize this offline lifecycle fixture.")
+        .await?;
+    if resumed {
+        client.interrupt(&turn).await?;
+    }
+    let status = client.wait(&turn).await?;
+    ensure!(queue.finish(claim.lease)?, "missing in-flight mock claim");
+    Ok(status)
+}
+
+async fn fake_server(stream: tokio::io::DuplexStream, resumed: bool) -> Result<()> {
+    let mut wire = Wire::new(stream);
+    let initialize = expect_request(&mut wire, "initialize").await?;
+    ensure!(initialize["params"]["clientInfo"]["name"] == "thematrix_ai_core");
+    respond(
+        &mut wire,
+        &initialize,
+        json!({"userAgent":"offline-fixture"}),
+    )
+    .await?;
+    ensure!(wire.recv().await? == json!({"method":"initialized"}));
+
+    let request = expect_request(
+        &mut wire,
+        if resumed {
+            "thread/resume"
+        } else {
+            "thread/start"
+        },
+    )
+    .await?;
+    ensure!(
+        request["params"]["approvalPolicy"] == "never"
+            && request["params"]["sandbox"] == "read-only"
+    );
+    if resumed {
+        ensure!(
+            request["params"]["threadId"] == "fixture-thread"
+                && request["params"]["excludeTurns"] == true
+        );
+    } else {
+        ensure!(request["params"]["ephemeral"] == false);
+    }
+    respond(
+        &mut wire,
+        &request,
+        json!({"thread":{"id":"fixture-thread"}}),
+    )
+    .await?;
+
+    let request = expect_request(&mut wire, "turn/start").await?;
+    ensure!(
+        request["params"]["threadId"] == "fixture-thread"
+            && request["params"]["input"][0]["type"] == "text"
+    );
+    let turn_id = if resumed { "turn-2" } else { "turn-1" };
+    if !resumed {
+        // Exercise a terminal notification interleaved before the RPC reply.
+        completed(&mut wire, "turn-1", "completed").await?;
+    }
+    respond(
+        &mut wire,
+        &request,
+        json!({"turn":{"id":turn_id,"status":"inProgress"}}),
+    )
+    .await?;
+    if resumed {
+        let interrupt = expect_request(&mut wire, "turn/interrupt").await?;
+        ensure!(interrupt["params"] == json!({"threadId":"fixture-thread","turnId":"turn-2"}));
+        completed(&mut wire, "turn-1", "completed").await?;
+        respond(&mut wire, &interrupt, json!({})).await?;
+        completed(&mut wire, "turn-2", "interrupted").await?;
+    }
+    Ok(())
+}
+
+async fn expect_request(wire: &mut Wire<tokio::io::DuplexStream>, method: &str) -> Result<Value> {
+    let message = wire.recv().await?;
+    ensure!(
+        message["method"] == method && message["id"].is_u64(),
+        "fake app-server received an unexpected request"
+    );
+    Ok(message)
+}
+
+async fn respond(
+    wire: &mut Wire<tokio::io::DuplexStream>,
+    request: &Value,
+    result: Value,
+) -> Result<()> {
+    wire.send(&json!({"id":request["id"],"result":result}))
+        .await
+}
+
+async fn completed(wire: &mut Wire<tokio::io::DuplexStream>, id: &str, status: &str) -> Result<()> {
+    wire.send(&json!({"method":"turn/completed","params":{"threadId":"fixture-thread","turn":{"id":id,"status":status}}})).await
+}
