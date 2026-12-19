@@ -373,6 +373,9 @@ async fn stop_signal() {
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     if let Some(arg) = env::args_os().nth(1) {
+        if arg == "orchestration-queue-check" && env::args_os().len() == 2 {
+            return orchestration::run_queue_check(std::io::stdout().lock());
+        }
         if arg == "orchestration-mock" && env::args_os().len() == 2 {
             orchestration::run_mock(std::io::stdout().lock())?;
             return Ok(());
@@ -396,7 +399,7 @@ async fn main() -> Result<()> {
         }
         ensure!(
             arg == "generate-secret" && env::args_os().len() == 2,
-            "Usage: AI-CORE [generate-secret|mcp|codex|agent|workflow|orchestration-mock]"
+            "Usage: AI-CORE [generate-secret|mcp|codex|agent|workflow|orchestration-mock|orchestration-queue-check]"
         );
         let mut bytes = [0; 32];
         getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("OS randomness unavailable"))?;

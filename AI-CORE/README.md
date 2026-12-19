@@ -46,6 +46,18 @@ The fixture requires no credentials, opens no listeners, and starts no live
 Matrix session or Codex turn. See the
 [orchestration milestone tracker](ORCHESTRATION-MILESTONES.md) for scope and test gates.
 
+For the M1 scheduler check, run:
+
+```sh
+cargo run --locked -p ai-core --bin AI-CORE -- orchestration-queue-check
+```
+
+This queues 256 mock roles, fills up to eight turn claims, closes and reopens
+the durable queue with claims outstanding, and completes all mock work without
+exceeding the cap. It uses a temporary private directory and does not start a
+real Codex turn or connect to Matrix. The peak counts scheduler claims, not
+live reasoning agents.
+
 ## Connect an existing Matrix account
 
 First join the intended encrypted room with your Matrix client. Stop AI-CORE and supply these environment variables to the server process through a trusted launcher or secret manager.

@@ -27,3 +27,31 @@ fn orchestration_mock_is_explicit_and_needs_no_credentials() {
     assert!(!extra.status.success());
     assert!(extra.stdout.is_empty());
 }
+
+#[test]
+fn orchestration_queue_check_exercises_m1_without_credentials() {
+    let output = Command::new(env!("CARGO_BIN_EXE_AI-CORE"))
+        .env_clear()
+        .arg("orchestration-queue-check")
+        .output()
+        .expect("AI-CORE should launch");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let report = String::from_utf8(output.stdout).unwrap();
+    for expected in [
+        "queued_roles=256",
+        "max_active=8",
+        "peak_active_claims=8",
+        "recovered_jobs=256",
+        "completed_mock_turns=256",
+    ] {
+        assert!(
+            report.split_whitespace().any(|field| field == expected),
+            "{report}"
+        );
+    }
+}

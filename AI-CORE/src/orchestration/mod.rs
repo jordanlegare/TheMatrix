@@ -1,4 +1,6 @@
-//! M0: explicit offline routing and a mock turn backend. No Matrix or Codex I/O.
+//! Offline orchestration routing and durable mock scheduling. No Matrix or Codex I/O.
+
+mod scheduler;
 
 use std::{
     collections::BTreeSet,
@@ -21,7 +23,8 @@ struct Event<'a> {
     trigger: Trigger<'a>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 enum Reason {
     Mention,
     Assignment,
@@ -141,6 +144,86 @@ pub(super) fn run_mock(mut output: impl Write) -> io::Result<()> {
         "completed_turns={completed} ignored_events={}",
         fixture.len() - completed
     )
+}
+
+pub(super) fn run_queue_check(mut output: impl Write) -> anyhow::Result<()> {
+    use scheduler::{Class, Job, Limits, Scheduler};
+
+    const ROLES: usize = 256;
+    const MAX_ACTIVE: usize = 8;
+    let limits = Limits {
+        max_jobs: ROLES,
+        max_active: MAX_ACTIVE,
+        admin_slots: 1,
+        supervisor_slots: 1,
+    };
+    let directory = tempfile::tempdir()?;
+    let roles: Vec<_> = ["admin".to_owned(), "supervisor".to_owned()]
+        .into_iter()
+        .chain((0..ROLES - 2).map(|index| format!("peer-{index:03}")))
+        .collect();
+    let dispatcher = Dispatcher::new(roles.iter().map(String::as_str));
+    let mut queue = Scheduler::open(directory.path(), "mock-session", limits)?;
+    for (index, role) in roles.iter().enumerate() {
+        let id = format!("work-{index:03}");
+        let (trigger, class) = match role.as_str() {
+            "admin" => (Trigger::Assignment { role }, Class::Admin),
+            "supervisor" => (Trigger::Synthesis { role }, Class::Supervisor),
+            _ => (Trigger::Mention { role }, Class::Peer),
+        };
+        let work = dispatcher
+            .route(Event { id: &id, trigger })
+            .ok_or_else(|| anyhow::anyhow!("mock event did not route to its configured role"))?;
+        anyhow::ensure!(queue.enqueue(Job::from_work("mock-topic", work, class))?);
+    }
+    let queued = queue.counts().0;
+    let mut initial_claims = 0;
+    while queue.claim()?.is_some() {
+        initial_claims += 1;
+    }
+    anyhow::ensure!(
+        initial_claims == MAX_ACTIVE,
+        "mock queue did not fill to its cap"
+    );
+    drop(queue);
+
+    // Reopen while work is still claimed. No backend was executed.
+    let mut queue = Scheduler::open(directory.path(), "mock-session", limits)?;
+    let (recovered, active) = queue.counts();
+    anyhow::ensure!(
+        recovered == ROLES && active == 0,
+        "mock queue did not restore all jobs"
+    );
+
+    let mut peak = 0;
+    let mut backend = MockBackend;
+    let mut completed = BTreeSet::new();
+    while queue.counts().0 > 0 {
+        let mut wave = Vec::new();
+        while let Some(claim) = queue.claim()? {
+            let active = queue.counts().1;
+            anyhow::ensure!(active <= MAX_ACTIVE, "mock queue exceeded its cap");
+            peak = peak.max(active);
+            wave.push(claim);
+        }
+        anyhow::ensure!(!wave.is_empty(), "mock queue made no progress");
+        for claim in wave {
+            let Receipt { work } = backend.run(claim.job.work());
+            anyhow::ensure!(
+                completed.insert(work.event_id.to_owned()),
+                "duplicate mock turn"
+            );
+            anyhow::ensure!(queue.finish(claim.lease)?, "mock claim was not running");
+        }
+    }
+    anyhow::ensure!(completed.len() == ROLES && queue.counts() == (0, 0));
+    writeln!(
+        output,
+        "mode=mock-scheduler configured_roles={} queued_roles={queued} max_active={MAX_ACTIVE} peak_active_claims={peak} recovered_jobs={recovered} completed_mock_turns={}",
+        dispatcher.configured_roles(),
+        completed.len()
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

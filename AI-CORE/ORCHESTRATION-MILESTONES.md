@@ -31,4 +31,34 @@ Matrix scale result. The test fixture processes events in input order and does
 not implement persistence or replay protection. Before live ingestion,
 upstream code must verify session membership, apply authorization, and
 reconcile event IDs. Existing SDK, networking, and Matrix flows are unchanged.
-M1–M8 remain open.
+The M0 fixture remains independent of the scheduler.
+
+## M1: bounded durable scheduling
+
+```sh
+cargo test --locked -p ai-core orchestration
+cargo run --locked -p ai-core --bin AI-CORE -- orchestration-queue-check
+```
+
+M1 uses one owner and one versioned snapshot per private session directory.
+Work is keyed by session, topic, role, and event. Enqueue, claim, and completion
+are acknowledged only after writing and atomically replacing the snapshot
+(with directory sync on Unix). A second owner cannot open the same queue.
+Invalid or malformed snapshots are rejected rather than silently recreated.
+The queue stores identifiers and routing metadata only, not messages or
+credentials.
+
+The scheduler rotates across eligible roles, preserves FIFO within each role,
+allows at most one active claim per role, and reserves capacity for admin and
+supervisor. Unused reserved capacity stays available for control work. The
+offline acceptance fixture queues 256 distinct roles, fills an eight-claim
+cap, opens the same queue with claims outstanding, and drains all 256 once.
+Each claim is a scheduler lease, not a running live model or Matrix account.
+
+M1 may requeue interrupted claims because the mock has no external side
+effects. M1 suppresses duplicate outstanding jobs, not replays of completed
+events. Before enabling live execution, reconcile interrupted turns and posts
+against the real backend and timeline; exactly-once effects are not claimed.
+M2–M8 remain open. The [M6 research roster
+fixture](fixtures/orchestration/research-roles.v1.json) is data only and is not
+loaded by this runner.
