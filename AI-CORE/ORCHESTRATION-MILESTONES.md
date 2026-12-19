@@ -10,7 +10,7 @@ and the mobile migration. Implement in order on
 | M1 | Durable queue, fairness, and bounded concurrency | 256 queued roles without exceeding the test cap |
 | M2 | Codex lifecycle client and offline fixture | Mock start, resume, completion and interrupt; real app-server acceptance pending |
 | M3 | Unified Matrix event ingestion | Offline archive and dispatch from one normalized stream; authorized live integration pending |
-| M4 | Recovery, deduplication, and cancellation | No lost acknowledged work or duplicate confirmed posts |
+| M4 | Recovery, deduplication, and cancellation | Offline outbox, authoritative reconciliation, and persistent Stop; live effects pending |
 | M5 | Adaptive concurrency | Backpressure and rate-limit recovery within configured bounds |
 | M6 | Scale validation | Staged configured-role and active-turn measurements |
 | M7 | Authorized soak | Five-hour continuity and resource measurements |
@@ -134,3 +134,28 @@ homeserver, and cover events arriving between a snapshot and the resumed
 subscription. Existing live archive tooling is unchanged. This code does
 not prove live reconnect coverage, persistent cross-process deduplication, or
 atomic crash recovery across the archive and queue; those gates remain open.
+
+## M4: offline durable delivery and Stop
+
+```sh
+cargo run --locked -p ai-core --bin AI-CORE -- orchestration-recovery-check
+```
+
+Staging a draft atomically releases its reasoning lease and retains the exact
+bounded draft with an immutable delivery operation ID in the private queue
+snapshot. Before an adapter can write, the operation is durably marked
+ambiguous. Reopening does not release ambiguous work for another send. A
+matching confirmed event is terminal and idempotent. Only an authoritative
+finding that the post is absent re-enables the same operation; a timeout,
+unavailable server, or partial timeline is not evidence of absence. Job keys
+remain reserved while associated deliveries are retained. The bounded
+delivery ledger rejects more work rather than evicting a receipt silently.
+
+Stop is durable. It closes admission and dispatch, returns running leases
+for cancellation, preserves unsent work, and permits reconciliation of
+already-started deliveries. The fixture confirms one send with a lost reply,
+retries another only after the fake receiver proves absence, and verifies
+Stop survives restart. Pending drafts are plaintext inside the private
+snapshot only; no real room data is used in this test. Live adapter
+reconciliation, cancellation of actual Codex turns, archive/queue crash
+atomicity, and end-to-end Matrix no-duplicate evidence remain open.

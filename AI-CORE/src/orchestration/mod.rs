@@ -2,7 +2,12 @@
 
 mod codex_backend;
 mod ingest;
+mod recovery_probe;
 mod scheduler;
+
+pub(super) fn run_recovery_check(output: impl std::io::Write) -> anyhow::Result<()> {
+    recovery_probe::run_check(output)
+}
 
 pub(super) fn run_ingest_check(output: impl std::io::Write) -> anyhow::Result<()> {
     ingest::run_check(output)

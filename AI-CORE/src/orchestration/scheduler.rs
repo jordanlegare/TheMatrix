@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{Reason, Work};
 
+pub(super) mod recovery;
+
 const VERSION: u16 = 1;
 const STATE_FILE: &str = "queue-v1.json";
 const MAX_JOBS: usize = 4096;
@@ -92,6 +94,10 @@ impl Job {
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 fn valid_id(value: &str) -> bool {
     (1..=MAX_ID_BYTES).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_graphic())
 }
@@ -113,6 +119,10 @@ struct State {
     entries: Vec<Entry>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     threads: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    deliveries: BTreeMap<String, recovery::Delivery>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    stopped: bool,
 }
 
 impl State {
@@ -144,6 +154,7 @@ impl State {
                 "invalid saved role thread"
             );
         }
+        recovery::validate_deliveries(&self.deliveries)?;
         let mut keys = BTreeSet::new();
         let mut roles = BTreeMap::new();
         let mut leases = BTreeSet::new();
@@ -168,6 +179,12 @@ impl State {
                     "invalid persisted turn lease"
                 );
             }
+        }
+        for delivery in self.deliveries.values() {
+            ensure!(
+                keys.insert(delivery.job.key()),
+                "job appears twice in persisted state"
+            );
         }
         Ok(())
     }
@@ -235,6 +252,8 @@ impl Scheduler {
                 last_role: None,
                 entries: Vec::new(),
                 threads: BTreeMap::new(),
+                deliveries: BTreeMap::new(),
+                stopped: false,
             },
             Err(e) => return Err(e).context("inspect orchestration queue snapshot"),
         };
@@ -305,7 +324,17 @@ impl Scheduler {
 
     pub(super) fn enqueue(&mut self, job: Job) -> Result<bool> {
         self.writable()?;
+        ensure!(!self.state.stopped, "orchestration session is stopped");
         job.validate()?;
+        for delivery in self.state.deliveries.values() {
+            if delivery.job.key() == job.key() {
+                ensure!(
+                    delivery.job == job,
+                    "conflicting work for a delivered job key"
+                );
+                return Ok(false);
+            }
+        }
         for entry in &self.state.entries {
             if entry.job.key() == job.key() {
                 ensure!(entry.job == job, "conflicting work for an existing job key");
@@ -328,6 +357,9 @@ impl Scheduler {
 
     pub(super) fn claim(&mut self) -> Result<Option<Claim>> {
         self.writable()?;
+        if self.state.stopped {
+            return Ok(None);
+        }
         let mut active_roles = BTreeSet::new();
         let (mut admin, mut supervisor) = (0, 0);
         for entry in self.state.entries.iter().filter(|e| e.lease.is_some()) {

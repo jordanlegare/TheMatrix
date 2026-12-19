@@ -150,3 +150,21 @@ fn orchestration_ingest_check_needs_no_matrix_account() {
         "mode=mock-matrix readers=1 archived=3 queued=2 duplicates=2 filtered=2 recoveries=1\n"
     );
 }
+
+#[test]
+fn orchestration_recovery_check_reconciles_without_duplicate_posts() {
+    let output = Command::new(env!("CARGO_BIN_EXE_AI-CORE"))
+        .arg("orchestration-recovery-check")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "mode=mock-recovery confirmed_posts=2 duplicate_posts=0 retried_after_proven_absence=1 interrupted=1 pending_preserved=1 stopped=true\n"
+    );
+}

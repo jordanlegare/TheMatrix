@@ -197,3 +197,75 @@ fn dropping_queue_unlocks_before_an_inherited_descriptor_closes() -> Result<()> 
     drop(second);
     Ok(())
 }
+
+#[test]
+fn recovery_replays_only_after_authoritative_absence_and_retains_receipts() -> Result<()> {
+    use recovery::Evidence;
+    let dir = tempfile::tempdir()?;
+    let mut q = Scheduler::open(dir.path(), "session", limits(1))?;
+    let job = job("peer", "$question", Class::Peer);
+    q.enqueue(job.clone())?;
+    let lease = q.claim()?.unwrap().lease;
+    q.stage_delivery(lease, "op-1", "original exact reply")?;
+    assert_eq!(q.counts(), (0, 0));
+    drop(q);
+
+    let mut q = Scheduler::open(dir.path(), "session", limits(1))?;
+    assert!(!q.enqueue(job.clone())?);
+    assert_eq!(
+        q.begin_delivery("op-1")?.as_deref(),
+        Some("original exact reply")
+    );
+    drop(q);
+
+    let mut q = Scheduler::open(dir.path(), "session", limits(1))?;
+    assert!(q.begin_delivery("op-1")?.is_none());
+    assert!(!q.reconcile("op-1", Evidence::Unknown)?);
+    assert!(q.begin_delivery("op-1")?.is_none());
+    assert!(q.reconcile("op-1", Evidence::AuthoritativelyAbsent)?);
+    assert_eq!(
+        q.begin_delivery("op-1")?.as_deref(),
+        Some("original exact reply")
+    );
+    assert!(q.reconcile("op-1", Evidence::Confirmed("$receipt"))?);
+    drop(q);
+
+    let mut q = Scheduler::open(dir.path(), "session", limits(1))?;
+    assert!(!q.reconcile("op-1", Evidence::Confirmed("$receipt"))?);
+    assert!(
+        q.reconcile("op-1", Evidence::Confirmed("$conflict"))
+            .is_err()
+    );
+    assert!(q.begin_delivery("op-1")?.is_none());
+    assert!(!q.enqueue(job)?);
+    Ok(())
+}
+
+#[test]
+fn stop_persists_and_does_not_discard_ambiguous_delivery_or_pending_work() -> Result<()> {
+    use recovery::Evidence;
+    let dir = tempfile::tempdir()?;
+    let mut q = Scheduler::open(dir.path(), "session", limits(2))?;
+    q.enqueue(job("a", "$outbox", Class::Peer))?;
+    let delivery = q.claim()?.unwrap();
+    q.stage_delivery(delivery.lease, "op-active", "mock draft")?;
+    assert!(q.begin_delivery("op-active")?.is_some());
+    q.enqueue(job("b", "$running", Class::Peer))?;
+    let running = q.claim()?.unwrap();
+    q.enqueue(job("c", "$waiting", Class::Peer))?;
+    assert_eq!(q.stop()?, [running.lease]);
+    assert!(q.claim()?.is_none());
+    assert!(
+        q.stage_delivery(running.lease, "op-forbidden", "not staged")
+            .is_err()
+    );
+    assert!(q.enqueue(job("d", "$rejected", Class::Peer)).is_err());
+    drop(q);
+
+    let mut q = Scheduler::open(dir.path(), "session", limits(2))?;
+    assert_eq!(q.counts(), (2, 0));
+    assert!(q.claim()?.is_none());
+    assert!(q.reconcile("op-active", Evidence::Confirmed("$observed"))?);
+    assert!(q.begin_delivery("op-active")?.is_none());
+    Ok(())
+}
