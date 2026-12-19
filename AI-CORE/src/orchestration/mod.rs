@@ -7,6 +7,10 @@ pub(super) async fn run_codex_check(output: impl std::io::Write) -> anyhow::Resu
     codex_backend::run_mock_check(output).await
 }
 
+pub(super) async fn run_codex_fixture_child(resumed: bool) -> anyhow::Result<()> {
+    codex_backend::run_fixture_child(resumed).await
+}
+
 use std::{
     collections::BTreeSet,
     io::{self, Write},

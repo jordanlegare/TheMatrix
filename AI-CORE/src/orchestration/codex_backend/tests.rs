@@ -4,7 +4,7 @@ use tokio::io::duplex;
 #[tokio::test]
 async fn offline_fixture_starts_resumes_and_interrupts_without_an_account() -> Result<()> {
     let mut out = Vec::new();
-    run_mock_check(&mut out).await?;
+    fixture::run_mock_check(&mut out).await?;
     assert_eq!(
         String::from_utf8(out)?,
         "mode=mock-codex threads_started=1 threads_resumed=1 turns_started=2 completed=1 interrupted=1 active_claims=0\n"

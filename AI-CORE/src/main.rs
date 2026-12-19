@@ -373,6 +373,14 @@ async fn stop_signal() {
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     if let Some(arg) = env::args_os().nth(1) {
+        if arg == "orchestration-codex-fixture-child" && env::args_os().len() == 3 {
+            let mode = env::args_os().nth(2).unwrap_or_default();
+            ensure!(
+                mode == "start" || mode == "resume",
+                "invalid fake app-server phase"
+            );
+            return orchestration::run_codex_fixture_child(mode == "resume").await;
+        }
         if arg == "orchestration-codex-check" && env::args_os().len() == 2 {
             return orchestration::run_codex_check(std::io::stdout().lock()).await;
         }

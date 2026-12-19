@@ -64,13 +64,14 @@ For the M2 Codex lifecycle check, run:
 cargo run --locked -p ai-core --bin AI-CORE -- orchestration-codex-check
 ```
 
-The check sends Codex app-server JSON-RPC messages over an in-memory stream
-to a fake server. It starts one role thread, completes a turn, reopens the
-scheduler, resumes the same thread, and interrupts the next turn. A matching
-terminal notification, not the interrupt acknowledgment alone, releases the
-scheduler claim. It launches no Codex executable, uses no quota or
-credentials, and makes no network or Matrix requests. This command does
-not expose a live transport.
+The check sends Codex app-server JSON-RPC over stdin/stdout to two short-lived
+AI-CORE subprocesses acting as the fake server. It starts one role thread,
+completes a turn, reopens the scheduler, resumes the same thread in the second
+process, and interrupts the next turn. A matching terminal notification, not
+the interrupt acknowledgment alone, releases the scheduler claim. The fake
+children receive an empty environment and are reaped before success. It
+launches no Codex executable, uses no quota or credentials, and makes no
+network or Matrix requests. Live Codex is not enabled by this command.
 
 ## Connect an existing Matrix account
 

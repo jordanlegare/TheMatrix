@@ -64,6 +64,9 @@ fn orchestration_codex_check_is_fake_and_needs_no_credentials() {
         .env("TMPDIR", tmp.path())
         .env("TEMP", tmp.path())
         .env("TMP", tmp.path())
+        .env("OPENAI_API_KEY", "fake-must-not-reach-child")
+        .env("AI_CORE_TOKEN", "fake-must-not-reach-child")
+        .env("CODEX_HOME", "fake-must-not-reach-child")
         .arg("orchestration-codex-check")
         .output()
         .expect("AI-CORE should launch");
@@ -75,6 +78,6 @@ fn orchestration_codex_check_is_fake_and_needs_no_credentials() {
     assert!(output.stderr.is_empty());
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        "mode=mock-codex threads_started=1 threads_resumed=1 turns_started=2 completed=1 interrupted=1 active_claims=0\n"
+        "mode=mock-codex transport=stdio-subprocess child_processes=2 threads_started=1 threads_resumed=1 turns_started=2 completed=1 interrupted=1 active_claims=0\n"
     );
 }

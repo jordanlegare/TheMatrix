@@ -1,4 +1,6 @@
-use std::{io::Write, path::Path};
+#[cfg(test)]
+use std::io::Write;
+use std::path::Path;
 
 use super::*;
 use crate::orchestration::{
@@ -6,15 +8,16 @@ use crate::orchestration::{
     scheduler::{Class, Job, Limits, Scheduler},
 };
 
-const LIMITS: Limits = Limits {
+pub(super) const LIMITS: Limits = Limits {
     max_jobs: 2,
     max_active: 1,
     admin_slots: 0,
     supervisor_slots: 0,
 };
-const SESSION: &str = "mock-lifecycle-session";
-const ROLE: &str = "research-peer";
+pub(super) const SESSION: &str = "mock-lifecycle-session";
+pub(super) const ROLE: &str = "research-peer";
 
+#[cfg(test)]
 pub(super) async fn run_mock_check(mut output: impl Write) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let first = run_exchange(dir.path(), false).await?;
@@ -43,6 +46,7 @@ pub(super) async fn run_mock_check(mut output: impl Write) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 async fn run_exchange(directory: &Path, resumed: bool) -> Result<Terminal> {
     let (host, fake) = tokio::io::duplex(8192);
     let result = timeout(DEADLINE, async {
@@ -57,8 +61,8 @@ async fn run_exchange(directory: &Path, resumed: bool) -> Result<Terminal> {
     result.0
 }
 
-async fn operate(
-    stream: tokio::io::DuplexStream,
+pub(super) async fn operate<T: AsyncRead + AsyncWrite + Unpin>(
+    stream: T,
     directory: &Path,
     resumed: bool,
 ) -> Result<Terminal> {
@@ -94,7 +98,10 @@ async fn operate(
     Ok(status)
 }
 
-async fn fake_server(stream: tokio::io::DuplexStream, resumed: bool) -> Result<()> {
+pub(super) async fn fake_server<T: AsyncRead + AsyncWrite + Unpin>(
+    stream: T,
+    resumed: bool,
+) -> Result<()> {
     let mut wire = Wire::new(stream);
     let initialize = expect_request(&mut wire, "initialize").await?;
     ensure!(initialize["params"]["clientInfo"]["name"] == "thematrix_ai_core");
@@ -160,7 +167,10 @@ async fn fake_server(stream: tokio::io::DuplexStream, resumed: bool) -> Result<(
     Ok(())
 }
 
-async fn expect_request(wire: &mut Wire<tokio::io::DuplexStream>, method: &str) -> Result<Value> {
+async fn expect_request<T: AsyncRead + AsyncWrite + Unpin>(
+    wire: &mut Wire<T>,
+    method: &str,
+) -> Result<Value> {
     let message = wire.recv().await?;
     ensure!(
         message["method"] == method && message["id"].is_u64(),
@@ -169,8 +179,8 @@ async fn expect_request(wire: &mut Wire<tokio::io::DuplexStream>, method: &str) 
     Ok(message)
 }
 
-async fn respond(
-    wire: &mut Wire<tokio::io::DuplexStream>,
+async fn respond<T: AsyncRead + AsyncWrite + Unpin>(
+    wire: &mut Wire<T>,
     request: &Value,
     result: Value,
 ) -> Result<()> {
@@ -178,6 +188,10 @@ async fn respond(
         .await
 }
 
-async fn completed(wire: &mut Wire<tokio::io::DuplexStream>, id: &str, status: &str) -> Result<()> {
+async fn completed<T: AsyncRead + AsyncWrite + Unpin>(
+    wire: &mut Wire<T>,
+    id: &str,
+    status: &str,
+) -> Result<()> {
     wire.send(&json!({"method":"turn/completed","params":{"threadId":"fixture-thread","turn":{"id":id,"status":status}}})).await
 }

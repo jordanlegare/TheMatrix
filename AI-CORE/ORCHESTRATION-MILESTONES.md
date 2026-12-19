@@ -80,10 +80,17 @@ terminal notifications to both thread and turn, rejects unsolicited client
 actions rather than granting approvals, and does not release a lease on an
 RPC acknowledgment alone.
 
-The offline check uses a temporary private queue and an in-memory fake
-server. It proves command and protocol behavior without starting Codex or
-Matrix or consuming quota. It does not certify a real app-server version,
-account session, model turn, external cleanup, or post recovery. Live
-process wiring and account-backed acceptance are intentionally not enabled
-in this check; verify them separately after quota returns. An interrupted or
+The offline check uses a temporary private queue and starts two fake
+app-server subprocesses from the AI-CORE executable. The two processes talk
+to the same client over newline-delimited JSON on stdin/stdout. They run in
+the private directory with a cleared environment; the test checks that
+sentinel credentials in the parent never reach them. Success requires both
+children to exit cleanly. On a failed exchange or shutdown timeout the
+owner kills and reaps the child; process cleanup is covered separately from
+protocol parsing. In-memory fixtures remain for fast protocol tests.
+
+No Codex executable or Matrix service is started, and quota is not used.
+The subprocess transport is ready for a future real launch command, but a
+live runtime launch and account-backed acceptance remain disabled here.
+This does not certify external cleanup or post recovery. An interrupted or
 ambiguous external action must be reconciled before retrying (M4).

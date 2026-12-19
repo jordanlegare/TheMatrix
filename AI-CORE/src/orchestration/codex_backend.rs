@@ -1,6 +1,7 @@
-//! M2 protocol client and fake transport exercise. Neither starts a Codex process.
+//! M2 protocol client and fake subprocess exercise. No live backend is started.
 
 mod fixture;
+mod process;
 
 use std::{collections::VecDeque, time::Duration};
 
@@ -289,7 +290,11 @@ fn field_id(value: &Value, at: &str) -> Result<String> {
 }
 
 pub(in crate::orchestration) async fn run_mock_check(output: impl std::io::Write) -> Result<()> {
-    fixture::run_mock_check(output).await
+    process::run_mock_process_check(output).await
+}
+
+pub(in crate::orchestration) async fn run_fixture_child(resumed: bool) -> Result<()> {
+    process::run_fixture_child(resumed).await
 }
 
 #[cfg(test)]
