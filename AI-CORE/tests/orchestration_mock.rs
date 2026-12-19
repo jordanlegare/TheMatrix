@@ -81,3 +81,49 @@ fn orchestration_codex_check_is_fake_and_needs_no_credentials() {
         "mode=mock-codex transport=stdio-subprocess child_processes=2 threads_started=1 threads_resumed=1 turns_started=2 completed=1 interrupted=1 active_claims=0\n"
     );
 }
+
+#[test]
+fn orchestration_dot_replies_round_trip_only_on_completed_turn() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures/orchestration/dot-mock-replies.v1.json");
+    let expected: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&fixture).unwrap()).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_AI-CORE"))
+        .args(["orchestration-codex-check", "--reply-fixture"])
+        .arg(&fixture)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    let mut lines = text.lines();
+    assert!(lines.next().unwrap().contains("active_claims=0"));
+    let payload: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    assert_eq!(
+        payload["completed_mock_reply"],
+        expected["completed"]["reply"]
+    );
+    assert_eq!(payload["interrupted_reply_returned"], false);
+    assert!(!text.contains(expected["interrupted"]["reply"].as_str().unwrap()));
+    assert!(lines.next().is_none());
+}
+
+#[test]
+fn orchestration_rejects_invalid_mock_replies_before_launch() {
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = directory.path().join("bad.json");
+    std::fs::write(&fixture, br#"{"schema_version":42,"completed":{"prompt":"p","reply":"r"},"interrupted":{"prompt":"p","reply":"r"}}"#).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_AI-CORE"))
+        .args(["orchestration-codex-check", "--reply-fixture"])
+        .arg(fixture)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("unsupported mock reply fixture version")
+    );
+}

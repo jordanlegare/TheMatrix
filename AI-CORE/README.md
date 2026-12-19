@@ -73,6 +73,19 @@ children receive an empty environment and are reaped before success. It
 launches no Codex executable, uses no quota or credentials, and makes no
 network or Matrix requests. Live Codex is not enabled by this command.
 
+To replay two example replies provided by Dot research sub-agents instead of
+the built-in fixture:
+
+```sh
+cargo run --locked -p ai-core --bin AI-CORE -- orchestration-codex-check \
+  --reply-fixture AI-CORE/fixtures/orchestration/dot-mock-replies.v1.json
+```
+
+The subprocesses treat the file as test data, not executable instructions.
+Only the first completed turn’s reply is returned. Text received from the
+interrupted turn is discarded, and nothing is posted to Matrix. Replaying
+the file does not invoke Codex or a Dot sub-agent.
+
 ## Connect an existing Matrix account
 
 First join the intended encrypted room with your Matrix client. Stop AI-CORE and supply these environment variables to the server process through a trusted launcher or secret manager.

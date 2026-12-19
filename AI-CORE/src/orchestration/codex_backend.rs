@@ -15,6 +15,8 @@ use tokio::{
 
 const MAX_FRAME: usize = 1024 * 1024;
 const MAX_EARLY_COMPLETIONS: usize = 16;
+const MAX_REPLY_BYTES: usize = 8192;
+const MAX_BUFFERED_REPLIES: usize = 32;
 const DEADLINE: Duration = Duration::from_secs(5);
 
 struct Wire<T> {
@@ -90,6 +92,25 @@ struct Completion {
     turn: ReportedTurn,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentReply {
+    thread_id: String,
+    turn_id: String,
+    item: TextItem,
+}
+
+#[derive(Deserialize)]
+struct TextItem {
+    id: String,
+    text: String,
+}
+
+struct TurnResult {
+    status: Terminal,
+    replies: Vec<String>,
+}
+
 struct Turn {
     thread: String,
     id: String,
@@ -101,6 +122,7 @@ struct Client<T> {
     initialized: bool,
     usable: bool,
     completed: VecDeque<Completion>,
+    replies: Vec<AgentReply>,
 }
 
 impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
@@ -111,6 +133,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
             initialized: false,
             usable: true,
             completed: VecDeque::new(),
+            replies: Vec::new(),
         }
     }
 
@@ -180,30 +203,40 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
         Ok(())
     }
 
-    async fn wait(&mut self, turn: &Turn) -> Result<Terminal> {
+    async fn wait(&mut self, turn: &Turn) -> Result<TurnResult> {
         ensure!(self.usable, "app-server transport is no longer usable");
-        let outcome =
-            timeout(DEADLINE, async {
-                loop {
-                    if let Some(index) = self.completed.iter().position(|event| {
-                        event.thread_id == turn.thread && event.turn.id == turn.id
-                    }) {
-                        return Ok(self
-                            .completed
-                            .remove(index)
-                            .expect("matched entry")
-                            .turn
-                            .status);
-                    }
-                    let frame = self.wire.recv().await?;
-                    ensure!(
-                        frame.get("id").is_none(),
-                        "unexpected app-server request or response"
-                    );
-                    self.record_notification(frame)?;
+        let outcome = timeout(DEADLINE, async {
+            loop {
+                if let Some(index) = self
+                    .completed
+                    .iter()
+                    .position(|event| event.thread_id == turn.thread && event.turn.id == turn.id)
+                {
+                    let status = self
+                        .completed
+                        .remove(index)
+                        .expect("matched entry")
+                        .turn
+                        .status;
+                    let mut replies = Vec::new();
+                    self.replies.retain(|reply| {
+                        let matches = reply.thread_id == turn.thread && reply.turn_id == turn.id;
+                        if matches && status == Terminal::Completed {
+                            replies.push(reply.item.text.clone());
+                        }
+                        !matches
+                    });
+                    return Ok(TurnResult { status, replies });
                 }
-            })
-            .await;
+                let frame = self.wire.recv().await?;
+                ensure!(
+                    frame.get("id").is_none(),
+                    "unexpected app-server request or response"
+                );
+                self.record_notification(frame)?;
+            }
+        })
+        .await;
         self.settle(outcome, "app-server completion timed out")
     }
 
@@ -264,6 +297,39 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
     }
 
     fn record_notification(&mut self, frame: Value) -> Result<()> {
+        if frame["method"] == "item/completed" && frame["params"]["item"]["type"] == "agentMessage"
+        {
+            let reply: AgentReply = serde_json::from_value(frame["params"].clone())
+                .context("invalid app-server agent message")?;
+            ensure!(
+                valid_wire_id(&reply.thread_id)
+                    && valid_wire_id(&reply.turn_id)
+                    && valid_wire_id(&reply.item.id),
+                "invalid app-server reply identifier"
+            );
+            ensure!(
+                reply.item.text.len() <= MAX_REPLY_BYTES,
+                "app-server reply exceeds size limit"
+            );
+            if let Some(existing) = self.replies.iter().find(|old| {
+                old.thread_id == reply.thread_id
+                    && old.turn_id == reply.turn_id
+                    && old.item.id == reply.item.id
+            }) {
+                ensure!(
+                    existing.item.text == reply.item.text,
+                    "conflicting duplicate app-server reply"
+                );
+                return Ok(());
+            }
+            ensure!(
+                self.replies.len() < MAX_BUFFERED_REPLIES,
+                "too many buffered app-server replies"
+            );
+            self.replies.push(reply);
+            return Ok(());
+        }
+
         if frame["method"] == "turn/completed" {
             let event: Completion = serde_json::from_value(frame["params"].clone())
                 .context("invalid turn completion notification")?;
@@ -282,15 +348,19 @@ fn field_id(value: &Value, at: &str) -> Result<String> {
         .pointer(at)
         .and_then(Value::as_str)
         .context("app-server response missing ID")?;
-    ensure!(
-        !id.is_empty() && id.len() <= 255 && id.bytes().all(|b| b.is_ascii_graphic()),
-        "invalid app-server ID"
-    );
+    ensure!(valid_wire_id(id), "invalid app-server ID");
     Ok(id.to_owned())
 }
 
-pub(in crate::orchestration) async fn run_mock_check(output: impl std::io::Write) -> Result<()> {
-    process::run_mock_process_check(output).await
+fn valid_wire_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 255 && id.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+pub(in crate::orchestration) async fn run_mock_check(
+    output: impl std::io::Write,
+    fixture: Option<&std::path::Path>,
+) -> Result<()> {
+    process::run_mock_process_check(output, fixture).await
 }
 
 pub(in crate::orchestration) async fn run_fixture_child(resumed: bool) -> Result<()> {

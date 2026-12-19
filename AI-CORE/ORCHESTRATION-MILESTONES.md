@@ -94,3 +94,14 @@ The subprocess transport is ready for a future real launch command, but a
 live runtime launch and account-backed acceptance remain disabled here.
 This does not certify external cleanup or post recovery. An interrupted or
 ambiguous external action must be reconciled before retrying (M4).
+
+### DOT-authored mock replies
+
+The [sample reply fixture](fixtures/orchestration/dot-mock-replies.v1.json)
+contains two bounded answers from Dot sub-agents. Pass it to
+`orchestration-codex-check --reply-fixture PATH` to replay the answers through
+the fake subprocess transport. The M2 client accepts completed agent-message
+items only for the matching thread and turn, filters duplicate items, and
+returns no text for failed or interrupted turns. Test text is never run as a
+command, used to grant approvals, or posted to Matrix. The sample is
+reproducible data, not a live Dot backend.

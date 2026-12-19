@@ -381,8 +381,19 @@ async fn main() -> Result<()> {
             );
             return orchestration::run_codex_fixture_child(mode == "resume").await;
         }
-        if arg == "orchestration-codex-check" && env::args_os().len() == 2 {
-            return orchestration::run_codex_check(std::io::stdout().lock()).await;
+        if arg == "orchestration-codex-check" {
+            let mut args = env::args_os().skip(2);
+            let fixture = match (args.next(), args.next(), args.next()) {
+                (None, None, None) => None,
+                (Some(flag), Some(path), None) if flag == "--reply-fixture" => {
+                    Some(PathBuf::from(path))
+                }
+                _ => {
+                    anyhow::bail!("Usage: AI-CORE orchestration-codex-check [--reply-fixture PATH]")
+                }
+            };
+            return orchestration::run_codex_check(std::io::stdout().lock(), fixture.as_deref())
+                .await;
         }
         if arg == "orchestration-queue-check" && env::args_os().len() == 2 {
             return orchestration::run_queue_check(std::io::stdout().lock());

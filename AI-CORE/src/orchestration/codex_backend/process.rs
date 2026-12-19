@@ -97,17 +97,24 @@ pub(super) async fn run_fixture_child(resumed: bool) -> Result<()> {
             "mock app-server inherited forbidden environment"
         );
     }
+    let fixture = fixture::ReplyFixture::load(Path::new(fixture::REPLY_FILE))?;
     fixture::fake_server(
         PipeIo {
             read: tokio::io::stdin(),
             write: tokio::io::stdout(),
         },
         resumed,
+        fixture.example(resumed),
     )
     .await
 }
 
-async fn run_phase(executable: &Path, directory: &Path, resumed: bool) -> Result<Terminal> {
+async fn run_phase(
+    executable: &Path,
+    directory: &Path,
+    resumed: bool,
+    prompt: &str,
+) -> Result<TurnResult> {
     let mut command = Command::new(executable);
     command
         .env_clear()
@@ -117,10 +124,13 @@ async fn run_phase(executable: &Path, directory: &Path, resumed: bool) -> Result
     let (mut child, pipes) = spawn_pipes(command)?;
     // The operation owns both pipes. Returning or timing out drops them before
     // waiting for the process, so the subprocess cannot keep our stdin open.
-    let result = timeout(DEADLINE, fixture::operate(pipes, directory, resumed))
-        .await
-        .context("app-server process exchange timed out")
-        .and_then(|outcome| outcome);
+    let result = timeout(
+        DEADLINE,
+        fixture::operate(pipes, directory, resumed, prompt),
+    )
+    .await
+    .context("app-server process exchange timed out")
+    .and_then(|outcome| outcome);
     if result.is_err() {
         kill_and_reap(&mut child).await?;
         return result;
@@ -129,17 +139,41 @@ async fn run_phase(executable: &Path, directory: &Path, resumed: bool) -> Result
     result
 }
 
-pub(super) async fn run_mock_process_check(mut output: impl Write) -> Result<()> {
+pub(super) async fn run_mock_process_check(
+    mut output: impl Write,
+    path: Option<&Path>,
+) -> Result<()> {
     let executable = std::env::current_exe().context("locate the AI-CORE executable")?;
     let directory = tempfile::tempdir()?;
-    let first = run_phase(&executable, directory.path(), false).await?;
+    let fixture = path
+        .map(fixture::ReplyFixture::load)
+        .transpose()?
+        .unwrap_or_default();
+    serde_json::to_writer(
+        std::fs::File::create(directory.path().join(fixture::REPLY_FILE))?,
+        &fixture,
+    )?;
+    let first = run_phase(
+        &executable,
+        directory.path(),
+        false,
+        &fixture.example(false).prompt,
+    )
+    .await?;
     ensure!(
-        first == Terminal::Completed,
+        first.status == Terminal::Completed
+            && first.replies == [fixture.example(false).reply.as_str()],
         "first mock process turn did not complete"
     );
-    let second = run_phase(&executable, directory.path(), true).await?;
+    let second = run_phase(
+        &executable,
+        directory.path(),
+        true,
+        &fixture.example(true).prompt,
+    )
+    .await?;
     ensure!(
-        second == Terminal::Interrupted,
+        second.status == Terminal::Interrupted && second.replies.is_empty(),
         "second mock process turn did not interrupt"
     );
     let queue = Scheduler::open(directory.path(), fixture::SESSION, fixture::LIMITS)?;
@@ -155,6 +189,13 @@ pub(super) async fn run_mock_process_check(mut output: impl Write) -> Result<()>
         output,
         "mode=mock-codex transport=stdio-subprocess child_processes=2 threads_started=1 threads_resumed=1 turns_started=2 completed=1 interrupted=1 active_claims=0"
     )?;
+    if path.is_some() {
+        writeln!(
+            output,
+            "{}",
+            json!({"completed_mock_reply":first.replies[0], "interrupted_reply_returned":false})
+        )?;
+    }
     Ok(())
 }
 

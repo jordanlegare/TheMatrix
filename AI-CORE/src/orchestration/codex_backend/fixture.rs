@@ -1,6 +1,8 @@
 #[cfg(test)]
 use std::io::Write;
-use std::path::Path;
+use std::{fs::File, io::Read, path::Path};
+
+use serde::Serialize;
 
 use super::*;
 use crate::orchestration::{
@@ -17,17 +19,92 @@ pub(super) const LIMITS: Limits = Limits {
 pub(super) const SESSION: &str = "mock-lifecycle-session";
 pub(super) const ROLE: &str = "research-peer";
 
+pub(super) const REPLY_FILE: &str = "mock-replies.json";
+const MAX_FIXTURE: u64 = 128 * 1024;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Example {
+    pub(super) prompt: String,
+    pub(super) reply: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReplyFixture {
+    schema_version: u16,
+    completed: Example,
+    interrupted: Example,
+}
+
+impl Default for ReplyFixture {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            completed: Example {
+                prompt: "Summarize this offline lifecycle fixture.".into(),
+                reply: "The first mock turn completed.".into(),
+            },
+            interrupted: Example {
+                prompt: "Answer this second offline lifecycle prompt.".into(),
+                reply: "This interrupted mock reply must not be returned.".into(),
+            },
+        }
+    }
+}
+
+impl ReplyFixture {
+    pub(super) fn load(path: &Path) -> Result<Self> {
+        ensure!(
+            std::fs::symlink_metadata(path)?.is_file(),
+            "reply fixture must be a regular file"
+        );
+        let mut bytes = Vec::new();
+        File::open(path)?
+            .take(MAX_FIXTURE + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(
+            (bytes.len() as u64) <= MAX_FIXTURE,
+            "reply fixture exceeds size limit"
+        );
+        let fixture: Self = serde_json::from_slice(&bytes).context("invalid mock reply fixture")?;
+        ensure!(
+            fixture.schema_version == 1,
+            "unsupported mock reply fixture version"
+        );
+        for example in [&fixture.completed, &fixture.interrupted] {
+            for text in [&example.prompt, &example.reply] {
+                ensure!(
+                    !text.trim().is_empty() && text.len() <= MAX_REPLY_BYTES,
+                    "empty or oversized fixture text"
+                );
+            }
+        }
+        Ok(fixture)
+    }
+
+    pub(super) fn example(&self, resumed: bool) -> &Example {
+        if resumed {
+            &self.interrupted
+        } else {
+            &self.completed
+        }
+    }
+}
+
 #[cfg(test)]
 pub(super) async fn run_mock_check(mut output: impl Write) -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let first = run_exchange(dir.path(), false).await?;
+    let fixture = ReplyFixture::default();
+    let first = run_exchange(dir.path(), false, fixture.example(false)).await?;
     ensure!(
-        first == Terminal::Completed,
+        first.status == Terminal::Completed
+            && first.replies == [fixture.example(false).reply.as_str()],
         "first mock turn did not complete"
     );
-    let second = run_exchange(dir.path(), true).await?;
+    let second = run_exchange(dir.path(), true, fixture.example(true)).await?;
     ensure!(
-        second == Terminal::Interrupted,
+        second.status == Terminal::Interrupted && second.replies.is_empty(),
         "second mock turn was not interrupted"
     );
     let saved = Scheduler::open(dir.path(), SESSION, LIMITS)?;
@@ -47,12 +124,12 @@ pub(super) async fn run_mock_check(mut output: impl Write) -> Result<()> {
 }
 
 #[cfg(test)]
-async fn run_exchange(directory: &Path, resumed: bool) -> Result<Terminal> {
+async fn run_exchange(directory: &Path, resumed: bool, example: &Example) -> Result<TurnResult> {
     let (host, fake) = tokio::io::duplex(8192);
     let result = timeout(DEADLINE, async {
         tokio::join!(
-            operate(host, directory, resumed),
-            fake_server(fake, resumed)
+            operate(host, directory, resumed, &example.prompt),
+            fake_server(fake, resumed, example)
         )
     })
     .await
@@ -65,7 +142,8 @@ pub(super) async fn operate<T: AsyncRead + AsyncWrite + Unpin>(
     stream: T,
     directory: &Path,
     resumed: bool,
-) -> Result<Terminal> {
+    prompt: &str,
+) -> Result<TurnResult> {
     let mut queue = Scheduler::open(directory, SESSION, LIMITS)?;
     let mut client = Client::new(stream);
     client.initialize().await?;
@@ -87,9 +165,7 @@ pub(super) async fn operate<T: AsyncRead + AsyncWrite + Unpin>(
     let work = claim.job.work();
     let thread = client.thread(queue.thread_for(work.role)).await?;
     queue.remember_thread(work.role, &thread)?;
-    let turn = client
-        .start(&thread, "Summarize this offline lifecycle fixture.")
-        .await?;
+    let turn = client.start(&thread, prompt).await?;
     if resumed {
         client.interrupt(&turn).await?;
     }
@@ -101,6 +177,7 @@ pub(super) async fn operate<T: AsyncRead + AsyncWrite + Unpin>(
 pub(super) async fn fake_server<T: AsyncRead + AsyncWrite + Unpin>(
     stream: T,
     resumed: bool,
+    example: &Example,
 ) -> Result<()> {
     let mut wire = Wire::new(stream);
     let initialize = expect_request(&mut wire, "initialize").await?;
@@ -145,8 +222,16 @@ pub(super) async fn fake_server<T: AsyncRead + AsyncWrite + Unpin>(
     ensure!(
         request["params"]["threadId"] == "fixture-thread"
             && request["params"]["input"][0]["type"] == "text"
+            && request["params"]["input"][0]["text"] == example.prompt
     );
     let turn_id = if resumed { "turn-2" } else { "turn-1" };
+    // Reply text is data. Even the interrupted mock emits its partial output,
+    // which the client must not make available as a completed reply.
+    wire.send(&json!({
+        "method":"item/completed","params":{"threadId":"fixture-thread","turnId":turn_id,
+            "item":{"type":"agentMessage","id":"fixture-item","text":example.reply}}
+    }))
+    .await?;
     if !resumed {
         // Exercise a terminal notification interleaved before the RPC reply.
         completed(&mut wire, "turn-1", "completed").await?;

@@ -3,8 +3,11 @@
 mod codex_backend;
 mod scheduler;
 
-pub(super) async fn run_codex_check(output: impl std::io::Write) -> anyhow::Result<()> {
-    codex_backend::run_mock_check(output).await
+pub(super) async fn run_codex_check(
+    output: impl std::io::Write,
+    fixture: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    codex_backend::run_mock_check(output, fixture).await
 }
 
 pub(super) async fn run_codex_fixture_child(resumed: bool) -> anyhow::Result<()> {

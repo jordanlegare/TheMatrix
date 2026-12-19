@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "completed": {
+    "prompt": "What does a 256-role offline scheduler test with an eight-claim cap establish?",
+    "reply": "It tests whether the offline scheduler can handle 256 configured roles while keeping no more than eight claims active at once. It does not measure live agent throughput, response latency, or reasoning quality."
+  },
+  "interrupted": {
+    "prompt": "What does this offline test not demonstrate: resume a fake Codex thread and confirm cancellation via a matching terminal event?",
+    "reply": "The offline test shows that the runner recognizes a matching terminal event, but not that a live Codex server actually stops the underlying work when cancellation is requested."
+  }
+}

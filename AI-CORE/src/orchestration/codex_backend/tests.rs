@@ -68,7 +68,7 @@ async fn mismatched_terminal_notification_cannot_finish_a_running_turn() -> Resu
     };
     let (result, server) = tokio::join!(client.wait(&turn), fake);
     server?;
-    assert_eq!(result?, Terminal::Failed);
+    assert_eq!(result?.status, Terminal::Failed);
     Ok(())
 }
 
@@ -90,4 +90,56 @@ async fn app_server_requests_do_not_grant_approval_or_start_a_turn() -> Result<(
     assert!(!client.initialized);
     assert!(!client.usable);
     Ok(())
+}
+
+#[tokio::test]
+async fn only_the_completed_turn_returns_its_deduplicated_agent_text() -> Result<()> {
+    let (host, fake) = duplex(4096);
+    let mut client = Client::new(host);
+    let server = async {
+        let mut wire = Wire::new(fake);
+        for (thread, turn, id, text) in [
+            ("other", "turn-1", "item-1", "wrong thread"),
+            ("thread", "past-turn", "item-1", "wrong turn"),
+            ("thread", "turn-1", "item-1", "mock answer"),
+            ("thread", "turn-1", "item-1", "mock answer"),
+            ("thread", "turn-2", "item-2", "interrupted output"),
+        ] {
+            wire.send(
+                &json!({"method":"item/completed","params":{"threadId":thread,"turnId":turn,
+                "item":{"type":"agentMessage","id":id,"text":text}}}),
+            )
+            .await?;
+        }
+        for (turn, status) in [("turn-1", "completed"), ("turn-2", "interrupted")] {
+            wire.send(
+                &json!({"method":"turn/completed","params":{"threadId":"thread",
+                "turn":{"id":turn,"status":status}}}),
+            )
+            .await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let collect = async {
+        let completed = client
+            .wait(&Turn {
+                thread: "thread".into(),
+                id: "turn-1".into(),
+            })
+            .await?;
+        assert_eq!(completed.status, Terminal::Completed);
+        assert_eq!(completed.replies, ["mock answer"]);
+        let interrupted = client
+            .wait(&Turn {
+                thread: "thread".into(),
+                id: "turn-2".into(),
+            })
+            .await?;
+        assert_eq!(interrupted.status, Terminal::Interrupted);
+        assert!(interrupted.replies.is_empty());
+        Ok::<_, anyhow::Error>(())
+    };
+    let (client_result, server_result) = tokio::join!(collect, server);
+    client_result?;
+    server_result
 }
