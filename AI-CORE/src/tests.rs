@@ -169,8 +169,10 @@ fn discovery_matches_production_uniffi_surface() {
             }
         }
     }
-    // Rust-only listener selection is deliberately outside the UniFFI exports.
+    // These local adapters deliberately live outside the UniFFI export blocks.
     assert!(expected.remove("new_loopback"));
+    assert!(expected.remove("subscribe_matrix_notifications"));
+    // MatrixAction variants are individual tools, not a second generic tool.
     assert!(expected.remove("matrix_command"));
     let actions = include_str!("../../crates/thematrix-ffi/src/matrix.rs")
         .split_once("pub enum MatrixAction {")
@@ -223,10 +225,16 @@ async fn lifecycle_events_and_fresh_worker_handles() -> Result<()> {
     assert_eq!(resume.status(), 200);
     let status: Value = serde_json::from_slice(&event.into_body().collect().await?.to_bytes())?;
     assert!(status["revision"].as_u64().unwrap() > 0);
+    assert_eq!(invoke(json!({"tool":"snapshot"})).await.status(), 200);
+    assert_eq!(invoke(json!({"tool":"suspend"})).await.status(), 200);
+    let suspended = invoke(json!({"tool":"snapshot"})).await;
+    assert_eq!(suspended.status(), StatusCode::CONFLICT);
+    let body: Value = serde_json::from_slice(&suspended.into_body().collect().await?.to_bytes())?;
+    assert_eq!(
+        body,
+        json!({"code":"state_conflict", "error":"engine worker is not running", "status":409})
+    );
     for (tool, code) in [
-        ("snapshot", 200),
-        ("suspend", 200),
-        ("snapshot", 503),
         ("resume", 200),
         ("network", 200),
         ("shutdown", 200),
