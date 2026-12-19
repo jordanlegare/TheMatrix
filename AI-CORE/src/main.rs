@@ -4,6 +4,7 @@ mod catalog;
 mod events;
 mod jobs;
 mod mcp;
+mod orchestration;
 mod session;
 mod tools;
 use agent::Agent;
@@ -372,6 +373,10 @@ async fn stop_signal() {
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     if let Some(arg) = env::args_os().nth(1) {
+        if arg == "orchestration-mock" && env::args_os().len() == 2 {
+            orchestration::run_mock(std::io::stdout().lock())?;
+            return Ok(());
+        }
         if arg == "connector" {
             return session::connector::cli(env::args().skip(2).collect()).await;
         }
@@ -391,7 +396,7 @@ async fn main() -> Result<()> {
         }
         ensure!(
             arg == "generate-secret" && env::args_os().len() == 2,
-            "Usage: AI-CORE [generate-secret|mcp|codex|agent|workflow]"
+            "Usage: AI-CORE [generate-secret|mcp|codex|agent|workflow|orchestration-mock]"
         );
         let mut bytes = [0; 32];
         getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("OS randomness unavailable"))?;

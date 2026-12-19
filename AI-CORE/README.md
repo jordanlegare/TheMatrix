@@ -32,6 +32,20 @@ The script also accepts `run` (build and start with existing settings) and `test
 - **Storage** uses separate `data` and `downloads` directories below the absolute `AI_CORE_HOME`. Use a private, dedicated profile. Do not point it at a running desktop or mobile profile.
 - **Offline** is the default. A new profile may have no peers or offers. Without a profile key the SDK uses its unprotected offline identity. For persistent protected storage, supply the same profile key from the first launch onward.
 
+## Try the offline orchestration mock
+
+```sh
+cargo run --locked -p ai-core --bin AI-CORE -- orchestration-mock
+```
+
+This is an explicit, offline M0 fixture. It prints four configured roles,
+three completed simulated turns (a direct mention, an assigned question, and
+a scheduled synthesis), and two ignored events (an unaddressed message and
+an unknown role). Each eligible event reaches exactly one configured role.
+The fixture requires no credentials, opens no listeners, and starts no live
+Matrix session or Codex turn. See the
+[orchestration milestone tracker](ORCHESTRATION-MILESTONES.md) for scope and test gates.
+
 ## Connect an existing Matrix account
 
 First join the intended encrypted room with your Matrix client. Stop AI-CORE and supply these environment variables to the server process through a trusted launcher or secret manager.
