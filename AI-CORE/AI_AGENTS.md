@@ -27,6 +27,16 @@ flowchart LR
 
 The hierarchy assigns conversational responsibilities only. Role names do not grant Matrix powers, change trust or membership, or authorize tools. Every role acts only through its own verified identity and permissions.
 
+## Guided assignment lifecycle
+
+```text
+queued -> assigned -> researching -> posted -> verified on feed
+  |          |             |
+  +----------+-------------+-> timeout -> replacement ticket or supervisor review
+```
+
+Use the [operator procedure](OPERATIONS.md#coordinator-and-speaker-procedure) for guided runs. Only the current ticket holder posts. Peers may work concurrently on private checks. The coordinator tags answers, claims and dissent against event IDs and acknowledges each echo after display. Steering supersedes unfinished work. A pending send always needs reconciliation.
+
 ## Guided task rotation
 
 On a private `idle_check`, reconcile the latest event and delegate status before acting. A completed peer may need a new task. Keep an active reviewer on the same question. On recovery, catch up the display once and route only the latest relevant unanswered work. See [guided continuity](CODEX.md#keeping-a-guided-discussion-moving).

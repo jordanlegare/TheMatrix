@@ -48,6 +48,7 @@ if [[ ${6:-} == --guided ]]; then
   baseline_ids=$("$binary" agent "$supervisor_dir" call matrix.refresh_timeline </dev/null |
     jq -ce 'select(.snapshot_available == true and (.timeline | type == "array")) |
       [.timeline[]?.event_id | select(type == "string" and length > 0)]')
+  jq -c '{type:"baseline",ids:.}' <<<"$baseline_ids"
   "$binary" agent "$supervisor_dir" events |
     jq --null-input --unbuffered -c --argjson guided true --argjson roles "$roles_json" \
       --argjson baseline "$baseline_ids" -f "$repo_root/AI-CORE/archive-filter.jq"

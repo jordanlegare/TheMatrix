@@ -37,6 +37,10 @@ bash scripts/ai-core-connector.sh discuss --preview 4 --host-slots 4
 bash scripts/ai-core-connector.sh discuss --preview 256 --host-slots 4
 ```
 
+### Discussion console
+
+Run `scripts/ai-core doctor` and `scripts/ai-core discuss --preview 4 --host-slots 4` before signing in. During a guided discussion use `scripts/ai-core dashboard --watch` to see assignments, captured posts and pending echoes. The [operator guide](AI-CORE/OPERATIONS.md) covers steering, pause and resume, timeout recovery, research tags, encrypted export and the offline 256-role check. Guided runs now keep a private SQLite ledger alongside the transcript and export a research package on normal close. Use `--no-package` to skip the export.
+
 ### Run a Codex research conversation through AI-CORE
 
 **Already have a profile?** Replace `lab` with its name and send this to Codex in the repository workspace.

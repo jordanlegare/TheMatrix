@@ -17,6 +17,10 @@ from datetime import datetime, timezone
 
 CORE = Path(__file__).resolve().parent
 ROOT = CORE.parent
+sys.path.insert(0, str(CORE))
+from controller import Controller
+from ledger import ROLES, BRIEFS, Ledger
+from research import export
 LIMIT = 256
 PROMPTS = (
     "Ask for one concrete example the reader can recognize.",
@@ -51,6 +55,7 @@ class Rotation:
         self.awaiting_summary = False
         self.review = False
         self.pending = None
+        self.specialty = 0
 
     def task(self, role, assignment, **extra):
         return dict(role=role, assignment=assignment, **extra)
@@ -63,7 +68,10 @@ class Rotation:
                 self.pending = role
                 angle = self.angles[self.angle]
                 self.angle = (self.angle + 1) % len(self.angles)
-                return self.task(role, assignment, angle=angle["research_axis"],
+                index = self.specialty % len(ROLES)
+                self.specialty += 1
+                return self.task(role, assignment, specialty=ROLES[index],
+                                 brief=BRIEFS[index], angle=angle["research_axis"],
                                  deliverable=angle["return_to_admin"])
         return self.synthesis()
 
@@ -186,6 +194,7 @@ class Discussion:
 
     def __init__(self, rotation):
         self.rotation = rotation
+        self.ledger = None
         self.connected = False
         self.seen = set()
         self.posts = Counter()
@@ -202,6 +211,8 @@ class Discussion:
         if not self.connected or now < self.next_check:
             return
         self.next_check = now + 60
+        if self.ledger:
+            self.next_task = self.ledger.current()
         self.checks += 1
         emit("idle_check", quiet_seconds=int(now - self.last_at),
              after_event_id=self.last_id, pending=self.next_task,
@@ -230,13 +241,22 @@ class Discussion:
         elif self.waiting_since is not None:
             self.reply_times.append(round((self.last_at - self.waiting_since) * 1000))
             self.waiting_since = None
-        task = self.rotation.after(role)
+        task = (self.rotation.after(role)
+                if not self.ledger or self.ledger.matches(row) else None)
         if task and self.connected and role == "admin" and task["role"].startswith("peer"):
             self.waiting_since = self.last_at
         if task:
             self.next_task = dict(task, target_event_id=event)
+        enabled = self.connected
+        if self.ledger:
+            with self.ledger.db:
+                self.ledger.db.execute("BEGIN IMMEDIATE")
+                issued = self.ledger.observe(row, self.next_task if task else None)
+                if issued:
+                    self.next_task = issued
+                enabled = self.ledger.ready()
         emit("matrix_message", **row, recovered=not self.connected,
-             suggestion=self.next_task if task and self.connected else None)
+             suggestion=self.next_task if task and enabled else None)
 
     def report(self):
         samples = sorted(self.reply_times)
@@ -247,9 +267,9 @@ class Discussion:
              p95_ms=samples[(95*len(samples)-1)//100] if samples else None)
 
 
-def capture(profile, info, mapping, room, rotation):
+def capture(profile, info, mapping, room, rotation, directory=None):
     session = Path(info["session"])
-    directory = CORE / "transcripts"
+    directory = directory or CORE / "transcripts"
     directory.mkdir(mode=0o700, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     archive = directory / f"{profile}-{stamp}-{session.name}.jsonl"
@@ -258,22 +278,30 @@ def capture(profile, info, mapping, room, rotation):
     discussion = Discussion(rotation)
     started = False
     with archive.open("x", encoding="utf-8") as output:
-        emit("archive", path=str(archive))
+        control = Controller(archive, info, mapping, room, discussion, emit)
+        emit("archive", path=str(archive), ledger=str(control.ledger.path))
         pipe = subprocess.Popen(args, stdout=subprocess.PIPE, start_new_session=True)
         try:
             for row in feed_rows(pipe.stdout):
+                if row and row.get("type") == "baseline":
+                    control.baseline = set(row["ids"])
+                    continue
+                if session.is_dir() and started and row is None:
+                    control.tick(output)
                 if row is None:
-                    if session.is_dir():
+                    if session.is_dir() and control.ledger.ready():
                         discussion.idle()
                     continue
                 if "type" not in row:
                     discussion.record(row, output)
+                    if started and session.is_dir():
+                        control.tick(output)
                     continue
                 kind = row["type"]
                 if kind in ("workflow_reconciliation_failed", "timeline_resync_failed"):
                     raise ValueError("Timeline reconciliation failed")
                 if kind != "stream_connected":
-                    discussion.connected = False
+                    control.connected(False)
                     discussion.waiting_since = None
                     emit(kind, dispatch_enabled=False)
                     continue
@@ -281,29 +309,34 @@ def capture(profile, info, mapping, room, rotation):
                     require(verified_roles(info) == (mapping, room),
                             "Room or account changed on reconnect")
                     discussion.reconnects += 1
+                    control.connected(True, recovering=True)
                     emit(kind, reconcile_before_dispatch=True,
                          last_event_id=discussion.last_id, pending=discussion.next_task)
                 else:
                     started = True
+                    control.connected(True)
                     emit(kind, session=str(session), binary=info["binary"],
                          roles=mapping, expires_seconds=info["expires_seconds"],
                          max_delegates=rotation.slots, suggestion=discussion.next_task)
-                discussion.connected = True
                 discussion.next_check = time.monotonic() + 60
             status = pipe.wait()
             require(started and not session.exists(), "Capture ended unexpectedly")
             if status:
                 emit("capture_warning", reason="Stream exited during shutdown. Check transcript coverage.")
         finally:
+            pipe.stdout.close()
             if pipe.poll() is None:
                 os.killpg(pipe.pid, signal.SIGTERM)
                 pipe.wait(timeout=12)
+            control.finish()
     discussion.report()
     return archive
 
 
 def preview_task(task):
     print(f"  {task['role']}  {task['assignment']}")
+    if "specialty" in task:
+        print(f"    {task['specialty']} — {task['brief']}")
     if "angle" in task:
         print(f"    {task['angle']} — {task['deliverable']}")
     for check in task.get("optional_research", []):
@@ -355,6 +388,7 @@ def launch(args):
         mapping, room = verified_roles(info)
         archive = capture(args.profile, info, mapping, room, Rotation(mapping.values(), slots))
     finally:
+        engine.stdout.close()
         if engine.poll() is None:
             if session and session.is_dir():
                 (session / "stop").touch()
@@ -368,7 +402,16 @@ def launch(args):
     require(engine.returncode == 0 and not session.exists(), "Check AI-CORE shutdown")
     subprocess.run([sys.executable, CORE / "archive_reader.py", "verify", archive],
                    stdout=sys.stderr, check=True)
-    emit("closed", archive=str(archive))
+    package = None
+    if archive.stat().st_size and not args.no_package:
+        ledger = Ledger(archive.with_suffix(".sqlite"))
+        try:
+            package = str(export(archive, ledger, args.recipient))
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            emit("export_failed", reason=type(error).__name__, archive=str(archive))
+        finally:
+            ledger.db.close()
+    emit("closed", archive=str(archive), research=package)
 
 
 def capacity(value):
@@ -385,6 +428,9 @@ if __name__ == "__main__":
                         help="show three offline task cycles without signing in")
     parser.add_argument("--delegates", type=capacity, default=4, help="requested delegate ceiling (default 4)")
     parser.add_argument("--host-slots", type=int, help="available total including the coordinator")
+    packages = parser.add_mutually_exclusive_group()
+    packages.add_argument("--no-package", action="store_true", help="skip close-time research export")
+    packages.add_argument("--recipient", help="encrypt research package to a GPG fingerprint")
     options = parser.parse_args()
     if (options.profile is None) == (options.preview is None):
         parser.error("choose a saved profile or --preview MEMBERS")

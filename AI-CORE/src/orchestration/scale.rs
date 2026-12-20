@@ -19,7 +19,9 @@ use super::{
 
 const DEFAULT_ROSTER: &str = include_str!("../../fixtures/orchestration/research-roles.v1.json");
 const STAGES: [usize; 6] = [4, 16, 32, 64, 128, 256];
-const CAP: usize = MAX_ACTIVE;
+// Exercise multiple waves and cooldown even on a 256-slot scheduler.
+const FIXTURE_CAP: usize = 8;
+const _: () = assert!(FIXTURE_CAP <= MAX_ACTIVE);
 const RESERVED: usize = 2;
 const MAX_ROSTER_BYTES: u64 = 64 * 1024;
 
@@ -232,7 +234,7 @@ struct Report {
     live_matrix_accounts: usize,
 }
 
-fn run_stage(roster: &Roster, configured_roles: usize) -> Result<Report> {
+fn run_stage(roster: &Roster, configured_roles: usize, ceiling: usize) -> Result<Report> {
     let start = Instant::now();
     let roles = roster.expand(configured_roles)?;
     let dispatcher = Dispatcher::new(roles.iter().map(|role| role.id.as_str()));
@@ -241,8 +243,8 @@ fn run_stage(roster: &Roster, configured_roles: usize) -> Result<Report> {
         dir.path(),
         "scale-fixture",
         Limits {
-            max_jobs: configured_roles.max(CAP),
-            max_active: CAP,
+            max_jobs: configured_roles.max(ceiling),
+            max_active: ceiling,
             admin_slots: 1,
             supervisor_slots: 1,
         },
@@ -278,7 +280,7 @@ fn run_stage(roster: &Roster, configured_roles: usize) -> Result<Report> {
     let mut completed = BTreeSet::new();
     let mut waits = Vec::new();
     let mut backend = MockBackend;
-    let mut policy = Adaptive::new(CAP, RESERVED + 1)?;
+    let mut policy = Adaptive::new(ceiling, RESERVED + 1)?;
     let mut now = 0;
     let mut rate_limit_signals = 0;
     while queue.counts().0 > 0 {
@@ -368,7 +370,7 @@ pub(super) fn run_check(mut output: impl Write, path: Option<&Path>) -> Result<(
         STAGES.len()
     )?;
     for configured in STAGES {
-        serde_json::to_writer(&mut output, &run_stage(&roster, configured)?)?;
+        serde_json::to_writer(&mut output, &run_stage(&roster, configured, FIXTURE_CAP)?)?;
         output.write_all(b"\n")?;
     }
     Ok(())
