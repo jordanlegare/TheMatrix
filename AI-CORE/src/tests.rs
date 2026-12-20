@@ -169,7 +169,7 @@ fn discovery_matches_production_uniffi_surface() {
             }
         }
     }
-    // These local adapters deliberately live outside the UniFFI export blocks.
+    // Listener selection and the local room event stream are Rust-only adapters.
     assert!(expected.remove("new_loopback"));
     assert!(expected.remove("subscribe_matrix_notifications"));
     // MatrixAction variants are individual tools, not a second generic tool.
@@ -227,6 +227,7 @@ async fn lifecycle_events_and_fresh_worker_handles() -> Result<()> {
     assert!(status["revision"].as_u64().unwrap() > 0);
     assert_eq!(invoke(json!({"tool":"snapshot"})).await.status(), 200);
     assert_eq!(invoke(json!({"tool":"suspend"})).await.status(), 200);
+    // Suspension removes the worker; EngineError::NotRunning maps to 409.
     let suspended = invoke(json!({"tool":"snapshot"})).await;
     assert_eq!(suspended.status(), StatusCode::CONFLICT);
     let body: Value = serde_json::from_slice(&suspended.into_body().collect().await?.to_bytes())?;

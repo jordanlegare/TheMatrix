@@ -2,6 +2,8 @@
 
 ## AI-CORE host SDK coverage
 
+[CSV room setup](../AI-CORE/CHATGPT.md#create-a-room-from-a-csv) uses the existing supervised room flow. `python3 scripts/test-ai-core-users.py` passed offline against a mock connector for role order, peer selection and invalid records. Live CSV setup remains unverified.
+
 [AI-CORE](../AI-CORE/README.md) adds an optional Rust HTTP host for Engine v2 and Network v1. Its discovery test compares the public SDK methods and Matrix actions with the HTTP tool list. Run `bash scripts/build-ai-core.sh test` for the host checks. A local Linux release build and authenticated manual creation, unlock, status and shutdown on port 4001 passed. The development sandbox denied the IPv4 libp2p listener, so running-worker tests require a network-capable host. Live homeserver and cross-device checks remain open. No mobile milestone or wire contract changes.
 
 The [agent integration guide](../AI-CORE/README.md#connect-an-mcp-client) covers the optional MCP and OpenAPI interfaces. A local Linux release in manual mode passed external MCP client 1.29.0 checks over Streamable HTTP and stdio with protocol 2025-11-25. The client listed 50 tools for the operator and one for a restricted agent, fetched the first-check prompt and called tools. The OpenAPI 3.1.1 document and all 50 call examples validated. SSE, WebSocket snapshots, job isolation and audit redaction were exercised on loopback. No live Matrix delivery or mobile interoperability claim follows from these checks.
