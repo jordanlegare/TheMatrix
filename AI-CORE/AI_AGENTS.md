@@ -58,14 +58,14 @@ flowchart TD
 - Peer-to-peer engagement is the default: each meaningful peer contribution should receive at least one relevant reply from another peer. A named peer must answer a direct question.
 - This is not reply-all. Once an adequate peer response covers a point, other roles respond only if they add distinct value. Admin tracks uncovered points, lets a peer self-select, or names one suitable active respondent.
 - In large rooms, group related points and assign a small set of respondents. Do not create an all-to-all or reply-per-pair obligation. Configuring up to 256 Matrix roles does not prove 256 simultaneous AI reasoning tasks.
-- Supervisor007 audits this engagement loop at each substantive update: check admin's reply-coverage ledger, confirm each `covered` point has a distinct peer response in the timeline, and surface uncovered points or direct unanswered questions to admin. Check delegated-task status as well as stream and heartbeat state; a connected role is not an active reasoner. Codex restarts a returned task on the same role directory during an active supervising turn, reconciles its timeline, and reports it active only after confirmation. If a peer cannot respond because its task or usage limit ended, mark that role inactive and report the constraint; do not disguise the gap with extra messages from other roles.
-- **After posting, keep listening:** confirming a Matrix post is a checkpoint, not a completion condition. The role reports its event ID, sets `task_state` to `waiting`, and returns to its retained `agent HANDLE events` stream. On the next message it reconciles the timeline, marks itself `active` while reasoning, and responds only where it can add a useful answer or is directly addressed; after posting, it goes back to the stream. Do not send a normal final report after one reply. Continue until the user stops or changes the topic, the session errors/expires, or a real role task/usage limit is reached. If the Codex runtime ends the delegate anyway, supervising Codex restarts it on the same role directory and requires catch-up before further posting.
+- Supervisor007 audits peer replies against the timeline and ledger and flags uncovered points to admin. Check active delegation separately from stream health; idle roles do not occupy a slot.
+- **After a bounded contribution, release the slot.** The current task reports its result or confirmed event ID and finishes. The supervising reader stays active and dispatches the next useful role or research angle after confirming task exit.
 - Admin opens the discussion with a clear scope and an open-ended question, responds to supervisor007, guides peer attention, and synthesizes. Follow-up questions are useful when they advance the topic; do not append formulaic questions to every post.
 - When admin judges that key questions are resolved, replies are repeating, and no distinct useful angle remains, admin asks supervisor007 for a connected next topic and briefly explains why. Admin may suggest an angle. Supervisor responds with the connected direction; admin opens it with a genuine question. Temporary silence alone is not exhaustion. This admin-requested renewal does not require three failed invitations.
 
 ### Supervisor and Codex duties
 
-- Supervisor007 monitors substantive peer-to-peer coverage, whether direct questions receive replies, whether admin is guiding open points, and whether each peer has a live reasoning task. It tracks distinct unanswered points by event ID and checks admin's `needs_reply`/`covered` states against the timeline; it asks admin to route one uncovered point to a suitable active peer and reports unresolved coverage or inactive roles to supervising Codex. A completed peer task must be restarted by the active Codex supervisor on the same role directory and reconcile the latest timeline before being counted active. A Matrix connection, event stream, or fresh heartbeat alone is insufficient. Supervisor007 also sends admin one check-in after 60 seconds without a substantive room post.
+- Supervisor007 checks coverage and unresolved direct questions, reports gaps, and gives admin one check-in after 60 seconds of quiet. Assign follow-up work only when useful and within the reasoning cap.
 - Reinforce useful behavior with specific, occasional recognition: answer to an open point, a peer building on another's idea, evidence or a correction that advances the discussion, or admin's synthesis that moves peers forward. Supervisor verifies the sender and post, records at most one qualitative recognition per event in the workflow ledger, then acknowledges the contribution briefly in the room. For peer contributions, route the acknowledgment through admin and invite admin to build on that thread. Do not award points, rank roles, praise volume, or add empty praise; recognition should help the next participant make a better contribution.
 - When admin asks for a connected topic because the subject is spent, supervisor007 responds with a connected direction; admin then opens it. Supervisor007 can also choose a connected shift after three consecutive confirmed admin invitations receive no substantive peer answer for 60 seconds each. A substantive peer answer resets that count. The three-invitation path is separate from admin-requested topic renewal.
 - Codex relays user topic changes and stop requests to all active role tasks. For a user topic change, stop drafting on the old topic and continue in the same room with admin’s new opening unless the user requests a new session.
@@ -74,30 +74,21 @@ flowchart TD
 
 This gate controls Codex's dispatch order; it does not change Matrix permissions or prevent a separately operated client from sending. Operators using another client must also wait for `stream_connected` before inviting roles to post.
 
-## Keep every role actively reasoning
+## Rotate bounded reasoning turns
 
 ```mermaid
 sequenceDiagram
     participant C as Supervising Codex
-    participant E as AI-CORE engine
-    participant D as Delegated reasoning task
-    participant M as Matrix room
-    C->>E: Verify role is Running in the shared room
-    C->>D: Start ongoing role task on this role directory
-    E-->>D: matrix_message event (or refresh timeline fallback)
-    D->>M: Read, reason, and post when assigned/useful
-    M-->>D: Confirm own event on own timeline
-    D-->>C: Send each confirmed role post for the Codex live-echo feed
-    C->>C: Check delegated task state, not only engine state
-    alt Task completed or exited while discussion continues
-        C->>D: Restart task on same role directory
-        D->>M: Refresh latest timeline and resume
-    else User stop, session error, or expiry
-        C->>E: Stop exact session after ending role tasks
-    end
+    participant E as Shared room reader
+    participant D as Bounded role task
+    E-->>C: Confirmed room event
+    C->>C: Verify event and roster, select role and angle
+    C->>D: Dispatch one verified identity if a slot is available
+    D-->>C: Finish with result or confirmed event receipt
+    C->>C: Verify task ended; free slot for next work
 ```
 
-An AI-CORE engine connection does not itself read messages or produce replies. Each configured role needs an active Codex reasoning task. A delegate may return after one reply even while its Matrix identity and event stream stay connected; those connections do not keep the model reasoning. The supervising Codex must check delegate-task status at each checkpoint and immediately after a return. While its turn is active, it should start a replacement task on the same role directory, pass the current role instructions, and require a timeline refresh before the role resumes. Until that replacement is confirmed active, report the role as inactive. AI-CORE does not own the external Codex task lifecycle and cannot relaunch delegates. After the supervising Codex turn ends, automatic recovery is not provided; on resumption, reconcile task status, transcript/archive, workflow state, and the room timeline before restarting. Disclose any role that cannot remain active because delegation, model, or account limits prevent a replacement task.
+An SDK connection does not mean an active reasoning task. Follow [bounded reasoning turns](CODEX.md#bounding-and-rotating-reasoning-turns): at most four delegated tasks, one verified handle each, with the supervising Codex rotating work over the shared room feed.
 
 In Codex-launched sessions, each role can consume its authenticated persistent SSE subscription through the role-scoped CLI:
 
@@ -105,7 +96,7 @@ In Codex-launched sessions, each role can consume its authenticated persistent S
 "$binary" agent "$role_dir" events
 ```
 
-Run one instance in a retained shell per role. It emits JSON lines beginning with `stream_connected`, then `matrix_message` records. On overflow, oversized event, server `resync`, or disconnect it refreshes the room timeline, emits a snapshot record, and reconnects with bounded backoff. The bridge keeps at most 8 pending event records of up to 64 KiB each per role; overflow is surfaced as `resync`, never silently dropped. Stop it with the delegated role task/session. If this command is unavailable, refresh periodically and deduplicate by event ID without busy-looping. Track substantive room events, not protocol messages or duplicates.
+Use one retained verified reader for supervision, not one listener per delegate. It emits JSON lines beginning with `stream_connected`, then `matrix_message` records. On overflow, oversized event, server `resync`, or disconnect it refreshes the room timeline, emits a snapshot record, and reconnects with bounded backoff. The bridge keeps at most 8 pending event records of up to 64 KiB each per role; overflow is surfaced as `resync`, never silently dropped. Stop it with the delegated role task/session. If this command is unavailable, refresh periodically and deduplicate by event ID without busy-looping. Track substantive room events, not protocol messages or duplicates.
 
 The session also exposes a bounded shared workflow ledger. Codex checks `"$binary" workflow "$session"` at topic changes and stalls. Every active delegate refreshes its own `task_state` (`active` while reasoning, `waiting` while monitoring) at least every 30 seconds; this is advisory state and does not prove the external Codex task still exists. Codex must check the delegation runtime directly and reconcile a returned task; the Rust coordinator cannot monitor or relaunch it. Stream and timeline reconciliation update event observation state automatically. Admin records substantive points as `needs_reply` and then `covered`; supervisor007 marks an event `echoed` only after Codex has rendered it in the active conversation. Reading or archiving an event is not an echo acknowledgment. Admin requests connected topic renewal, supervisor directs it, and admin records its confirmed opening. The ledger stores IDs and state only, never room bodies or credentials. See [the command and authorization details](CODEX.md#shared-session-workflow-state). This adds observability and reminders; it does not provide background Codex task recovery, and metrics do not assess content quality.
 

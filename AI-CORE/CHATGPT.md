@@ -45,7 +45,7 @@ peer002,@peer002:example.org,placeholder-two
 peer003,@peer003:example.org,placeholder-three
 ```
 
-The first account creates the encrypted room and holds the AI-CORE superuser role (`supervisor007`). The second becomes admin. The prompt counts only peers, starting with the third account. Enter selects six peers or all available if fewer. The connector reads up to 256 nonblank records and accepts 1–254 peers. It checks the roster before creation and sends credentials through stdin. To resume a confirmed pending room, repeat the command with the same endpoint, accounts, order and count.
+The first account creates the encrypted room and holds the AI-CORE superuser role (`supervisor007`). The second becomes admin. The prompt counts only peers, starting with the third account. Enter selects two peers, or one if only one is available. The connector reads up to 256 nonblank records and accepts 1–254 peers. It checks the roster before creation and sends credentials through stdin. To resume a confirmed pending room, repeat the command with the same endpoint, accounts, order and count.
 
 During setup, account numbers count the supervisor as 1 and the admin as 2. Each participant gets 180 seconds for Matrix sign-in and initial sync. The connector reports elapsed time every 15 seconds while waiting. Preparation and room joins each have a separate budget of 480 seconds or 15 seconds per account, whichever is greater. Shutdown runs afterward.
 
@@ -108,9 +108,9 @@ bash scripts/ai-core-connector.sh run lab file
 
 A trusted local stdio MCP client can launch `target/release/AI-CORE connector stdio lab file` with the checkout as its working directory. The first start call authorizes the run without a terminal prompt. Restrict that client to trusted users and enable tool confirmation.
 
-For one delegated Codex agent per configured Matrix account in a delegation-enabled Codex chat on that host, use this prompt.
+For a rotating discussion in a delegation-enabled Codex chat on that host, use this prompt.
 
-> Use AI-CORE profile lab. Start one delegated agent for every configured role. Have each read the shared Matrix timeline and contribute asynchronously to **[topic]**. Keep going until I change the topic or tell you to stop.
+> Use AI-CORE profile lab. Use at most four delegated reasoning tasks, rotating verified roles and research angles as slots free up. Have them contribute asynchronously to **[topic]**. Keep going until I change the topic or tell you to stop.
 
 The [repository workflow](../.agents/skills/ai-core/SKILL.md) uses the existing paired MCP hosts. The smaller ChatGPT connector uses two deterministic Rust roles and requires no model API key. It cannot independently provision ChatGPT agents. A hosted checkout does not automatically have your local profiles.
 
