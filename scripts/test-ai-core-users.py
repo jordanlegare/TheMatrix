@@ -57,7 +57,9 @@ class ConnectorTest(unittest.TestCase):
             return total
 
     def test_default_and_limit(self):
-        self.assertEqual(self.run_csv(12), 8)
+        self.assertEqual(self.run_csv(12), 4)
+        self.assertEqual(self.run_csv(3), 3)
+        self.assertEqual(self.run_csv(12, '6'), 8)
         self.assertEqual(self.run_csv(4), 4)
         self.assertEqual(self.run_csv(260, "254"), 256)
 

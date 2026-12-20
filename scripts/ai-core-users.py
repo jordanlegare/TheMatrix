@@ -50,7 +50,7 @@ def read_users(path):
 
 def select_users(accounts):
     available = len(accounts) - 2
-    default = min(6, available)
+    default = min(2, available)
     print(f"How many peers should join (1-{available}, default {default})? ",
           end="", file=sys.stderr, flush=True)
     answer = input().strip() or str(default)
