@@ -2,7 +2,7 @@
 
 ## AI-CORE host SDK coverage
 
-[CSV room setup](../AI-CORE/CHATGPT.md#create-a-room-from-a-csv) uses the existing supervised room flow. `python3 scripts/test-ai-core-users.py` passed offline against a mock connector for role order, peer selection and invalid records. Live CSV setup remains unverified.
+[CSV room setup](../AI-CORE/CHATGPT.md#create-a-room-from-a-csv) uses the existing supervised room flow. `python3 scripts/test-ai-core-users.py` passed offline against a mock connector for role order, peer selection, optional headers, offline validation and rejection of invalid records before launch. Live CSV setup remains unverified.
 
 [AI-CORE](../AI-CORE/README.md) adds an optional Rust HTTP host for Engine v2 and Network v1. Its discovery test compares the public SDK methods and Matrix actions with the HTTP tool list. Run `bash scripts/build-ai-core.sh test` for the host checks. A local Linux release build and authenticated manual creation, unlock, status and shutdown on port 4001 passed. The development sandbox denied the IPv4 libp2p listener, so running-worker tests require a network-capable host. Live homeserver and cross-device checks remain open. No mobile milestone or wire contract changes.
 

@@ -58,8 +58,7 @@ if [[ ${1:-} == supervise ]]; then
     if [[ $# == 5 ]]; then
         csv_path=$5
         [[ $csv_path == /* ]] || csv_path="$caller_dir/$csv_path"
-        python3 -I scripts/ai-core-users.py "$server" "$csv_path" |
-            "$bin" connector supervise-csv "$2"
+        exec python3 -I scripts/ai-core-users.py "$server" "$csv_path" "$bin" "$2"
         exit
     fi
     if [[ -f "$pending/room-created" ]]; then

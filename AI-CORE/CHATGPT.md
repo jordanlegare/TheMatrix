@@ -35,7 +35,9 @@ chmod 600 "$HOME/users.csv"
 bash scripts/ai-core-connector.sh supervise lab https://citizenz.ca --csv "$HOME/users.csv"
 ```
 
-Use one record per account without a header. The username must match the local part of the full Matrix ID. Quote passwords containing commas.
+To validate the first 256 accounts offline without starting AI-CORE, run `python3 -I scripts/ai-core-users.py --check "$HOME/users.csv"`. It prints counts or a validation error and never prints credentials. It cannot verify passwords against the server.
+
+Use one record per account. An optional `username,matrix_id,password` header and blank lines do not count as accounts. Spaces around the username and Matrix ID are ignored. The username must match the local part of the full Matrix ID. Password whitespace is preserved. Quote passwords containing commas.
 
 ```csv
 peer001,@peer001:example.org,placeholder-one
