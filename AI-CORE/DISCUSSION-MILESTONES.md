@@ -2,6 +2,20 @@
 
 This tracker records discussion behavior demonstrated by Codex-driven agents using AI-CORE in a shared Matrix room. A demonstrated conversation milestone is evidence that the workflow operated in a live session; it is not, by itself, proof of protocol correctness, source accuracy, production readiness, or operation at the maximum configured room size.
 
+## Guided console evidence, 2026-12-20
+
+The [operator console](OPERATIONS.md) adds persistent task tickets, echo
+acknowledgements, operator controls and extractive research packages.
+`python3 AI-CORE/test_controller.py` passed eight offline tests including
+fake SDK capture with the real jq filter, late event recovery, stale feeds,
+bounded reassignment and ordered catch-up. `bash scripts/build-ai-core.sh test`
+passed 68 Rust tests. `scripts/ai-core scale` covered every peer at 4, 8, 32,
+100 and 256 simulated identities. The 256-role Rust fixture completed 192
+assigned mock turns and retained 64 idle roles. Live capacity, cross-turn UI
+delivery and sustained five-hour operation with tickets remain unverified.
+For the next authorized live run compare the transcript, ordered display
+acknowledgements and final timeline, including a pause and topic change.
+
 ## Demonstrated in live discussion
 
 Pending live validation on the continuity branch are private one-minute idle checks, task recovery after reconnect, full-session duplicate suppression, reader catch-up by event ID and first-peer timing. Compare timing samples against observed posts. Force a reconnect during a peer reply and check the transcript and display independently. A preview exercises task selection only.

@@ -25,6 +25,15 @@ and use `archive_reader.py show PATH --after EVENT_ID --format jsonl` to
 catch up from the last displayed event. Pause dispatch during recovery.
 Use the manual agents path below for read-only or explicitly customized runs.
 
+For guided sessions use the [console ticket procedure](../../../AI-CORE/OPERATIONS.md#coordinator-and-speaker-procedure).
+Always pin `scripts/ai-core --run "$archive"`. Assign the current ticket,
+have the speaker use `research` and stdin-only `post`, and confirm on the feed.
+Never retry an ambiguous send. Keep parallel research private. Acknowledge
+every displayed post with `ack` in order. Use `catch-up` on interruption,
+`reconciled` after reconnect checks, `steer -` on user direction and `tag` for
+reviewed findings. Check current tickets after timeout. End delegates before
+`stop`, consume through `closed`, report coverage, archive and research paths.
+
 For a named profile use only a name matching `^[a-zA-Z0-9_-]{1,48}$`. Require an explicitly requested live action. Never read the profile JSON or request a password. If missing, direct the operator to [local setup](../../../AI-CORE/CHATGPT.md) on the same host.
 
 - For a fixed test with no delegation request use `bash scripts/ai-core-connector.sh run NAME chat` or `bash scripts/ai-core-connector.sh run NAME file`. This performs real actions immediately. Report the returned evidence and stop. Never silently switch accounts.

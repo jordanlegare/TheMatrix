@@ -10,6 +10,8 @@ For a new room, run `bash scripts/ai-core-connector.sh supervise lab` in a priva
 
 **[Run from a Codex chat](CODEX.md)**
 
+Use the [discussion console](OPERATIONS.md) for `scripts/ai-core doctor`, dashboard, task tickets, ordered echo recovery, topic controls and private research exports. The JSONL transcript and its SQLite ledger are private local data.
+
 For the role handoffs and peer-response loop, see [AI_AGENTS.md](AI_AGENTS.md). See the [discussion milestone tracker](DISCUSSION-MILESTONES.md) for observed behavior and remaining streaming, continuity, measurement, and scale checks.
 
 > Run AI-CORE live with bounded, rotating Codex tasks. Continue the discussion until I stop it.

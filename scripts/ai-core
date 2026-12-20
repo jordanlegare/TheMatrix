@@ -1,0 +1,226 @@
+#!/usr/bin/env -S python3 -I
+"""Private AI-CORE operator console. Use discuss to open a live session."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "AI-CORE"))
+from ledger import DIRECTORY, Ledger, check
+from research import TAGS, analyse, export, records
+
+
+def show(value):
+    print(json.dumps(value, ensure_ascii=True), flush=True)
+
+
+def parse():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run", type=Path, help="select a guided JSONL archive")
+    sub = parser.add_subparsers(dest="action", required=True)
+    for cmd in ("doctor", "profiles", "status", "pause", "resume", "stop", "metrics",
+                "catch-up", "reconciled", "scale"):
+        sub.add_parser(cmd)
+    sub.add_parser("discuss", help="discuss NAME --host-slots N or discuss --preview N")
+    sub.add_parser("dashboard").add_argument("--watch", action="store_true")
+    sub.add_parser("steer").add_argument("topic", help="use - for stdin")
+    sub.add_parser("ack").add_argument("event")
+    for cmd in ("assign", "research", "heartbeat", "post"):
+        task = sub.add_parser(cmd)
+        task.add_argument("role")
+        task.add_argument("ticket")
+    tag = sub.add_parser("tag")
+    tag.add_argument("event")
+    tag.add_argument("tags", choices=TAGS, nargs="+")
+    tag.add_argument("--target")
+    usage = sub.add_parser("usage")
+    usage.add_argument("tokens", type=int)
+    usage.add_argument("findings", type=int)
+    arc = sub.add_parser("archive").add_subparsers(dest="operation", required=True)
+    arc.add_parser("list")
+    bundle = arc.add_parser("export")
+    bundle.add_argument("path", type=Path, nargs="?")
+    bundle.add_argument("--recipient", help="GnuPG recipient fingerprint")
+    return parser.parse_args()
+
+
+def locate(path):
+    if path:
+        path = path.absolute()
+        check(path.suffix == ".jsonl" and path.is_file() and not path.is_symlink(),
+              "Expected a regular JSONL archive")
+        return path
+    paths = sorted(DIRECTORY.glob("*.sqlite"),
+                   key=lambda x: x.with_suffix(".jsonl").stat().st_mtime
+                   if x.with_suffix(".jsonl").is_file() else 0, reverse=True)
+    check(paths, "No guided run. Specify --run PATH.")
+    active = []
+    for item in paths:
+        if time.time()-item.stat().st_mtime > 15:
+            continue
+        ledger = Ledger(item)
+        if not ledger.get("closed") and time.time()-ledger.get("heartbeat", 0) < 15:
+            active.append(item)
+        ledger.db.close()
+    check(len(active) <= 1, "Multiple active runs. Use --run PATH.")
+    return locate((active or paths)[0].with_suffix(".jsonl"))
+
+
+def dashboard(ledger):
+    age = time.time()-ledger.get("heartbeat", 0)
+    return dict(archive=ledger.get("archive"), closed=ledger.get("closed", False),
+        paused=ledger.get("paused", False), recovering=ledger.get("recovering", False),
+        dispatch=bool(ledger.ready() and age < 15), heartbeat_age_s=round(age, 1),
+        pending=ledger.current(), **ledger.counts())
+
+
+def run_command(args, ledger, archive):
+    action = args.action
+    if action in ("status", "dashboard"):
+        while True:
+            state = dashboard(ledger)
+            if action == "status":
+                show(state)
+            else:
+                if args.watch and sys.stdout.isatty():
+                    print("\033[2J\033[H", end="")
+                job = state["pending"] or {}
+                print("AI-CORE  | ", "closed" if state["closed"] else
+                      "ready" if state["dispatch"] else "dispatch suspended")
+                print(f"Captured {state['captured']}   Awaiting echo {state['awaiting_echo']}   "
+                      f"Heartbeat {state['heartbeat_age_s']}s ago")
+                print(f"Last assignment   {job.get('role')}   {job.get('phase')}   "
+                      f"Attempt {job.get('attempt')}")
+                print("Assignments   ", state["assignments"])
+                print("Roles   ", dict(ledger.db.execute(
+                    "SELECT role,count(*) FROM events GROUP BY role")), flush=True)
+            if not getattr(args, "watch", False) or state["closed"] or state["heartbeat_age_s"] >= 15:
+                return
+            time.sleep(2)
+    if action == "catch-up":
+        # Only publish records committed by the feed, in order.
+        cursor = ledger.db.execute("SELECT id,echoed FROM events ORDER BY seq")
+        source = records(archive)
+        for event, echoed in cursor:
+            row = next(source, None)
+            check(row and event == row["event_id"], "Ledger and transcript disagree")
+            if echoed is None:
+                show(row)
+        return
+    body = None
+    if action == "post":
+        body = sys.stdin.read(32769).strip()
+        check(body.strip() and len(body.encode()) <= 32768, "Expected 1–32768 bytes via stdin")
+    if action == "steer" and args.topic == "-":
+        args.topic = sys.stdin.read(4097)
+    with ledger.db:
+        ledger.db.execute("BEGIN IMMEDIATE")
+        if action == "ack":
+            ledger.ack(args.event)
+        elif action == "tag":
+            index = dict(ledger.db.execute("SELECT id,seq FROM events"))
+            check(args.event in index, "Unknown event")
+            if "answer" in args.tags or args.target:
+                check(args.target in index and index[args.target] < index[args.event],
+                      "Supply an earlier event with --target")
+            tags = ledger.get("annotations", {})
+            tags[args.event] = dict(tags=args.tags, target=args.target)
+            ledger.set(annotations=tags)
+        elif action == "usage":
+            check(args.tokens > 0 and args.findings >= 0, "Invalid totals")
+            ledger.set(usage=dict(tokens=args.tokens, findings=args.findings))
+        else:
+            check(0 <= time.time()-ledger.get("heartbeat", 0) < 15, "Feed is stale")
+            if action in ("assign", "research", "heartbeat", "post"):
+                job = ledger.current()
+                check(job and job["role"] == args.role, "Wrong role")
+                if action == "heartbeat":
+                    ledger.heartbeat(args.ticket)
+                else:
+                    ledger.transition(args.ticket, {"assign": "assigned", "research": "researching",
+                                                    "post": "posted"}[action])
+                if body:
+                    ledger.expect(body)
+            elif action == "reconciled":
+                check(ledger.get("recovering") and ledger.get("connected"), "No connected recovery")
+                ledger.set(recovering=False, revision=ledger.get("revision", 0)+1)
+            else:
+                ledger.control(action, getattr(args, "topic", None))
+    if body:
+        # Reserve before the SDK call. An ambiguous result cannot reuse the ticket.
+        session = Path(ledger.get("session"))
+        check(re.fullmatch(r"admin|supervisor007|peer(?:_[0-9]{3})?", args.role)
+              and session.name.startswith("thematrix-codex-") and session.is_dir(), "Invalid session")
+        binary = Path(os.environ.get("CARGO_TARGET_DIR", ROOT/"target"))/"release/AI-CORE"
+        subprocess.run([binary, "agent", session/args.role, "call", "matrix.send"],
+            input=json.dumps(dict(body=body)).encode(), stdout=subprocess.DEVNULL,
+            check=True, timeout=45)
+        show({"await_verification": args.ticket})
+    else:
+        show({"ok": action})
+
+
+def main():
+    os.umask(0o077)
+    if sys.argv[1:2] == ["discuss"]:
+        os.execvp("bash", ["bash", ROOT/"scripts/ai-core-connector.sh", *sys.argv[1:]])
+    args = parse()
+    if args.action == "doctor":
+        deps = {tool: bool(shutil.which(tool)) for tool in ("bash", "cargo", "jq", "rustc", "python3")}
+        deps["python>=3.10"] = sys.version_info >= (3,10)
+        show(dict(required=deps, optional_gpg=bool(shutil.which("gpg"))))
+        return int(not all(deps.values()))
+    if args.action == "profiles":
+        show(sorted(p.name for p in (Path.home()/".thematrix-ai-core").glob("*")
+                    if re.fullmatch("[A-Za-z0-9_-]{1,48}", p.name) and (p/"pair.json").is_file()))
+        return
+    if args.action == "scale":
+        subprocess.run(["cargo","run","--locked","-p","ai-core","--bin","AI-CORE","--",
+                        "orchestration-scale-check"], cwd=ROOT, check=True)
+        from discuss import Rotation
+        for size in (4,8,32,100,256):
+            roles = ["admin","supervisor007","peer"]+[f"peer_{i:03}" for i in range(3,size)]
+            rotation = Rotation(roles, 3)
+            seen = set()
+            for _ in range(size):
+                rotation.after("supervisor007")
+                first = rotation.after("admin")
+                review = rotation.after(first["role"])
+                check(first["role"] != review["role"], "Self review")
+                seen.update((first["role"],review["role"]))
+                rotation.after(review["role"])
+                rotation.after("admin")
+            check(seen == set(rotation.peers), "A peer was skipped")
+            show(dict(simulated=size, rotating_peers=len(seen), live_accounts=0, model_calls=0))
+        return
+    if args.action == "archive" and args.operation == "list":
+        from archive_reader import list_archives
+        return list_archives(DIRECTORY)
+    path = locate(getattr(args, "path", None) or args.run)
+    db = path.with_suffix(".sqlite")
+    ledger = Ledger(db) if db.exists() else None
+    if args.action == "archive":
+        check(not ledger or ledger.get("closed"), "Close the guided session before exporting")
+        print(export(path, ledger, args.recipient))
+    elif args.action == "metrics":
+        show(analyse(path, ledger))
+    else:
+        check(ledger, "This archive predates guided ledgers")
+        run_command(args, ledger, path)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError) as error:
+        sys.exit(str(error) if type(error) is ValueError else
+                 f"{type(error).__name__}. Check session state before retrying.")
