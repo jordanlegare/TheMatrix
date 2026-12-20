@@ -14,12 +14,12 @@ use serde::{Deserialize, Serialize};
 use super::{
     Dispatcher, Event, MockBackend, Trigger, TurnBackend,
     adaptive::{Adaptive, Feedback},
-    scheduler::{Class, Job, Limits, Scheduler},
+    scheduler::{Class, Job, Limits, Scheduler, MAX_ACTIVE},
 };
 
 const DEFAULT_ROSTER: &str = include_str!("../../fixtures/orchestration/research-roles.v1.json");
 const STAGES: [usize; 6] = [4, 16, 32, 64, 128, 256];
-const CAP: usize = 8;
+const CAP: usize = MAX_ACTIVE;
 const RESERVED: usize = 2;
 const MAX_ROSTER_BYTES: u64 = 64 * 1024;
 

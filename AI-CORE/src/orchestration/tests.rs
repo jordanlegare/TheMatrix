@@ -103,11 +103,11 @@ fn smoke_report_is_repeatable() {
 }
 
 #[test]
-fn queue_check_peaks_at_eight_and_drains_256_after_reopen() {
+fn queue_check_peaks_at_256_and_drains_256_after_reopen() {
     let mut report = Vec::new();
     run_queue_check(&mut report).unwrap();
     assert_eq!(
         String::from_utf8(report).unwrap(),
-        "mode=mock-scheduler configured_roles=256 queued_roles=256 max_active=8 peak_active_claims=8 recovered_jobs=256 completed_mock_turns=256\n"
+        "mode=mock-scheduler configured_roles=256 queued_roles=256 max_active=256 peak_active_claims=256 recovered_jobs=256 completed_mock_turns=256\n"
     );
 }

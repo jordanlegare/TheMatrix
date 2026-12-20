@@ -18,6 +18,7 @@ pub(super) mod recovery;
 const VERSION: u16 = 1;
 const STATE_FILE: &str = "queue-v1.json";
 const MAX_JOBS: usize = 4096;
+pub(super) const MAX_ACTIVE: usize = 256;
 const MAX_STATE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_ID_BYTES: usize = 255;
 
@@ -35,6 +36,10 @@ impl Limits {
             (1..=MAX_JOBS).contains(&self.max_jobs)
                 && (1..=self.max_jobs).contains(&self.max_active),
             "invalid queue or concurrency limit"
+        );
+        ensure!(
+            self.max_active <= MAX_ACTIVE,
+            "active concurrency exceeds the 256-role limit"
         );
         ensure!(
             self.admin_slots.saturating_add(self.supervisor_slots) < self.max_active,

@@ -182,10 +182,9 @@ pub(super) fn run_mock(mut output: impl Write) -> io::Result<()> {
 }
 
 pub(super) fn run_queue_check(mut output: impl Write) -> anyhow::Result<()> {
-    use scheduler::{Class, Job, Limits, Scheduler};
+    use scheduler::{Class, Job, Limits, Scheduler, MAX_ACTIVE};
 
     const ROLES: usize = 256;
-    const MAX_ACTIVE: usize = 8;
     let limits = Limits {
         max_jobs: ROLES,
         max_active: MAX_ACTIVE,

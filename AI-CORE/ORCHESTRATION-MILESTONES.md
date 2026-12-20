@@ -7,7 +7,7 @@ and the mobile migration. Implement in order on
 | Milestone | Scope | Acceptance gate |
 | --- | --- | --- |
 | M0 | Offline dispatcher and mock turn backend | Deterministic single-role routing, no live side effects |
-| M1 | Durable queue, fairness, and bounded concurrency | 256 queued roles without exceeding the test cap |
+| M1 | Durable queue, fairness, and bounded concurrency | 256 queued roles and a hard active-claim ceiling of 256 |
 | M2 | Codex lifecycle client and offline fixture | Mock start, resume, completion and interrupt; real app-server acceptance pending |
 | M3 | Unified Matrix event ingestion | Offline archive and dispatch from one normalized stream; authorized live integration pending |
 | M4 | Recovery, deduplication, and cancellation | Offline outbox, authoritative reconciliation, and persistent Stop; live effects pending |
@@ -54,9 +54,12 @@ credentials.
 The scheduler rotates across eligible roles, preserves FIFO within each role,
 allows at most one active claim per role, and reserves capacity for admin and
 supervisor. Unused reserved capacity stays available for control work. The
-offline acceptance fixture queues 256 distinct roles, fills an eight-claim
-cap, opens the same queue with claims outstanding, and drains all 256 once.
-Each claim is a scheduler lease, not a running live model or Matrix account.
+offline acceptance fixture queues 256 distinct roles, fills all 256 claim
+slots, opens the same queue with claims outstanding, and drains all 256 once.
+The scheduler rejects configured active limits above 256. Each claim is a
+scheduler lease, not a running live model or Matrix account. This offline
+ceiling does not change Codex-hosted subagent limits or prove that 256 live
+reasoning turns can be run concurrently.
 
 M1 may requeue interrupted claims because the mock has no external side
 effects. M1 suppresses duplicate outstanding jobs, not replays of completed

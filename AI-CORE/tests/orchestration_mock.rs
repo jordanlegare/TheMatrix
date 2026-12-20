@@ -44,8 +44,8 @@ fn orchestration_queue_check_exercises_m1_without_credentials() {
     let report = String::from_utf8(output.stdout).unwrap();
     for expected in [
         "queued_roles=256",
-        "max_active=8",
-        "peak_active_claims=8",
+        "max_active=256",
+        "peak_active_claims=256",
         "recovered_jobs=256",
         "completed_mock_turns=256",
     ] {
