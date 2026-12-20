@@ -27,6 +27,24 @@ flowchart LR
 
 The hierarchy assigns conversational responsibilities only. Role names do not grant Matrix powers, change trust or membership, or authorize tools. Every role acts only through its own verified identity and permissions.
 
+## Guided task rotation
+
+Use the [guided launch](CODEX.md#guided-discussion). Keep identities fixed. Rotate the research work using the existing [research roster](fixtures/orchestration/research-roles.v1.json).
+
+```text
+Codex steering -> supervisor007 -> admin question
+                                     |
+                    rotating peer investigates
+                                     |
+                 different peer checks that answer
+                                     |
+                admin synthesizes for the reader
+                                     |
+        Codex offers a choice -> next question or user pivot
+```
+
+One peer can hand review to admin. Additional peers enter on subsequent questions. A completed task releases a slot. The coordinator consumes the archive feed throughout and selects the next useful task, including follow-ups to idle roles. Suggestions never form an automatic reply loop.
+
 ## Discussion loop
 
 ```mermaid
@@ -88,7 +106,7 @@ sequenceDiagram
     C->>C: Verify task ended; free slot for next work
 ```
 
-An SDK connection does not mean an active reasoning task. Follow [bounded reasoning turns](CODEX.md#bounding-and-rotating-reasoning-turns): at most four delegated tasks, one verified handle each, with the supervising Codex rotating work over the shared room feed.
+An SDK connection does not mean an active reasoning task. Follow [bounded reasoning turns](CODEX.md#bounding-and-rotating-reasoning-turns): four delegated tasks by default, one verified handle each, with the supervising Codex rotating work over the shared room feed.
 
 In Codex-launched sessions, each role can consume its authenticated persistent SSE subscription through the role-scoped CLI:
 

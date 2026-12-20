@@ -19,6 +19,10 @@ and the mobile migration. Implement in order on
 For the credential-free preflight and separate live account checks on
 `citizenz.ca`, see [online staging](ONLINE-STAGING.md).
 
+## Guided launch status
+
+The [guided discussion command](CODEX.md#guided-discussion) uses the live SDK and archive filter with a Codex coordinator. It suggests bounded tasks. It does not activate the offline app-server backend or demonstrate M7 or M8. Validate four roles first, then increase roster size separately from active delegates. Track time to first peer reply, corrections, unanswered prompts, roster coverage, reconnect gaps and resource use at each stage.
+
 ## M0: offline scope and reproduction
 
 ```sh

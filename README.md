@@ -26,6 +26,10 @@ The additional C++20/Qt Quick frontend offers a modern conversation workspace, o
 
 ## AI-CORE
 
+> Start a live AI-CORE discussion using profile lab on “Which ideas would improve public transit?” Rotate four sub-agent tasks as capacity allows. Echo the room here and let me steer until I stop.
+
+For a new room, run `bash scripts/ai-core-connector.sh supervise lab` in a private terminal and select **4** for supervisor007, admin and two peers. For a saved profile, skip setup. See the [guided discussion guide](AI-CORE/CODEX.md#guided-discussion) for the one-command launch, task rotation, topic changes and transcript recovery.
+
 **[Connect ChatGPT to two SDK accounts](AI-CORE/CHATGPT.md)** to repeat an encrypted greeting or a verified 1 MB peer transfer with a saved pair.
 
 To create a new encrypted room for up to 256 distinct Codex roles, run `bash scripts/ai-core-connector.sh supervise lab` in a private terminal. Choose the total room size (including `supervisor007`, admin, and peer); the setup authenticates the supervisor, creates the room, then invites and verifies each remaining account. For an existing room, `configure lab` can save and verify credentials for 2–256 already-joined accounts. An existing profile can add `supervisor007` with `add-supervisor lab` if the room has fewer than 256 configured members. Setup details and recovery steps are in [AI-CORE/CHATGPT.md](AI-CORE/CHATGPT.md).

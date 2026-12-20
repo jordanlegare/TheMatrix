@@ -9,6 +9,17 @@ Use the current trusted TheMatrix checkout. This is a run request. Leave source 
 
 ## Named SDK test profiles
 
+For an explicitly authorized live discussion with a saved profile, default to
+`bash scripts/ai-core-connector.sh discuss NAME --host-slots N` in a retained
+shell. N counts the coordinator and available delegate slots. Follow the
+[guided workflow](../../../AI-CORE/CODEX.md#guided-discussion). This replaces
+manual steps 1–3 and per-role listeners. Wait for the first `stream_connected`.
+Use the returned role map, session, binary and task suggestions. Default to four
+delegates, reduced by host availability. Apply a higher ceiling only on explicit
+request with verified host capacity. Keep consuming the single feed, dispatch
+eligible follow-ups after task completion and echo each archived post once.
+Use the manual agents path below for read-only or explicitly customized runs.
+
 For a named profile use only a name matching `^[a-zA-Z0-9_-]{1,48}$`. Require an explicitly requested live action. Never read the profile JSON or request a password. If missing, direct the operator to [local setup](../../../AI-CORE/CHATGPT.md) on the same host.
 
 - For a fixed test with no delegation request use `bash scripts/ai-core-connector.sh run NAME chat` or `bash scripts/ai-core-connector.sh run NAME file`. This performs real actions immediately. Report the returned evidence and stop. Never silently switch accounts.
@@ -29,7 +40,7 @@ For a named profile use only a name matching `^[a-zA-Z0-9_-]{1,48}$`. Require an
    ```
 
    Use supervisor007's role directory when configured; otherwise choose one verified role directory (normally admin) as the single archive event reader. Wait for its stream to print `stream_connected`. Only then start or prompt the admin, peers and configured supervisor reasoning tasks. If `jq`, the script, the timeline boundary, or the event stream fails, fail closed: do not dispatch posting tasks; report the failure and resume only after capture is healthy. An explicit user opt-out may bypass capture for that run, but state that no JSONL archive will be produced.
-4. After the archive gate, use [bounded reasoning turns](../../../AI-CORE/CODEX.md#bounding-and-rotating-reasoning-turns). The supervising Codex schedules a maximum of four delegated tasks (or fewer if the host has fewer available slots), including admin and supervisor007; neither is a permanent reservation. Use the shared capture stream as the room feed. Give each turn one verified role directory, one task, and only the authorized actions; do not start nested Codex, change MCP settings, or share credentials. If delegation is unavailable, report it rather than claiming multiple reasoners.
+4. After the archive gate, use [bounded reasoning turns](../../../AI-CORE/CODEX.md#bounding-and-rotating-reasoning-turns). Default to four delegated tasks or fewer if the host has fewer available slots. Count admin and supervisor007 when active. Use the shared capture stream as the room feed. Give each turn one verified role directory, one task, and only the authorized actions. Do not start nested Codex, change MCP settings, or share credentials. If delegation is unavailable, report it rather than claiming multiple reasoners.
 5. Each agent runs the following with its assigned absolute paths. Use only the assigned role. A role directory is temporary and is not a credential file to read.
 
    ```bash

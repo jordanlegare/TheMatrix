@@ -13,7 +13,7 @@ Start this once the room roster is verified and before any agent is asked to pos
 USAGE
 }
 
-if [[ $# -ne 5 ]]; then
+if [[ $# -ne 5 && ! ( $# -eq 6 && ${6:-} == --guided ) ]]; then
   usage
   exit 2
 fi
@@ -40,6 +40,18 @@ fi
 if ! jq -e 'type == "object" and length > 0 and all(to_entries[]; (.key | type == "string" and length > 0) and (.value | type == "string" and test("^[A-Za-z0-9_-]{1,48}$")))' >/dev/null <<<"$roles_json"; then
   echo "ROLE_MAP_JSON must map verified Matrix user IDs to safe role names." >&2
   exit 2
+fi
+
+# In guided mode the foreground coordinator owns the restricted JSONL
+# file and flushes each filtered row before publishing its suggestion.
+if [[ ${6:-} == --guided ]]; then
+  baseline_ids=$("$binary" agent "$supervisor_dir" call matrix.refresh_timeline </dev/null |
+    jq -ce 'select(.snapshot_available == true and (.timeline | type == "array")) |
+      [.timeline[]?.event_id | select(type == "string" and length > 0)]')
+  "$binary" agent "$supervisor_dir" events |
+    jq --null-input --unbuffered -c --argjson guided true --argjson roles "$roles_json" \
+      --argjson baseline "$baseline_ids" -f "$repo_root/AI-CORE/archive-filter.jq"
+  exit 0
 fi
 
 transcript_dir="$repo_root/AI-CORE/transcripts"

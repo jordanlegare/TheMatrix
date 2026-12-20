@@ -14,9 +14,16 @@ def room_messages:
   else empty
   end;
 
-foreach (inputs | room_messages) as $event
+def feed:
+  if $ARGS.named.guided == true and .type != "matrix_message"
+  then ({status: .type}, room_messages)
+  else room_messages
+  end;
+
+foreach (inputs | feed) as $event
   ({seen: ($baseline[-256:] // []), row: null};
-   if ($event | wanted($roles)) and (.seen | index($event.event_id)) == null
+   if $event.status then .row = {type: $event.status}
+   elif ($event | wanted($roles)) and (.seen | index($event.event_id)) == null
    then {seen: ((.seen + [$event.event_id])[-256:]),
          row: {role: $roles[$event.sender], event_id: $event.event_id, body: $event.body}}
    else {seen: .seen, row: null}

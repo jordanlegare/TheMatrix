@@ -35,6 +35,10 @@ collect_supervise_participants() {
     done
 }
 
+if [[ ${1:-} == discuss ]]; then
+    shift
+    exec python3 -I AI-CORE/discuss.py "$@"
+fi
 if [[ ${1:-} == agents ]]; then
     [[ $# -ge 2 && $2 =~ ^[a-zA-Z0-9_-]{1,48}$ ]] || exit 2
     export AI_CORE_PAIR_CONFIG="$HOME/.thematrix-ai-core/$2/pair.json"
