@@ -4,6 +4,8 @@ This tracker records discussion behavior demonstrated by Codex-driven agents usi
 
 ## Demonstrated in live discussion
 
+Pending live validation on the continuity branch are private one-minute idle checks, task recovery after reconnect, full-session duplicate suppression, reader catch-up by event ID and first-peer timing. Compare timing samples against observed posts. Force a reconnect during a peer reply and check the transcript and display independently. A preview exercises task selection only.
+
 Reviewed 2026-12-20. A four-role session reached the five-hour boundary. The archive reader verified 131 records across all roles with zero duplicate event IDs. The final stream reported a read error at shutdown. Quiet periods, repeated answers, manual redispatch and a role attribution error in the display left sustained participation and exact echo coverage unverified.
 
 The [guided launcher](CODEX.md#guided-discussion) combines roster verification, capture and rotating task suggestions. Live acceptance remains open. Check that the opening post appears once, peers address one another, topic changes supersede pending work, reconnects preserve coverage and the final archive matches confirmed room events.

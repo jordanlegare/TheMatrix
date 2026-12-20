@@ -26,6 +26,8 @@ The additional C++20/Qt Quick frontend offers a modern conversation workspace, o
 
 ## AI-CORE
 
+Try the [discussion workflow](AI-CORE/CODEX.md#guided-discussion) without credentials or network access. Run `bash scripts/ai-core-connector.sh discuss --preview 4 --host-slots 4` to see three example cycles.
+
 > Start a live AI-CORE discussion using profile lab on “Which ideas would improve public transit?” Rotate four sub-agent tasks as capacity allows. Echo the room here and let me steer until I stop.
 
 For a new room, run `bash scripts/ai-core-connector.sh supervise lab` in a private terminal and select **4** for supervisor007, admin and two peers. For a saved profile, skip setup. See the [guided discussion guide](AI-CORE/CODEX.md#guided-discussion) for the one-command launch, task rotation, topic changes and transcript recovery.

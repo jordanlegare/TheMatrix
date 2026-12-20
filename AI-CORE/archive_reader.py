@@ -84,8 +84,17 @@ def show_archive(
     contains: str | None,
     tail: int | None,
     output_format: str,
+    after: str | None = None,
 ) -> int:
     records, errors = read_records(path)
+    if after is not None:
+        matches = [i for i, row in enumerate(records) if row["event_id"] == after]
+        if errors or len(matches) != 1:
+            print("Cannot resume safely. Check the archive and event ID.", file=sys.stderr)
+            return 2
+        records = records[matches[0] + 1:]
+        if not records:
+            return 0
     if errors and not records:
         print(f"Could not read archive {path}: {errors[0]}", file=sys.stderr)
         return 2
@@ -142,6 +151,7 @@ def build_parser() -> argparse.ArgumentParser:
     show.add_argument("--role", help="show only this role")
     show.add_argument("--contains", help="case-insensitive text search")
     show.add_argument("--tail", type=int, help="show only the last N matching posts")
+    show.add_argument("--after", help="resume strictly after this full Matrix event ID")
     show.add_argument(
         "--format", choices=("text", "markdown", "jsonl"), default="text", dest="output_format"
     )
@@ -160,7 +170,7 @@ def main() -> int:
     path = resolve_archive(args.archive, args.directory)
     if args.command == "verify":
         return verify_archive(path)
-    return show_archive(path, args.role, args.contains, args.tail, args.output_format)
+    return show_archive(path, args.role, args.contains, args.tail, args.output_format, args.after)
 
 
 if __name__ == "__main__":

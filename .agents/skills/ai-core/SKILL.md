@@ -18,6 +18,11 @@ Use the returned role map, session, binary and task suggestions. Default to four
 delegates, reduced by host availability. Apply a higher ceiling only on explicit
 request with verified host capacity. Keep consuming the single feed, dispatch
 eligible follow-ups after task completion and echo each archived post once.
+Treat `idle_check` as a private wake-up for the coordinator. Reconcile the
+timeline and active tasks before resuming the pending role. On reconnect,
+follow [guided recovery](../../../AI-CORE/CODEX.md#keeping-a-guided-discussion-moving)
+and use `archive_reader.py show PATH --after EVENT_ID --format jsonl` to
+catch up from the last displayed event. Pause dispatch during recovery.
 Use the manual agents path below for read-only or explicitly customized runs.
 
 For a named profile use only a name matching `^[a-zA-Z0-9_-]{1,48}$`. Require an explicitly requested live action. Never read the profile JSON or request a password. If missing, direct the operator to [local setup](../../../AI-CORE/CHATGPT.md) on the same host.

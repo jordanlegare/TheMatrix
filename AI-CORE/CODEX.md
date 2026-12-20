@@ -12,6 +12,13 @@ A chat with GitHub search alone cannot run a repository command. Use a workspace
 
 ## Guided discussion
 
+Preview three cycles locally with synthetic roles. This needs only Bash and Python 3.10+. It uses the same task selection as the live feed and never opens a profile, calls a model or contacts Matrix. The preview assumes supervisor007 for rooms of three or more. Live discussions have no fixed cycle count.
+
+```bash
+bash scripts/ai-core-connector.sh discuss --preview 4 --host-slots 4
+bash scripts/ai-core-connector.sh discuss --preview 256 --host-slots 4
+```
+
 Use a trusted checkout with Bash, Python 3.10+, jq, Rust and the [native build prerequisites](README.md#build-and-run). For an authorized live discussion, Codex runs one foreground command from the repository root in a retained shell. Substitute the saved profile and actual number of available slots including the coordinator.
 
 ```bash
@@ -33,6 +40,26 @@ An admin question yields one speaking assignment plus up to three `optional_rese
 5. On reconnect pause posts. Recovered rows may have no suggestion. Reconcile the transcript, workflow, current roster and recent timeline before scheduling again after `stream_connected`. On failure stop dispatch and inspect the printed archive. On user stop, end delegates, then have the coordinator touch only `SESSION/stop`. Wait for `closed` and report the verified absolute path. An interrupted process may require manual verification with `python3 AI-CORE/archive_reader.py verify PATH`. An archive verifies record structure and duplicate IDs, not missing events.
 
 The manual launch and capture instructions below apply when using the separate `agents` command. The guided command already performs both.
+
+### Keeping a guided discussion moving
+
+| Private feed event | Coordinator action |
+| --- | --- |
+| `idle_check` | After 60 quiet seconds, compare `after_event_id` with the refreshed timeline. If still current, inspect the pending role and task status. Resume an unanswered assignment if its delegate finished. Use the supervisor check-in rule for a stalled exchange. Never paste the reminder into Matrix. |
+| `matrix_message` | Render the body once using the supplied role. Use the suggestion's `target_event_id` to check the latest question before dispatch. Ignore obsolete suggestions when the user steers. |
+| `stream_reconnecting` or `timeline_resync` | Freeze dispatch. Echo unseen recovered posts as catch-up. The feed advances its rotation without suggesting a separate reply to each recovered post. |
+| `stream_connected` with `reconcile_before_dispatch` | The launcher checked all identities, trust and room again. Compare pending work with the timeline, active tasks and ledger before resuming. A mismatch halts the launcher. |
+| `discussion_metrics` | Report per-role post counts, idle checks, reconnections and first-peer timing with the sample count. These metrics do not measure answer quality. |
+
+To resume display after a Codex interruption, use the full last **displayed** event ID and the printed archive path. Keep the dollar sign literal. Skip this step if nothing has been displayed and read from the start instead.
+
+```bash
+python3 AI-CORE/archive_reader.py show "$archive" --after '$LAST_DISPLAYED_EVENT_ID' --format jsonl
+```
+
+An unknown or ambiguous cursor or a malformed archive stops catch-up. An empty successful result means there are no later rows. Deduplicate against the retained stream. Keep the cursor locally for profiles without supervisor007, since only supervisor007 may mark workflow events echoed.
+
+Timing uses elapsed local observation time from an admin opening to the first peer post, over the latest 256 completed samples. It excludes interrupted waits. The p50 and p95 figures include model and transport delays. The replay counter covers older repeats that passed the jq window. The guided reader retains at most 100,000 event IDs per session and stops at capacity. A stalled display consumer can still cause backpressure. Check for gaps after reconnects.
 
 ## Choose the run
 

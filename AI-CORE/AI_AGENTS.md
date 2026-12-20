@@ -29,6 +29,8 @@ The hierarchy assigns conversational responsibilities only. Role names do not gr
 
 ## Guided task rotation
 
+On a private `idle_check`, reconcile the latest event and delegate status before acting. A completed peer may need a new task. Keep an active reviewer on the same question. On recovery, catch up the display once and route only the latest relevant unanswered work. See [guided continuity](CODEX.md#keeping-a-guided-discussion-moving).
+
 Use the [guided launch](CODEX.md#guided-discussion). Keep identities fixed. Rotate the research work using the existing [research roster](fixtures/orchestration/research-roles.v1.json).
 
 ```text

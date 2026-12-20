@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     Dispatcher, Event, MockBackend, Trigger, TurnBackend,
     adaptive::{Adaptive, Feedback},
-    scheduler::{Class, Job, Limits, Scheduler, MAX_ACTIVE},
+    scheduler::{Class, Job, Limits, MAX_ACTIVE, Scheduler},
 };
 
 const DEFAULT_ROSTER: &str = include_str!("../../fixtures/orchestration/research-roles.v1.json");
