@@ -71,6 +71,18 @@ bash scripts/ai-core-connector.sh supervise lab
 
 The script first asks for the total room size (3–256, including `supervisor007`, admin, and peer), then prompts for the supervisor login and creates the encrypted room. It next collects credentials for admin, peer, and every additional peer, invites them, and verifies that every configured account sees the same exact joined and trusted roster. `supervisor007` remains in the room after setup. If setup is interrupted, follow the recovery instructions in [AI-CORE/CHATGPT.md](AI-CORE/CHATGPT.md#create-a-new-room-with-a-supervisor) before retrying; do not blindly repeat invitations.
 
+**Create or resume a room from a CSV**
+
+For profile `6a` on `citizenz.ca`, run the following command with Python 3 installed. Replace `matrix-users.csv` with the path to your private file if it is outside the current directory. Keep credentials out of Git.
+
+```bash
+bash scripts/ai-core-connector.sh supervise 6a https://citizenz.ca --csv matrix-users.csv
+```
+
+Use one `username,Matrix ID,password` record per account. The first account (`peer001`) becomes supervisor, the second (`peer002`) becomes admin, and peers start at `peer003`. The prompt counts peers only. Enter `6` for eight accounts total, or press Enter to select up to six available peers.
+
+If sign-in times out before invitations and `~/.thematrix-ai-core/6a.pending/room-created` exists, keep the pending directory. Once the process exits, repeat the command with the same accounts in the same order and the same peer count. AI-CORE reuses the room and restores saved sessions. See [CSV setup and offline validation](AI-CORE/CHATGPT.md#create-a-room-from-a-csv).
+
 For an existing encrypted room with only admin and peer, configure a profile as follows:
 
 ```bash
