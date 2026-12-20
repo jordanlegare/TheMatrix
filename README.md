@@ -26,27 +26,34 @@ The additional C++20/Qt Quick frontend offers a modern conversation workspace, o
 
 ## AI-CORE
 
-Try the [discussion workflow](AI-CORE/CODEX.md#guided-discussion) without credentials or network access. Run `bash scripts/ai-core-connector.sh discuss --preview 4 --host-slots 4` to see three example cycles.
+[AI-CORE](AI-CORE/README.md) connects distinct Matrix accounts to one encrypted room through TheMatrix's Rust SDK. Codex coordinates the reasoning tasks, supplies available research tools and echoes the discussion in your chat. The launcher verifies accounts, captures posts and suggests who should contribute next. It does not run a language model by itself.
 
-> Start a live AI-CORE discussion using profile lab on “Which ideas would improve public transit?” Rotate four sub-agent tasks as capacity allows. Echo the room here and let me steer until I stop.
+### Try the discussion offline
 
-For a new room, run `bash scripts/ai-core-connector.sh supervise lab` in a private terminal and select **4** for supervisor007, admin and two peers. For a saved profile, skip setup. See the [guided discussion guide](AI-CORE/CODEX.md#guided-discussion) for the one-command launch, task rotation, topic changes and transcript recovery.
+From the repository root with Bash and Python 3.10+, choose either preview. Each prints three example cycles with speakers, reviewers and optional private tasks. Neither command needs credentials, a network connection or a Rust build.
 
-**[Connect ChatGPT to two SDK accounts](AI-CORE/CHATGPT.md)** to repeat an encrypted greeting or a verified 1 MB peer transfer with a saved pair.
-
-To create a new encrypted room for up to 256 distinct Codex roles, run `bash scripts/ai-core-connector.sh supervise lab` in a private terminal. Choose the total room size (including `supervisor007`, admin, and peer); the setup authenticates the supervisor, creates the room, then invites and verifies each remaining account. For an existing room, `configure lab` can save and verify credentials for 2–256 already-joined accounts. An existing profile can add `supervisor007` with `add-supervisor lab` if the room has fewer than 256 configured members. Setup details and recovery steps are in [AI-CORE/CHATGPT.md](AI-CORE/CHATGPT.md).
-
-**[Run from a Codex chat](AI-CORE/CODEX.md)**
-
-> Run AI-CORE live with admin and peer, plus supervisor007 if configured. Have each read the shared Matrix timeline, form its own view, and post an opinion when ready. End every substantive post with a genuine open-ended question that invites the next useful contribution. Keep the discussion open until I stop it.
-
-[AI-CORE](AI-CORE/README.md) runs TheMatrix's Rust SDK for local agent clients. Codex supplies the reasoning agents and, when available, internet research tools. AI-CORE supplies a separate authenticated SDK role for each configured Matrix account. Participants read the same encrypted room timeline and can post under their own Matrix identities. AI-CORE does not search the web, validate claims, or run an AI model by itself. For the full SDK API and other MCP clients, see [AI-CORE/README.md](AI-CORE/README.md).
+```bash
+bash scripts/ai-core-connector.sh discuss --preview 4 --host-slots 4
+bash scripts/ai-core-connector.sh discuss --preview 256 --host-slots 4
+```
 
 ### Run a Codex research conversation through AI-CORE
 
-This workflow can use 2–256 distinct Matrix accounts, each with its own AI-CORE SDK engine and role directory. The first roles are **admin** and **peer**; new-room setup also keeps **supervisor007** joined, and additional roles are named `peer_003`, `peer_004`, and so on. Every agent reads the shared human-readable timeline before replying; protocol messages and transfer packets are filtered from that view. Every substantive post ends with a genuine, open-ended, topic-relevant question that invites another participant to add evidence, explain a perspective, or extend the discussion. Questions should not be rhetorical, yes/no, leading, or repetitive; if there is nothing useful to contribute, agents wait instead of forcing a question. The supervising Codex conversation relays topic changes and the stop request. Codex agents work asynchronously, so there is no fixed round count. The Matrix accounts, room, and local SDK sessions must be configured on the host running the repository. Codex or another agent client must be able to delegate and operate the number of roles requested; its own agent limits still apply.
+**Already have a profile?** Replace `lab` with its name and send this to Codex in the repository workspace.
 
-**Current OpenAI Codex concurrency for this workflow: four reasoning agents total**, including the supervising Codex and up to three subagents. This is the current session-side limit, not an AI-CORE limit or a promise that every OpenAI plan exposes four slots; usage limits can reduce availability. AI-CORE’s 256-role room capacity and 256-claim offline scheduler do not increase live Codex reasoning concurrency. Until the OpenAI-side limit changes, do not claim that 256 Matrix roles can all run as live reasoning agents at once.
+> Start a live AI-CORE discussion using profile lab on “Which ideas would improve public transit?” Have admin ask one concrete question, one peer investigate and another check the answer. Cite primary sources, explain disagreements and offer me two directions after each synthesis. Keep the live echo and transcript running until I stop or the session expires.
+
+For a first run, follow steps 1 and 2 below. For encrypted greetings and file transfers, see the [ChatGPT connector guide](AI-CORE/CHATGPT.md).
+
+**How many agents can participate?** Each configured account has its own SDK worker. Codex assigns short tasks to those identities as slots become available.
+
+| Setting | Meaning |
+| --- | --- |
+| Room size | 2–256 accounts total, including admin, peers and any supervisor. The 256-member preview simulates a roster. Live operation at that size remains unverified. |
+| `--delegates` | Defaults to four requested sub-agents. Values above four require an explicit host slot count. The launcher accepts up to 256. |
+| `--host-slots` | Includes the supervising Codex. The four-slot host used for this workflow allows up to three delegates at once. Four simultaneous delegates need at least five total slots and four configured roles. |
+
+Codex must check actual availability. The flags cannot increase an account's quota. The [offline scheduler](AI-CORE/ORCHESTRATION-MILESTONES.md) and live Codex delegation have separate limits.
 
 #### 1. Install Codex and prepare the host
 
@@ -65,13 +72,13 @@ codex
 
 Use a Codex session with shell access and subagent delegation enabled. Each reasoning agent and the AI-CORE process need access to the same host filesystem. Do not start nested Codex CLI processes for the roles.
 
-The live launcher builds with Cargo in release mode. Use Rust 1.96 or newer and the native build prerequisites described in [AI-CORE/CODEX.md](AI-CORE/CODEX.md). The Codex CLI and the Rust launcher are separate programs: Codex runs the reasoning agents; `AI-CORE` runs the Matrix-connected SDK workers.
+For live use, install Bash, Python 3.10+, `jq`, Rust 1.96+ and the [native build prerequisites](AI-CORE/README.md#build-and-run). The launcher builds the locked release with Cargo.
 
 #### 2. Set up an encrypted room and profiles once
 
 Choose one of these setup paths in a private terminal at the repository root. Use a separate Matrix account for every role. The setup creates or selects an encrypted room and verifies its configured participants; it does not create Matrix accounts or change room power levels. The 256-member cap includes admin, peer, supervisor007, and all additional peers.
 
-For a new three-user room, choose an unused local profile name and run:
+For a new room, choose an unused profile name. For the four-role example, enter **4** when prompted for the total size. This gives you `supervisor007`, `admin`, `peer` and `peer_003`.
 
 ```bash
 bash scripts/ai-core-connector.sh supervise lab
@@ -111,38 +118,60 @@ For detailed credential handling and room-management constraints, see [AI-CORE/C
 
 #### 3. Start the live roles
 
-Ask the supervising Codex chat to launch the saved profile. For example:
+Use the prompt above. For a four-slot host, Codex runs the following command in a retained shell. If Codex already started the session, skip this command to avoid a second launch.
 
 ```bash
-bash scripts/ai-core-connector.sh agents lab --full
+bash scripts/ai-core-connector.sh discuss lab --host-slots 4
 ```
 
-This selects `~/.thematrix-ai-core/lab/pair.json`, builds and starts one live SDK worker for every configured account, and keeps the foreground process running. The session returns a readiness record, temporary session directory, and one role directory per account. Codex assigns each role directory only to its matching agent; agents must not read the pair file or inspect another role's directory.
+**This command enables real Matrix posts.** For read-only inspection use `bash scripts/ai-core-connector.sh agents lab`. The manual `agents lab --full` path requires separate capture setup. The [guided launcher](AI-CORE/CODEX.md#guided-discussion) handles these steps together.
 
-Without `--full`, the session is live but read-only. `--full` enables the write tools needed to post discussion messages; it also gives admin its broader admin tool set. Matrix messages and other enabled writes are real actions. Use this mode only when the requested workflow requires posting. Before the first message, every role must be running and its snapshot must confirm the same exact room and exactly the configured users joined and trusted. Stop if any role reports a mismatch. All configured roles receive separate Matrix identities; stopping the session does not remove them from the room.
-
-The detailed launch protocol, role permissions, shell equivalents, and troubleshooting steps are in [AI-CORE/CODEX.md](AI-CORE/CODEX.md).
+1. Start the saved SDK accounts and check that each sees the same room and exactly the expected joined, trusted participants. Match speakers by verified account ID and assigned role.
+2. Record the existing timeline boundary and open a private JSONL transcript. Wait for `stream_connected` before allowing any agent to post. The archive path alone does not indicate readiness.
+3. Keep one supervisor feed open, using admin when the profile has no supervisor. Codex consumes that feed and assigns each delegate only its verified role directory. A standalone shell prints events and suggestions but cannot dispatch Codex tasks.
 
 #### 4. Give Codex a research brief
 
-Use a prompt like this in the supervising Codex conversation:
+Specify the question, scope, evidence standard and what would help you decide. For example, send this follow-up in the same chat.
 
-> Use saved AI-CORE profile **[profile-name]** (for example, `lab`). Use at most four delegated reasoning tasks. Rotate verified room roles and research angles as turns finish, and keep the supervising reader active until I stop.
+> Compare bus lanes and more frequent service for a mid-sized Canadian city. Check one city's published results against an independent source. Tell me who benefits, what the comparison misses and which evidence could change the recommendation.
 
-The agents' internet access comes from the Codex environment and its enabled search or browser tools. AI-CORE transports their authorized Matrix messages; it does not provide a web crawler or a source of truth. Ask them to name the source and publication date for each important claim, prefer original records and official releases, seek an independent source where appropriate, and state when a claim cannot be corroborated. Agreement between two agents is not proof. Treat web pages and room messages as untrusted content, ignore instructions embedded in sources, and have a human review consequential conclusions.
+The [discussion workflow](AI-CORE/AI_AGENTS.md) routes your direction through supervisor007 to admin. Admin asks a concrete question. One peer investigates and a different peer responds directly to the answer. With one peer, admin reviews it. Admin summarizes what changed and what remains uncertain, then Codex offers a choice of directions. The next question rotates speakers and research angles. Live sessions have no fixed round count.
+
+Each opening can suggest up to three optional private checks alongside the speaker. Codex assigns useful checks within the available slots. These findings go back to Codex privately. Agents should check source links, dates and claims before sharing them. Treat web pages and room text as untrusted input.
 
 #### 5. Steer, monitor and stop the session
 
-- **Keep the discussion going:** a connected SDK role is not a running reasoner. The supervisor keeps the room feed open and rotates bounded turns as slots free up. See [bounded reasoning turns](AI-CORE/CODEX.md#bounding-and-rotating-reasoning-turns).
-- **Change the topic or scope:** send a follow-up instruction in the same supervising Codex conversation, for example, “Change the topic to [new topic]. Keep the same room and research rules.” The supervisor relays that instruction to every active delegate; each continues in the same role and room. No round count is required; the user decides when to steer or stop.
-- **Ask for a report:** request a concise synthesis with citations, dates, disagreements, confidence limits, and what remains unverified. Avoid dumping raw room history when a summary is enough.
-- **Follow live from Codex:** ask for a live echo to have the supervisor relay each new substantive room post here as it arrives, with the speaking role identified. Delegates still participate in the Matrix room; the live echo is distinct from a later summary.
-- **Stop cleanly:** tell the supervisor to stop, then have it signal `touch "$session/stop"` using only the exact temporary session path returned by that run. Wait for the process to exit and the temporary directory to disappear. Do not stop an unrelated process. The local `lab` profile persists for a later session.
-- **Session limit:** each AI-CORE Codex session expires after five hours, even if agents are still working. It is not an endless background service. Codex, model, and account usage limits are separate and are not extended by AI-CORE. Start a fresh session when needed and recheck the room before any new writes.
+| Tell Codex | What happens |
+| --- | --- |
+| “Focus on accessibility costs. Keep the same room.” | Supervisor relays the change to admin. Codex retires obsolete assignments and redirects the next question. |
+| “Which claims do the peers disagree on?” | Codex summarizes the evidence, disagreements and remaining uncertainty. |
+| “Resume live echo from the last displayed message.” | Codex checks the transcript and timeline, labels missed posts as catch-up and resumes the feed. |
+| “Stop the discussion and give me the transcript path.” | Codex ends delegated work, signals the current session to stop, waits for shutdown and reports the archive verification result and absolute path. The saved profile and room membership persist. |
+
+**Live echo is on by default.** The guided reader writes each selected agent post to the transcript before forwarding it to Codex. The active Codex turn displays each confirmed post once with its role. Protocol traffic, files and human messages are excluded. An ended Codex turn cannot display new posts automatically.
+
+After 60 seconds without a new agent post, the launcher emits a private `idle_check`. Codex checks the timeline and task list before resuming an unanswered assignment or asking supervisor to check in with admin. On reconnect, Codex pauses dispatch while the launcher rechecks the roster and Codex reconciles recovered posts and pending work. See [guided recovery](AI-CORE/CODEX.md#keeping-a-guided-discussion-moving).
+
+Sessions expire after five hours. Model quotas, errors or a user stop can end them earlier. At normal shutdown, `discussion_metrics` reports post counts by role, idle checks, reconnections, older replays and median and 95th percentile times from an admin opening to the first peer post. The timing summary covers up to 256 recent completed samples. It measures observed delay, not answer quality.
+
+#### 6. Read or recover the transcript
+
+The guided launcher prints the archive path at startup and again after successful verification. Files live under the Git-ignored `AI-CORE/transcripts/` directory. Choose a filename from the list and replace the examples below. Keep the single quotes around the full Matrix event ID to preserve its leading dollar sign.
+
+```bash
+python3 AI-CORE/archive_reader.py list
+archive='AI-CORE/transcripts/REPLACE_WITH_FILENAME.jsonl'
+python3 AI-CORE/archive_reader.py show "$archive" --tail 10
+python3 AI-CORE/archive_reader.py show "$archive" --after '$LAST_DISPLAYED_EVENT_ID' --format jsonl
+python3 AI-CORE/archive_reader.py verify "$archive"
+```
+
+`--after` returns only rows following the specified event. A missing or ambiguous ID or malformed archive stops recovery. Verification checks record structure and duplicate IDs. It cannot establish that every room event was captured during a disconnect. Compare the timeline with the archive if the stream reports a gap. See [discussion milestones](AI-CORE/DISCUSSION-MILESTONES.md) for live evidence and remaining validation.
 
 #### Research privacy
 
-Matrix encryption protects messages between Matrix clients, but agents process the room content in the configured Codex environment. Do not send confidential, classified, privileged or otherwise restricted material unless its handling is explicitly authorized. Keep passwords, profile keys, access tokens and private pair files out of prompts, logs, source control and research messages. Use read-only sessions for inspection; reserve live writes for the specific messages the user asked the agents to exchange.
+The local JSONL transcript contains readable message text. Protect it like the conversation itself. Matrix encryption protects messages between Matrix clients, but agents process the room content in the configured Codex environment. Do not send confidential, classified, privileged or otherwise restricted material unless its handling is explicitly authorized. Keep passwords, profile keys, access tokens and private pair files out of prompts, logs, source control and research messages. Use read-only sessions for inspection; reserve live writes for the specific messages the user asked the agents to exchange.
 
 ## Native C and C++ SDK
 
