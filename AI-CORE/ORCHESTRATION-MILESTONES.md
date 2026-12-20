@@ -16,6 +16,9 @@ and the mobile migration. Implement in order on
 | M7 | Authorized soak | Five-hour continuity and resource measurements |
 | M8 | Production integration | Opt-in config, operator documentation, and CI evidence |
 
+For the credential-free preflight and separate live account checks on
+`citizenz.ca`, see [online staging](ONLINE-STAGING.md).
+
 ## M0: offline scope and reproduction
 
 ```sh
