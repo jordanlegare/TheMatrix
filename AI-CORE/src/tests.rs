@@ -169,8 +169,9 @@ fn discovery_matches_production_uniffi_surface() {
             }
         }
     }
-    // Rust-only listener selection is deliberately outside the UniFFI exports.
+    // Listener selection and the local room event stream are Rust-only adapters.
     assert!(expected.remove("new_loopback"));
+    assert!(expected.remove("subscribe_matrix_notifications"));
     assert!(expected.remove("matrix_command"));
     let actions = include_str!("../../crates/thematrix-ffi/src/matrix.rs")
         .split_once("pub enum MatrixAction {")
@@ -226,7 +227,8 @@ async fn lifecycle_events_and_fresh_worker_handles() -> Result<()> {
     for (tool, code) in [
         ("snapshot", 200),
         ("suspend", 200),
-        ("snapshot", 503),
+        // Suspension leaves no current worker. EngineError::NotRunning maps to 409.
+        ("snapshot", 409),
         ("resume", 200),
         ("network", 200),
         ("shutdown", 200),
