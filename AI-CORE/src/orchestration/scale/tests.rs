@@ -45,7 +45,7 @@ fn malformed_roster_cannot_turn_a_peer_into_a_coordinator() -> Result<()> {
 #[test]
 fn offline_stage_accounts_for_every_assigned_role_and_never_counts_live_agents() -> Result<()> {
     let roster = Roster::parse(DEFAULT_ROSTER.as_bytes())?;
-    let report = run_stage(&roster, 32)?;
+    let report = run_stage(&roster, 32, FIXTURE_CAP)?;
     assert_eq!(
         (
             report.configured_roles,
@@ -57,8 +57,18 @@ fn offline_stage_accounts_for_every_assigned_role_and_never_counts_live_agents()
     assert_eq!(report.completed_mock_turns, 24);
     assert_eq!(report.live_reasoning_turns, 0);
     assert_eq!(report.live_matrix_accounts, 0);
-    assert!(report.peak_active_claims <= 8);
+    assert_eq!(report.peak_active_claims, FIXTURE_CAP);
     assert_eq!(report.rate_limit_signals, 1);
     assert_eq!(report.peer_batches.values().sum::<usize>(), 30);
+    Ok(())
+}
+
+#[test]
+fn full_ceiling_can_claim_all_assigned_roles_without_inventing_a_cooldown() -> Result<()> {
+    let roster = Roster::parse(DEFAULT_ROSTER.as_bytes())?;
+    let report = run_stage(&roster, 256, MAX_ACTIVE)?;
+    assert_eq!(report.peak_active_claims, 192);
+    assert_eq!(report.completed_mock_turns, report.assigned_roles);
+    assert_eq!(report.rate_limit_signals, 0);
     Ok(())
 }

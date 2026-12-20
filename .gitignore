@@ -15,3 +15,6 @@
 /sdk/android/consumer/.kotlin/
 /sdk/android/consumer/build/
 /sdk/android/consumer/local.properties
+matrix-users.csv
+/AI-CORE/research/
+/AI-CORE/__pycache__/
