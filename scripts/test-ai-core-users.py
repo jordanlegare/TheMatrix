@@ -12,7 +12,7 @@ SERVER = "https://example.org"
 
 
 class ConnectorTest(unittest.TestCase):
-    def run_csv(self, count, answer="", extra=""):
+    def run_csv(self, count, answer="", extra="", prefix="", spaced=False, error=None):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cargo = root / "cargo"
@@ -23,8 +23,10 @@ class ConnectorTest(unittest.TestCase):
             binary.write_text('#!/bin/sh\nprintf "%s\\0" "$@"\ncat\n')
             binary.chmod(0o700)
             rows = [f'peer{i+1:03},@peer{i+1:03}:example.org,"test,{i}"' for i in range(count)]
+            if spaced:
+                rows = [row.replace(",@", " , @").replace('.org,', '.org  ,') for row in rows]
             (root / "test users.csv").write_bytes(
-                ("\r\n".join(rows) + "\r\n" + extra).encode("utf-8-sig"))
+                (prefix + "\r\n".join(rows) + "\r\n" + extra).encode("utf-8-sig"))
             env = dict(os.environ, HOME=tmp, PATH=tmp + ":" + os.environ["PATH"],
                        CARGO_TARGET_DIR=tmp)
             master, slave = pty.openpty()
@@ -38,11 +40,14 @@ class ConnectorTest(unittest.TestCase):
                 os.close(master)
                 os.close(slave)
             self.assertNotIn(b"test,", result.stderr)
+            if result.returncode:
+                self.assertEqual(result.stdout, b"", "AI-CORE ran despite invalid input")
+                if error:
+                    self.assertIn(error, result.stderr)
+                return None
+            self.assertIsNone(error)
             fields = result.stdout.decode().split("\0")
             self.assertEqual(fields[:3], ["connector", "supervise-csv", "lab"])
-            if result.returncode:
-                self.assertEqual(fields[3:], [""])
-                return None
             self.assertIn(b"How many peers", result.stderr)
             self.assertEqual(fields[3], SERVER)
             total = int(fields[4])
@@ -55,6 +60,29 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(self.run_csv(12), 8)
         self.assertEqual(self.run_csv(4), 4)
         self.assertEqual(self.run_csv(260, "254"), 256)
+
+    def test_header_and_identity_whitespace(self):
+        for prefix in ("", "username,matrix_id,password\n", "\nUsername, MXID, Password\n"):
+            self.assertEqual(self.run_csv(4, prefix=prefix, spaced=True), 4)
+
+    def test_bad_creator_is_never_skipped(self):
+        self.run_csv(4, prefix="wrong,@peer001:example.org,test\n",
+                     error=b"Record 1: username must match")
+        self.run_csv(4, prefix="peer001,invalid,test\n",
+                     error=b"Record 1: expected @name:server")
+        self.run_csv(4, extra="peer001,@peer001:example.org,test",
+                     error=b"Record 5: duplicate Matrix ID from record 1")
+
+    def test_check_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "users.csv"
+            path.write_text("".join(f"peer{i:03},@peer{i:03}:citizenz.ca,{'a'*48}\n"
+                                    for i in range(1, 5)))
+            result = subprocess.run(
+                ["python3", "-I", str(SCRIPT.with_name("ai-core-users.py")), "--check", path],
+                capture_output=True, check=True, timeout=10)
+            self.assertEqual(result.stdout, b"Valid roster: 1 supervisor, 1 admin, 2 available peers.\n")
+            self.assertEqual(result.stderr, b"")
 
     def test_custom_count(self):
         self.assertEqual(self.run_csv(8, "1"), 3)
