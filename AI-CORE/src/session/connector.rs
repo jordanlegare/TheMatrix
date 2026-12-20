@@ -525,6 +525,10 @@ pub async fn cli(args: Vec<String>) -> Result<()> {
             Ok(())
         }
         #[cfg(unix)]
+        [op, name] if op == "supervise-csv" => {
+            supervisor::supervise_csv(&profile_dir(name)?).await
+        }
+        #[cfg(unix)]
         [op, name] if op == "supervise-create" => {
             supervisor::create_room(&profile_dir(name)?).await
         }

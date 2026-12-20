@@ -52,12 +52,12 @@ fn account(server: &str, login: &str, password: &str) -> Result<Profile> {
     })
 }
 
-fn creator_credentials(input: impl Read) -> Result<(usize, Profile)> {
+fn roster(input: impl Read, csv: bool) -> Result<PendingSetup> {
     let data = input_fields(input)?;
     let f: Vec<_> = data.split_terminator('\0').collect();
     ensure!(
-        f.len() == 4 && f.iter().all(|v| !v.is_empty()),
-        "expected homeserver, total room members, and supervisor007 login"
+        f.len() >= 4 && f.iter().all(|v| !v.is_empty()),
+        "expected homeserver, total room members, and supervisor login"
     );
     let server = f[0].trim_end_matches('/');
     let total = f[1].parse::<usize>().context("invalid room member count")?;
@@ -65,15 +65,30 @@ fn creator_credentials(input: impl Read) -> Result<(usize, Profile)> {
         (3..=MAX_ROOM_MEMBERS).contains(&total),
         "choose between 3 and 256 total room members, including supervisor007"
     );
-    let profile = account(server, f[2], f[3])?;
+    let supervisor = account(server, f[2], f[3])?;
+    let participants = if csv {
+        participant_accounts(&f[4..], total, &supervisor)?
+    } else {
+        ensure!(f.len() == 4, "unexpected creator fields");
+        check_manual_creator(&supervisor)?;
+        Vec::new()
+    };
+    Ok(PendingSetup {
+        creation_started: false,
+        room_id: None,
+        total_members: total,
+        supervisor,
+        participants,
+        invites_started: false,
+    })
+}
+
+fn check_manual_creator(profile: &Profile) -> Result<()> {
     ensure!(
-        profile
-            .user_id
-            .split_once(':')
-            .is_some_and(|(local, _)| local == "@supervisor007"),
+        profile.user_id.starts_with("@supervisor007:"),
         "use the @supervisor007 Matrix account to create the room"
     );
-    Ok((total, profile))
+    Ok(())
 }
 
 fn participant_credentials(input: impl Read, setup: &PendingSetup) -> Result<Vec<Profile>> {
@@ -88,16 +103,20 @@ fn participant_credentials(input: impl Read, setup: &PendingSetup) -> Result<Vec
         total == setup.total_members && (3..=MAX_ROOM_MEMBERS).contains(&total),
         "member count must match the count selected before room creation"
     );
+    participant_accounts(&f[1..], total, &setup.supervisor)
+}
+
+fn participant_accounts(f: &[&str], total: usize, supervisor: &Profile) -> Result<Vec<Profile>> {
     ensure!(
-        f.len() == 1 + (total - 1) * 2,
+        f.len() == (total - 1) * 2,
         "provide credentials for every account after supervisor007"
     );
-    let server = &setup.supervisor.homeserver;
-    let profiles = f[1..]
+    let server = &supervisor.homeserver;
+    let profiles = f
         .chunks_exact(2)
         .map(|fields| account(server, fields[0], fields[1]))
         .collect::<Result<Vec<_>>>()?;
-    let ids = std::iter::once(&setup.supervisor)
+    let ids = std::iter::once(supervisor)
         .chain(profiles.iter())
         .map(|profile| profile.user_id.to_ascii_lowercase())
         .collect::<Vec<_>>();
@@ -302,31 +321,36 @@ fn load_pending(root: &Path) -> Result<PendingSetup> {
         setup.creation_started,
         "pending room creation was not started"
     );
-    ensure!(
-        setup
-            .supervisor
-            .user_id
-            .split_once(':')
-            .is_some_and(|(local, _)| local == "@supervisor007"),
-        "pending room creator is not supervisor007"
-    );
     Ok(setup)
 }
 
 pub(super) async fn create_room(dir: &Path) -> Result<()> {
-    let (total_members, supervisor) = creator_credentials(std::io::stdin())?;
+    let mut setup = roster(std::io::stdin(), false)?;
+    create_pending(dir, &mut setup).await
+}
+
+pub(super) async fn supervise_csv(dir: &Path) -> Result<()> {
+    let mut requested = roster(std::io::stdin(), true)?;
+    let root = dir.with_extension("pending");
+    if !root.exists() {
+        create_pending(dir, &mut requested).await?;
+    }
+    let saved = load_pending(&root)?;
+    ensure!(
+        saved.supervisor.user_id == requested.supervisor.user_id
+            && saved.supervisor.homeserver == requested.supervisor.homeserver
+            && saved.total_members == requested.total_members,
+        "CSV creator, homeserver and count must match the pending room"
+    );
+    join_pending(dir, saved, requested.participants).await
+}
+
+async fn create_pending(dir: &Path, setup: &mut PendingSetup) -> Result<()> {
     let root = pending_root(dir)?;
-    let mut setup = PendingSetup {
-        creation_started: false,
-        room_id: None,
-        total_members,
-        supervisor: supervisor.clone(),
-        participants: Vec::new(),
-        invites_started: false,
-    };
+    let supervisor = setup.supervisor.clone();
     // Persist only the session key and identity. Profile serialization omits
     // login passwords; the encrypted SDK session is retained under this root.
-    save_pending(&root, &setup)?;
+    save_pending(&root, setup)?;
     let host = Host::new(
         &root,
         SUPERVISOR_NAME,
@@ -338,11 +362,11 @@ pub(super) async fn create_room(dir: &Path) -> Result<()> {
         host.local().await?;
         let room = create_room_api(&host, &supervisor.user_id, || {
             setup.creation_started = true;
-            save_pending(&root, &setup)
+            save_pending(&root, setup)
         })
         .await?;
         setup.room_id = Some(room.clone());
-        save_pending(&root, &setup)?;
+        save_pending(&root, setup)?;
         let mut marker = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -358,17 +382,29 @@ pub(super) async fn create_room(dir: &Path) -> Result<()> {
     let room = result.context(
         "room creation timed out; inspect the pending setup and Matrix before retrying",
     )??;
-    println!(
-        "{}",
-        json!({"room_id":room,"phase":"created","next":"enter admin and peer credentials"})
-    );
+    if setup.participants.is_empty() {
+        println!(
+            "{}",
+            json!({"room_id":room,"phase":"created","next":"enter admin and peer credentials"})
+        );
+    }
     Ok(())
 }
 
 pub(super) async fn join_created_room(dir: &Path) -> Result<()> {
     let root = dir.with_extension("pending");
-    let mut setup = load_pending(&root)?;
-    let mut participants = participant_credentials(std::io::stdin(), &setup)?;
+    let setup = load_pending(&root)?;
+    check_manual_creator(&setup.supervisor)?;
+    let participants = participant_credentials(std::io::stdin(), &setup)?;
+    join_pending(dir, setup, participants).await
+}
+
+async fn join_pending(
+    dir: &Path,
+    mut setup: PendingSetup,
+    mut participants: Vec<Profile>,
+) -> Result<()> {
+    let root = dir.with_extension("pending");
     if !setup.participants.is_empty() {
         ensure!(
             participants.len() == setup.participants.len(),
@@ -659,6 +695,21 @@ mod tests {
         "@bob:example.org",
     ];
     const ROOM: &str = "!new:example.org";
+
+    #[test]
+    fn csv_uses_ordered_accounts_and_keeps_manual_creator_rule() {
+        let creator = "https://example.org\x003\0@peer001:example.org\0secret-one\0";
+        assert!(roster(creator.as_bytes(), false).is_err());
+        assert!(roster(creator.as_bytes(), true).is_err());
+        let data = format!("{creator}@peer002:example.org\0two\0@peer003:example.org\0three");
+        let setup = roster(data.as_bytes(), true).unwrap();
+        assert_eq!(setup.supervisor.user_id, "@peer001:example.org");
+        assert_eq!(setup.participants[0].user_id, "@peer002:example.org");
+        assert_eq!(setup.participants[1].user_id, "@peer003:example.org");
+        assert!(!serde_json::to_string(&setup).unwrap().contains("secret-"));
+        let duplicate = data.replace("@peer003", "@peer001");
+        assert!(roster(duplicate.as_bytes(), true).is_err());
+    }
 
     #[test]
     fn distinct_accounts_and_three_saved_without_passwords() {

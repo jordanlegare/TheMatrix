@@ -2,6 +2,7 @@
 set -euo pipefail
 set +x
 umask 077
+caller_dir=$PWD
 cd "$(dirname "$0")/.."
 unset AI_CORE_TOKEN AI_CORE_PROFILE_KEY AI_CORE_USERNAME AI_CORE_PASSWORD AI_CORE_AGENTS AI_CORE_PAIR_CONFIG
 
@@ -43,8 +44,8 @@ fi
 cargo build --locked --release -p ai-core --bin AI-CORE >&2
 bin="${CARGO_TARGET_DIR:-target}/release/AI-CORE"
 if [[ ${1:-} == supervise ]]; then
-    [[ $# -ge 2 && $# -le 3 && -t 0 && $2 =~ ^[a-zA-Z0-9_-]{1,48}$ ]] || {
-        echo "Use supervise NAME [https://homeserver] in a private terminal" >&2
+    [[ ( $# -eq 2 || $# -eq 3 || ( $# -eq 5 && $3 != "" && $4 == --csv ) ) && -t 0 && $2 =~ ^[a-zA-Z0-9_-]{1,48}$ ]] || {
+        echo "Use supervise NAME [https://homeserver [--csv FILE]] in a private terminal" >&2
         exit 1
     }
     server=${3:-https://matrix.org}
@@ -53,6 +54,13 @@ if [[ ${1:-} == supervise ]]; then
     if [[ -e "$pending" && ! -f "$pending/room-created" ]]; then
         echo "A setup is pending but room creation is not confirmed. Inspect $pending and Matrix before retrying." >&2
         exit 1
+    fi
+    if [[ $# == 5 ]]; then
+        csv_path=$5
+        [[ $csv_path == /* ]] || csv_path="$caller_dir/$csv_path"
+        python3 -I scripts/ai-core-users.py "$server" "$csv_path" |
+            "$bin" connector supervise-csv "$2"
+        exit
     fi
     if [[ -f "$pending/room-created" ]]; then
         echo 'Resuming the confirmed pending room. AI-CORE will reconcile existing invitations and memberships. Enter the same total member count, then account credentials.' >&2
