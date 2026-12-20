@@ -4,6 +4,7 @@ mod catalog;
 mod events;
 mod jobs;
 mod mcp;
+mod orchestration;
 mod session;
 mod tools;
 use agent::Agent;
@@ -372,6 +373,53 @@ async fn stop_signal() {
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     if let Some(arg) = env::args_os().nth(1) {
+        if arg == "orchestration-scale-check" {
+            let mut args = env::args_os().skip(2);
+            let roster = match (args.next(), args.next(), args.next()) {
+                (None, None, None) => None,
+                (Some(flag), Some(path), None) if flag == "--roster" => Some(PathBuf::from(path)),
+                _ => anyhow::bail!("Usage: AI-CORE orchestration-scale-check [--roster PATH]"),
+            };
+            return orchestration::run_scale_check(std::io::stdout().lock(), roster.as_deref());
+        }
+        if arg == "orchestration-adaptive-check" && env::args_os().len() == 2 {
+            return orchestration::run_adaptive_check(std::io::stdout().lock());
+        }
+        if arg == "orchestration-recovery-check" && env::args_os().len() == 2 {
+            return orchestration::run_recovery_check(std::io::stdout().lock());
+        }
+        if arg == "orchestration-ingest-check" && env::args_os().len() == 2 {
+            return orchestration::run_ingest_check(std::io::stdout().lock());
+        }
+        if arg == "orchestration-codex-fixture-child" && env::args_os().len() == 3 {
+            let mode = env::args_os().nth(2).unwrap_or_default();
+            ensure!(
+                mode == "start" || mode == "resume",
+                "invalid fake app-server phase"
+            );
+            return orchestration::run_codex_fixture_child(mode == "resume").await;
+        }
+        if arg == "orchestration-codex-check" {
+            let mut args = env::args_os().skip(2);
+            let fixture = match (args.next(), args.next(), args.next()) {
+                (None, None, None) => None,
+                (Some(flag), Some(path), None) if flag == "--reply-fixture" => {
+                    Some(PathBuf::from(path))
+                }
+                _ => {
+                    anyhow::bail!("Usage: AI-CORE orchestration-codex-check [--reply-fixture PATH]")
+                }
+            };
+            return orchestration::run_codex_check(std::io::stdout().lock(), fixture.as_deref())
+                .await;
+        }
+        if arg == "orchestration-queue-check" && env::args_os().len() == 2 {
+            return orchestration::run_queue_check(std::io::stdout().lock());
+        }
+        if arg == "orchestration-mock" && env::args_os().len() == 2 {
+            orchestration::run_mock(std::io::stdout().lock())?;
+            return Ok(());
+        }
         if arg == "connector" {
             return session::connector::cli(env::args().skip(2).collect()).await;
         }
@@ -391,7 +439,7 @@ async fn main() -> Result<()> {
         }
         ensure!(
             arg == "generate-secret" && env::args_os().len() == 2,
-            "Usage: AI-CORE [generate-secret|mcp|codex|agent|workflow]"
+            "Usage: AI-CORE [generate-secret|mcp|codex|agent|workflow|orchestration-mock|orchestration-queue-check|orchestration-codex-check|orchestration-ingest-check|orchestration-recovery-check|orchestration-adaptive-check|orchestration-scale-check]"
         );
         let mut bytes = [0; 32];
         getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("OS randomness unavailable"))?;

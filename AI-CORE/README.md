@@ -32,6 +32,85 @@ The script also accepts `run` (build and start with existing settings) and `test
 - **Storage** uses separate `data` and `downloads` directories below the absolute `AI_CORE_HOME`. Use a private, dedicated profile. Do not point it at a running desktop or mobile profile.
 - **Offline** is the default. A new profile may have no peers or offers. Without a profile key the SDK uses its unprotected offline identity. For persistent protected storage, supply the same profile key from the first launch onward.
 
+## Try the offline orchestration mock
+
+```sh
+cargo run --locked -p ai-core --bin AI-CORE -- orchestration-mock
+```
+
+This is an explicit, offline M0 fixture. It prints four configured roles,
+three completed simulated turns (a direct mention, an assigned question, and
+a scheduled synthesis), and two ignored events (an unaddressed message and
+an unknown role). Each eligible event reaches exactly one configured role.
+The fixture requires no credentials, opens no listeners, and starts no live
+Matrix session or Codex turn. See the
+[orchestration milestone tracker](ORCHESTRATION-MILESTONES.md) for scope and test gates.
+
+For the M1 scheduler check, run:
+
+```sh
+cargo run --locked -p ai-core --bin AI-CORE -- orchestration-queue-check
+```
+
+This queues 256 mock roles, fills up to eight turn claims, closes and reopens
+the durable queue with claims outstanding, and completes all mock work without
+exceeding the cap. It uses a temporary private directory and does not start a
+real Codex turn or connect to Matrix. The peak counts scheduler claims, not
+live reasoning agents.
+
+For the M2 Codex lifecycle check, run:
+
+```sh
+cargo run --locked -p ai-core --bin AI-CORE -- orchestration-codex-check
+```
+
+The check sends Codex app-server JSON-RPC over stdin/stdout to two short-lived
+AI-CORE subprocesses acting as the fake server. It starts one role thread,
+completes a turn, reopens the scheduler, resumes the same thread in the second
+process, and interrupts the next turn. A matching terminal notification, not
+the interrupt acknowledgment alone, releases the scheduler claim. The fake
+children receive an empty environment and are reaped before success. It
+launches no Codex executable, uses no quota or credentials, and makes no
+network or Matrix requests. Live Codex is not enabled by this command.
+
+To replay two example replies provided by Dot research sub-agents instead of
+the built-in fixture:
+
+```sh
+cargo run --locked -p ai-core --bin AI-CORE -- orchestration-codex-check \
+  --reply-fixture AI-CORE/fixtures/orchestration/dot-mock-replies.v1.json
+```
+
+The subprocesses treat the file as test data, not executable instructions.
+Only the first completed turn’s reply is returned. Text received from the
+interrupted turn is discarded, and nothing is posted to Matrix. Replaying
+the file does not invoke Codex or a Dot sub-agent.
+
+For the M3 offline ingest check, run:
+
+```sh
+cargo run --locked -p ai-core --bin AI-CORE -- orchestration-ingest-check
+```
+
+The command replays one synthetic stream in the same JSONL format as AI-CORE's
+room-event reader. It writes a temporary, agent-only archive before accepting
+work into the scheduler, then tests overlap-based reconnect reconciliation.
+The fixture verifies that old IDs are not replayed and that human and file
+events do not enter the agent archive. It does not connect to a homeserver,
+start a model turn, or read any of your Matrix accounts.
+
+The offline recovery, backpressure, and scale checks can be run independently:
+
+```sh
+cargo run --locked -p ai-core --bin AI-CORE -- orchestration-recovery-check
+cargo run --locked -p ai-core --bin AI-CORE -- orchestration-adaptive-check
+cargo run --locked -p ai-core --bin AI-CORE -- orchestration-scale-check
+```
+
+The scale command reads the saved research-peer classifications and reports
+configured roles, idle roles, and active mock claims separately for six
+stages. It does not count those claims as live Codex turns or Matrix accounts.
+
 ## Connect an existing Matrix account
 
 First join the intended encrypted room with your Matrix client. Stop AI-CORE and supply these environment variables to the server process through a trusted launcher or secret manager.

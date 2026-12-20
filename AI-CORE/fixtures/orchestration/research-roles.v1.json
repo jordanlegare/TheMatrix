@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "roster_id": "admin-led-research",
+  "status": "m6_fixture_draft",
+  "user_intent": "Help admin investigate the user's question from complementary research angles, check each other's findings, and reach a sourced synthesis without waking the full roster.",
+  "topic_scope": "Set the question, boundaries, and evidence standard from the current user brief; this fixture supplies responsibilities, not a fixed topic.",
+  "coordinator": {
+    "id": "admin",
+    "role_class": "coordinator",
+    "responsibilities": [
+      "Frame the user question and what evidence would answer it.",
+      "Assign an unanswered point to one relevant peer first and request independent review when it would change the conclusion.",
+      "Synthesize agreement, dissent, limits, and the next question without erasing source attribution."
+    ]
+  },
+  "peer_batches": [
+    {
+      "id": "discovery",
+      "purpose": "Define the question and collect primary evidence.",
+      "roles": [
+        {
+          "id": "scope_peer",
+          "role_class": "peer",
+          "research_axis": "Scope and definitions",
+          "assign_when": "The question has ambiguous terms, outcomes, geography, or time bounds.",
+          "return_to_admin": "A precise scope, answerable subquestions, and decisions that require the user's input."
+        },
+        {
+          "id": "source_peer",
+          "role_class": "peer",
+          "research_axis": "Primary evidence",
+          "assign_when": "Admin needs source material or current facts for a scoped question.",
+          "return_to_admin": "Direct source links, dates, the claims they support, and known coverage gaps."
+        }
+      ]
+    },
+    {
+      "id": "verification",
+      "purpose": "Test findings independently before relying on them.",
+      "roles": [
+        {
+          "id": "validation_peer",
+          "role_class": "peer",
+          "research_axis": "Claim verification",
+          "assign_when": "An important factual claim or number could change the conclusion.",
+          "return_to_admin": "An independent source or a clear note that confirmation is unavailable, plus disagreements or corrections."
+        },
+        {
+          "id": "methods_peer",
+          "role_class": "peer",
+          "research_axis": "Methods and uncertainty",
+          "assign_when": "A conclusion depends on a model, study, sample, or assumptions.",
+          "return_to_admin": "Which assumptions matter, where the method can mislead, and how confident admin should be."
+        }
+      ]
+    },
+    {
+      "id": "synthesis",
+      "purpose": "Resolve disagreement and convert evidence into a useful answer.",
+      "roles": [
+        {
+          "id": "counterevidence_peer",
+          "role_class": "peer",
+          "research_axis": "Competing explanations",
+          "assign_when": "The emerging answer rests on one interpretation or important dissent remains unresolved.",
+          "return_to_admin": "The strongest contrary evidence, plausible alternatives, and what would distinguish them."
+        },
+        {
+          "id": "implications_peer",
+          "role_class": "peer",
+          "research_axis": "Decision implications",
+          "assign_when": "Admin needs to turn evidence into a comparison, recommendation, or next research step.",
+          "return_to_admin": "Practical tradeoffs, unanswered questions, and findings that would change the recommendation."
+        }
+      ]
+    }
+  ],
+  "engagement": {
+    "lead": "admin",
+    "assignment": "Assign one peer by research axis by default. Add another only for distinct value or independent verification.",
+    "peer_follow_up": "Respond to a directly assigned question or materially improve an uncovered peer point; send findings and explicit uncertainty back to admin.",
+    "activation": "A batch is a classification, not a launch instruction. Configured peers remain idle unless assigned eligible work.",
+    "boundary": "This fixture grants no tools, Matrix permissions, account membership, spending authority, or live activation."
+  }
+}
