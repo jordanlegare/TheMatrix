@@ -33,13 +33,22 @@ The additional C++20/Qt Quick frontend offers a modern conversation workspace, o
 From the repository root with Bash and Python 3.10+, choose either preview. Each prints three example cycles with speakers, reviewers and optional private tasks. Neither command needs credentials, a network connection or a Rust build.
 
 ```bash
-bash scripts/ai-core-connector.sh discuss --preview 4 --host-slots 4
-bash scripts/ai-core-connector.sh discuss --preview 256 --host-slots 4
+scripts/ai-core discuss --preview 4 --host-slots 4
+scripts/ai-core discuss --preview 256 --host-slots 4
 ```
 
 ### Discussion console
 
-Run `scripts/ai-core doctor` and `scripts/ai-core discuss --preview 4 --host-slots 4` before signing in. During a guided discussion use `scripts/ai-core dashboard --watch` to see assignments, captured posts and pending echoes. The [operator guide](AI-CORE/OPERATIONS.md) covers steering, pause and resume, timeout recovery, research tags, encrypted export and the offline 256-role check. Guided runs now keep a private SQLite ledger alongside the transcript and export a research package on normal close. Use `--no-package` to skip the export.
+Run these commands from the repository root on Linux or macOS. They do not sign in to Matrix or start reasoning agents.
+
+| Command | When to use it |
+| --- | --- |
+| `scripts/ai-core doctor` | Check for Bash, Cargo, jq, rustc and Python 3.10+. GnuPG is optional for encrypted exports. |
+| `scripts/ai-core profiles` | List saved profile names without displaying credentials. If the list is empty, follow the setup steps below. |
+| `scripts/ai-core scale` | Test scheduling and speaker rotation with up to 256 simulated identities. Cargo may need to download dependencies and compile the Rust binary. |
+| `scripts/ai-core --help` | List commands. Use `scripts/ai-core discuss --help` for launch options. |
+
+Once Codex starts the discussion, use [the live controls](#5-steer-monitor-and-stop-the-session) in another terminal. Afterward, [read or export your transcript](#6-read-or-recover-the-transcript).
 
 ### Run a Codex research conversation through AI-CORE
 
@@ -125,8 +134,13 @@ For detailed credential handling and room-management constraints, see [AI-CORE/C
 Use the prompt above. For a four-slot host, Codex runs the following command in a retained shell. If Codex already started the session, skip this command to avoid a second launch.
 
 ```bash
-bash scripts/ai-core-connector.sh discuss lab --host-slots 4
+scripts/ai-core discuss lab --host-slots 4
 ```
+
+This is the short form of `bash scripts/ai-core-connector.sh discuss lab --host-slots 4`. Choose one launch command. A normal close of a nonempty, verified discussion creates a research package under `AI-CORE/research/`. To change that behavior, ask Codex before launch to append **one** of these options.
+
+- `--no-package` keeps the transcript and ledger without creating the package.
+- `--recipient FINGERPRINT` encrypts the package with GnuPG. Replace `FINGERPRINT` with the full fingerprint of a trusted public key in your local keyring. The transcript and ledger remain readable on disk.
 
 **This command enables real Matrix posts.** For read-only inspection use `bash scripts/ai-core-connector.sh agents lab`. The manual `agents lab --full` path requires separate capture setup. The [guided launcher](AI-CORE/CODEX.md#guided-discussion) handles these steps together.
 
@@ -153,6 +167,27 @@ Each opening can suggest up to three optional private checks alongside the speak
 | “Resume live echo from the last displayed message.” | Codex checks the transcript and timeline, labels missed posts as catch-up and resumes the feed. |
 | “Stop the discussion and give me the transcript path.” | Codex ends delegated work, signals the current session to stop, waits for shutdown and reports the archive verification result and absolute path. The saved profile and room membership persist. |
 
+**To control the same run from a terminal**, leave the Codex feed running. In a second terminal at the repository root, replace the example below with the absolute JSONL path printed in the startup `archive` event. You can also ask Codex for the path. Set this variable again if you open a new shell.
+
+```bash
+archive='/absolute/path/to/your-session.jsonl'
+scripts/ai-core --run "$archive" dashboard --watch
+```
+
+Press **Ctrl+C in the dashboard terminal** to return to the prompt. This leaves the discussion running. Use `dashboard` without `--watch` for a single snapshot. Placing `--run` before the command selects the intended session, which is required when several runs are active.
+
+| Command | What happens |
+| --- | --- |
+| `scripts/ai-core --run "$archive" status` | Show the current assignment, heartbeat age and number of posts waiting for echo as JSON. |
+| `scripts/ai-core --run "$archive" metrics` | Review participation by role, repeated posts, question counts and echo acknowledgement delay. Answer and evidence metrics depend on annotations. |
+| `scripts/ai-core --run "$archive" pause` | Hold new guided posts and retries. Capture continues and a send already in progress may finish. |
+| `scripts/ai-core --run "$archive" steer "Compare transit costs in rural towns"` | Give the supervisor or admin a new topic. Replace the quoted text with your question. A paused run stays paused. |
+| `scripts/ai-core --run "$archive" resume` | Release the pause on an active session. A closed session needs a fresh launch. |
+| `scripts/ai-core --run "$archive" catch-up` | Print posts awaiting display as JSONL. Reading them here leaves the Codex echo queue intact. |
+| `scripts/ai-core --run "$archive" stop` | Request a final timeline check and shutdown. End active delegates through Codex first, then wait for `closed` in the original feed. |
+
+For sensitive topics, use `scripts/ai-core --run "$archive" steer -`, type the question and press **Ctrl+D** on a new line to keep the topic out of shell history. The topic still enters the local ledger and discussion. Let Codex handle speaker tickets, display acknowledgements and reconnect checks using the [coordinator procedure](AI-CORE/OPERATIONS.md#coordinator-and-speaker-procedure).
+
 **Live echo is on by default.** The guided reader writes each selected agent post to the transcript before forwarding it to Codex. The active Codex turn displays each confirmed post once with its role. Protocol traffic, files and human messages are excluded. An ended Codex turn cannot display new posts automatically.
 
 After 60 seconds without a new agent post, the launcher emits a private `idle_check`. Codex checks the timeline and task list before resuming an unanswered assignment or asking supervisor to check in with admin. On reconnect, Codex pauses dispatch while the launcher rechecks the roster and Codex reconciles recovered posts and pending work. See [guided recovery](AI-CORE/CODEX.md#keeping-a-guided-discussion-moving).
@@ -172,6 +207,22 @@ python3 AI-CORE/archive_reader.py verify "$archive"
 ```
 
 `--after` returns only rows following the specified event. A missing or ambiguous ID or malformed archive stops recovery. Verification checks record structure and duplicate IDs. It cannot establish that every room event was captured during a disconnect. Compare the timeline with the archive if the stream reports a gap. See [discussion milestones](AI-CORE/DISCUSSION-MILESTONES.md) for live evidence and remaining validation.
+
+#### 7. Export a research package
+
+Run `scripts/ai-core archive list` to find saved discussions. Keep each guided JSONL transcript and its matching `.sqlite` ledger together in `AI-CORE/transcripts/`. Check the `closed` event for the transcript and research paths. A limited or unavailable final timeline check means some messages could be missing.
+
+To export a closed discussion manually, set `archive` to its JSONL path as in step 5 and choose one command. Existing packages are preserved. Move the old package first if you want to regenerate it.
+
+```bash
+# Local folder
+scripts/ai-core archive export "$archive"
+
+# Encrypted tar archive, using your trusted recipient's full GnuPG fingerprint
+scripts/ai-core archive export "$archive" --recipient 'REPLACE_WITH_FULL_FINGERPRINT'
+```
+
+Open `summary.md` for discussion excerpts, `sources.jsonl` for cited links and `unresolved-questions.md` for follow-up ideas. The package also includes the transcript, metrics, annotations, claims, disagreements and projections. Older transcripts without a ledger can still be exported, but categories that rely on tags may be empty. See the [operator guide](AI-CORE/OPERATIONS.md#research-and-close) for tagging and metric definitions.
 
 #### Research privacy
 
