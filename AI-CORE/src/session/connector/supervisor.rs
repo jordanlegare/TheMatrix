@@ -203,6 +203,55 @@ async fn create_room_api<A: SetupApi>(
     Ok(room)
 }
 
+// Do not restart an in-flight Matrix request when printing a heartbeat.
+async fn timed_setup<T>(
+    stage: &str,
+    limit: Duration,
+    work: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    eprintln!("[setup] {stage}");
+    let start = tokio::time::Instant::now();
+    let task = timeout(limit, work);
+    tokio::pin!(task);
+    loop {
+        tokio::select! {
+            result = &mut task => {
+                let outcome = result.with_context(|| {
+                    format!("{stage} timed out after {}s", limit.as_secs())
+                })?;
+                return outcome.with_context(|| stage.to_owned());
+            }
+            _ = sleep(Duration::from_secs(15)) => {
+                eprintln!("[setup] {stage} ({}s elapsed)", start.elapsed().as_secs());
+            }
+        }
+    }
+}
+
+async fn sign_in_participants<A: SetupApi>(
+    participants: &[A],
+    ids: &[String],
+    limit: Duration,
+) -> Result<()> {
+    ensure!(
+        ids.len() == participants.len() + 1 && (3..=MAX_ROOM_MEMBERS).contains(&ids.len()),
+        "room setup supports 3 to 256 distinct accounts including the creator"
+    );
+    for (index, (participant, id)) in participants.iter().zip(&ids[1..]).enumerate() {
+        let role = participant_role(index);
+        let account = index + 2;
+        let total = ids.len();
+        let stage = format!("{role} (account {account}/{total}): Matrix login and sync");
+        let view = timed_setup(&stage, limit, participant.invoke(Call::Connect {})).await?;
+        ensure!(
+            view["user_id"].as_str() == Some(id.as_str()) && view["room_id"].is_null(),
+            "{role}: unexpected participant identity or selected room"
+        );
+        eprintln!("[setup] {role}: sign-in complete");
+    }
+    Ok(())
+}
+
 async fn invite_and_join<A: SetupApi>(
     creator: &A,
     participants: &[A],
@@ -210,23 +259,9 @@ async fn invite_and_join<A: SetupApi>(
     room: &str,
     before_invites: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    ensure!(
-        ids.len() == participants.len() + 1 && (3..=MAX_ROOM_MEMBERS).contains(&ids.len()),
-        "room setup supports 3 to 256 distinct accounts including the creator"
-    );
-    // Participants authenticate only after the creator has created the room.
-    for (participant, id) in participants.iter().zip(&ids[1..]) {
-        let view = participant
-            .invoke(Call::Connect {})
-            .await
-            .context("participant sign-in")?;
-        ensure!(
-            view["user_id"].as_str() == Some(id.as_str()) && view["room_id"].is_null(),
-            "unexpected participant identity or selected room"
-        );
-    }
     before_invites()?;
-    for id in &ids[1..] {
+    for (index, id) in ids[1..].iter().enumerate() {
+        eprintln!("[setup] Inviting {}", participant_role(index));
         let view = creator
             .invoke(Call::Invite {
                 user_id: id.clone(),
@@ -237,7 +272,8 @@ async fn invite_and_join<A: SetupApi>(
             "invitation room changed"
         );
     }
-    for (participant, id) in participants.iter().zip(&ids[1..]) {
+    for (index, (participant, id)) in participants.iter().zip(&ids[1..]).enumerate() {
+        eprintln!("[setup] Joining {}", participant_role(index));
         let mut view = participant.invoke(Call::Room {}).await?;
         if invited_room(&view, room).is_none() {
             wait_view(participant, id, |v| invited_room(v, room).is_some()).await?;
@@ -259,7 +295,9 @@ async fn invite_and_join<A: SetupApi>(
         );
     }
     let expected = ids.iter().map(String::as_str).collect::<Vec<_>>();
-    for (api, id) in std::iter::once(creator).chain(participants).zip(ids) {
+    let members = std::iter::once(creator).chain(participants).zip(ids);
+    for (index, (api, id)) in members.enumerate() {
+        eprintln!("[setup] Verifying membership for account {}", index + 1);
         wait_view(api, id, |v| exact_members(v, room, id, &expected))
             .await
             .context("all configured accounts must be joined and trusted")?;
@@ -358,6 +396,7 @@ async fn create_pending(dir: &Path, setup: &mut PendingSetup) -> Result<()> {
         4005,
         Access::Admin,
     )?;
+    eprintln!("[setup] Signing in supervisor and creating encrypted room");
     let result = timeout(Duration::from_secs(240), async {
         host.local().await?;
         let room = create_room_api(&host, &supervisor.user_id, || {
@@ -449,18 +488,25 @@ async fn join_pending(
         })
         .collect::<Result<Vec<_>>>()?;
     let setup_timeout = Duration::from_secs(480.max(ids.len() as u64 * 15));
-    let result = timeout(setup_timeout, async {
-        for host in &participant_hosts {
+    let prepare = async {
+        for (index, host) in participant_hosts.iter().enumerate() {
+            eprintln!("[setup] Initializing {}", participant_role(index));
             host.local().await?;
         }
+        eprintln!("[setup] Restoring supervisor room");
         creator.login_room(&room).await?;
         let creator_view = creator.tool(Call::Room {}).await?;
         ensure!(
             exact_members(&creator_view, &room, ids[0].as_str(), &[ids[0].as_str()],),
             "created room membership changed before participant setup"
         );
-        creator.resume_local().await?;
-        invite_and_join(&creator, &participant_hosts, &ids, &room, || {
+        creator.resume_local().await
+    };
+    let result = async {
+        timed_setup("Preparing room", setup_timeout, prepare).await?;
+        // A slow login must not consume the time reserved for later accounts or joins.
+        sign_in_participants(&participant_hosts, &ids, Duration::from_secs(180)).await?;
+        let join = invite_and_join(&creator, &participant_hosts, &ids, &room, || {
             let marker_path = root.join("invitations-started");
             match fs::symlink_metadata(&marker_path) {
                 Ok(meta) => {
@@ -481,11 +527,13 @@ async fn join_pending(
             }
             setup.invites_started = true;
             save_pending(&root, &setup)
-        })
-        .await?;
-        Ok::<_, anyhow::Error>(())
-    })
+        });
+        timed_setup("Joining and verifying room", setup_timeout, join).await
+    }
     .await;
+    if let Err(error) = &result {
+        eprintln!("[setup] {error:#}. Closing engines and preserving pending setup.");
+    }
     let mut close_error = None;
     for host in &participant_hosts {
         if let Err(error) = host.api.shutdown().await {
@@ -498,7 +546,7 @@ async fn join_pending(
     if let Some(error) = close_error {
         return Err(error.into());
     }
-    result.context("joining timed out; inspect the room before retrying")??;
+    result?;
     let pair = Pair {
         room_id: room,
         admin: participants.remove(0),
@@ -856,9 +904,31 @@ mod tests {
         )
         .await??;
         fs::write(pending, &room)?;
+        sign_in_participants(&agents[1..], &ids, Duration::from_secs(1)).await?;
         invite_and_join(&agents[0], &agents[1..], &ids, &room, || Ok(())).await?;
         Ok(room)
     }
+    #[tokio::test]
+    async fn stalled_sign_in_identifies_role_without_disclosing_matrix_id() {
+        struct Login(bool);
+        impl SetupApi for Login {
+            async fn invoke(&self, call: Call) -> Result<Value> {
+                assert!(matches!(call, Call::Connect {}));
+                if self.0 {
+                    std::future::pending().await
+                } else {
+                    Ok(json!({"user_id":IDS[1],"room_id":null}))
+                }
+            }
+        }
+        let ids = IDS.map(str::to_owned);
+        let accounts = [Login(false), Login(true)];
+        let result = sign_in_participants(&accounts, &ids, Duration::from_millis(20)).await;
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("peer (account 3/3): Matrix login and sync timed out"));
+        assert!(!message.contains(IDS[2]));
+    }
+
     #[tokio::test]
     async fn all_three_accounts_remain_joined_and_trusted() {
         let dir = tempfile::tempdir().unwrap();

@@ -47,6 +47,10 @@ peer003,@peer003:example.org,placeholder-three
 
 The first account creates the encrypted room and holds the AI-CORE superuser role (`supervisor007`). The second becomes admin. The prompt counts only peers, starting with the third account. Enter selects six peers or all available if fewer. The connector reads up to 256 nonblank records and accepts 1–254 peers. It checks the roster before creation and sends credentials through stdin. To resume a confirmed pending room, repeat the command with the same endpoint, accounts, order and count.
 
+During setup, account numbers count the supervisor as 1 and the admin as 2. Each participant gets 180 seconds for Matrix sign-in and initial sync. The connector reports elapsed time every 15 seconds while waiting. Preparation and room joins each have a separate budget of 480 seconds or 15 seconds per account, whichever is greater. Shutdown runs afterward.
+
+If sign-in times out before invitations, keep the pending directory intact. A saved session can exist before initial sync completes. After the process exits, repeat the same command and peer count to restore saved sessions and sign in the remaining accounts. If the same role stalls again, check the homeserver log for that account and time. Do not share session files or passwords.
+
 ## Add supervisor007 to an existing encrypted room
 
 First save the existing two-account room with `configure` below. Then run this command in a private terminal:
