@@ -26,6 +26,25 @@ On success, the command prints the room ID and confirms the joined account count
 
 **Interrupted setup.** Rooms, invitations or devices can survive a failed run. Before creating a room the command reserves `~/.thematrix-ai-core/lab.pending`; after creation it records the room ID and selected member count there. If an account login fails before invitations start, rerun the same `supervise` command, enter the same total count, and re-enter credentials in the same order. Once invitations may have been sent, the command refuses another attempt; inspect and reconcile room membership first. Remove pending data only after reviewing the attempt, and use a new profile name if partial data remains. After successful setup, start the saved roles with `bash scripts/ai-core-connector.sh agents lab --full`.
 
+### Create a room from a CSV
+
+With Python 3 installed, keep the UTF-8 file outside the checkout and restrict it to your account. Use an explicit trusted HTTPS login endpoint for all accounts.
+
+```bash
+chmod 600 "$HOME/users.csv"
+bash scripts/ai-core-connector.sh supervise lab https://citizenz.ca --csv "$HOME/users.csv"
+```
+
+Use one record per account without a header. The username must match the local part of the full Matrix ID. Quote passwords containing commas.
+
+```csv
+peer001,@peer001:example.org,placeholder-one
+peer002,@peer002:example.org,placeholder-two
+peer003,@peer003:example.org,placeholder-three
+```
+
+The first account creates the encrypted room and holds the AI-CORE superuser role (`supervisor007`). The second becomes admin. The prompt counts only peers, starting with the third account. Enter selects six peers or all available if fewer. The connector reads up to 256 nonblank records and accepts 1–254 peers. It checks the roster before creation and sends credentials through stdin. To resume a confirmed pending room, repeat the command with the same endpoint, accounts, order and count.
+
 ## Add supervisor007 to an existing encrypted room
 
 First save the existing two-account room with `configure` below. Then run this command in a private terminal:
