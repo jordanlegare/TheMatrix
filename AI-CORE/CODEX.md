@@ -10,6 +10,14 @@ The [agent workflow schematic](AI_AGENTS.md) describes the current hierarchy and
 
 A chat with GitHub search alone cannot run a repository command. Use a workspace with a shell, repository access and, for parallel agents, delegation enabled. All agents must share the session filesystem. If repository workflows are not discovered automatically, include `Follow .agents/skills/ai-core/SKILL.md` in the same message.
 
+## Offline civilian cooperation review
+
+For an offline trade comparison run `scripts/ai-core cooperate --demo` or
+`scripts/ai-core cooperate --plan "$plan" --json` with an explicitly supplied
+local plan. See [review procedure](COOPERATION.md). Keep private records local.
+A review request alone does not authorize a room launch, contacting parties or
+commercial actions.
+
 ## Guided discussion
 
 Preview three cycles locally with synthetic roles. This needs only Bash and Python 3.10+. It uses the same task selection as the live feed and never opens a profile, calls a model or contacts Matrix. The preview assumes supervisor007 for rooms of three or more. Live discussions have no fixed cycle count.

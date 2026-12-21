@@ -43,6 +43,7 @@ Run these commands from the repository root on Linux or macOS. They do not sign 
 
 | Command | When to use it |
 | --- | --- |
+| `scripts/ai-core cooperate --demo` | Compare fictional civilian trade routes, identify missing reviews and check supplier dependence. See the [offline cooperation guide](AI-CORE/COOPERATION.md) for private inputs and JSON output. |
 | `scripts/ai-core doctor` | Check for Bash, Cargo, jq, rustc and Python 3.10+. GnuPG is optional for encrypted exports. |
 | `scripts/ai-core profiles` | List saved profile names without displaying credentials. If the list is empty, follow the setup steps below. |
 | `scripts/ai-core scale` | Test scheduling and speaker rotation with up to 256 simulated identities. Cargo may need to download dependencies and compile the Rust binary. |

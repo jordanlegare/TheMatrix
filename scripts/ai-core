@@ -28,6 +28,11 @@ def parse():
     for cmd in ("doctor", "profiles", "status", "pause", "resume", "stop", "metrics",
                 "catch-up", "reconciled", "scale"):
         sub.add_parser(cmd)
+    cooperation = sub.add_parser("cooperate", help="compare civilian trade restoration scenarios offline")
+    source = cooperation.add_mutually_exclusive_group(required=True)
+    source.add_argument("--demo", action="store_true", help="use fictional routes and a fixed date")
+    source.add_argument("--plan", type=Path, help="local annual scenario JSON")
+    cooperation.add_argument("--json", action="store_true", help="machine-readable review brief")
     sub.add_parser("discuss", help="discuss NAME --host-slots N or discuss --preview N")
     sub.add_parser("dashboard").add_argument("--watch", action="store_true")
     sub.add_parser("steer").add_argument("topic", help="use - for stdin")
@@ -172,6 +177,9 @@ def main():
     if sys.argv[1:2] == ["discuss"]:
         os.execvp("bash", ["bash", ROOT/"scripts/ai-core-connector.sh", *sys.argv[1:]])
     args = parse()
+    if args.action == "cooperate":
+        from cooperation import run
+        return run(args)
     if args.action == "doctor":
         deps = {tool: bool(shutil.which(tool)) for tool in ("bash", "cargo", "jq", "rustc", "python3")}
         deps["python>=3.10"] = sys.version_info >= (3,10)

@@ -1,5 +1,7 @@
 # AI-CORE
 
+Run `scripts/ai-core cooperate --demo` for an [offline civilian trade review](COOPERATION.md). It requires Python 3.10+ and uses no Matrix profile or model calls.
+
 Preview the discussion locally with `bash scripts/ai-core-connector.sh discuss --preview 4 --host-slots 4`. Change the preview size to 256 to see a larger roster rotate through the same limited slots. See [recovery and metrics](CODEX.md#keeping-a-guided-discussion-moving) for quiet rooms and interrupted live echo.
 
 > Start a live AI-CORE discussion using profile lab on “Which ideas would improve public transit?” Rotate four sub-agent tasks as capacity allows. Echo the room here and let me steer until I stop.
