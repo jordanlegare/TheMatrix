@@ -373,6 +373,26 @@ async fn stop_signal() {
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     if let Some(arg) = env::args_os().nth(1) {
+        #[cfg(unix)]
+        if arg == "start" {
+            use std::os::unix::process::CommandExt;
+
+            // Only delegate from the checkout's own target/<profile> binary.
+            // Never search the caller's current directory for a launcher.
+            let exe = env::current_exe()?;
+            let console = exe
+                .ancestors()
+                .nth(2)
+                .filter(|dir| dir.ends_with("target"))
+                .and_then(|dir| dir.parent())
+                .map(|root| root.join("scripts/ai-core"))
+                .filter(|path| path.is_file())
+                .context("Run scripts/ai-core start from your trusted TheMatrix checkout")?;
+            let error = std::process::Command::new(console)
+                .args(env::args_os().skip(1))
+                .exec();
+            return Err(error).context("Could not launch scripts/ai-core start");
+        }
         if arg == "orchestration-scale-check" {
             let mut args = env::args_os().skip(2);
             let roster = match (args.next(), args.next(), args.next()) {
@@ -439,7 +459,7 @@ async fn main() -> Result<()> {
         }
         ensure!(
             arg == "generate-secret" && env::args_os().len() == 2,
-            "Usage: AI-CORE [generate-secret|mcp|codex|agent|workflow|orchestration-mock|orchestration-queue-check|orchestration-codex-check|orchestration-ingest-check|orchestration-recovery-check|orchestration-adaptive-check|orchestration-scale-check]"
+            "Usage: AI-CORE [start|generate-secret|mcp|codex|agent|workflow|orchestration-mock|orchestration-queue-check|orchestration-codex-check|orchestration-ingest-check|orchestration-recovery-check|orchestration-adaptive-check|orchestration-scale-check]"
         );
         let mut bytes = [0; 32];
         getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("OS randomness unavailable"))?;

@@ -2,6 +2,11 @@
 
 Use a private Linux or macOS host with a trusted checkout, Rust 1.96+, Bash, Cargo and the [AI-CORE prerequisites](README.md). Use dedicated test accounts. Select one setup option per profile. Neither option changes Matrix power levels.
 
+For the terminal shortcut run `scripts/ai-core install` once. Use
+`ai-core setup lab` to perform the supervisor setup below or skip setup for
+an existing profile. Run [`ai-core start`](CODEX.md#launch-from-a-terminal)
+to select the profile and start a discussion through Codex.
+
 ## Create a new room with a supervisor
 
 Run this command once in a private terminal at the repository root. Choose an unused profile name in place of `lab`.

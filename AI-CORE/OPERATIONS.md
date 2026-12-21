@@ -4,6 +4,11 @@ From the repository root use `scripts/ai-core` or add this checkout's trusted
 `scripts` directory to your PATH. This is the Bash/Python launcher on Linux
 and macOS. The Rust SDK binary remains `AI-CORE`. No extra service runs.
 
+For an interactive Codex chat use [`scripts/ai-core start`](CODEX.md#launch-from-a-terminal).
+After `scripts/ai-core install`, `ai-core start` works from any directory on
+your PATH. The lower-level `discuss` and `cooperate --full` commands below
+are retained feed processes for the supervising chat.
+
 ## Before signing in
 
 ```bash

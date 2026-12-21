@@ -36,6 +36,7 @@ jobs:
           python3 AI-CORE/test_controller.py
           python3 AI-CORE/test_cooperation.py
           python3 AI-CORE/test_live_cooperation.py
+          python3 AI-CORE/test_launch.py
           python3 AI-CORE/test_tenders.py
           python3 AI-CORE/test_markets.py
           bash scripts/build-ai-core.sh test
