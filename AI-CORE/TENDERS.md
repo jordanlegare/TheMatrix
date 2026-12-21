@@ -16,6 +16,10 @@ languages yourself. Check the excerpt for incidental references, existing
 assets, removal work or subcontract scope. Any sector can be searched.
 Use the additional sources below for international or private requests.
 
+To have Codex run the search and supervise a live discussion, use
+`scripts/ai-core start 2a --search steel --pipeline` with your own saved
+profile. Preview the request using `--dry-run`. See [terminal launch](CODEX.md#launch-from-a-terminal).
+
 ## International markets and private invitations
 
 The same `cooperate` command can compare public markets, flag replacement

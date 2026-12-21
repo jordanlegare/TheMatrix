@@ -1,5 +1,12 @@
 # AI-CORE
 
+**Start here.** From a trusted checkout with [Codex and host dependencies](../README.md#1-install-codex-and-prepare-the-host)
+installed, run `scripts/ai-core start`. For a shortcut from any directory, run
+`scripts/ai-core install` once and use `ai-core start`. For example,
+`ai-core start 2a --search steel --dry-run` previews the handoff. Omit
+`--dry-run` for a live request. See the [terminal guide](CODEX.md#launch-from-a-terminal)
+for room setup and existing Codex threads.
+
 Search [Canadian procurement notices](TENDERS.md) across goods and services with `scripts/ai-core cooperate --canadabuys --search "steel cables"`. Add `--pipeline` for earlier market signals or replace `--search` and its phrase with `--supplier AI-CORE/fixtures/services-supplier.json` for a fictional supplier screen. Only `--full PROFILE` opens Matrix.
 
 For [international research and contract history](TENDERS.md#international-markets-and-private-invitations), run `scripts/ai-core cooperate --market global --search construction --pipeline --awards 2025`. Use `--html` for a filterable report or `--json` for comparing later scans. Private invitations stay local.

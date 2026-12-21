@@ -28,6 +28,41 @@ The additional C++20/Qt Quick frontend offers a modern conversation workspace, o
 
 [AI-CORE](AI-CORE/README.md) connects distinct Matrix accounts to one encrypted room through TheMatrix's Rust SDK. Codex coordinates the reasoning tasks, supplies available research tools and echoes the discussion in your chat. The launcher verifies accounts, captures posts and suggests who should contribute next. It does not run a language model by itself.
 
+### Start AI-CORE from your terminal
+
+On Linux or macOS, [install and sign in to Codex](#1-install-codex-and-prepare-the-host).
+From this trusted checkout, run the following once.
+
+```bash
+scripts/ai-core install
+ai-core doctor
+ai-core profiles
+```
+
+The installer links this checkout to `~/.local/bin/ai-core`. If needed, run
+`export PATH="$HOME/.local/bin:$PATH"` in your shell. If you have no saved
+room, run `ai-core setup lab` in a private terminal to create one. Skip setup
+for existing rooms.
+
+**Run `ai-core start`** to choose a saved room, mode and topic. Or use one
+of these examples with your own profile in place of `2a`.
+
+```bash
+ai-core start 2a --search steel --dry-run
+ai-core start 2a "How can Canada increase housing supply?"
+ai-core start 2a "Find new markets for Canadian steel" --cooperate
+ai-core start 2a --search steel --pipeline
+```
+
+The preview stays local. Each other example opens a new interactive Codex
+chat with a request to launch a **live, write-enabled Matrix room session**.
+Keep that chat open for the echo. Tell Codex to change the topic or stop and
+report the archive. Use `--thread UUID` for an existing Codex session.
+See [terminal launch options](AI-CORE/CODEX.md#launch-from-a-terminal).
+
+Without installing, use `scripts/ai-core start` from the repository root.
+After a standard Unix release build, `target/release/AI-CORE start` also works.
+
 ### Try the discussion offline
 
 From the repository root with Bash and Python 3.10+, choose either preview. Each prints three example cycles with speakers, reviewers and optional private tasks. Neither command needs credentials, a network connection or a Rust build.

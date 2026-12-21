@@ -2,6 +2,13 @@
 
 ## AI-CORE host SDK coverage
 
+The [terminal Codex launcher](../AI-CORE/CODEX.md#launch-from-a-terminal)
+is a host-only convenience. Linux checks passed with
+`python3 AI-CORE/test_launch.py` (isolated terminal and fake Codex),
+`cargo build --locked --release -p ai-core --bin AI-CORE` and
+`target/release/AI-CORE start 2a --search steel --dry-run`. A real
+queued thread and live model handoff remain unverified. No mobile gate changed.
+
 The [procurement screen](../AI-CORE/TENDERS.md) runs in the host console only.
 On Linux, `python3 AI-CORE/test_tenders.py` and `python3 AI-CORE/test_live_cooperation.py`
 passed with offline fixtures and a simulated guided session. CanadaBuys download

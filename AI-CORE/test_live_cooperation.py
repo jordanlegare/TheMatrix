@@ -25,7 +25,7 @@ class LiveReviewTests(unittest.TestCase):
         shutil.copy2(ROOT / "scripts/ai-core", self.cli)
         core = self.root / "AI-CORE"
         core.mkdir()
-        for file in ("cooperation.py", "tenders.py", "markets.py", "discuss.py", "ledger.py", "research.py", "controller.py",
+        for file in ("launch.py", "cooperation.py", "tenders.py", "markets.py", "discuss.py", "ledger.py", "research.py", "controller.py",
                      "archive_reader.py", "archive-capture.sh", "archive-filter.jq"):
             shutil.copy2(CORE / file, core / file)
         shutil.copytree(CORE / "fixtures", core / "fixtures")

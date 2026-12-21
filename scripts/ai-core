@@ -1,5 +1,5 @@
 #!/usr/bin/env -S python3 -I
-"""Private AI-CORE operator console. Use discuss to open a live session."""
+"""Private AI-CORE operator console. Use start to launch a guided Codex session."""
 import argparse
 import json
 import os
@@ -13,6 +13,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "AI-CORE"))
+import launch
 from ledger import DIRECTORY, Ledger, check
 from research import TAGS, analyse, export, records
 
@@ -25,6 +26,7 @@ def parse():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", type=Path, help="select a guided JSONL archive")
     sub = parser.add_subparsers(dest="action", required=True)
+    launch.options(sub)
     for cmd in ("doctor", "profiles", "status", "pause", "resume", "stop", "metrics",
                 "catch-up", "reconciled", "scale"):
         sub.add_parser(cmd)
@@ -77,7 +79,9 @@ def parse():
     bundle = arc.add_parser("export")
     bundle.add_argument("path", type=Path, nargs="?")
     bundle.add_argument("--recipient", help="GnuPG recipient fingerprint")
-    args = parser.parse_args()
+    args = parser.parse_args(["start"] if len(sys.argv) == 1 and sys.stdin.isatty() else None)
+    if args.run and args.action in ("start", "setup", "install"):
+        parser.error("--run selects an existing archive and cannot be used here")
     if args.action == "cooperate":
         if args.requirements and not args.supplier:
             cooperation.error("--requirements requires --supplier")
@@ -230,17 +234,25 @@ def main():
     if sys.argv[1:2] == ["discuss"]:
         os.execvp("bash", ["bash", ROOT/"scripts/ai-core-connector.sh", *sys.argv[1:]])
     args = parse()
+    if args.action == "start":
+        return launch.start(args)
+    if args.action == "install":
+        return launch.install()
+    if args.action == "setup":
+        if not launch.PROFILE.fullmatch(args.profile) or not sys.stdin.isatty():
+            raise ValueError("Use setup NAME in a private terminal.")
+        os.execvp("bash", ["bash", ROOT/"scripts/ai-core-connector.sh", "supervise", args.profile,
+                           *([args.homeserver] if args.homeserver else [])])
     if args.action == "cooperate":
         from cooperation import run
         return run(args)
     if args.action == "doctor":
         deps = {tool: bool(shutil.which(tool)) for tool in ("bash", "cargo", "jq", "rustc", "python3")}
         deps["python>=3.10"] = sys.version_info >= (3,10)
-        show(dict(required=deps, optional_gpg=bool(shutil.which("gpg"))))
+        show(dict(required=deps, codex_cli=bool(shutil.which("codex")), optional_gpg=bool(shutil.which("gpg"))))
         return int(not all(deps.values()))
     if args.action == "profiles":
-        show(sorted(p.name for p in (Path.home()/".thematrix-ai-core").glob("*")
-                    if re.fullmatch("[A-Za-z0-9_-]{1,48}", p.name) and (p/"pair.json").is_file()))
+        show(launch.profiles())
         return
     if args.action == "scale":
         subprocess.run(["cargo","run","--locked","-p","ai-core","--bin","AI-CORE","--",
