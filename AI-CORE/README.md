@@ -2,6 +2,8 @@
 
 Search [Canadian procurement notices](TENDERS.md) across goods and services with `scripts/ai-core cooperate --canadabuys --search "steel cables"`. Add `--pipeline` for earlier market signals or replace `--search` and its phrase with `--supplier AI-CORE/fixtures/services-supplier.json` for a fictional supplier screen. Only `--full PROFILE` opens Matrix.
 
+For [international research and contract history](TENDERS.md#international-markets-and-private-invitations), run `scripts/ai-core cooperate --market global --search construction --pipeline --awards 2025`. Use `--html` for a filterable report or `--json` for comparing later scans. Private invitations stay local.
+
 For a [live civilian trade review](COOPERATION.md#live-review-with-codex), ask Codex to run `scripts/ai-core cooperate --full 2a --host-slots 4` with your saved profile and actual host capacity. Use `--brief` without `--full` to preview the research brief offline.
 
 Run `scripts/ai-core cooperate --demo` for an [offline civilian trade review](COOPERATION.md). It requires Python 3.10+ and uses no Matrix profile or model calls.

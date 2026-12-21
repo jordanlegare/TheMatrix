@@ -25,7 +25,7 @@ class LiveReviewTests(unittest.TestCase):
         shutil.copy2(ROOT / "scripts/ai-core", self.cli)
         core = self.root / "AI-CORE"
         core.mkdir()
-        for file in ("cooperation.py", "tenders.py", "discuss.py", "ledger.py", "research.py", "controller.py",
+        for file in ("cooperation.py", "tenders.py", "markets.py", "discuss.py", "ledger.py", "research.py", "controller.py",
                      "archive_reader.py", "archive-capture.sh", "archive-filter.jq"):
             shutil.copy2(CORE / file, core / file)
         shutil.copytree(CORE / "fixtures", core / "fixtures")
@@ -147,7 +147,10 @@ exit 1
                 paths = list((self.root/"AI-CORE/transcripts").glob("*.sqlite"))
                 if paths and not ledger:
                     ledger = Ledger(paths[0])
-                if ledger and ledger.ready():
+                # The ledger file becomes visible before SQLite creates the state table.
+                initialized = ledger and ledger.db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='state'").fetchone()
+                if initialized and ledger.ready():
                     break
                 time.sleep(.05)
             self.assertTrue(ledger and ledger.ready())

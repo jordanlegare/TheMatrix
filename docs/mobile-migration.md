@@ -5,7 +5,7 @@
 The [procurement screen](../AI-CORE/TENDERS.md) runs in the host console only.
 On Linux, `python3 AI-CORE/test_tenders.py` and `python3 AI-CORE/test_live_cooperation.py`
 passed with offline fixtures and a simulated guided session. CanadaBuys download
-and screening were checked separately. Live tender handoff and mobile operation
+and screening were checked separately. The international expansion in [PR 232](https://github.com/jordanlegare/TheMatrix/pull/232) passed `python3 AI-CORE/test_markets.py` and a read-only four-feed construction scan on Linux. Live tender handoff and mobile operation
 remain unverified. No mobile gate or protocol changed.
 
 [CSV room setup](../AI-CORE/CHATGPT.md#create-a-room-from-a-csv) uses the existing supervised room flow. `python3 scripts/test-ai-core-users.py` passed offline against a mock connector for role order, peer selection, optional headers, offline validation and rejection of invalid records before launch. Live CSV setup remains unverified.

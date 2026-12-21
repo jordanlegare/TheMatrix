@@ -208,7 +208,10 @@ esac
             for _ in range(60):
                 for item in self.root.glob("transcripts/*.sqlite"):
                     ledger = Ledger(item)
-                    if ledger.get("connected"):
+                    # The ledger file becomes visible before SQLite creates the state table.
+                    initialized = ledger and ledger.db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='state'").fetchone()
+                    if initialized and ledger.get("connected"):
                         (self.session / "final").touch()
                         with ledger.db:
                             ledger.control("stop")

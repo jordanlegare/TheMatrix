@@ -18,6 +18,9 @@ to the assigned role and follow the normal ticket and echo workflow. Keep raw
 plans private. Do not contact counterparties or make commitments.
 
 For tender discovery follow [the market guide](../../../AI-CORE/TENDERS.md).
+For international searches use `cooperate --market global --search "PHRASE"`.
+Keep private invitations and award history local. Check deadlines for
+verification-only records. Never equate projected renewals with live bids.
 Use `cooperate --canadabuys --search "PHRASE"` for public research or
 `--notices CSV` for a saved snapshot. Preview `--brief` before authorized
 live use. Keep supplier inputs and detailed screening reports local.

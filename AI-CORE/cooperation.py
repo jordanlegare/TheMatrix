@@ -218,7 +218,7 @@ class Review:
 
 def run(args):
     report = None
-    if args.market:
+    if args.screening:
         import tenders
         report = tenders.discover(args)
     elif args.demo or args.plan:
@@ -227,14 +227,17 @@ def run(args):
         report = analyse(plan, day)
         report["demo"] = args.demo
     if args.profile is not None or args.brief:
-        review = (tenders.TenderReview if args.market else Review)(report, args.topic)
+        review = (tenders.TenderReview if args.screening else Review)(report, args.topic)
         if args.brief:
             print(json.dumps(review.brief, allow_nan=False))
             return
         from discuss import launch
         signal.signal(signal.SIGTERM, signal.default_int_handler)
         launch(args, review)
+    elif args.html:
+        from market_report import render_html
+        print(render_html(report))
     elif args.json:
         print(json.dumps(report, allow_nan=False))
     else:
-        (tenders.render if args.market else render)(report)
+        (tenders.render if args.screening else render)(report)

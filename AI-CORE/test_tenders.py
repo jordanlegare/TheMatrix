@@ -79,13 +79,13 @@ class Screening(unittest.TestCase):
         review = TenderReview(report, None)
         self.assertEqual(len(review.brief["cases"]), 50)
         task = review.context(0, "peer", False, False)
-        self.assertEqual(set(task["case"]), {"reference", "revision", "closes", "stage"})
+        self.assertEqual(set(task["case"]), {"reference", "revision", "closes", "stage", "source", "status"})
         self.assertNotIn("currency", task)
         self.assertNotIn("buyer", json.dumps(review.brief))
         self.assertNotEqual(task["question"], review.context(50, "admin", False, False)["question"])
 
     def test_download_and_bad_schema(self):
-        args = SimpleNamespace(supplier=SUPPLIER, notices=None, requirements=None, search=None, pipeline=False)
+        args = SimpleNamespace(supplier=SUPPLIER, notices=None, requirements=None, search=None, pipeline=False, invitations=None, previous=None, limit=None, title_only=False, market=None, awards=None, award_file=None)
         with patch("tenders.build_opener") as opener:
             opener.return_value.open.return_value = io.BytesIO(snapshot({}))
             self.assertEqual(discover(args)["source"], FEED)

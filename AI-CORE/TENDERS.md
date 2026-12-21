@@ -8,14 +8,85 @@ scripts/ai-core cooperate --canadabuys --search "steel plate" --search "tôle d'
 scripts/ai-core cooperate --canadabuys --search "translation services" --search "services de traduction" --pipeline
 ```
 
-Each invocation reads one snapshot of the [CanadaBuys open notices CSV](https://canadabuys.canada.ca/opendata/pub/openTenderNotice-ouvertAvisAppelOffres.csv).
+Each CanadaBuys invocation reads one snapshot of the [CanadaBuys open notices CSV](https://canadabuys.canada.ca/opendata/pub/openTenderNotice-ouvertAvisAppelOffres.csv).
 Search phrases stay local. Use up to 25 alternative phrases (80 characters
 each). Matching ignores accents, capitalization and whitespace differences
 in English and French titles and descriptions. Include synonyms and both
 languages yourself. Check the excerpt for incidental references, existing
 assets, removal work or subcontract scope. Any sector can be searched.
-Coverage is limited to published CanadaBuys records. Private sales leads,
-unpublished opportunities and other portals require separate research.
+Use the additional sources below for international or private requests.
+
+## International markets and private invitations
+
+The same `cooperate` command can compare public markets, flag replacement
+contract research and screen private requests locally. Try a narrow product
+or service first.
+
+```bash
+scripts/ai-core cooperate --market global --search "structural steel" --search "acier de construction"
+scripts/ai-core cooperate --market uk --pages 2 --search "engineering" --title-only
+scripts/ai-core cooperate --market world-bank --search "water" --pipeline
+scripts/ai-core cooperate --invitations AI-CORE/fixtures/private-invitations.json --search "translation"
+```
+
+| Source | Scope and caveats |
+|---|---|
+| `--market global` | CanadaBuys open CSV and both international options below, fetched concurrently with at most four workers. A partial report names unavailable sources and blocks Matrix handoff. |
+| `--market uk` | [Find a Tender and Contracts Finder](https://www.gov.uk/government/publications/open-contracting) tender releases. Latest release observed per OCDS contracting process in each sampled feed. Cross-postings may duplicate a purchase. Revision keys are release timestamps in Unix seconds. Delivery regions may be codes. |
+| `--market world-bank` | [World Bank project procurement](https://projects.worldbank.org/en/projects-operations/opportunities). Screen bid and expression of interest notices. Contact country is not necessarily the delivery location. Confirm local deadline and access in the original documents. |
+| `--invitations FILE` | Import [private requests](fixtures/private-invitations.json) you have permission to use. One JSON array, up to 1,000 distinct IDs, 1 MiB. Use bid or pipeline, offset-aware ISO deadlines and current records. Local only. No crawling, profile login or live handoff. |
+
+International feeds request one page each by default. `--pages 1` through
+`--pages 5` requests up to 100 releases per page per international source.
+Some rows are excluded before screening, including awards on the World
+Bank feed. This is a time-limited sample, not exhaustive global coverage.
+Counts refer to records. Search terms and profiles stay local. Use
+`--title-only` for higher precision. `--limit 1` through `--limit 250`
+sets the local shortlist size (default 50). A guided review receives at
+most 50 eligible references, ordered by review status, stage and deadline.
+When supplying requirements for other sources, prefix each reference with
+its source and a colon, e.g. `private:EXAMPLE-2027-01`. Private and World
+Bank records use revision key zero. Recheck their documents on each run.
+
+Records with date-only UK deadlines or World Bank local times are held.
+With `--pipeline` and search phrases alone, these may enter as
+`verify_only` for deadline and access research. Never count them as
+qualified. Supplier screening keeps them on hold. The scheduler sorts
+uncertain dates conservatively and excludes them once the day has ended
+in all time zones. Review closing times on the buyer portal before acting.
+
+### Track changes and repeat buyers
+
+```bash
+umask 077
+work=$(mktemp -d)
+scripts/ai-core cooperate --market global --pages 2 --search construction --pipeline \
+  --limit 250 --awards 2025 --json > "$work/baseline.json"
+# Run later with the same criteria and a different output path.
+scripts/ai-core cooperate --market global --pages 2 --search construction --pipeline \
+  --limit 250 --awards 2025 --previous "$work/baseline.json" --html > "$work/review.html"
+printf '%s\\n' "$work/review.html"
+```
+
+Open the HTML file locally. Filter by status or text. Only opening a source
+link requires a connection. For machine analysis select `--json`. Compare
+a prior JSON report (up to 8 MiB) using `--previous`. The comparison uses
+source and reference (UK process ID for UK releases). It checks the release,
+closing time, stage, screening decisions, title, buyer and region. Changes in
+query, pages or ranking can change the shortlist. New to the list need not
+mean newly published. Missing entries have unknown status.
+
+`--awards 2025` adds [Canadian award notices for 2025–26](https://canadabuys.canada.ca/opendata/pub/2025-2026-awardNotice-avisAttribution.csv)
+to a search. Use fiscal start years from 2022 or supply `--award-file CSV`
+locally (64 MiB, 30,000 rows). This enrichment stays Canadian even for
+international searches. The latest amendment per award reference wins.
+English and French award titles matching the same phrases yield up to
+20 repeat buyers by exact name, 50 recent active or expired awards and
+25 reported active contract ends in the next 365 days. Values in JSON
+retain the source currency and separate amount fields. No amounts are
+summed. Future end dates suggest follow-up research only. Look for fresh
+solicitations, options and amendments before inferring another purchase.
+Comparisons and award records stay local. They do not enter Matrix.
 
 ## Read the results
 
@@ -29,11 +100,11 @@ unpublished opportunities and other portals require separate research.
   award notices and selective bidding stay out of live research.
 - The summary counts all matching notices by stage and lists up to ten buyers
   by matches, including holds. These counts measure notices, not contract
-  value or expected sales. Up to 50 records appear, review first, then bid
+  value or expected sales. By default up to 50 records appear, review first, then bid
   stage first within each group, then earliest deadline. Narrow large searches.
 - The highest numeric amendment for a reference wins before filtering.
   Conflicting copies fail the scan. Missing or malformed closing times are
-  skipped. Times use fixed UTC−05:00 year-round per the [official data
+  skipped. CanadaBuys times use fixed UTC−05:00 year-round per the [official data
   dictionary](https://donnees-data.tpsgc-pwgsc.gc.ca/ba2/ac-cb/achatscanada-canadabuys-dd.xml).
   The first matching English PDF link and delivery excerpt may be incomplete
   or superseded. Search the reference or solicitation number on
@@ -87,7 +158,7 @@ The local JSON report contains supplier details and evidence. Keep it private.
 
 Use a saved snapshot for a reproducible selection. A fresh fetch can change
 the shortlist. Even a saved CSV is rechecked against current closing times.
-The input limit is 32 MiB and 10,000 rows. Keep private files outside Git.
+The CanadaBuys notices input limit is 32 MiB and 10,000 rows. Keep private files outside Git.
 
 ```bash
 umask 077
