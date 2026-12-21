@@ -171,6 +171,8 @@ QUESTIONS = (
 class Review:
     """One bounded case per assignment. Never attach the original plan to the feed."""
 
+    questions = QUESTIONS
+
     def __init__(self, report, topic=None):
         self.steer(DEFAULT_TOPIC if topic is None else topic)
         self.brief = dict(mode="public_research", topic=self.topic, cases=[], action="review_only")
@@ -203,31 +205,39 @@ class Review:
                     "Find dated primary sources with links, distinguish gross trade from new value added.")
         else:
             work = "Ask about the current case, identify the parties affected and invite evidence."
-        result = dict(mode=self.brief["mode"], topic=self.topic, question=QUESTIONS[cycle % len(QUESTIONS)],
+        result = dict(mode=self.brief["mode"], topic=self.topic, question=self.questions[cycle % len(self.questions)],
                       work=work, limits="Discussion only. No outreach, commitments or claims of legal clearance or conflict prevention.")
         if cases:
             result.update(case_number=index+1, case_count=len(cases), case=cases[index],
-                          currency=self.brief["currency"], as_of=self.brief["as_of"],
+                          as_of=self.brief["as_of"])
+        if "currency" in self.brief:
+            result.update(currency=self.brief["currency"],
                           interpretation="Annual scenario in cents and units. Treat figures as unverified assumptions.")
         return result
 
 
 def run(args):
     report = None
-    if args.demo or args.plan:
+    if args.screening:
+        import tenders
+        report = tenders.discover(args)
+    elif args.demo or args.plan:
         plan = read_plan(DEMO if args.demo else args.plan)
         day = valid_day("2026-12-20") if args.demo else date.today()
         report = analyse(plan, day)
         report["demo"] = args.demo
     if args.profile is not None or args.brief:
-        review = Review(report, args.topic)
+        review = (tenders.TenderReview if args.screening else Review)(report, args.topic)
         if args.brief:
             print(json.dumps(review.brief, allow_nan=False))
             return
         from discuss import launch
         signal.signal(signal.SIGTERM, signal.default_int_handler)
         launch(args, review)
+    elif args.html:
+        from market_report import render_html
+        print(render_html(report))
     elif args.json:
         print(json.dumps(report, allow_nan=False))
     else:
-        render(report)
+        (tenders.render if args.screening else render)(report)

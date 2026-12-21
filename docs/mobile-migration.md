@@ -2,6 +2,12 @@
 
 ## AI-CORE host SDK coverage
 
+The [procurement screen](../AI-CORE/TENDERS.md) runs in the host console only.
+On Linux, `python3 AI-CORE/test_tenders.py` and `python3 AI-CORE/test_live_cooperation.py`
+passed with offline fixtures and a simulated guided session. CanadaBuys download
+and screening were checked separately. The international expansion in [PR 232](https://github.com/jordanlegare/TheMatrix/pull/232) passed `python3 AI-CORE/test_markets.py` and a read-only four-feed construction scan on Linux. Live tender handoff and mobile operation
+remain unverified. No mobile gate or protocol changed.
+
 [CSV room setup](../AI-CORE/CHATGPT.md#create-a-room-from-a-csv) uses the existing supervised room flow. `python3 scripts/test-ai-core-users.py` passed offline against a mock connector for role order, peer selection, optional headers, offline validation and rejection of invalid records before launch. Live CSV setup remains unverified.
 
 [AI-CORE](../AI-CORE/README.md) adds an optional Rust HTTP host for Engine v2 and Network v1. Its discovery test compares the public SDK methods and Matrix actions with the HTTP tool list. Run `bash scripts/build-ai-core.sh test` for the host checks. A local Linux release build and authenticated manual creation, unlock, status and shutdown on port 4001 passed. The development sandbox denied the IPv4 libp2p listener, so running-worker tests require a network-capable host. Live homeserver and cross-device checks remain open. No mobile milestone or wire contract changes.

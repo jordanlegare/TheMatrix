@@ -35,9 +35,26 @@ def parse():
     source = cooperation.add_mutually_exclusive_group()
     source.add_argument("--demo", action="store_true", help="use fictional routes and a fixed date")
     source.add_argument("--plan", type=Path, help="local annual scenario JSON")
+    source.add_argument("--canadabuys", action="store_true", help="fetch current CanadaBuys open notices")
+    source.add_argument("--notices", type=Path, help="screen a saved CanadaBuys CSV offline")
+    source.add_argument("--market", choices=("global", "uk", "world-bank"), help="scan public international notices")
+    source.add_argument("--invitations", type=Path, help="local-only private buyer JSON")
+    cooperation.add_argument("--pages", type=int, choices=range(1, 6), help="100-record pages per international feed")
+    cooperation.add_argument("--previous", type=Path, help="compare against an earlier local JSON shortlist")
+    cooperation.add_argument("--title-only", action="store_true", help="skip description-only matches")
+    cooperation.add_argument("--limit", type=int, help="shortlist size from 1 to 250 (default 50)")
+    awards = cooperation.add_mutually_exclusive_group()
+    awards.add_argument("--awards", type=int, metavar="YEAR", help="add CanadaBuys award history for fiscal start year")
+    awards.add_argument("--award-file", type=Path, help="add local CanadaBuys award CSV")
+    criteria = cooperation.add_mutually_exclusive_group()
+    criteria.add_argument("--supplier", type=Path, help="local supplier capabilities JSON")
+    criteria.add_argument("--search", action="append", metavar="PHRASE", help="repeat for alternative goods or services")
+    cooperation.add_argument("--pipeline", action="store_true", help="include open information and qualification stages for research")
+    cooperation.add_argument("--requirements", type=Path, help="local requirements verified from tender documents")
     output = cooperation.add_mutually_exclusive_group()
-    output.add_argument("--json", action="store_true", help="full offline report, including private references")
-    output.add_argument("--brief", action="store_true", help="preview the limited live brief offline")
+    output.add_argument("--html", action="store_true", help="print a self-contained market report for local viewing")
+    output.add_argument("--json", action="store_true", help="full local report, including private references")
+    output.add_argument("--brief", action="store_true", help="preview the limited brief without connecting to Matrix")
     from discuss import live_options
     live_options(cooperation)
     sub.add_parser("discuss", help="discuss NAME --host-slots N or discuss --preview N")
@@ -62,14 +79,31 @@ def parse():
     bundle.add_argument("--recipient", help="GnuPG recipient fingerprint")
     args = parser.parse_args()
     if args.action == "cooperate":
+        if args.requirements and not args.supplier:
+            cooperation.error("--requirements requires --supplier")
+        if args.invitations and (args.profile is not None or args.brief or args.awards is not None):
+            cooperation.error("private invitations are local only")
+        if args.pages and not args.market:
+            cooperation.error("--pages requires --market")
+        args.screening = bool(args.canadabuys or args.notices or args.market or args.invitations)
+        if (args.awards is not None or args.award_file) and not args.screening:
+            cooperation.error("select a notice source to enrich with awards")
+        if args.limit is not None and not 1 <= args.limit <= 250:
+            cooperation.error("--limit must be 1–250")
+        if (args.html or args.title_only or args.limit) and not args.screening:
+            cooperation.error("market report flags require a notice source")
+        if (args.previous or args.pipeline) and not args.screening:
+            cooperation.error("--pipeline and --previous require a notices source")
+        if bool(args.supplier or args.search) != args.screening:
+            cooperation.error("pair --supplier FILE or --search PHRASE with --canadabuys, --market, --invitations or --notices")
         if args.profile is not None:
-            if args.json or args.brief or args.run:
-                cooperation.error("--full starts a new feed and cannot use --run, --json or --brief")
+            if args.json or args.html or args.brief or args.run:
+                cooperation.error("--full starts a new feed and cannot use --run, --html, --json or --brief")
         else:
             if args.host_slots is not None or args.delegates != 4 or args.no_package or args.recipient:
                 cooperation.error("guided settings require --full PROFILE")
-            if not (args.demo or args.plan or args.brief):
-                cooperation.error("choose --demo, --plan FILE, --brief or --full PROFILE")
+            if not (args.demo or args.plan or args.brief or args.screening):
+                cooperation.error("choose --demo, --plan FILE, --canadabuys/--notices with --supplier or --search, --brief or --full PROFILE")
             if args.topic and not args.brief:
                 cooperation.error("--topic requires --brief or --full PROFILE")
     return args

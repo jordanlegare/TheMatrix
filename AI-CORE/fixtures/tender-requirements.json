@@ -1,0 +1,12 @@
+[
+  {
+    "reference": "EXAMPLE-1",
+    "revision": 1,
+    "scope_match": true,
+    "certifications": ["EXAMPLE-CERT"],
+    "unit": "tonnes",
+    "monthly_capacity": 125,
+    "delivery_days": 21,
+    "evidence": "Fictional amendment 1, delivery schedule, section 2"
+  }
+]

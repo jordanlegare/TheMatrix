@@ -1,0 +1,9 @@
+{
+  "products": ["translation services", "services de traduction"],
+  "regions": ["Nunavut", "Ontario", "Quebec"],
+  "bid_days": 5,
+  "certifications": [],
+  "unit": "words",
+  "monthly_capacity": 50000,
+  "delivery_days": 14
+}

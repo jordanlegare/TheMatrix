@@ -1,0 +1,11 @@
+[
+  {
+    "reference": "EXAMPLE-2027-01",
+    "title": "Technical translation services",
+    "buyer": "Fictional engineering company",
+    "description": "Translate equipment manuals from English into French.",
+    "region": "Ontario",
+    "deadline": "2027-09-01T15:00:00-04:00",
+    "stage": "bid"
+  }
+]
