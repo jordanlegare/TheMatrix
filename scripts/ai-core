@@ -28,6 +28,18 @@ def parse():
     for cmd in ("doctor", "profiles", "status", "pause", "resume", "stop", "metrics",
                 "catch-up", "reconciled", "scale"):
         sub.add_parser(cmd)
+    cooperation = sub.add_parser("cooperate", allow_abbrev=False, help="review civilian trade offline or in a live Matrix room")
+    cooperation.add_argument("--full", metavar="PROFILE", dest="profile",
+                             help="start a write-enabled guided Matrix review with this saved profile")
+    cooperation.add_argument("--topic", help="public research question for the live room")
+    source = cooperation.add_mutually_exclusive_group()
+    source.add_argument("--demo", action="store_true", help="use fictional routes and a fixed date")
+    source.add_argument("--plan", type=Path, help="local annual scenario JSON")
+    output = cooperation.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true", help="full offline report, including private references")
+    output.add_argument("--brief", action="store_true", help="preview the limited live brief offline")
+    from discuss import live_options
+    live_options(cooperation)
     sub.add_parser("discuss", help="discuss NAME --host-slots N or discuss --preview N")
     sub.add_parser("dashboard").add_argument("--watch", action="store_true")
     sub.add_parser("steer").add_argument("topic", help="use - for stdin")
@@ -48,7 +60,19 @@ def parse():
     bundle = arc.add_parser("export")
     bundle.add_argument("path", type=Path, nargs="?")
     bundle.add_argument("--recipient", help="GnuPG recipient fingerprint")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.action == "cooperate":
+        if args.profile is not None:
+            if args.json or args.brief or args.run:
+                cooperation.error("--full starts a new feed and cannot use --run, --json or --brief")
+        else:
+            if args.host_slots is not None or args.delegates != 4 or args.no_package or args.recipient:
+                cooperation.error("guided settings require --full PROFILE")
+            if not (args.demo or args.plan or args.brief):
+                cooperation.error("choose --demo, --plan FILE, --brief or --full PROFILE")
+            if args.topic and not args.brief:
+                cooperation.error("--topic requires --brief or --full PROFILE")
+    return args
 
 
 def locate(path):
@@ -172,6 +196,9 @@ def main():
     if sys.argv[1:2] == ["discuss"]:
         os.execvp("bash", ["bash", ROOT/"scripts/ai-core-connector.sh", *sys.argv[1:]])
     args = parse()
+    if args.action == "cooperate":
+        from cooperation import run
+        return run(args)
     if args.action == "doctor":
         deps = {tool: bool(shutil.which(tool)) for tool in ("bash", "cargo", "jq", "rustc", "python3")}
         deps["python>=3.10"] = sys.version_info >= (3,10)
@@ -221,6 +248,6 @@ if __name__ == "__main__":
         sys.exit(main())
     except KeyboardInterrupt:
         sys.exit(130)
-    except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError) as error:
+    except (KeyError, OSError, sqlite3.Error, ValueError, subprocess.SubprocessError) as error:
         sys.exit(str(error) if type(error) is ValueError else
                  f"{type(error).__name__}. Check session state before retrying.")

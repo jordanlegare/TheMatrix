@@ -34,6 +34,8 @@ jobs:
           bash -n AI-CORE/archive-capture.sh
           scripts/ai-core doctor
           python3 AI-CORE/test_controller.py
+          python3 AI-CORE/test_cooperation.py
+          python3 AI-CORE/test_live_cooperation.py
           bash scripts/build-ai-core.sh test
           scripts/ai-core scale
           cargo run --locked -p ai-core --bin AI-CORE -- codex --check
