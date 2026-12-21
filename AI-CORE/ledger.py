@@ -41,6 +41,8 @@ class Ledger:
             CREATE INDEX pending_echo ON events(seq) WHERE echoed IS NULL;
             CREATE TABLE jobs(seq INTEGER PRIMARY KEY, ticket TEXT UNIQUE, task TEXT,
                 phase TEXT, changed REAL, response TEXT, attempt INTEGER);
+            CREATE INDEX active_jobs ON jobs(phase)
+                WHERE phase IN ('assigned','researching','queued');
             """)
 
     def set(self, **values):
@@ -104,12 +106,26 @@ class Ledger:
         if next_task and not self.get("stop"):
             return self.issue(next_task)
 
+    @staticmethod
+    def timeout_seconds(job):
+        if job["role"].startswith("peer"):
+            # Dispatching a worker and checking external sources take different amounts of time.
+            return {"assigned": 90, "researching": 180}.get(job["phase"], 60)
+        return 60
+
+    def close(self, **metrics):
+        # Keep an ambiguous delivery visible for reconciliation, even after shutdown.
+        with self.db:
+            self.db.execute("""UPDATE jobs SET phase='cancelled', changed=?
+                WHERE phase IN ('assigned','researching','queued')""", (time.time(),))
+            self.set(closed=True, connected=False, **metrics)
+
     def retry(self, roles):
         """Requeue missing work only. Never replay a possibly successful send."""
         job = self.current()
         if not self.ready() or not job or job["phase"] not in ("queued","assigned","researching"):
             return
-        if time.time() - job["changed"] < 60:
+        if time.time() - job["changed"] < self.timeout_seconds(job):
             return
         self.db.execute("UPDATE jobs SET phase='timeout' WHERE ticket=?", (job["ticket"],))
         if job["attempt"] >= 3:
@@ -145,7 +161,7 @@ class Ledger:
             self.set(stop=True)
         elif action in ("pause", "resume"):
             if action == "resume" and self.get("paused"):
-                self.db.execute("UPDATE jobs SET changed=? WHERE phase IN ('queued','assigned','researching')",
+                self.db.execute("UPDATE jobs SET changed=? WHERE phase IN ('assigned','researching','queued')",
                                 (time.time(),))
             self.set(paused=action == "pause")
         else:

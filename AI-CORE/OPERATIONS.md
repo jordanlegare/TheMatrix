@@ -90,8 +90,10 @@ other agents to research asynchronously while the speaker prepares a response.
 
 For a long-running research task, have the active speaker call
 `scripts/ai-core --run "$archive" heartbeat "$role" "$ticket"` every 30 seconds.
-Stop heartbeats when the task ends. After 60 seconds without an assignment
-transition or heartbeat the controller can issue
+Stop heartbeats when the task ends. The room check still runs after 60 quiet
+seconds. Queued work and control roles expire after 60 seconds of inactivity.
+Peers have 90 seconds after assignment to start and 180 seconds after entering
+research or renewing a heartbeat. After expiry the controller can issue
 a replacement ticket, preferring another eligible peer. The previous ticket
 becomes invalid. Check active tasks and the latest timeline before dispatch.
 Three expired attempts require supervisor review. Use steer to renew a
@@ -130,7 +132,7 @@ scripts/ai-core --run "$archive" usage "$tokens" "$findings"
 scripts/ai-core --run "$archive" stop
 ```
 
-Consume the retained feed through `closed`. On a controlled stop the lead
+Consume the retained feed through `closed`. Unsent jobs are marked cancelled. Unverified sends stay posted for manual reconciliation. On a controlled stop the lead
 refreshes the recent timeline before the engine exits. Missed selected events
 are appended in recovery order. Report the observed coverage.
 

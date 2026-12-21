@@ -112,9 +112,8 @@ class Controller:
             (self.session / "stop").touch()
 
     def finish(self):
-        with self.ledger.db:
-            self.ledger.set(closed=True, connected=False, idle_checks=self.discussion.checks,
-                            reconnects=self.discussion.reconnects,
-                            first_peer_ms=list(self.discussion.reply_times))
+        self.ledger.close(idle_checks=self.discussion.checks,
+                          reconnects=self.discussion.reconnects,
+                          first_peer_ms=list(self.discussion.reply_times))
         self.emit("ledger_metrics", **self.ledger.counts())
         self.ledger.db.close()

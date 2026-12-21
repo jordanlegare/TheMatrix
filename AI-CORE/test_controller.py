@@ -116,6 +116,28 @@ esac
         self.assertTrue((self.session/"stop").exists())
         self.assertFalse(self.ledger.ready())
 
+    def test_peer_research_survives_idle_check_and_expires(self):
+        self.record("a", "admin", "question?")
+        job = self.ledger.current()
+        with self.ledger.db:
+            self.ledger.transition(job["ticket"], "assigned")
+            self.ledger.db.execute("UPDATE jobs SET changed=?", (time.time()-70,))
+            self.assertIsNone(self.ledger.retry(ROSTER.values()))
+            self.ledger.transition(job["ticket"], "researching")
+            self.ledger.db.execute("UPDATE jobs SET changed=?", (time.time()-120,))
+            self.assertIsNone(self.ledger.retry(ROSTER.values()))
+            self.ledger.db.execute("UPDATE jobs SET changed=?", (time.time()-181,))
+            self.assertEqual(self.ledger.retry(ROSTER.values())["attempt"], 2)
+
+    def test_close_preserves_uncertain_delivery(self):
+        ticket = self.ledger.current()["ticket"]
+        with self.ledger.db:
+            for phase in ("assigned", "researching", "posted"):
+                self.ledger.transition(ticket, phase)
+        self.ledger.close()
+        self.assertFalse(self.ledger.ready())
+        self.assertEqual(self.ledger.current()["phase"], "posted")
+
     def test_retry_is_bounded(self):
         self.record("a","admin","question?")
         for attempt in (2,3):
@@ -205,6 +227,7 @@ esac
             self.assertEqual(events, ["live", "late"])
             ledger = Ledger(path.with_suffix(".sqlite"))
             self.assertTrue(ledger.get("closed"))
+            self.assertEqual(ledger.current()["phase"], "cancelled")
             self.assertEqual(ledger.get("coverage"), "boundary_visible")
             ledger.db.close()
         finally:
