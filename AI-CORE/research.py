@@ -94,6 +94,9 @@ def analyse(path, ledger=None, folder=None):
             tagged_correction_rate=counts["tagged_corrections"]/total)
         if ledger:
             metrics.update(ledger.counts())
+            brief = ledger.get("cooperation")
+            if brief and folder:
+                (folder / "cooperation.json").write_text(json.dumps(brief, indent=2), encoding="utf-8")
             samples = sorted(ledger.get("first_peer_ms", []))
             metrics.update(idle_checks=ledger.get("idle_checks"), reconnects=ledger.get("reconnects"),
                 first_peer_samples=len(samples),

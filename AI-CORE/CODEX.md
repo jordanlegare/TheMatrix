@@ -10,13 +10,21 @@ The [agent workflow schematic](AI_AGENTS.md) describes the current hierarchy and
 
 A chat with GitHub search alone cannot run a repository command. Use a workspace with a shell, repository access and, for parallel agents, delegation enabled. All agents must share the session filesystem. If repository workflows are not discovered automatically, include `Follow .agents/skills/ai-core/SKILL.md` in the same message.
 
-## Offline civilian cooperation review
+## Civilian cooperation review
 
 For an offline trade comparison run `scripts/ai-core cooperate --demo` or
 `scripts/ai-core cooperate --plan "$plan" --json` with an explicitly supplied
 local plan. See [review procedure](COOPERATION.md). Keep private records local.
 A review request alone does not authorize a room launch, contacting parties or
 commercial actions.
+
+For an explicit live review, use `scripts/ai-core cooperate --full NAME --host-slots N`
+as the single launcher. See [live review options](COOPERATION.md#live-review-with-codex).
+Pass `suggestion.cooperation` with the assigned task. Have admin ask the case
+question, peers cite dated public evidence and challenge assumptions, and admin
+summarize uncertainty and a measurable next step. Label fictional and operator
+figures clearly. Never forward private plan files or full offline reports.
+Apply the same archive gate, ticket checks, live echo, steering and shutdown below.
 
 ## Guided discussion
 

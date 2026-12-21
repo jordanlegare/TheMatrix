@@ -9,6 +9,14 @@ Use the current trusted TheMatrix checkout. This is a run request. Leave source 
 
 ## Named SDK test profiles
 
+For an explicitly requested live cooperation review, use
+`scripts/ai-core cooperate --full NAME --host-slots N` instead of the normal
+discussion launcher. Read the [cooperation guide](../../../AI-CORE/COOPERATION.md).
+Use public research by default, or the requested `--topic`, `--demo` or authorized
+`--plan`. Preview plans locally with `--brief`. Pass `suggestion.cooperation`
+to the assigned role and follow the normal ticket and echo workflow. Keep raw
+plans private. Do not contact counterparties or make commitments.
+
 For an explicitly authorized live discussion with a saved profile, default to
 `bash scripts/ai-core-connector.sh discuss NAME --host-slots N` in a retained
 shell. N counts the coordinator and available delegate slots. Follow the

@@ -1,9 +1,10 @@
-"""Offline, nonbinding comparison of civilian trade restoration proposals."""
+"""Civilian trade scenarios and minimized briefs for guided Matrix reviews."""
 import json
 from collections import Counter
 from datetime import date
 from pathlib import Path
 import re
+import signal
 
 from ledger import check
 
@@ -157,12 +158,76 @@ def render(report):
         print(" •", question)
 
 
+DEFAULT_TOPIC = ("Which civilian trade barriers could willing partners address together, "
+                 "and how would we measure delivery, local benefit and dependence?")
+QUESTIONS = (
+    "What evidence documents the disruption and its causes?",
+    "What lawful, voluntary alternatives could restore access without displacing local producers?",
+    "How could both sides verify delivery, payment and who benefits?",
+    "Which supplier dependencies or distributional harms warrant stopping or revising the proposal?",
+)
+
+
+class Review:
+    """One bounded case per assignment. Never attach the original plan to the feed."""
+
+    def __init__(self, report, topic=None):
+        self.steer(DEFAULT_TOPIC if topic is None else topic)
+        self.brief = dict(mode="public_research", topic=self.topic, cases=[], action="review_only")
+        if report is None:
+            return
+        self.brief.update(mode="fictional_demo" if report["demo"] else "operator_scenario",
+                          as_of=report["as_of"], currency=report["currency"], period="annual")
+        for row in report["proposals"]:
+            if row["status"] == "candidate":
+                # Deliberate allowlist. Do not include free-form identifiers or evidence paths.
+                case = {key: row[key] for key in
+                        ("supplier", "buyer", "sector", "gap", "restored_units", "restored_cents")}
+                if report["demo"]:
+                    case.update(item=row["item"], unit=row["unit"])
+                self.brief["cases"].append(case)
+        check(self.brief["cases"], "No eligible restoration proposals. Review the offline report first.")
+
+    def steer(self, topic):
+        check(topic.strip() and len(topic) <= 4096, "Provide a topic of 1–4096 characters")
+        self.topic = topic.strip()
+
+    def context(self, turn, role, reviewing, synthesis):
+        cases = self.brief["cases"]
+        cycle, index = divmod(turn, len(cases) or 1)
+        if synthesis:
+            work = "Summarize dated evidence, disagreements, missing checks and a measurable next step."
+        elif role.startswith("peer"):
+            work = ("Challenge the preceding assessment and check arithmetic and local alternatives."
+                    if reviewing else
+                    "Find dated primary sources with links, distinguish gross trade from new value added.")
+        else:
+            work = "Ask about the current case, identify the parties affected and invite evidence."
+        result = dict(mode=self.brief["mode"], topic=self.topic, question=QUESTIONS[cycle % len(QUESTIONS)],
+                      work=work, limits="Discussion only. No outreach, commitments or claims of legal clearance or conflict prevention.")
+        if cases:
+            result.update(case_number=index+1, case_count=len(cases), case=cases[index],
+                          currency=self.brief["currency"], as_of=self.brief["as_of"],
+                          interpretation="Annual scenario in cents and units. Treat figures as unverified assumptions.")
+        return result
+
+
 def run(args):
-    plan = read_plan(DEMO if args.demo else args.plan)
-    day = valid_day("2026-12-20") if args.demo else date.today()
-    report = analyse(plan, day)
-    report["demo"] = args.demo
-    if args.json:
+    report = None
+    if args.demo or args.plan:
+        plan = read_plan(DEMO if args.demo else args.plan)
+        day = valid_day("2026-12-20") if args.demo else date.today()
+        report = analyse(plan, day)
+        report["demo"] = args.demo
+    if args.profile is not None or args.brief:
+        review = Review(report, args.topic)
+        if args.brief:
+            print(json.dumps(review.brief, allow_nan=False))
+            return
+        from discuss import launch
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
+        launch(args, review)
+    elif args.json:
         print(json.dumps(report, allow_nan=False))
     else:
         render(report)

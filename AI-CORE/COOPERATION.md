@@ -1,10 +1,65 @@
 # Civilian trade cooperation review
 
-Use this offline tool to ask how much interrupted trade could resume if willing
+Use this tool to ask how much interrupted trade could resume if willing
 buyers and suppliers resolve outstanding barriers. It compares proposals you
 supply. It cannot establish whether trade will prevent conflict, verify legal
 eligibility or forecast GDP. No identity lookup, sanctions check, supplier
-outreach, transaction, Matrix connection or model call occurs.
+outreach or transaction is automated. Only `--full PROFILE` connects to Matrix.
+
+## Live review with Codex
+
+Ask Codex to “Run AI-CORE cooperate --full 2a on restoring food deliveries,
+use public evidence, echo the room here and let me steer.” Replace `2a` with a
+[saved profile](CODEX.md). Use one retained launcher per discussion. The shell
+provides a write-enabled room and task feed. An active Codex coordinator
+delegates research, checks sources and posts through the guided workflow.
+The launcher alone starts no models and retrieves no market data.
+
+Preview offline first. Choose **one** live command for the intended room.
+Here four host slots include Codex and up to three delegates. Set the actual
+capacity for your host.
+
+```bash
+scripts/ai-core cooperate --brief --topic "How could we restore food deliveries?"
+scripts/ai-core cooperate --full 2a --host-slots 4 --topic "How could we restore food deliveries?"
+
+scripts/ai-core cooperate --demo --brief
+scripts/ai-core cooperate --full 2a --host-slots 4 --demo
+
+# After preparing a local plan as described below
+scripts/ai-core cooperate --plan "$work/plan.json" --brief
+scripts/ai-core cooperate --full 2a --host-slots 4 --plan "$work/plan.json"
+```
+
+With just `--full 2a`, the team investigates civilian trade barriers using
+public evidence. The demo uses fictional numbers. For a plan, check the
+preview before authorizing discussion. Each eligible case exposes country
+codes, sector, annual gap, restored quantity and value in cents, date and
+currency. These may identify a deal and reveal its unit price. Keep sensitive
+topics out of command arguments and use only information approved for the room.
+The plan brief omits route IDs, evidence references, item names, unit labels,
+held cases and zero volumes. If no case qualifies, launch stops before login.
+The full offline `--json` report can contain private references.
+
+Codex gives each assignment one case at a time. After cycling through the cases,
+the team changes questions from causes to alternatives, verification and harms.
+Ask for dated primary sources and challenge assumptions. The review uses a
+snapshot taken at launch. Restart to apply changes to a plan or its review dates.
+
+Follow [guided discussion](CODEX.md#guided-discussion) for archive readiness,
+ticketed posts and live echo. In another terminal set `archive` to the JSONL
+path printed at startup, then use the controls as needed.
+
+```bash
+scripts/ai-core --run "$archive" dashboard --watch
+scripts/ai-core --run "$archive" steer "Which local suppliers could fill the gap?"
+scripts/ai-core --run "$archive" stop
+```
+
+Steering restarts case rotation. The default close-time research package
+includes the initial brief in `cooperation.json`. Protect it like the transcript.
+Use `--recipient FINGERPRINT` to encrypt the package or `--no-package` to skip
+export. The local ledger and transcript remain on disk.
 
 ## Try a fictional example
 

@@ -44,7 +44,8 @@ def require(condition, reason):
 class Rotation:
     """Suggest one contribution at a time, independent of room size."""
 
-    def __init__(self, roles, slots):
+    def __init__(self, roles, slots, review=None):
+        self.cooperation = review
         self.peers = sorted(r for r in roles if r.startswith("peer"))
         self.slots = min(slots, len(roles))
         self.lead = "supervisor007" if "supervisor007" in roles else "admin"
@@ -58,7 +59,14 @@ class Rotation:
         self.specialty = 0
 
     def task(self, role, assignment, **extra):
-        return dict(role=role, assignment=assignment, **extra)
+        task = dict(role=role, assignment=assignment, **extra)
+        if self.cooperation:
+            # An opening increments turns before the first peer speaks.
+            active = role.startswith("peer") or self.awaiting_summary or extra.get("post") is False
+            index = self.turns - 1 if active else self.turns
+            task["cooperation"] = self.cooperation.context(max(0, index), role, self.review,
+                                                           self.awaiting_summary)
+        return task
 
     def peer(self, author, assignment):
         for _ in self.peers:
@@ -366,13 +374,13 @@ def preview(count, slots):
         preview_task(rotation.after("admin"))
 
 
-def launch(args):
+def launch(args, review=None):
     slots = args.delegates
     require(slots <= 4 or args.host_slots is not None, "Supply --host-slots for more than four delegates")
     if args.host_slots is not None:
         slots = min(slots, args.host_slots - 1)
     require(slots > 0, "Host has no free delegate slots")
-    if args.preview is not None:
+    if getattr(args, "preview", None) is not None:
         return preview(args.preview, slots)
     require(shutil.which("jq"), "Install jq before launching a discussion")
     require(re.fullmatch("[A-Za-z0-9_-]{1,48}", args.profile), "Invalid profile name")
@@ -386,7 +394,7 @@ def launch(args):
         info = json.loads(line)
         session = Path(info["session"])
         mapping, room = verified_roles(info)
-        archive = capture(args.profile, info, mapping, room, Rotation(mapping.values(), slots))
+        archive = capture(args.profile, info, mapping, room, Rotation(mapping.values(), slots, review))
     finally:
         engine.stdout.close()
         if engine.poll() is None:
@@ -421,16 +429,20 @@ def capacity(value):
     return number
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("profile", nargs="?", help="saved profile for a live discussion")
-    parser.add_argument("--preview", type=capacity, metavar="MEMBERS",
-                        help="show three offline task cycles without signing in")
+def live_options(parser):
     parser.add_argument("--delegates", type=capacity, default=4, help="requested delegate ceiling (default 4)")
     parser.add_argument("--host-slots", type=int, help="available total including the coordinator")
     packages = parser.add_mutually_exclusive_group()
     packages.add_argument("--no-package", action="store_true", help="skip close-time research export")
     packages.add_argument("--recipient", help="encrypt research package to a GPG fingerprint")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("profile", nargs="?", help="saved profile for a live discussion")
+    parser.add_argument("--preview", type=capacity, metavar="MEMBERS",
+                        help="show three offline task cycles without signing in")
+    live_options(parser)
     options = parser.parse_args()
     if (options.profile is None) == (options.preview is None):
         parser.error("choose a saved profile or --preview MEMBERS")

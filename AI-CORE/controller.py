@@ -45,6 +45,8 @@ class Controller:
         with self.ledger.db:
             self.ledger.set(archive=str(archive), session=str(self.session),
                             roles=list(mapping.values()), connected=False, heartbeat=time.time())
+            if discussion.rotation.cooperation:
+                self.ledger.set(cooperation=discussion.rotation.cooperation.brief)
             discussion.next_task = self.ledger.issue(discussion.next_task)
         discussion.ledger = self.ledger
 
@@ -71,6 +73,9 @@ class Controller:
                     return
                 if topic:
                     ledger.set(steer=None, generation=ledger.get("generation", 0)+1)
+                    if d.rotation.cooperation:
+                        d.rotation.cooperation.steer(topic)
+                        d.rotation.turns = 0
                     d.rotation.pending = None
                     d.rotation.review = d.rotation.awaiting_summary = False
                     d.waiting_since = None
