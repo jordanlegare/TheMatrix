@@ -1,0 +1,9 @@
+{
+  "products": ["steel cables", "câbles en acier", "steel plate", "tôle d'acier", "steel sheet pile", "palplanches en acier"],
+  "regions": ["Ontario", "Quebec"],
+  "bid_days": 7,
+  "certifications": [],
+  "unit": "tonnes",
+  "monthly_capacity": 100,
+  "delivery_days": 30
+}

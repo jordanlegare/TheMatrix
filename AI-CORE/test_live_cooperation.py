@@ -25,7 +25,7 @@ class LiveReviewTests(unittest.TestCase):
         shutil.copy2(ROOT / "scripts/ai-core", self.cli)
         core = self.root / "AI-CORE"
         core.mkdir()
-        for file in ("cooperation.py", "discuss.py", "ledger.py", "research.py", "controller.py",
+        for file in ("cooperation.py", "tenders.py", "discuss.py", "ledger.py", "research.py", "controller.py",
                      "archive_reader.py", "archive-capture.sh", "archive-filter.jq"):
             shutil.copy2(CORE / file, core / file)
         shutil.copytree(CORE / "fixtures", core / "fixtures")
@@ -129,8 +129,17 @@ exit 1
         self.assertEqual(Review(None).brief["mode"], "public_research")
 
     def test_full_launch_post_steer_and_export(self):
+        self.exercise_launch(["--demo"], "fictional_demo", 3)
+
+    def test_tender_review_and_export(self):
+        from test_tenders import snapshot
+        path = self.root / "notices.csv"
+        path.write_bytes(snapshot(dict(closes="2099-01-01T12:00:00", titleeng="Food delivery")))
+        self.exercise_launch(["--notices", path, "--search", "Food delivery"], "tender_review", 1)
+
+    def exercise_launch(self, source, mode, count):
         process = subprocess.Popen([self.cli, "cooperate", "--full", "test", "--host-slots", "2",
-                                    "--demo", "--topic", "Food delivery"],
+                                    *source, "--topic", "Food delivery"],
                                    env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         ledger = None
         try:
@@ -171,8 +180,8 @@ exit 1
         self.assertEqual(events[1]["suggestion"]["cooperation"]["topic"], "Food delivery")
         self.assertEqual(events[-1]["type"], "closed")
         brief = json.loads((Path(events[-1]["research"])/"cooperation.json").read_text())
-        self.assertEqual(brief["mode"], "fictional_demo")
-        self.assertEqual(len(brief["cases"]), 3)
+        self.assertEqual(brief["mode"], mode)
+        self.assertEqual(len(brief["cases"]), count)
 
 
 if __name__ == "__main__":

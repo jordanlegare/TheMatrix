@@ -49,6 +49,8 @@ Run these commands from the repository root on Linux or macOS. They do not sign 
 | `scripts/ai-core scale` | Test scheduling and speaker rotation with up to 256 simulated identities. Cargo may need to download dependencies and compile the Rust binary. |
 | `scripts/ai-core --help` | List commands. Use `scripts/ai-core discuss --help` for launch options. |
 
+Search [Canadian procurement notices](AI-CORE/TENDERS.md) across goods and services with `scripts/ai-core cooperate --canadabuys --search "steel cables"`. Add `--pipeline` for earlier market signals or replace `--search` and its phrase with `--supplier AI-CORE/fixtures/services-supplier.json` for a fictional supplier screen. Only `--full PROFILE` opens Matrix.
+
 For a [live civilian trade review](AI-CORE/COOPERATION.md#live-review-with-codex), ask Codex to run `scripts/ai-core cooperate --full 2a --host-slots 4` with your saved profile and actual host capacity. Use `--brief` without `--full` to preview the research brief offline.
 
 Once Codex starts the discussion, use [the live controls](#5-steer-monitor-and-stop-the-session) in another terminal. Afterward, [read or export your transcript](#6-read-or-recover-the-transcript).

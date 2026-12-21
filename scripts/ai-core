@@ -35,9 +35,16 @@ def parse():
     source = cooperation.add_mutually_exclusive_group()
     source.add_argument("--demo", action="store_true", help="use fictional routes and a fixed date")
     source.add_argument("--plan", type=Path, help="local annual scenario JSON")
+    source.add_argument("--canadabuys", action="store_true", help="fetch current CanadaBuys open notices")
+    source.add_argument("--notices", type=Path, help="screen a saved CanadaBuys CSV offline")
+    criteria = cooperation.add_mutually_exclusive_group()
+    criteria.add_argument("--supplier", type=Path, help="local supplier capabilities JSON")
+    criteria.add_argument("--search", action="append", metavar="PHRASE", help="repeat for alternative goods or services")
+    cooperation.add_argument("--pipeline", action="store_true", help="include open information and qualification stages for research")
+    cooperation.add_argument("--requirements", type=Path, help="local requirements verified from tender documents")
     output = cooperation.add_mutually_exclusive_group()
-    output.add_argument("--json", action="store_true", help="full offline report, including private references")
-    output.add_argument("--brief", action="store_true", help="preview the limited live brief offline")
+    output.add_argument("--json", action="store_true", help="full local report, including private references")
+    output.add_argument("--brief", action="store_true", help="preview the limited brief without connecting to Matrix")
     from discuss import live_options
     live_options(cooperation)
     sub.add_parser("discuss", help="discuss NAME --host-slots N or discuss --preview N")
@@ -62,14 +69,21 @@ def parse():
     bundle.add_argument("--recipient", help="GnuPG recipient fingerprint")
     args = parser.parse_args()
     if args.action == "cooperate":
+        if args.requirements and not args.supplier:
+            cooperation.error("--requirements requires --supplier")
+        args.market = bool(args.canadabuys or args.notices)
+        if args.pipeline and not args.market:
+            cooperation.error("--pipeline requires a notices source")
+        if bool(args.supplier or args.search) != args.market:
+            cooperation.error("pair --supplier FILE or --search PHRASE with --canadabuys or --notices CSV")
         if args.profile is not None:
             if args.json or args.brief or args.run:
                 cooperation.error("--full starts a new feed and cannot use --run, --json or --brief")
         else:
             if args.host_slots is not None or args.delegates != 4 or args.no_package or args.recipient:
                 cooperation.error("guided settings require --full PROFILE")
-            if not (args.demo or args.plan or args.brief):
-                cooperation.error("choose --demo, --plan FILE, --brief or --full PROFILE")
+            if not (args.demo or args.plan or args.brief or args.market):
+                cooperation.error("choose --demo, --plan FILE, --canadabuys/--notices with --supplier or --search, --brief or --full PROFILE")
             if args.topic and not args.brief:
                 cooperation.error("--topic requires --brief or --full PROFILE")
     return args

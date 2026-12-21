@@ -6,6 +6,8 @@ supply. It cannot establish whether trade will prevent conflict, verify legal
 eligibility or forecast GDP. No identity lookup, sanctions check, supplier
 outreach or transaction is automated. Only `--full PROFILE` connects to Matrix.
 
+Search [Canadian procurement notices](TENDERS.md) across goods and services with `scripts/ai-core cooperate --canadabuys --search "steel cables"`. Add `--pipeline` for earlier market signals or replace `--search` and its phrase with `--supplier AI-CORE/fixtures/services-supplier.json` for a fictional supplier screen. Only `--full PROFILE` opens Matrix.
+
 ## Live review with Codex
 
 Ask Codex to “Run AI-CORE cooperate --full 2a on restoring food deliveries,
@@ -15,7 +17,7 @@ provides a write-enabled room and task feed. An active Codex coordinator
 delegates research, checks sources and posts through the guided workflow.
 The launcher alone starts no models and retrieves no market data.
 
-Preview offline first. Choose **one** live command for the intended room.
+Preview the brief first. The optional `--canadabuys` flag downloads public data even for previews. Choose **one** live command for the intended room.
 Here four host slots include Codex and up to three delegates. Set the actual
 capacity for your host.
 
